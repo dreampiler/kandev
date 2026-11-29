@@ -30,3 +30,33 @@ export function otherRowStatusText(
   }
   return undefined;
 }
+
+/** PR lifecycle labels: the wire state is never shown as user-facing copy. */
+export function prStateLabel(t: TFunction, state: string | undefined): string {
+  switch (state) {
+    case "open":
+      return t("coordinator:open");
+    case "closed":
+      return t("github:closed");
+    case "merged":
+      return t("github:merged");
+    default:
+      return t("common:unknown");
+  }
+}
+
+/** Check-rollup labels: the wire checks state is never shown as user-facing copy. */
+export function checksStateLabel(t: TFunction, state: string | undefined): string {
+  switch (state) {
+    case "success":
+      return t("github:checksPassed");
+    case "failure":
+      return t("github:checksFailed");
+    case "pending":
+      return t("github:checksRunning");
+    case "unstable":
+      return t("github:checksNotSuccessful");
+    default:
+      return state ? t("common:unknown") : t("common:unavailable");
+  }
+}

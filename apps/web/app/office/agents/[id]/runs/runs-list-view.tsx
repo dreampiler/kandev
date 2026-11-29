@@ -20,6 +20,7 @@ import {
 } from "@/lib/api/domains/office-extended-api";
 import { timeAgo } from "@/lib/utils/time";
 import { useTranslation } from "react-i18next";
+import { agentRunStatusLabel } from "@/lib/office/agent-run-status";
 
 type Props = {
   initial: AgentRunsListPage;
@@ -120,6 +121,7 @@ export function RunsListView({ initial, agentId }: Props) {
 }
 
 function RunRow({ run, agentId }: { run: AgentRunSummary; agentId: string }) {
+  const { t } = useTranslation();
   return (
     <div
       className="grid grid-cols-[120px_140px_1fr_120px_120px] gap-4 px-4 py-2.5 text-sm hover:bg-muted/30 transition-colors"
@@ -139,7 +141,9 @@ function RunRow({ run, agentId }: { run: AgentRunSummary; agentId: string }) {
       </Link>
       <LinkedEntity run={run} />
       <span>
-        <Badge variant={STATUS_VARIANT[run.status] ?? "secondary"}>{run.status}</Badge>
+        <Badge variant={STATUS_VARIANT[run.status] ?? "secondary"}>
+          {agentRunStatusLabel(t, run.status)}
+        </Badge>
       </span>
       <span className="text-xs text-muted-foreground flex items-center gap-1">
         <IconClock className="h-3.5 w-3.5" />

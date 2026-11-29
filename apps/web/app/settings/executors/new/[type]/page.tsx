@@ -344,7 +344,7 @@ function useCreateProfileSave(executorId: string) {
           router.push(executorProfileSettingsPath(profile.id)),
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : t("executors:failedToCreateProfile"));
+        setError(t("executors:failedToCreateProfile"));
         throw err;
       } finally {
         setSaving(false);

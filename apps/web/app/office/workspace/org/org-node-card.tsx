@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "@/components/routing/app-link";
+import { useTranslation } from "react-i18next";
 import { getExecutorLabel } from "@/lib/executor-icons";
 import { AgentStatusDot } from "../../agents/components/agent-status-dot";
 import type { OrgTreeNode } from "./org-tree-layout";
@@ -33,6 +34,26 @@ function paletteFor(role: string | undefined): { bg: string; fg: string } {
   return ROLE_PALETTE[key] ?? { bg: "bg-muted", fg: "text-muted-foreground" };
 }
 
+// Catalog keys, not copy: the record keys are wire role values.
+const ROLE_LABEL_KEYS: Record<string, string> = {
+  ceo: "office:roleCeo",
+  cto: "office:roleCto",
+  cfo: "office:roleCfo",
+  coo: "office:roleCoo",
+  cmo: "office:roleCmo",
+  engineer: "office:roleEngineer",
+  designer: "office:roleDesigner",
+  design: "office:roleDesigner",
+  pm: "office:rolePm",
+  qa: "office:roleQa",
+  ops: "office:roleOps",
+  worker: "office:roleWorker",
+  specialist: "office:roleSpecialist",
+  assistant: "office:roleAssistant",
+  security: "office:roleSecurity",
+  devops: "office:roleDevops",
+};
+
 function initialsFor(name: string): string {
   const parts = name.trim().split(/\s+/);
   if (parts.length === 0 || !parts[0]) return "?";
@@ -41,6 +62,7 @@ function initialsFor(name: string): string {
 }
 
 export function OrgNodeCard({ node }: OrgNodeCardProps) {
+  const { t } = useTranslation();
   const { agent } = node;
   const palette = paletteFor(agent.role);
 
@@ -64,7 +86,9 @@ export function OrgNodeCard({ node }: OrgNodeCardProps) {
         <div className="min-w-0 flex-1">
           <p className="text-sm font-semibold truncate leading-tight">{agent.name}</p>
           {agent.role && (
-            <p className="text-xs text-muted-foreground truncate capitalize mt-0.5">{agent.role}</p>
+            <p className="text-xs text-muted-foreground truncate mt-0.5">
+              {t(ROLE_LABEL_KEYS[agent.role.toLowerCase().trim()] ?? "office:roleUnclassified")}
+            </p>
           )}
           {agent.executorPreference?.type && (
             <p className="text-[10px] uppercase tracking-wide text-muted-foreground/70 truncate mt-1">

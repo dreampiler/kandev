@@ -57,6 +57,16 @@ const statusBadgeClass: Record<string, string> = {
 };
 const defaultStatusBadge = "bg-muted text-muted-foreground";
 
+// Catalog keys, not copy: the record keys are wire inbox statuses.
+const STATUS_LABEL_KEYS: Record<string, string> = {
+  pending: "common:pending",
+  approved: "office:approved",
+  active: "common:open",
+  resolved: "office:resolved",
+  failed: "office:failed",
+  degraded: "office:degraded",
+};
+
 type Props = {
   item: InboxItem;
   onApprove?: (id: string) => void;
@@ -81,8 +91,10 @@ function useInboxTypeConfig(type: string) {
 }
 
 function InboxRowBody({ item }: { item: InboxItem }) {
+  const { t } = useTranslation();
   const config = useInboxTypeConfig(item.type);
   const Icon = config.icon;
+  const statusLabelKey = STATUS_LABEL_KEYS[item.status];
   return (
     <>
       <div className="h-8 w-8 rounded-full bg-muted flex items-center justify-center shrink-0">
@@ -95,7 +107,9 @@ function InboxRowBody({ item }: { item: InboxItem }) {
         )}
         <p className="text-xs text-muted-foreground">{timeAgo(item.createdAt)}</p>
       </div>
-      <Badge className={statusBadgeClass[item.status] ?? defaultStatusBadge}>{item.status}</Badge>
+      <Badge className={statusBadgeClass[item.status] ?? defaultStatusBadge}>
+        {statusLabelKey ? t(statusLabelKey) : t("common:unknown")}
+      </Badge>
     </>
   );
 }

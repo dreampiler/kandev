@@ -9,6 +9,7 @@ import { listRuns } from "@/lib/api/domains/office-api";
 import type { AgentProfile, Run } from "@/lib/state/slices/office/types";
 import { timeAgo } from "@/lib/utils/time";
 import { useTranslation } from "react-i18next";
+import { agentRunStatusLabel } from "@/lib/office/agent-run-status";
 
 type AgentRunsTabProps = {
   agent: AgentProfile;
@@ -121,7 +122,9 @@ export function AgentRunsTab({ agent }: AgentRunsTabProps) {
             className="flex items-center flex-wrap gap-1"
             title={run.error_message ?? undefined}
           >
-            <Badge variant={STATUS_VARIANT[run.status] ?? "secondary"}>{run.status}</Badge>
+            <Badge variant={STATUS_VARIANT[run.status] ?? "secondary"}>
+              {agentRunStatusLabel(t, run.status)}
+            </Badge>
             {run.status === "cancelled" && run.cancel_reason && (
               <CancelReasonBadge reason={run.cancel_reason} />
             )}

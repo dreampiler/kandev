@@ -4,7 +4,12 @@ import { getPrimaryTaskPR } from "@/hooks/domains/github/use-task-pr";
 import TaskLink from "@/components/routing/task-link";
 import type { QueueItem } from "@/lib/coordinator/attention";
 import { formatAge } from "@/lib/coordinator/format";
-import { agentStateLabel, otherRowStatusText } from "@/lib/coordinator/queue-text";
+import {
+  agentStateLabel,
+  checksStateLabel,
+  otherRowStatusText,
+  prStateLabel,
+} from "@/lib/coordinator/queue-text";
 import type { TaskPR } from "@/lib/types/github";
 import { ReadyToMergeActions } from "./ready-to-merge-row";
 
@@ -31,7 +36,7 @@ function PullRequestStatus({
     const state = item.task.statusSummary?.pull_request?.state;
     return (
       <span className="text-muted-foreground flex items-center gap-1 text-xs">
-        {state && <span>{state}</span>}
+        {state && <span>{prStateLabel(t, state)}</span>}
         <span>{t("coordinator:prDetailUnavailable")}</span>
       </span>
     );
@@ -39,9 +44,9 @@ function PullRequestStatus({
 
   return (
     <span className="text-muted-foreground flex items-center gap-1 text-xs">
-      <span>{pr.state}</span>
+      <span>{prStateLabel(t, pr.state)}</span>
       <span>{t("coordinator:unresolvedThreads", { count: pr.unresolved_review_threads })}</span>
-      <span>{pr.checks_state}</span>
+      <span>{checksStateLabel(t, pr.checks_state)}</span>
     </span>
   );
 }
