@@ -20,6 +20,7 @@ export function toneSurfaceClass(tone: ControlTone): string {
 }
 
 const TONES: Record<PillState, ControlTone> = {
+  question: "delayed",
   repeat: "error",
   failed: "delayed",
   config: "idle",
@@ -32,6 +33,7 @@ const TONES: Record<PillState, ControlTone> = {
 };
 
 const LABEL_KEYS: Record<PillState, string> = {
+  question: "sidebar:controlSummary.state.question",
   repeat: "sidebar:controlSummary.state.repeat",
   failed: "sidebar:controlSummary.state.failed",
   config: "sidebar:controlSummary.state.config",

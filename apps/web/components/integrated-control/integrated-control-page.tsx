@@ -22,12 +22,9 @@ export function IntegratedControlPage() {
   const view = controlView(usePathname());
   const workspaceId = query.get("workspace");
   const coordinatorId = query.get("coordinator");
+  const taskId = query.get("task") ?? undefined;
   const workspace = control?.data?.workspaces.find((item) => item.id === workspaceId);
-  const coordinator = workspace
-    ? control?.data?.byWorkspace[workspace.id]?.items.find(
-        (item) => item.id === coordinatorId && item.workspace_id === workspace.id,
-      )
-    : undefined;
+  const coordinator = selectedCoordinator(control, workspace, coordinatorId);
   if (!control?.active) return null;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="integrated-control-page">
@@ -68,9 +65,21 @@ export function IntegratedControlPage() {
         workspace={workspace}
         coordinator={coordinator}
         hasCoordinatorSelection={Boolean(coordinatorId)}
-        hasSelection={Boolean(workspaceId || coordinatorId)}
+        taskId={taskId}
+        hasSelection={Boolean(workspaceId || coordinatorId || taskId)}
       />
     </div>
+  );
+}
+
+function selectedCoordinator(
+  control: ReturnType<typeof useIntegratedControl>,
+  workspace: ControlWorkspace | undefined,
+  coordinatorId: string | null,
+) {
+  if (!workspace || !coordinatorId) return undefined;
+  return control?.data?.byWorkspace[workspace.id]?.items.find(
+    (item) => item.id === coordinatorId && item.workspace_id === workspace.id,
   );
 }
 
@@ -79,12 +88,14 @@ function ControlBody({
   workspace,
   coordinator,
   hasCoordinatorSelection,
+  taskId,
   hasSelection,
 }: {
   view: ControlView;
   workspace?: ControlWorkspace;
   coordinator?: Coordinator;
   hasCoordinatorSelection: boolean;
+  taskId?: string;
   hasSelection: boolean;
 }) {
   const { t } = useTranslation();
@@ -98,8 +109,13 @@ function ControlBody({
       </p>
     );
   if (!hasSelection) return <IntegratedControlDashboard view={view} />;
-  if (workspace && !hasCoordinatorSelection)
-    return <IntegratedControlDashboard view={view} workspaceId={workspace.id} />;
+  if (workspace && !hasCoordinatorSelection) {
+    return taskId ? (
+      <IntegratedControlConversation workspace={workspace} taskId={taskId} />
+    ) : (
+      <IntegratedControlDashboard view={view} workspaceId={workspace.id} />
+    );
+  }
   if (workspace && coordinator)
     return <IntegratedControlConversation workspace={workspace} coordinator={coordinator} />;
   return (

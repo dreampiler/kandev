@@ -18,7 +18,10 @@ import {
   workflowStepCounts,
   type TaskStage,
 } from "./control-stages";
+import { ControlCapacityLine } from "./control-capacity-bars";
+import { capacityWipWaiting } from "./control-capacity-waiting";
 import { numberCellClass } from "./control-table";
+import { useIntegratedControl } from "./integrated-control-provider";
 import { ControlWaitReasons } from "./control-wait-reasons-panel";
 
 type NativeRow = { workspace: ControlWorkspace } & ControlRead<NativeDashboard>;
@@ -233,6 +236,7 @@ export function ControlNativeComparison({
   revision: object;
 }) {
   const { t } = useTranslation();
+  const control = useIntegratedControl();
   const read = useNativeDashboards(
     workspaces.map((workspace) => workspace.id),
     revision,
@@ -243,6 +247,14 @@ export function ControlNativeComparison({
   }));
   return (
     <section className="space-y-4" data-testid="control-native-comparison">
+      <ControlCapacityLine
+        observation={control?.data?.capacity}
+        lastConfirmed={control?.data?.lastConfirmedCapacity}
+        wipWaiting={capacityWipWaiting(
+          workspaces.map((workspace) => workspace.id),
+          read.data,
+        )}
+      />
       <h2 className="text-sm font-semibold">{t("sidebar:controlSummary.compare.title")}</h2>
       <NativeComparisonTable rows={rows} kind="tasks" />
       <NativeComparisonTable rows={rows} kind="sessions" />

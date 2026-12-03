@@ -5,6 +5,7 @@ import { controlHref, type ControlView } from "@/lib/navigation/integrated-contr
 import { useRouter, useSearchParams } from "@/lib/routing/client-router";
 import type { Coordinator } from "@/lib/api/domains/coordinator-api";
 import { useOpenControlConversation } from "@/hooks/domains/coordinator/use-open-control-conversation";
+import { useControlIndependentConversations } from "@/hooks/domains/coordinator/control-conversation-lists";
 import { useIntegratedControl } from "./integrated-control-provider";
 import { openFailureMessages } from "./control-open-failure";
 
@@ -82,5 +83,39 @@ export function ControlCoordinatorConversation({
         </p>
       ))}
     </>
+  );
+}
+
+/** The workspace's independent conversations, opened in Control. */
+export function ControlIndependentConversations({
+  workspaceId,
+  view,
+  onNavigate,
+}: {
+  workspaceId: string;
+  view: ControlView;
+  onNavigate?: () => void;
+}) {
+  const { t } = useTranslation();
+  const control = useIntegratedControl();
+  const result = useControlIndependentConversations(workspaceId, control?.data);
+  if (!result.data?.length) return null;
+  return (
+    <details className="min-w-0" data-testid="control-independent-conversations">
+      <summary className="cursor-pointer truncate px-2 py-1.5 text-xs text-muted-foreground [@media(pointer:coarse)]:min-h-11">
+        {t("sidebar:integratedControl.independentConversationCount", { count: result.data.length })}
+      </summary>
+      {result.data.map((item) => (
+        <Link
+          key={item.task_id}
+          href={controlHref(view, workspaceId, undefined, item.task_id)}
+          onNavigated={onNavigate}
+          className="flex min-h-7 items-center truncate px-2 py-1.5 text-xs hover:bg-muted [@media(pointer:coarse)]:min-h-11"
+          data-testid={`control-conversation-${item.task_id}`}
+        >
+          {item.name || t("sidebar:integratedControl.unnamedConversation")}
+        </Link>
+      ))}
+    </details>
   );
 }

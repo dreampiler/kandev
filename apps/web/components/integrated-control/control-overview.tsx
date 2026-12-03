@@ -1,5 +1,6 @@
 import { useIntegratedControl } from "./integrated-control-provider";
 import { ControlAttentionList } from "./control-attention-list";
+import { ControlBlockerChips } from "./control-blocker-chips";
 import { ControlKpis, ControlStatusStrip } from "./control-summary-head";
 import { ControlTaskBoard } from "./control-task-board";
 import { useControlSignals } from "./use-control-signals";
@@ -32,5 +33,10 @@ export function ControlOverview({ workspaceId }: { workspaceId?: string }) {
 export function ControlActivityBoard({ workspaceId }: { workspaceId?: string }) {
   const names = useWorkspaceNames();
   const signals = useControlSignals({ workspaceId });
-  return <ControlTaskBoard signals={signals} names={names} />;
+  return (
+    <>
+      <ControlBlockerChips workspaceId={workspaceId} />
+      <ControlTaskBoard signals={signals} names={names} />
+    </>
+  );
 }

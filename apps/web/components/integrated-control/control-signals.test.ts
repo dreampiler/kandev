@@ -102,7 +102,31 @@ describe("attention", () => {
       "repeat:busy",
       "failed:failed",
     ]);
-    expect(countAttention(items)).toEqual({ all: 2, repeat: 1, failed: 1, config: 0 });
+    expect(countAttention(items)).toEqual({
+      all: 2,
+      question: 0,
+      repeat: 1,
+      failed: 1,
+      config: 0,
+    });
+  });
+  it("lists a workspace with Needs-you items first, once per visible workspace", () => {
+    const inbox = {
+      w1: { answerable: 2, recovery: 1, oldest: "2026-10-20T01:00:00Z" },
+      hidden: { answerable: 1, recovery: 0 },
+    };
+    const items = buildAttention({
+      workspaceIds: ["w1", "w2"],
+      tasks: [task({ task_id: "failed", wait_reason: "failed" })],
+      repeats: new Map(),
+      coordinators,
+      inbox,
+    });
+    expect(items.map((item) => `${item.kind}:${item.workspaceId}`)).toEqual([
+      "question:w1",
+      "failed:w1",
+    ]);
+    expect(items[0]).toMatchObject({ scope: "workspace", inbox: inbox.w1 });
   });
   it("raises the coordinator setup row only when coordinators are on and none is known", () => {
     const base = { workspaceIds: ["w1", "w2"], tasks: [], repeats: new Map() };

@@ -9,6 +9,7 @@ import { useIntegratedControl } from "./integrated-control-provider";
 import { buildAttention } from "./control-attention";
 import { sumFigures, workspaceFigures, type WorkspaceFigures } from "./control-signals";
 import { mergeHistories, repeatedMoves } from "./control-step-moves";
+import { useControlInbox } from "./control-inbox-provider";
 
 const NO_IDS: string[] = [];
 
@@ -31,6 +32,7 @@ export function useControlSignals({ workspaceId }: { workspaceId?: string } = {}
   const taskReads = useNativeTaskRows(ids, data);
   const historyReads = useNativeHistory(ids, data);
   const coordinatorEnabled = Boolean(control?.coordinatorEnabled);
+  const inbox = useControlInbox()?.byWorkspace;
   return useMemo(() => {
     const figures: Record<string, WorkspaceFigures | undefined> = {};
     for (const row of dashboards.data ?? []) {
@@ -59,9 +61,9 @@ export function useControlSignals({ workspaceId }: { workspaceId?: string } = {}
       tasks,
       events,
       repeats,
-      attention: buildAttention({ workspaceIds: ids, tasks, repeats, coordinators }),
+      attention: buildAttention({ workspaceIds: ids, tasks, repeats, coordinators, inbox }),
     };
-  }, [dashboards, taskReads, historyReads, data, ids, coordinatorEnabled]);
+  }, [dashboards, taskReads, historyReads, data, ids, coordinatorEnabled, inbox]);
 }
 
 export type ControlSignals = ReturnType<typeof useControlSignals>;

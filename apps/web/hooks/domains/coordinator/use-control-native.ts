@@ -41,3 +41,25 @@ const readAllTasks = (id: string, options: ApiRequestOptions) =>
 /** Every unarchived task per workspace, for views that rank tasks across workspaces. */
 export const useNativeTaskRows = (ids: string[], revision: object | undefined) =>
   useWorkspaceReads(ids, revision, readAllTasks);
+
+/** One workspace's recorded figures, for its detail card. */
+export function useNativeDashboard(id: string, revision: object | undefined) {
+  const read = useCallback(
+    (signal: AbortSignal) => readNativeDashboard(id, { cache: "no-store", init: { signal } }),
+    [id],
+  );
+  return useControlResource(read, revision);
+}
+
+/** Task filters available on the recorded control endpoint. */
+export function useNativeWorkspaceTasks(
+  id: string,
+  filter: "all" | "waiting",
+  revision: object | undefined,
+) {
+  const read = useCallback(
+    (signal: AbortSignal) => readNativeTasks(id, filter, { cache: "no-store", init: { signal } }),
+    [id, filter],
+  );
+  return useControlResource(read, revision);
+}

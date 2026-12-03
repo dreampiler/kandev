@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@kandev/ui/table";
 import Link from "@/components/routing/app-link";
 import { linkToTask } from "@/lib/links";
+import { controlHref } from "@/lib/navigation/integrated-control";
 import { numberCellClass } from "./control-table";
 import { countAttention, type AttentionItem, type AttentionKind } from "./control-attention";
 import { ControlFilterChips } from "./control-filter-chips";
@@ -12,16 +13,25 @@ import { durationSince, occurredTime, sessionStateLabel, taskStateLabel } from "
 import { ATTENTION_ANCHOR } from "./control-summary-head";
 
 type Filter = Exclude<AttentionKind, "config"> | "all";
-const FILTERS: Filter[] = ["all", "failed", "repeat"];
+const FILTERS: Filter[] = ["all", "question", "failed", "repeat"];
 
 /** Why a row is listed; a task row also carries its primary session state. */
 function reason(t: TFunction, item: AttentionItem): string {
+  if (item.kind === "question")
+    return t("sidebar:controlSummary.attention.reasonQuestion", {
+      answerable: item.inbox?.answerable ?? 0,
+      recovery: item.inbox?.recovery ?? 0,
+    });
   if (item.kind === "config")
     return t("sidebar:controlSummary.attention.reasonConfig", { workspaces: item.workspaceCount });
   if (item.kind === "failed")
     return t("sidebar:controlSummary.attention.reasonFailed", {
       state: taskStateLabel(t, item.task?.state) || t("common:unknown"),
     });
+  return repeatedMoveReason(t, item);
+}
+
+function repeatedMoveReason(t: TFunction, item: AttentionItem): string {
   const text = t("sidebar:controlSummary.attention.reasonRepeat", {
     moves: item.repeat?.count ?? 0,
     start: occurredTime(item.repeat?.start),
@@ -32,6 +42,11 @@ function reason(t: TFunction, item: AttentionItem): string {
 }
 
 function target(item: AttentionItem, firstWorkspaceId?: string): { href: string; key: string } {
+  if (item.kind === "question")
+    return {
+      href: controlHref("inbox", item.workspaceId),
+      key: "sidebar:controlSummary.attention.openInbox",
+    };
   const taskId = item.task?.task_id ?? item.repeat?.taskId;
   if (taskId)
     return {
@@ -51,6 +66,10 @@ function target(item: AttentionItem, firstWorkspaceId?: string): { href: string;
 
 function subject(t: TFunction, item: AttentionItem): string {
   if (item.scope === "global") return t("sidebar:integratedControl.coordinators");
+  if (item.kind === "question")
+    return t("sidebar:controlSummary.attention.questionSubject", {
+      count: (item.inbox?.answerable ?? 0) + (item.inbox?.recovery ?? 0),
+    });
   return item.task?.title || item.repeat?.title || t("common:unknown");
 }
 
@@ -99,10 +118,10 @@ export function ControlAttentionList({
             <TableBody>
               {visible.map((item, index) => {
                 const link = target(item, firstWorkspaceId);
-                const since = item.task?.updated_at ?? item.repeat?.end;
+                const since = item.task?.updated_at ?? item.repeat?.end ?? item.inbox?.oldest;
                 return (
                   <TableRow
-                    key={`${item.kind}:${item.task?.task_id ?? item.repeat?.taskId ?? index}`}
+                    key={`${item.kind}:${item.task?.task_id ?? item.repeat?.taskId ?? item.workspaceId ?? index}`}
                     data-testid="control-attention-row"
                   >
                     <TableCell>

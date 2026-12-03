@@ -3,23 +3,36 @@ import {
   IconActivity,
   IconBuilding,
   IconHistory,
+  IconInbox,
   IconLayoutDashboard,
   IconTopologyStar,
 } from "@tabler/icons-react";
 import Link from "@/components/routing/app-link";
-import { usePathname } from "@/lib/routing/client-router";
+import { usePathname, useSearchParams } from "@/lib/routing/client-router";
 import {
   CONTROL_VIEWS,
   CONTROL_VIEW_LABEL_KEYS,
   controlHref,
   controlView,
+  type ControlView,
 } from "@/lib/navigation/integrated-control";
 import { cn } from "@/lib/utils";
 import { hasScope, SCOPE } from "@/lib/types/team-access";
 import { useIntegratedControl } from "./integrated-control-provider";
-import { ControlCoordinatorConversation } from "./integrated-control-conversation-links";
+import {
+  ControlCoordinatorConversation,
+  ControlIndependentConversations,
+} from "./integrated-control-conversation-links";
+import { ControlInboxNavCount } from "./control-inbox-nav-count";
 
-const icons = [IconLayoutDashboard, IconActivity, IconBuilding, IconTopologyStar, IconHistory];
+const icons: Record<ControlView, typeof IconActivity> = {
+  overview: IconLayoutDashboard,
+  inbox: IconInbox,
+  activity: IconActivity,
+  workspaces: IconBuilding,
+  providers: IconTopologyStar,
+  history: IconHistory,
+};
 
 export function IntegratedControlNavigation({
   collapsed = false,
@@ -43,8 +56,8 @@ export function IntegratedControlNavigation({
       data-testid="integrated-control-navigation"
     >
       <div className="flex flex-col gap-1">
-        {CONTROL_VIEWS.map((item, index) => {
-          const Icon = icons[index];
+        {CONTROL_VIEWS.map((item) => {
+          const Icon = icons[item];
           const label = t(CONTROL_VIEW_LABEL_KEYS[item]);
           return (
             <Link
@@ -61,7 +74,8 @@ export function IntegratedControlNavigation({
               data-testid={`control-nav-${item}`}
             >
               <Icon className="size-4 shrink-0" aria-hidden />
-              {!collapsed && <span>{label}</span>}
+              {!collapsed && <span className="flex-1">{label}</span>}
+              {item === "inbox" && <ControlInboxNavCount collapsed={collapsed} />}
             </Link>
           );
         })}
@@ -80,6 +94,7 @@ function ControlWorkspaceTree({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useTranslation();
   const control = useIntegratedControl();
   const view = controlView(usePathname());
+  const selectedWorkspace = useSearchParams().get("workspace");
   if (!control) return null;
   return (
     <section
@@ -102,7 +117,20 @@ function ControlWorkspaceTree({ onNavigate }: { onNavigate?: () => void }) {
             className="min-w-0"
             data-testid={`control-workspace-${workspace.id}`}
           >
-            <p className="truncate px-2 py-1.5 text-sm font-medium">{workspace.name}</p>
+            <Link
+              className="flex min-h-7 items-center truncate px-2 py-1.5 text-sm font-medium [@media(pointer:coarse)]:min-h-11"
+              href={controlHref("workspaces", workspace.id)}
+              onNavigated={onNavigate}
+            >
+              {workspace.name}
+            </Link>
+            {selectedWorkspace === workspace.id && (
+              <ControlIndependentConversations
+                workspaceId={workspace.id}
+                view={view}
+                onNavigate={onNavigate}
+              />
+            )}
             {coordinators.length > 0 && (
               <div className="ml-3 border-l pl-2">
                 {coordinators.map((coordinator) => (

@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import { formatNumber } from "@/lib/i18n/formats";
+import { ControlCapacityBars } from "./control-capacity-bars";
+import { useIntegratedControl } from "./integrated-control-provider";
 import { toneSurfaceClass } from "./control-status-pill";
 import type { WorkspaceFigures } from "./control-signals";
 import type { ControlSignals } from "./use-control-signals";
@@ -73,6 +75,34 @@ function Kpi({
   );
 }
 
+/**
+ * Running sessions against the shared execution limit, with one bar per
+ * grade. The running figure is the recorded session count; the limit comes
+ * from the live capacity observation and is unknown when it is off or absent.
+ */
+function CapacityKpi({ running, note }: { running: number; note: string }) {
+  const { t } = useTranslation();
+  const capacity = useIntegratedControl()?.data?.capacity;
+  return (
+    <section className="grid content-start gap-1 rounded-lg border p-3" data-testid="control-kpi">
+      <h3 className="text-xs text-muted-foreground">{t("sidebar:controlSummary.kpi.running")}</h3>
+      <p className="text-2xl font-semibold tabular-nums" data-testid="control-kpi-capacity">
+        {formatNumber(running)}
+        <span className="text-sm font-normal text-muted-foreground">
+          {" / "}
+          {capacity?.enabled ? formatNumber(capacity.limit) : t("common:unknown")}
+        </span>
+      </p>
+      <ControlCapacityBars observation={capacity} />
+      {note ? (
+        <p className="truncate text-xs text-muted-foreground" title={note}>
+          {note}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 /** "AIWS 2 · MPM 1": the workspaces that carry a figure, largest first. */
 function breakdown(
   signals: ControlSignals,
@@ -102,11 +132,7 @@ export function ControlKpis({
       className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(10rem,1fr))]"
       data-testid="control-kpis"
     >
-      <Kpi
-        label={t("sidebar:controlSummary.kpi.running")}
-        value={total.running}
-        note={breakdown(signals, names, "running")}
-      />
+      <CapacityKpi running={total.running} note={breakdown(signals, names, "running")} />
       <Kpi label={t("sidebar:controlSummary.kpi.inProgress")} value={total.inProgress} />
       <Kpi label={t("sidebar:controlSummary.kpi.waitingInput")} value={total.waitingInput} />
       <Kpi
