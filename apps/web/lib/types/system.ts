@@ -253,7 +253,25 @@ export interface SessionCapacityEffectiveSettings {
   locked: boolean;
 }
 
+/**
+ * A point-in-time read of the live admission controller, returned only when
+ * the settings read asks for it (`?observation=true`). `in_use` and
+ * `grade_in_use` are absent when the population is unknown.
+ */
+export interface SessionCapacityObservation {
+  policy: string;
+  enabled: boolean;
+  known: boolean;
+  in_use?: number | null;
+  limit: number;
+  grade_in_use?: Record<string, number>;
+  grade_limits?: Record<string, number>;
+  needs_configuration?: boolean;
+  observed_at: string;
+}
+
 export interface SessionCapacitySettingsResponse {
+  observation?: SessionCapacityObservation;
   settings: SessionCapacitySettingsValue;
   effective: SessionCapacityEffectiveSettings;
 }

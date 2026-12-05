@@ -1,5 +1,8 @@
 import { useTranslation } from "react-i18next";
+import { IconRefresh } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
+import { cn } from "@/lib/utils";
+import { ControlLastRefresh, ControlRefreshBanner } from "./control-refresh-banner";
 import { AppNavSheet } from "@/components/navigation/app-nav-sheet";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { CONTROL_VIEW_LABEL_KEYS, controlView } from "@/lib/navigation/integrated-control";
@@ -19,12 +22,9 @@ export function IntegratedControlPage() {
   const view = controlView(usePathname());
   const workspaceId = query.get("workspace");
   const coordinatorId = query.get("coordinator");
+  const taskId = query.get("task") ?? undefined;
   const workspace = control?.data?.workspaces.find((item) => item.id === workspaceId);
-  const coordinator = workspace
-    ? control?.data?.byWorkspace[workspace.id]?.items.find(
-        (item) => item.id === coordinatorId && item.workspace_id === workspace.id,
-      )
-    : undefined;
+  const coordinator = selectedCoordinator(control, workspace, coordinatorId);
   if (!control?.active) return null;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="integrated-control-page">
@@ -34,29 +34,52 @@ export function IntegratedControlPage() {
           <h1 className="truncate text-sm font-semibold">
             {t("sidebar:integratedControl.title")} / {t(CONTROL_VIEW_LABEL_KEYS[view])}
           </h1>
-          {workspace && coordinator && (
-            <p className="truncate text-xs text-muted-foreground">
-              {workspace.name} / {coordinator.name}
+          {workspace && (
+            <p
+              className="truncate text-xs text-muted-foreground"
+              data-testid="control-selected-workspace"
+            >
+              {workspace.name}
+              {coordinator ? ` / ${coordinator.name}` : null}
             </p>
           )}
         </div>
+        <ControlLastRefresh />
         <Button
           variant="ghost"
           size="sm"
           className="max-md:min-h-11"
-          disabled={control.loading}
           onClick={() => void control.refresh()}
+          data-testid="control-refresh"
         >
+          <IconRefresh
+            className={cn("size-4", control.loading && "animate-spin")}
+            aria-hidden="true"
+          />
           {t("sidebar:integratedControl.refresh")}
         </Button>
       </header>
+      <ControlRefreshBanner />
       <ControlBody
         view={view}
         workspace={workspace}
         coordinator={coordinator}
-        hasSelection={Boolean(workspaceId || coordinatorId)}
+        hasCoordinatorSelection={Boolean(coordinatorId)}
+        taskId={taskId}
+        hasSelection={Boolean(workspaceId || coordinatorId || taskId)}
       />
     </div>
+  );
+}
+
+function selectedCoordinator(
+  control: ReturnType<typeof useIntegratedControl>,
+  workspace: ControlWorkspace | undefined,
+  coordinatorId: string | null,
+) {
+  if (!workspace || !coordinatorId) return undefined;
+  return control?.data?.byWorkspace[workspace.id]?.items.find(
+    (item) => item.id === coordinatorId && item.workspace_id === workspace.id,
   );
 }
 
@@ -64,21 +87,21 @@ function ControlBody({
   view,
   workspace,
   coordinator,
+  hasCoordinatorSelection,
+  taskId,
   hasSelection,
 }: {
   view: ControlView;
   workspace?: ControlWorkspace;
   coordinator?: Coordinator;
+  hasCoordinatorSelection: boolean;
+  taskId?: string;
   hasSelection: boolean;
 }) {
   const { t } = useTranslation();
   const control = useIntegratedControl();
-  if (control?.error)
-    return (
-      <p role="alert" className="p-6 text-sm text-destructive">
-        {t("sidebar:integratedControl.loadError")}
-      </p>
-    );
+  // A failed read is reported by the page banner; the last values stay visible.
+  if (control?.failure && !control.data) return null;
   if (!control?.data)
     return (
       <p role="status" className="p-6 text-sm">
@@ -86,6 +109,13 @@ function ControlBody({
       </p>
     );
   if (!hasSelection) return <IntegratedControlDashboard view={view} />;
+  if (workspace && !hasCoordinatorSelection) {
+    return taskId ? (
+      <IntegratedControlConversation workspace={workspace} taskId={taskId} />
+    ) : (
+      <IntegratedControlDashboard view={view} workspaceId={workspace.id} />
+    );
+  }
   if (workspace && coordinator)
     return <IntegratedControlConversation workspace={workspace} coordinator={coordinator} />;
   return (

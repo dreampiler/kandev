@@ -4,13 +4,41 @@ import Link from "@/components/routing/app-link";
 import { controlHref, type ControlView } from "@/lib/navigation/integrated-control";
 import { hasScope, SCOPE } from "@/lib/types/team-access";
 import { useIntegratedControl } from "./integrated-control-provider";
+import { ControlAggregateOverview } from "./control-aggregate-overview";
+import { ControlCapacityViewLine } from "./control-capacity-bars";
+import { ControlGroupedHistory } from "./control-grouped-history";
+import { ControlNativeComparison } from "./control-native-comparison";
 import { ControlProviderCircuits } from "./control-provider-circuits";
+import { ControlActivityBoard, ControlOverview } from "./control-overview";
+import { ControlHistory } from "./control-history";
+import { ControlWorkspaces } from "./control-workspaces";
+import { ControlInbox } from "./control-inbox";
 
-export function IntegratedControlDashboard({ view }: { view: ControlView }) {
-  const { t } = useTranslation();
+function selectWorkspaces<T extends { id: string }>(workspaces: T[], workspaceId?: string) {
+  return workspaceId ? workspaces.filter((workspace) => workspace.id === workspaceId) : workspaces;
+}
+
+export function IntegratedControlDashboard({
+  view,
+  workspaceId,
+}: {
+  view: ControlView;
+  workspaceId?: string;
+}) {
   const control = useIntegratedControl();
   if (!control?.data) return null;
-  const { workspaces, byWorkspace } = control.data;
+  if (view === "inbox")
+    return (
+      <div
+        className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6"
+        data-testid="control-dashboard-inbox"
+      >
+        <ControlInbox workspaceId={workspaceId} />
+      </div>
+    );
+  const workspaces = selectWorkspaces(control.data.workspaces, workspaceId);
+  const { byWorkspace } = control.data;
+  const workspaceDetail = view === "workspaces" ? workspaceId : undefined;
   const rows = workspaces.flatMap((workspace) =>
     (byWorkspace[workspace.id]?.items ?? []).map((coordinator) => ({ workspace, coordinator })),
   );
@@ -20,70 +48,126 @@ export function IntegratedControlDashboard({ view }: { view: ControlView }) {
       data-testid={`control-dashboard-${view}`}
     >
       {view === "providers" && workspaces.length > 0 && <ControlProviderCircuits />}
+      <ControlCapacityViewLine view={view} workspaceIds={workspaces.map((item) => item.id)} />
+      <ControlSignalView
+        view={view}
+        workspaceId={workspaceId}
+        hasWorkspaces={workspaces.length > 0}
+      />
       {view === "overview" && (
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Fact label={t("sidebar:integratedControl.workspaces")} value={workspaces.length} />
-          <Fact
-            label={t("sidebar:integratedControl.coordinators")}
-            value={
-              control.coordinatorEnabled ? rows.length : t("sidebar:integratedControl.unavailable")
-            }
-          />
-          <Fact
-            label={t("sidebar:integratedControl.currentConversations")}
-            value={
-              control.coordinatorEnabled
-                ? rows.filter((row) => row.coordinator.conversation_task_id).length
-                : t("sidebar:integratedControl.unavailable")
-            }
-          />
-        </div>
+        <OverviewFacts
+          workspaceCount={workspaces.length}
+          coordinatorEnabled={control.coordinatorEnabled}
+          rows={rows}
+        />
       )}
-      {view === "workspaces" || view === "overview" ? (
-        <div className="grid gap-3">
-          {workspaces.map((workspace) => (
-            <section key={workspace.id} className="rounded-lg border p-4">
-              <h2 className="font-medium">{workspace.name}</h2>
-              {workspace.description && (
-                <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">
-                  {workspace.description}
-                </p>
-              )}
-              <p className="mt-2 text-xs text-muted-foreground">
-                {t(
-                  hasScope(workspace.scopes, SCOPE.workspaceManage)
-                    ? "sidebar:integratedControl.manageAccess"
-                    : "sidebar:integratedControl.readAccess",
-                )}
-              </p>
-              {byWorkspace[workspace.id]?.error && (
-                <p role="alert" className="mt-2 text-sm text-destructive">
-                  {t("sidebar:integratedControl.loadError")}
-                </p>
-              )}
-            </section>
-          ))}
-        </div>
+      {view === "overview" && control.officeEnabled && (
+        <>
+          <ControlAggregateOverview
+            aggregate={control.aggregate}
+            controlWorkspaceIds={workspaces.map((workspace) => workspace.id)}
+          />
+          <ControlNativeComparison workspaces={workspaces} revision={control.data} />
+        </>
+      )}
+      {view === "history" && control.officeEnabled && (
+        <ControlGroupedHistory aggregate={control.aggregate} />
+      )}
+      {workspaceDetail ? (
+        <ControlWorkspaces workspaceId={workspaceDetail} />
       ) : (
-        <CoordinatorFacts view={view} rows={rows} />
+        <WorkspaceOrCoordinatorFacts
+          view={view}
+          workspaces={workspaces}
+          byWorkspace={byWorkspace}
+          rows={rows}
+        />
       )}
-      {!control.coordinatorEnabled && (
+      <DashboardStatus
+        coordinatorEnabled={control.coordinatorEnabled}
+        hasErrors={Object.values(byWorkspace).some((list) => list.error)}
+        empty={workspaces.length === 0}
+      />
+    </div>
+  );
+}
+
+function OverviewFacts({
+  workspaceCount,
+  coordinatorEnabled,
+  rows,
+}: {
+  workspaceCount: number;
+  coordinatorEnabled: boolean;
+  rows: FactRows;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-3 sm:grid-cols-3">
+      <Fact label={t("sidebar:integratedControl.workspaces")} value={workspaceCount} />
+      <Fact
+        label={t("sidebar:integratedControl.coordinators")}
+        value={coordinatorEnabled ? rows.length : t("sidebar:integratedControl.unavailable")}
+      />
+      <Fact
+        label={t("sidebar:integratedControl.currentConversations")}
+        value={
+          coordinatorEnabled
+            ? rows.filter((row) => row.coordinator.conversation_task_id).length
+            : t("sidebar:integratedControl.unavailable")
+        }
+      />
+    </div>
+  );
+}
+
+function DashboardStatus({
+  coordinatorEnabled,
+  hasErrors,
+  empty,
+}: {
+  coordinatorEnabled: boolean;
+  hasErrors: boolean;
+  empty: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {!coordinatorEnabled && (
         <p role="status" className="text-sm text-muted-foreground">
           {t("sidebar:integratedControl.coordinatorsOff")}
         </p>
       )}
-      {Object.values(byWorkspace).some((list) => list.error) && (
+      {hasErrors && (
         <p role="alert" className="text-sm text-destructive">
           {t("sidebar:integratedControl.partialData")}
         </p>
       )}
-      {workspaces.length === 0 && (
+      {empty && (
         <p className="text-sm text-muted-foreground">
           {t("sidebar:integratedControl.noWorkspaces")}
         </p>
       )}
-    </div>
+    </>
   );
+}
+
+/** The recorded-signal section a view adds above its existing dashboards. */
+function ControlSignalView({
+  view,
+  workspaceId,
+  hasWorkspaces,
+}: {
+  view: ControlView;
+  workspaceId?: string;
+  hasWorkspaces: boolean;
+}) {
+  const officeEnabled = useIntegratedControl()?.officeEnabled;
+  if (!officeEnabled || !hasWorkspaces) return null;
+  if (view === "overview") return <ControlOverview workspaceId={workspaceId} />;
+  if (view === "activity") return <ControlActivityBoard workspaceId={workspaceId} />;
+  if (view === "history") return <ControlHistory workspaceId={workspaceId} />;
+  return null;
 }
 
 function Fact({ label, value }: { label: string; value: number | string }) {
@@ -93,6 +177,64 @@ function Fact({ label, value }: { label: string; value: number | string }) {
       <p className="mt-2 text-2xl font-semibold">{value}</p>
     </section>
   );
+}
+
+type FactWorkspaces = NonNullable<
+  NonNullable<ReturnType<typeof useIntegratedControl>>["data"]
+>["workspaces"];
+
+type FactByWorkspace = NonNullable<
+  NonNullable<ReturnType<typeof useIntegratedControl>>["data"]
+>["byWorkspace"];
+
+function WorkspaceOrCoordinatorFacts({
+  view,
+  workspaces,
+  byWorkspace,
+  rows,
+}: {
+  view: ControlView;
+  workspaces: FactWorkspaces;
+  byWorkspace: FactByWorkspace;
+  rows: FactRows;
+}) {
+  const { t } = useTranslation();
+  if (view === "workspaces" || view === "overview") {
+    return (
+      <div className="grid gap-3">
+        {workspaces.map((workspace) => (
+          <section key={workspace.id} className="rounded-lg border p-4">
+            <h2 className="font-medium">
+              <Link
+                className="inline-flex min-h-7 items-center underline-offset-4 hover:underline [@media(pointer:coarse)]:min-h-11"
+                href={controlHref("workspaces", workspace.id)}
+              >
+                {workspace.name}
+              </Link>
+            </h2>
+            {workspace.description && (
+              <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">
+                {workspace.description}
+              </p>
+            )}
+            <p className="mt-2 text-xs text-muted-foreground">
+              {t(
+                hasScope(workspace.scopes, SCOPE.workspaceManage)
+                  ? "sidebar:integratedControl.manageAccess"
+                  : "sidebar:integratedControl.readAccess",
+              )}
+            </p>
+            {byWorkspace[workspace.id]?.error && (
+              <p role="alert" className="mt-2 text-sm text-destructive">
+                {t("sidebar:integratedControl.loadError")}
+              </p>
+            )}
+          </section>
+        ))}
+      </div>
+    );
+  }
+  return <CoordinatorFacts view={view} rows={rows} />;
 }
 
 type FactRows = Array<{
