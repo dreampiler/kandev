@@ -1103,6 +1103,7 @@ func (m *Manager) createExecutionWithMode(
 			}
 		}()
 	}
+	operationCtx = m.launchSecretContext(operationCtx, &LaunchRequest{WorkspaceID: info.WorkspaceID, TaskID: taskID, SessionID: info.SessionID, Metadata: info.Metadata})
 	if err := validateWorkspaceInfoWithAdoption(ctx, info, false, m.worktreeMgr); err != nil {
 		return nil, fmt.Errorf("%w: repository workspace failed post-recovery validation", models.ErrWorkspaceReuseUnsafe)
 	}
@@ -1397,6 +1398,7 @@ func (m *Manager) prepareExecutionCreateRequestForPurpose(
 			ManagedRuntimeFamily:             managedRuntimeOptions.ManagedRuntimeFamily,
 			ManagedRuntimeSource:             managedRuntimeOptions.ManagedRuntimeSource,
 			NativeRuntimeVersion:             managedRuntimeOptions.NativeRuntimeVersion,
+			NativeRuntimeVersionEvidence:     managedRuntimeOptions.NativeRuntimeVersionEvidence,
 			OpenCodePluginRuntime:            openCodePluginRuntime,
 			ComparisonTargets:                workspace.ComparisonTargets,
 			RetainedBuiltinBinding:           workspace.RetainedBuiltinBinding,
@@ -1406,6 +1408,15 @@ func (m *Manager) prepareExecutionCreateRequestForPurpose(
 	}
 	if err := resolveLLMProxyExecutionIntent(preparation.request, executionID); err != nil {
 		return nil, err
+	}
+	if agentLaunch {
+		if err := validateLLMProxyAdapterRuntime(
+			preparation.request.LLMProxy,
+			agentConfig,
+			proxyRuntimeEvidence(agentConfig, managedRuntimeOptions, models.ExecutorType(info.ExecutorType).Runtime()),
+		); err != nil {
+			return nil, err
+		}
 	}
 	m.wireKubernetesInventoryPersistence(preparation.request, info.ExecutorType)
 	m.wirePluginExecutorInventoryPersistence(preparation.request, info.ExecutorType)
@@ -1451,8 +1462,11 @@ func (m *Manager) prepareExecutionEnvironment(
 	profileInfo *AgentProfileInfo,
 ) (*executionEnvironmentPreparation, error) {
 	officeAgentProfileID := workspaceOfficeAgentProfileID(info)
+	launchActor, launchSynthetic := launchActorIdentity(ctx)
 	managedReq := &LaunchRequest{
 		TaskID:                    taskID,
+		LaunchActorUserID:         launchActor,
+		LaunchActorSynthetic:      launchSynthetic,
 		WorkspaceID:               info.WorkspaceID,
 		ManagedRuntimeOwnerUserID: m.managedRuntimeWorkspaceOwnerUserID(ctx, info),
 		SessionID:                 info.SessionID,

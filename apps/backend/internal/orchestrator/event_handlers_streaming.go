@@ -799,7 +799,11 @@ func (s *Service) handleToolCallEvent(ctx context.Context, payload *lifecycle.Ag
 		// already tracked. Without the execution ID here,
 		// retireExecutionActivitySnapshot can never match this entry on
 		// execution teardown, orphaning it if the execution dies before a
-		// terminal tool frame arrives.
+		// terminal tool frame arrives. An explicitly unverified launch keeps
+		// its transcript but adds no background hold.
+		if !payload.Data.Normalized.IsVerifiedBackgroundWork() {
+			return
+		}
 		kind := backgroundWorkKind(payload.Data.Normalized)
 		if s.registerBackgroundWorkKind(
 			payload.SessionID,
@@ -1246,6 +1250,14 @@ func (s *Service) trackBackgroundToolUpdate(
 				// the parked projection.
 				s.setObservedDetachedLaunch(payload.SessionID)
 			}
+			if !payload.Data.Normalized.IsVerifiedBackgroundWork() {
+				if s.completeBackgroundTaskForExecution(
+					payload.SessionID, payload.Data.ToolCallID, payload.ExecutionID,
+				) {
+					s.publishForegroundActivityChanged(ctx, payload.TaskID, payload.SessionID)
+				}
+				return
+			}
 			if s.registerBackgroundWorkKind(
 				payload.SessionID,
 				payload.Data.ToolCallID,
@@ -1291,7 +1303,11 @@ func (s *Service) trackBackgroundToolUpdate(
 	// registration update — so a non-terminal update is the first frame where the
 	// classifier can see them. Register only on that first recognition:
 	// re-registering on later updates would re-set `yielded` and clobber a
-	// foreground stream that meanwhile marked the turn generating again.
+	// foreground stream that meanwhile marked the turn generating again. An
+	// explicitly unverified launch never registers a background hold.
+	if !payload.Data.Normalized.IsVerifiedBackgroundWork() {
+		return
+	}
 	kind := backgroundWorkKind(payload.Data.Normalized)
 	if s.registerBackgroundWorkKind(
 		payload.SessionID,
@@ -4308,6 +4324,7 @@ func (s *Service) publishPromptUsage(
 		Usage:          payload.Data.Usage,
 		Timestamp:      time.Now().UTC().Format(time.RFC3339),
 		TurnID:         turnID,
+		UsageBindingID: s.usageBindingIDForTurn(ctx, sessionID, turnID),
 		UsageEventID: usageEventIDFor(
 			sessionID, payload.ExecutionID, payload.Data.PromptGeneration,
 		),
@@ -4345,6 +4362,7 @@ func (s *Service) publishNativeUsageObservation(
 		UsageObservation: observation,
 		Timestamp:        time.Now().UTC().Format(time.RFC3339),
 		TurnID:           turnID,
+		UsageBindingID:   s.usageBindingIDForTurn(ctx, payload.SessionID, turnID),
 		UsageEventID:     nativeUsageEventIDFor(payload.SessionID, observation),
 	}
 	subject := events.BuildSessionPromptUsageSubject(payload.SessionID)
@@ -4355,6 +4373,17 @@ func (s *Service) publishNativeUsageObservation(
 			zap.String("provider_thread_id", observation.ProviderThreadID),
 			zap.Error(err))
 	}
+}
+
+func (s *Service) usageBindingIDForTurn(ctx context.Context, sessionID, turnID string) string {
+	if s.turnService == nil || sessionID == "" || turnID == "" {
+		return ""
+	}
+	turn, err := s.turnService.GetTurn(ctx, turnID)
+	if err != nil || turn == nil || turn.TaskSessionID != sessionID {
+		return ""
+	}
+	return turn.UsageBindingID
 }
 
 func nativeUsageObservationReady(s *Service, payload *lifecycle.AgentStreamEventPayload) bool {
