@@ -184,18 +184,12 @@ func (c *ChannelBackendClient) FailRequest(requestID string, err error) {
 	c.completeRequest(requestID, backendResponse{err: err})
 }
 
-// FailStreamRequests releases requests delivered by one disconnected stream.
-// A pending request that was published but never bound to a stream (it
-// sat in the send or bind window when the transport cut) is always
-// released by this call: after a socket cut its response can no longer
-// arrive even if a replacement stream later binds, so leaving it pending
-// strands the caller forever. A published request bound to a different,
-// still-live stream is left untouched.
+// FailStreamRequests releases requests owned by one disconnected stream.
 func (c *ChannelBackendClient) FailStreamRequests(streamID string, err error) {
 	c.pendingMu.Lock()
 	failed := make([]*pendingRequest, 0)
 	for id, pending := range c.pending {
-		if pending.streamID == streamID || pending.streamID == "" {
+		if pending.streamID == streamID {
 			delete(c.pending, id)
 			failed = append(failed, pending)
 		}
