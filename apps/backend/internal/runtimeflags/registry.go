@@ -40,9 +40,13 @@ const (
 	keyACPV2                                      = "features.acpV2"
 	envACPV2                                      = "KANDEV_FEATURES_ACP_V2"
 	keyCodexAppServer                             = "features.codexAppServer"
+	keyTerminalPrimaryQueueHandoff                = "features.terminalPrimaryQueueHandoff"
+	envTerminalPrimaryQueueHandoff                = "KANDEV_FEATURES_TERMINAL_PRIMARY_QUEUE_HANDOFF"
 	envCodexAppServer                             = "KANDEV_FEATURES_CODEX_APP_SERVER"
 	retiredAppStatusBarKey                        = "features.appStatusBar"
 	retiredAppStatusBarEnvVar                     = "KANDEV_FEATURES_APP_STATUS_BAR"
+	keyResumeQueueAfterSilentRestore              = "features.resumeQueueAfterSilentRestore"
+	envResumeQueueAfterSilentRestore              = "KANDEV_FEATURES_RESUME_QUEUE_AFTER_SILENT_RESTORE"
 	retiredOfficeSessionIdentityKey               = "features.officeSessionIdentity"
 	retiredOfficeSessionIdentityEnvVar            = "KANDEV_FEATURES_OFFICE_SESSION_IDENTITY"
 	retiredProviderInterruptionContinuationKey    = "features.providerInterruptionContinuation"
@@ -82,6 +86,36 @@ var registrations = []runtimeFlagRegistration{
 		},
 		read:  func(cfg *config.Config) bool { return cfg.Features.ProviderKeywordContext },
 		apply: func(cfg *config.Config, value bool) { cfg.Features.ProviderKeywordContext = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
+			Key: "features.autoStartPendingWork", EnvVar: "KANDEV_FEATURES_AUTO_START_PENDING_WORK", Kind: KindFeature,
+			Label: "Automatically start admitted pending work", Description: "Starts an admitted Autopilot task's primary prepared session using its original, still-pending request when its step and Auto-run permit it.",
+			Stability: StabilityExperimental, RiskLevel: RiskMedium,
+			RiskDescription: "Can start agent work without another click. Explicit pauses, workflow admission, dependencies, permissions and automatic capacity still apply.", RestartRequired: true, Mutable: true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.AutoStartPendingWork },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.AutoStartPendingWork = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
+			Key: "features.autoContinueFromHistory", EnvVar: "KANDEV_FEATURES_AUTO_CONTINUE_FROM_HISTORY", Kind: KindFeature,
+			Label: "Automatically recover unavailable native conversations", Description: "For a classified current-primary restore failure, tries the original native ID first, including negotiated archive restoration, then permits one history-only fallback per current recovery generation or block.",
+			Stability: StabilityExperimental, RiskLevel: RiskMedium,
+			RiskDescription: "May unarchive the same native conversation or create a history-preserving replacement under automatic admission. Other live task sessions, pauses and unknown outcomes remain protected; uncertain fallback attempts are not replayed.", RestartRequired: true, Mutable: true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.AutoContinueFromHistory },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.AutoContinueFromHistory = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
+			Key: "features.autoRetryUnsentRequests", EnvVar: "KANDEV_FEATURES_AUTO_RETRY_UNSENT_REQUESTS", Kind: KindFeature,
+			Label: "Automatically retry requests known not to have been sent", Description: "Restores the same durable queued request only when both SQL and the authenticated same-owner native journal confirm pre-dispatch state and the original owner is terminated, preserving its delivery identity and Auto-run policy.",
+			Stability: StabilityExperimental, RiskLevel: RiskMedium,
+			RiskDescription: "Only proven pre-dispatch requests are selected. Dispatching, interrupted/unknown, terminal and legacy outcomes are never automatically resent.", RestartRequired: true, Mutable: true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.AutoRetryUnsentRequests },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.AutoRetryUnsentRequests = value },
 	},
 	{
 		definition: RuntimeFlagDefinition{
@@ -284,6 +318,22 @@ var registrations = []runtimeFlagRegistration{
 	},
 	{
 		definition: RuntimeFlagDefinition{
+			Key:             keyTerminalPrimaryQueueHandoff,
+			EnvVar:          envTerminalPrimaryQueueHandoff,
+			Kind:            KindFeature,
+			Label:           "Hand off queues of finished primary sessions",
+			Description:     "When a task's primary session fails, is cancelled or completes, moves its queued messages to the session that becomes primary.",
+			Stability:       StabilityExperimental,
+			RiskLevel:       RiskLow,
+			RiskDescription: "Queued messages can be delivered to a different session than the one they were queued for. Leave it off to keep every queued message on its original session.",
+			RestartRequired: true,
+			Mutable:         true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.TerminalPrimaryQueueHandoff },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.TerminalPrimaryQueueHandoff = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
 			Key:             "features.usageHistory",
 			EnvVar:          "KANDEV_FEATURES_USAGE_HISTORY",
 			Kind:            KindFeature,
@@ -316,6 +366,57 @@ var registrations = []runtimeFlagRegistration{
 	},
 	{
 		definition: RuntimeFlagDefinition{
+			Key:             keyResumeQueueAfterSilentRestore,
+			EnvVar:          envResumeQueueAfterSilentRestore,
+			Kind:            KindFeature,
+			Label:           "Resume queues after silent restart restore",
+			Description:     "After a backend restart restores an interrupted session, turns Auto-run back on if the restore paused it, so queued messages keep flowing.",
+			Stability:       StabilityExperimental,
+			RiskLevel:       RiskLow,
+			RiskDescription: "Queued messages can start a new turn on a restored session without a person re-enabling Auto-run. A failed restore still keeps the queue paused.",
+			RestartRequired: true,
+			Mutable:         true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.ResumeQueueAfterSilentRestore },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.ResumeQueueAfterSilentRestore = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
+			Key:         "features.reviewWriterExclusion",
+			EnvVar:      "KANDEV_FEATURES_REVIEW_WRITER_EXCLUSION",
+			Kind:        KindFeature,
+			Label:       "Workflow review writer exclusion",
+			Description: "Makes a workflow-step code review, and a manual review an agent starts through MCP, skip a reviewer whose profile, or agent and model, wrote the changes.",
+			Stability:   StabilityExperimental,
+			RiskLevel:   RiskLow,
+			RiskDescription: "A workflow review whose writer cannot be read, or whose configured reviewers all match the writer, does not start. " +
+				"The task still enters the step. Reviews started from the UI are unchanged.",
+			RestartRequired: true,
+			Mutable:         true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.ReviewWriterExclusion },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.ReviewWriterExclusion = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
+			Key:         "features.reviewMcpTools",
+			EnvVar:      "KANDEV_FEATURES_REVIEW_MCP_TOOLS",
+			Kind:        KindFeature,
+			Label:       "Task code-review MCP tools",
+			Description: "Gives Kanban task agents MCP tools to run a code review, save a local Git review source and read review results.",
+			Stability:   StabilityExperimental,
+			RiskLevel:   RiskLow,
+			RiskDescription: "An agent can start review inference on tasks it can write and point a review at a local checkout " +
+				"of the task's own repositories. Checkouts outside them need a workspace manager's selection.",
+			RestartRequired: true,
+			Mutable:         true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.ReviewMCPTools },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.ReviewMCPTools = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
+
 			Key:         "features.claudeBackgroundPromptHandoff",
 			EnvVar:      "KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF",
 			Kind:        KindFeature,

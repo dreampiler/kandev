@@ -64,15 +64,27 @@ const maxStartupTransferReconcileAttempts = 30
 
 // ServiceConfig holds orchestrator service configuration
 type ServiceConfig struct {
+	AutoStartPendingWork    bool
+	AutoContinueFromHistory bool
+	AutoRetryUnsentRequests bool
+
 	ProviderKeywordContext bool
 	RetryClock             RetryClock
 	Scheduler              scheduler.SchedulerConfig
 	QueueSize              int
 	QueueGroup             string
+
+	// ResumeQueueAfterSilentRestore re-enables Auto-run that a successful
+	// silent restart restore paused.
+	ResumeQueueAfterSilentRestore bool
 	// CodexAppServerEnabled controls native-only lifecycle actions such as
 	// conversation forks. It is restart-required, matching agentctl transport
 	// composition and the feature's runtime flag.
 	CodexAppServerEnabled bool
+
+	// TerminalPrimaryQueueHandoff moves a terminal primary session's queue to
+	// the session that takes over the primary role.
+	TerminalPrimaryQueueHandoff bool
 	// SessionCapacity is the effective instance-wide limit for automatic
 	// session launches. Zero disables the ceiling.
 	SessionCapacity               int
@@ -939,6 +951,19 @@ type Service struct {
 	parkedLoopStopped bool
 	parkedLoopWorkers sync.WaitGroup
 
+	// terminalQueueHandOffMu serializes terminal primary queue hand-offs so
+	// each one resolves the current primary after earlier hand-offs finish.
+	terminalQueueHandOffMu sync.Mutex
+	// primarySwitchMu orders explicit and automatic primary changes against a
+	// terminal queue hand-off's commit. The hand-off holds the read side from
+	// its in-admission receiver check until the transfer returns, so the role
+	// cannot move between that check and the commit. Only the repository write
+	// runs under the write side, so no admission is ever awaited while it is held.
+	primarySwitchMu sync.RWMutex
+	// beforeTerminalQueueTransfer is a test hook that runs after a hand-off
+	// resolves its receiver and before it transfers the queue. Nil in production.
+	beforeTerminalQueueTransfer func(toSessionID string)
+
 	// silentRestore workers are bounded to the startup inventory and joined
 	// during shutdown before the repositories and runtime are torn down.
 	silentRestoreMu           sync.Mutex
@@ -948,6 +973,7 @@ type Service struct {
 	silentRestoreStopped      bool
 	silentRestoreQueue        *restartRestoreQueue
 	silentRestoreOwnerContext silentRestoreOwnerContextResolver
+	automaticHistoryRetries   automaticHistoryBackoff
 
 	// taskAccessCheck is the task-keyed sibling of sessionAccessCheck, for
 	// entry points that name a task rather than a session (session.launch,
@@ -2232,6 +2258,14 @@ func (s *Service) SetAttachmentReader(reader AttachmentReader) {
 func (s *Service) SetCanvasesEnabled(enabled bool) {
 	if s.executor != nil {
 		s.executor.SetCanvasesEnabled(enabled)
+	}
+}
+
+// SetReviewToolsEnabled applies features.reviewMcpTools to task MCP profiles.
+// Disabled profiles do not register the task code-review tools.
+func (s *Service) SetReviewToolsEnabled(enabled bool) {
+	if s.executor != nil {
+		s.executor.SetReviewToolsEnabled(enabled)
 	}
 }
 

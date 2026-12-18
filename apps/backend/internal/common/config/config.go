@@ -571,6 +571,10 @@ type FeaturesConfig struct {
 	// HTTP/WS route registration, and frontend nav/route visibility.
 	Office bool `mapstructure:"office" json:"office"`
 
+	AutoStartPendingWork    bool `mapstructure:"auto_start_pending_work" json:"autoStartPendingWork"`
+	AutoContinueFromHistory bool `mapstructure:"auto_continue_from_history" json:"autoContinueFromHistory"`
+	AutoRetryUnsentRequests bool `mapstructure:"auto_retry_unsent_requests" json:"autoRetryUnsentRequests"`
+
 	// WorkspaceCollaboration narrows conversation callers with explicit grants.
 	WorkspaceCollaboration bool `mapstructure:"workspace_collaboration" json:"workspaceCollaboration"`
 
@@ -651,6 +655,12 @@ type FeaturesConfig struct {
 	// effect together with Coordinator, CoordinatorPhase2 and CoordinatorPhase3.
 	CoordinatorPhase31 bool `mapstructure:"coordinator_phase31" json:"coordinatorPhase31"`
 
+	// TerminalPrimaryQueueHandoff moves messages still queued on a primary
+	// session that became terminal to the session that takes over the primary
+	// role. Off in every shipped profile; queued messages otherwise keep their
+	// explicit session target.
+	TerminalPrimaryQueueHandoff bool `mapstructure:"terminal_primary_queue_handoff" json:"terminalPrimaryQueueHandoff"`
+
 	// CodexAppServer enables the separate native Codex app-server agent. It is
 	// off in every shipped profile and requires a restart because its protocol
 	// adapter and profile catalogue are composed at startup.
@@ -659,9 +669,24 @@ type FeaturesConfig struct {
 	// ACPV2 opts qualified local structured sessions into ACP v2.
 	ACPV2 bool `mapstructure:"acp_v2" json:"acpV2"`
 
+	// ResumeQueueAfterSilentRestore turns Auto-run back on after a successful
+	// silent restart restore that paused it. Off in every shipped profile.
+	ResumeQueueAfterSilentRestore bool `mapstructure:"resume_queue_after_silent_restore" json:"resumeQueueAfterSilentRestore"`
+
 	// OpenCodePlugin supplies the Kandev integration plugin to supported
 	// OpenCode v2 launches. Off in every shipped profile and restart-required.
 	OpenCodePlugin bool `mapstructure:"opencode_plugin" json:"opencodePlugin"`
+
+	// ReviewWriterExclusion makes a workflow-step code review, and a manual
+	// review an agent starts through MCP, skip a reviewer whose profile, or
+	// agent and model, wrote the changes. Off in every embedded profile and
+	// restart-required.
+	ReviewWriterExclusion bool `mapstructure:"review_writer_exclusion" json:"reviewWriterExclusion"`
+
+	// ReviewMCPTools exposes the task code-review run, source and readback
+	// MCP tools to Kanban task agents and enables explicit and saved local
+	// Git review sources. Off in every embedded profile and restart-required.
+	ReviewMCPTools bool `mapstructure:"review_mcp_tools" json:"reviewMcpTools"`
 
 	// UsageHistory enables retained token and cost history: native admission,
 	// preservation, the migration worker, Host reads, and the Token Usage

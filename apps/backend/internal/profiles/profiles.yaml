@@ -41,6 +41,18 @@ features:
     prod: "false"
     dev: "false"
     e2e: "false"
+  KANDEV_FEATURES_AUTO_START_PENDING_WORK:
+    prod: "false"
+    dev: "false"
+    e2e: "false"
+  KANDEV_FEATURES_AUTO_CONTINUE_FROM_HISTORY:
+    prod: "false"
+    dev: "false"
+    e2e: "false"
+  KANDEV_FEATURES_AUTO_RETRY_UNSENT_REQUESTS:
+    prod: "false"
+    dev: "false"
+    e2e: "false"
   KANDEV_FEATURES_WORKSPACE_COLLABORATION:
     prod: "false"
     dev:  "false"
@@ -103,6 +115,13 @@ features:
     dev:  "false"
     e2e:  "false"
 
+  # Moving queued messages off a terminal primary session is opt-in; by default
+  # every queued message keeps its explicit session target.
+  KANDEV_FEATURES_TERMINAL_PRIMARY_QUEUE_HANDOFF:
+    prod: "false"
+    dev:  "false"
+    e2e:  "false"
+
   # Retained token and cost history. Off in production and dev until a real
   # install exercises the import; on in e2e because the retained usage suites
   # depend on it.
@@ -128,6 +147,23 @@ features:
     prod: "false"
     dev:  "false"
     e2e:  "false"
+
+
+  # Workflow review writer exclusion: a workflow-step code review skips a
+  # reviewer that is the writer's own profile or agent/model. Off in every
+  # profile; deployments opt in.
+  KANDEV_FEATURES_REVIEW_WRITER_EXCLUSION:
+    prod: "false"
+    dev:  "false"
+    e2e:  "false"
+
+  # Task code-review MCP tools and explicit or saved local Git review sources.
+  # Off in every profile; deployments opt in.
+  KANDEV_FEATURES_REVIEW_MCP_TOOLS:
+    prod: "false"
+    dev:  "false"
+    e2e:  "false"
+
 
   # High-risk Claude-only background prompt handoff experiment. Off in every
   # profile so it is exercised only by contributors who deliberately opt in.
@@ -156,6 +192,13 @@ features:
   # kill-on-restart safeguard with an adoption handshake, and is unavailable
   # on Windows. E2E specs that need it set the env var per-spec.
   KANDEV_FEATURES_AGENT_SURVIVAL:
+    prod: "false"
+    dev:  "false"
+    e2e:  "false"
+
+  # Resuming Auto-run after a silent restart restore is opt-in; by default a
+  # restored session's queue stays paused until a person re-enables it.
+  KANDEV_FEATURES_RESUME_QUEUE_AFTER_SILENT_RESTORE:
     prod: "false"
     dev:  "false"
     e2e:  "false"

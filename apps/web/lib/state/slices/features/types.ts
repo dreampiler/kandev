@@ -13,6 +13,9 @@ export const defaultFeatureFlags = {
   integratedControl: false,
   workspaceCollaboration: false,
   agentProjects: false,
+  autoStartPendingWork: false,
+  autoContinueFromHistory: false,
+  autoRetryUnsentRequests: false,
   auth: false,
   canvases: false,
   multiTenancy: false,
@@ -21,13 +24,18 @@ export const defaultFeatureFlags = {
   claudeMidTurnSteering: false,
   needsYouInbox: false,
   agentSurvival: false,
+  resumeQueueAfterSilentRestore: false,
   coordinator: false,
   coordinatorPhase2: false,
   coordinatorPhase3: false,
   coordinatorPhase31: false,
   codexAppServer: false,
+  terminalPrimaryQueueHandoff: false,
   acpV2: false,
   opencodePlugin: false,
+  reviewWriterExclusion: false,
+  reviewMcpTools: false,
+
   usageHistory: false,
 } as const;
 
