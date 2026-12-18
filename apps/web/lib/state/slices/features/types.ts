@@ -32,6 +32,7 @@ export const defaultFeatureFlags = {
   codexAppServer: false,
   terminalPrimaryQueueHandoff: false,
   acpV2: false,
+  sessionMemoryGuard: false,
   opencodePlugin: false,
   reviewWriterExclusion: false,
   reviewMcpTools: false,
