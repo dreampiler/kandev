@@ -1198,6 +1198,7 @@ func (s *Service) handleAgentReady(ctx context.Context, data watcher.AgentEventD
 	// A completed turn also ends the chain of automatic mid-turn failovers, so
 	// a later, unrelated provider limit is not mistaken for a repeat.
 	s.resetMidTurnFailoverChain(data.SessionID)
+	s.resetFailedRouteAutoRetryChain(ctx, session)
 
 	// Snapshot the turn this event is about to close for the office cost
 	// subscriber's benefit: publishPromptUsage's complete-stream frame for
@@ -3279,6 +3280,7 @@ func (s *Service) finishAgentCompleted(
 	} else {
 		s.completeTurnForSession(completionCtx, data.SessionID)
 	}
+	s.resetFailedRouteAutoRetryChain(ctx, session)
 
 	if s.sessionHasPendingClarification(ctx, data.SessionID) {
 		s.logger.Info("deferring on_turn_complete on agent.completed while clarification is pending",
