@@ -59,9 +59,12 @@ the main outcome, a failure and an adversarial case. For UI, group affected
 Playwright journeys per project and independently inspect simplicity and
 visual quality on desktop and relevant phone layouts.
 
-The implementer owns repairs. Route a broken build or other QA blocker
-immediately. Continue independent checks where possible. Otherwise combine
-valid QA, CI and review findings into one correction pass and one push.
+Route blocked builds and urgent risks immediately. Explore related states
+before batching other findings. When explicitly authorized, the reviewer
+can [fix localized presentation issues](.agents/skills/feature-workflow/references/review.md#localized-corrections)
+after independent QA. The implementer independently checks that patch,
+integrates accepted QA, CI and external fixes, refreshes affected evidence
+on stable inputs and owns the push.
 Follow the [review collection procedure](.agents/skills/pr-fixup/references/waiting.md#initial-review-window).
 Recheck the new revision, renew affected approval and verify final checks.
 Opening a ready PR never authorizes merge or deployment.
@@ -128,7 +131,7 @@ and run with `E2E_SOURCE_COVERAGE=1 E2E_SOURCE_OUTPUT=<dir>`. Omit the runtime
 flag or set it to `0` to compare the same build without collecting observations.
 
 Local reproduction and index interpretation are documented in
-[apps/web/e2e/README.md](apps/web/e2e/README.md#playwright-source-coverage-observations).
+[apps/web/e2e/docs/coverage.md](apps/web/e2e/docs/coverage.md).
 Use `source-index.ts --local <sample>` for untrusted local readback; it reports
 per-project and per-journey loaded/post-load overlap after removing common
 startup, with `null` for zero denominators. Built-in Playwright pages, extra

@@ -8,8 +8,8 @@ plan: "plan.md"
 requirements:
   - REQ-TASKS-WIP-LIMIT-PULL-SYSTEM-001
 acceptance_criteria:
-  - AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.12
-  - AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.13
+  - AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.15
+  - AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.16
 system_design:
   - ../../specs/tasks/system-design/wip-limit-pull-system.md
 ---

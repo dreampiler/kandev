@@ -2,7 +2,7 @@
 status: active
 system: tasks
 created: 2026-07-27
-updated: 2026-10-25
+updated: 2026-12-28
 owners:
   - kandev
 ---
@@ -50,7 +50,19 @@ integrations, and workflow transitions without exceeding configured WIP capacity
   a session-lifecycle task at a full WIP-limited destination, the backend shall
   log the deferred entry with the task, session, source and destination steps,
   limit, and `wip_limit_reached` reason. Entry remains deferred until admission.
-- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.12:** An admitted task keeps its WIP
+- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.12:** When a step with a WIP limit pulls,
+  the system shall pass over tasks with an unresolved dependency, including a
+  failed or cancelled one, in the step's queue and in its feeder. Passed-over
+  tasks shall keep their position and use no slot. The next ready task shall be
+  admitted instead, or the slot shall stay free.
+- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.13:** When the last unresolved dependency
+  of a waiting task resolves and capacity exists, the system shall admit the task
+  without a move. A recorded start-when-unblocked start shall run once. If the
+  destination step starts agents, the start shall run after admission and not in
+  the feeder.
+- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.14:** Unresolved dependencies shall not
+  change the admission of a manual move or a manual start.
+- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.15:** An admitted task keeps its WIP
   slot until it leaves the step, is archived, or is deleted, whatever its
   session state. A workspace may opt in, per workspace and off by default, to
   stop counting an admitted `IN_PROGRESS` or `FAILED` task whose sessions are
@@ -59,7 +71,7 @@ integrations, and workflow transitions without exceeding configured WIP capacity
   change. The released task is not moved, re-stated, or un-admitted; it counts
   again as soon as it has a live session. After the grace, the next queued or
   feeder task is pulled without another task move or a restart.
-- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.13:** For any workflow step the caller
+- **AC-TASKS-WIP-LIMIT-PULL-SYSTEM-001.16:** For any workflow step the caller
   can read, Kandev shall list each admitted task with whether it counts toward
   the step's WIP limit and why (live session, no live session, release grace
   pending with its release time, or released), and the number counted shall

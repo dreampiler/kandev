@@ -187,8 +187,10 @@ type Adapter struct {
 	normalizer *Normalizer
 
 	// Subprocess stdin/stdout (set via Connect)
-	stdin  io.Writer
-	stdout io.Reader
+	stdin io.Writer
+	// promptFrames wraps stdin for the current connection.
+	promptFrames *promptFrameWriter
+	stdout       io.Reader
 
 	// ACP SDK connection
 	acpClient *acpclient.Client
@@ -205,8 +207,9 @@ type Adapter struct {
 	nativeRetryFencedSessionID string
 
 	// Agent info (populated after Initialize)
-	agentInfo    *AgentInfo
-	capabilities acp.AgentCapabilities
+	agentInfo      *AgentInfo
+	titleForwarded bool
+	capabilities   acp.AgentCapabilities
 
 	// authStatus is the transient provider authentication snapshot used by the
 	// dedicated operator sign-in instance. It never contains durable state.
@@ -328,7 +331,8 @@ type Adapter struct {
 	// classify a later untracked update as retired output; unrelated or reused
 	// IDs stay live unless explicitly retired again in the current binding.
 	// A call that the adapter cancelled keeps its payload for one late result.
-	retiredToolCalls map[retiredToolCallKey]*streams.NormalizedPayload
+	retiredToolCalls       map[retiredToolCallKey]*streams.NormalizedPayload
+	retiredToolGenerations map[retiredToolCallKey]uint64
 	// cursorTaskMetaBySession stores Cursor's non-standard `cursor/task`
 	// metadata until the matching subagent tool_call appears, keyed by session
 	// then wire tool-call ID. An entry is drained either when its tool_call
@@ -336,6 +340,12 @@ type Adapter struct {
 	// on turn end / reset (clearCursorTaskMetaLocked), so it never outlives the
 	// turn that produced it.
 	cursorTaskMetaBySession map[string]map[string]cursorTaskMeta
+	// cursorTodosBySession holds the full todo list that Cursor's partial
+	// reports build on. It outlives a turn and is dropped on session reset.
+	cursorTodosBySession map[string][]cursorTodo
+	// cursorTodosMu keeps plan events in the order their reports were merged.
+	// Take it before mu.
+	cursorTodosMu sync.Mutex
 	// openCodeChildren tracks OpenCode child-session envelopes and launch
 	// correlations for the current native session binding.
 	openCodeChildren        *openCodeChildTracker
@@ -544,6 +554,9 @@ type Adapter struct {
 	// Guarded by asyncTurnMu and cleared on the same lifecycle as the
 	// asyncTurn maps above (new session, adapter close).
 	turnStartedAt map[string]time.Time
+	// providerSettlementStartedAt preserves the first prompt or session
+	// attachment in this provider process for replacement safety checks.
+	providerSettlementStartedAt map[string]time.Time
 
 	// lifetimeCtx is cancelled by Close. Background work that may outlive
 	// the call site (e.g. the synthetic wakeup prompt goroutine) derives its
@@ -689,6 +702,7 @@ func (t *promptTurnState) cursorRetriableFailureDetails() (bool, string, time.Ti
 
 type asyncTurnFinalizer struct {
 	messageID        string
+	childMessageIDs  map[string]string
 	activeTools      map[string]struct{}
 	launches         map[string]asyncLaunchRetirement
 	timer            *time.Timer
@@ -698,6 +712,7 @@ type asyncTurnFinalizer struct {
 	nativeGeneration uint64
 	nativeBound      bool
 	recheckUsed      bool
+	mainActivity     bool
 }
 
 // asyncLaunchRetirement captures the exact native ownership of an unverified
@@ -740,6 +755,7 @@ func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 		openCodePluginClaims:              make(map[string]opencodeplugin.Claim),
 		contextWindowOwnership:            shared.NewContextWindowOwnership(),
 		cursorTaskMetaBySession:           make(map[string]map[string]cursorTaskMeta),
+		cursorTodosBySession:              make(map[string][]cursorTodo),
 		cursorShellWatches:                make(map[string]cursorShellWatch),
 		ompCalls:                          make(map[string]*ompCall),
 		toolCallParents:                   make(map[string]string),
@@ -759,6 +775,7 @@ func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 		cancelJoinTimeout:                 cfg.PromptCancelJoinTimeout,
 		asyncTurnEpochs:                   make(map[string]uint64),
 		turnStartedAt:                     make(map[string]time.Time),
+		providerSettlementStartedAt:       make(map[string]time.Time),
 		lifetimeCtx:                       ctx,
 		lifetimeCancel:                    cancel,
 		closedCh:                          make(chan struct{}),
@@ -815,6 +832,7 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 		acpclient.WithUpdateHandler(a.enqueueACPUpdate),
 		acpclient.WithPermissionHandler(a.handlePermissionRequest),
 		acpclient.WithCursorTaskHandler(a.handleCursorTask),
+		acpclient.WithCursorTodosHandler(a.handleCursorTodos),
 		acpclient.WithExtensionNotificationHandler(a.handleExtensionNotification),
 	)
 
@@ -841,9 +859,10 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	if a.agentID == cursorAgentID {
 		sessionClient = cursorSessionClient{Client: a.acpClient, adapter: a}
 	}
+	a.promptFrames = &promptFrameWriter{Writer: a.stdin}
 	a.acpConn = acpclient.NewClientSideConnectionWithLogger(
 		sessionClient,
-		a.stdin,
+		a.promptFrames,
 		a.stdout,
 		slog.Default().With("component", "acp-conn"),
 		connectionOptions...,
@@ -892,7 +911,7 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 		copilotRuntimeQualified(a.agentInfo.Version))
 	promptQueueing := agentAdvertisesPromptQueueing(resp.AgentCapabilities)
 	promptSuggestionSupport, suggestionEvidence := claudePromptSuggestionSupport(
-		a.agentInfo.Name, a.agentInfo.Version, resp.AgentCapabilities,
+		a.agentInfo.Name, resp.AgentCapabilities,
 	)
 
 	span.SetAttributes(
@@ -1140,9 +1159,15 @@ func (a *Adapter) sendUpdateWithQuotaNotice(event AgentEvent, turn *promptTurnSt
 }
 
 func (a *Adapter) emitUpdateLocked(event AgentEvent) {
+	event, images := a.splitToolImages(event)
 	a.flushShellSnapshotLocked()
 	a.shellSnapshots = shellSnapshotState{}
 	if a.sendUpdateNow(event) {
+		for _, image := range images {
+			if !a.sendUpdateNow(image) {
+				return
+			}
+		}
 		a.activateClaudeShellOutputForEvent(event)
 		if event.Type == streams.EventTypeToolUpdate && event.NormalizedPayload != nil && event.NormalizedPayload.IsActiveMonitor() {
 			a.startClaudeMonitorCompletionReader(event.SessionID, nil)
@@ -1199,9 +1224,10 @@ func (a *Adapter) sendUpdateNow(event AgentEvent) bool {
 // sendUpdateLocked enqueues an event without acquiring a.mu. Callers must
 // hold a.mu for reading or writing.
 func (a *Adapter) sendUpdateLocked(event AgentEvent) bool {
-	if a.closed {
-		return false
-	}
+	return !a.closed && a.trySendUpdate(event)
+}
+
+func (a *Adapter) trySendUpdate(event AgentEvent) bool {
 	event = streams.PrepareToolEvent(event)
 	event.NormalizedPayload = event.NormalizedPayload.Snapshot()
 	select {
@@ -1214,11 +1240,13 @@ func (a *Adapter) sendUpdateLocked(event AgentEvent) bool {
 
 // Close releases resources held by the adapter.
 func (a *Adapter) Close() error {
-	a.updateEmitMu.Lock()
+	// Cancel lifetime-bound sends before closing admission and draining output.
+	if a.lifetimeCancel != nil {
+		a.lifetimeCancel()
+	}
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		a.updateEmitMu.Unlock()
 		a.waitForSessionCleanup()
 		return nil
 	}
@@ -1227,6 +1255,7 @@ func (a *Adapter) Close() error {
 	a.closed = true
 	clear(a.builtinMCPServersBySession)
 	clear(a.retiredToolCalls)
+	clear(a.retiredToolGenerations)
 	clear(a.cursorShellWatches)
 	clear(a.cursorChildren)
 	clear(a.cursorChildLaunches)
@@ -1239,12 +1268,6 @@ func (a *Adapter) Close() error {
 	}
 	claudeReaders := a.cancelClaudeMonitorReadersLocked("")
 	a.mu.Unlock()
-	for _, event := range openCodeOutput {
-		event = streams.PrepareToolEvent(event)
-		event.NormalizedPayload = event.NormalizedPayload.Snapshot()
-		a.updatesCh <- event
-	}
-	a.updateEmitMu.Unlock()
 	a.invalidateScheduledTurnOwnership()
 	a.revokeContextWindowOwnership()
 	for _, reader := range claudeReaders {
@@ -1253,17 +1276,11 @@ func (a *Adapter) Close() error {
 
 	a.logger.Info("closing ACP adapter")
 
-	// Stop any pending ScheduleWakeup timer so it doesn't fire after close,
-	// and cancel the lifetime context so any in-flight wakeup prompt aborts.
-	// Cancelling lifetimeCtx also unblocks enqueueACPUpdate senders and
-	// signals the update worker to exit.
+	// Stop any pending ScheduleWakeup timer so it doesn't fire after close.
 	if a.wakeup != nil {
 		a.wakeup.cancel()
 	}
 	a.cancelAllAsyncTurnCompletes()
-	if a.lifetimeCancel != nil {
-		a.lifetimeCancel()
-	}
 	if a.claudeShellOutput != nil {
 		a.claudeShellOutput.clear()
 		a.claudeShellOutput.wait()
@@ -1285,6 +1302,7 @@ func (a *Adapter) Close() error {
 	a.clearCodexSubagentCorrelationsLocked("")
 	a.clearClaudeSubagentsLocked("")
 	a.clearCursorTaskMetaLocked("")
+	clear(a.cursorTodosBySession)
 	a.clearPromptHandoffToolTrackingLocked()
 	clear(a.usageBySession)
 	clear(a.restoredUsage)
@@ -1293,7 +1311,10 @@ func (a *Adapter) Close() error {
 	// Clean up any saved attachments
 	a.attachMgr.Cleanup()
 
-	// Close update channel
+	// Offer unadmitted child output only while queue capacity is available.
+	for _, event := range openCodeOutput {
+		a.trySendUpdate(event)
+	}
 	close(a.updatesCh)
 
 	// Note: We don't close stdin or manage the subprocess here.

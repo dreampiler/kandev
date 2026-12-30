@@ -37,6 +37,7 @@ import (
 	"github.com/kandev/kandev/internal/credentialrefresh"
 	"github.com/kandev/kandev/internal/db"
 	editorservice "github.com/kandev/kandev/internal/editors/service"
+	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/gitcredentials"
 	"github.com/kandev/kandev/internal/github"
@@ -96,7 +97,7 @@ func provideServices(ctx context.Context, cfg *config.Config, log *logger.Logger
 	// Load custom TUI agents from DB into registry before discovery
 	loadCustomTUIAgents(context.Background(), repos, agentRegistry, log)
 
-	managedRuntimeSelections, discoveryRegistry, err := initManagedRuntimeAndDiscovery(context.Background(), repos, agentRegistry, log)
+	managedRuntimeSelections, discoveryRegistry, err := initManagedRuntimeAndDiscovery(ctx, repos, agentRegistry, log)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,6 +333,23 @@ func initCoreTaskServices(
 			DesktopRuntime:    strings.EqualFold(strings.TrimSpace(os.Getenv("KANDEV_DESKTOP_RUNTIME")), "true"),
 		},
 	)
+	if cfg.Features.UsageHistory {
+		if reader, ok := repos.Analytics.(taskservice.SelectedUsageReader); ok {
+			taskSvc.SetSelectedWorkflowUsage(reader)
+		}
+		if publisher, ok := repos.Analytics.(interface {
+			SetUsagePublishedCallback(func(context.Context, string, string))
+		}); ok {
+			publisher.SetUsagePublishedCallback(func(ctx context.Context, taskID, sessionID string) {
+				subjectID := sessionID
+				if subjectID == "" {
+					subjectID = taskID
+				}
+				data := map[string]any{"task_id": taskID, "session_id": sessionID}
+				_ = eventBus.Publish(ctx, events.BuildSessionUsageUpdatedSubject(subjectID), bus.NewEvent(events.SessionUsageUpdated, "usage-projection", data))
+			})
+		}
+	}
 	if err := taskSvc.ReconcileWorkspaceRecoveryOperations(ctx); err != nil {
 		return nil, fmt.Errorf("reconcile managed workspace recovery operations: %w", err)
 	}

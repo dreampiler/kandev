@@ -44,6 +44,7 @@ type Server struct {
 	probeMu                       sync.Mutex
 	lastProbeMatch                probe.Match
 	pendingCanvasGuidance         atomic.Pointer[string] // Successful MCP attachment awaiting its first delivered prompt.
+	promptStart                   atomic.Pointer[promptStart]
 	cfg                           *config.InstanceConfig
 	procMgr                       *process.Manager
 	mcpServer                     *mcp.Server
@@ -238,12 +239,15 @@ func (s *Server) setupRoutes() {
 		// Workspace file operations (simple HTTP)
 		api.GET("/workspace/tree", s.handleFileTree)
 		api.GET("/workspace/root-files", s.handleWorkspaceRootFiles)
+		api.GET("/workspace/ignored", s.handleWorkspaceIgnoredFiles)
 		api.GET("/workspace/image-preview", s.handleQuestionImage)
 		api.POST("/workspace/file-preview/prepare", s.handlePrepareFilePreview)
 		api.POST("/workspace/file-preview/range", s.handleRangeFilePreview)
 		api.POST("/workspace/file-preview/read", s.handleReadFilePreview)
 		api.POST("/workspace/file-preview/cancel", s.handleCancelFilePreview)
 		api.GET("/workspace/file/content", s.handleFileContent)
+		api.GET("/workspace/file/download", s.handleFileDownload)
+		api.HEAD("/workspace/file/download", s.handleFileDownload)
 		api.GET("/workspace/file/content-at-ref", s.handleFileContentAtRef)
 		api.POST("/workspace/file/content", s.handleFileUpdate)
 		api.POST("/workspace/html-previews", s.handleWorkspacePreviewPublish)

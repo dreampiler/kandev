@@ -533,9 +533,11 @@ type Service struct {
 	taskEnvironments                        repository.TaskEnvironmentRepository
 	reviews                                 repository.ReviewRepository
 	resourceCleanups                        repository.TaskResourceCleanupRepository
+	sshWorkspaceRepository                  SSHWorkspaceRepository
 	statusSummaries                         repository.TaskStatusSummaryRepository
 	taskActivity                            repository.TaskActivityRepository
 	subagentContexts                        repository.SubagentContextRepository
+	selectedWorkflowUsage                   SelectedUsageReader
 	usage                                   repository.UsageRepository
 	backgroundWork                          repository.BackgroundWorkRepository
 	recoveryOperations                      repository.TaskEnvironmentRecoveryOperationRepository

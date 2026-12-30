@@ -47,6 +47,12 @@ func (a *Adapter) retireCancelledToolCallLocked(sessionID, toolCallID string, pa
 	key := retiredToolCallKey{sessionID: sessionID, nativeGeneration: a.nativeGeneration, toolCallID: toolCallID}
 	snapshot := streams.PrepareToolEvent(AgentEvent{Type: streams.EventTypeToolUpdate, NormalizedPayload: payload}).NormalizedPayload.Snapshot()
 	a.retiredToolCalls[key] = snapshot
+	if generation, known := a.toolCallGenerations[toolCallID]; known {
+		if a.retiredToolGenerations == nil {
+			a.retiredToolGenerations = make(map[retiredToolCallKey]uint64)
+		}
+		a.retiredToolGenerations[key] = generation
+	}
 	delete(a.toolCallGenerations, toolCallID)
 	if snapshot == nil {
 		return
@@ -77,11 +83,9 @@ func (a *Adapter) clearRetiredToolCallLocked(sessionID, toolCallID string) {
 	if sessionID == "" || toolCallID == "" {
 		return
 	}
-	delete(a.retiredToolCalls, retiredToolCallKey{
-		sessionID:        sessionID,
-		nativeGeneration: a.nativeGeneration,
-		toolCallID:       toolCallID,
-	})
+	key := retiredToolCallKey{sessionID: sessionID, nativeGeneration: a.nativeGeneration, toolCallID: toolCallID}
+	delete(a.retiredToolCalls, key)
+	delete(a.retiredToolGenerations, key)
 }
 
 // takeCancelledToolPayloadLocked returns the payload once, for the first final
@@ -1059,7 +1063,9 @@ func (a *Adapter) convertToolCallResultUpdateForGeneration(
 		}
 		if !retiredToolUpdate {
 			a.registerClaudeShellOutputLocked(sessionID, payload, outputPath)
-			a.recordOpenCodePluginClaimLocked(string(tcu.ToolCallId), pluginPromptGeneration, payload)
+			if status == toolStatusComplete && sessionID == a.sessionID {
+				a.recordOpenCodePluginClaimLocked(string(tcu.ToolCallId), pluginPromptGeneration, payload, tcu.RawOutput)
+			}
 		}
 		if claudeBackgroundTerminalExit(
 			a.agentID, agentName, agentVersion, tcu.Meta, toolCallID, payload,
