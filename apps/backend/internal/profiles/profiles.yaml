@@ -128,6 +128,10 @@ features:
   # Task code-review MCP tools and explicit or saved local Git review sources.
   # Off in every profile; deployments opt in.
   KANDEV_FEATURES_REVIEW_MCP_TOOLS:
+
+  # Holding launches under host memory pressure is opt-in. Thresholds come from
+  # KANDEV_SESSION_MEMORY_MIN_AVAILABLE_MB and KANDEV_SESSION_MEMORY_MAX_COMMIT_PERCENT.
+  KANDEV_FEATURES_SESSION_MEMORY_GUARD:
     prod: "false"
     dev:  "false"
     e2e:  "false"
