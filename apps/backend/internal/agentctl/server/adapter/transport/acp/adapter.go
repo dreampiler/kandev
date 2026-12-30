@@ -187,8 +187,10 @@ type Adapter struct {
 	normalizer *Normalizer
 
 	// Subprocess stdin/stdout (set via Connect)
-	stdin  io.Writer
-	stdout io.Reader
+	stdin io.Writer
+	// promptFrames wraps stdin for the current connection.
+	promptFrames *promptFrameWriter
+	stdout       io.Reader
 
 	// ACP SDK connection
 	acpClient *acpclient.Client
@@ -205,8 +207,9 @@ type Adapter struct {
 	nativeRetryFencedSessionID string
 
 	// Agent info (populated after Initialize)
-	agentInfo    *AgentInfo
-	capabilities acp.AgentCapabilities
+	agentInfo      *AgentInfo
+	titleForwarded bool
+	capabilities   acp.AgentCapabilities
 
 	// authStatus is the transient provider authentication snapshot used by the
 	// dedicated operator sign-in instance. It never contains durable state.
@@ -551,6 +554,9 @@ type Adapter struct {
 	// Guarded by asyncTurnMu and cleared on the same lifecycle as the
 	// asyncTurn maps above (new session, adapter close).
 	turnStartedAt map[string]time.Time
+	// providerSettlementStartedAt preserves the first prompt or session
+	// attachment in this provider process for replacement safety checks.
+	providerSettlementStartedAt map[string]time.Time
 
 	// lifetimeCtx is cancelled by Close. Background work that may outlive
 	// the call site (e.g. the synthetic wakeup prompt goroutine) derives its
@@ -767,6 +773,7 @@ func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 		cancelJoinTimeout:                 cfg.PromptCancelJoinTimeout,
 		asyncTurnEpochs:                   make(map[string]uint64),
 		turnStartedAt:                     make(map[string]time.Time),
+		providerSettlementStartedAt:       make(map[string]time.Time),
 		lifetimeCtx:                       ctx,
 		lifetimeCancel:                    cancel,
 		closedCh:                          make(chan struct{}),
@@ -850,9 +857,10 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	if a.agentID == cursorAgentID {
 		sessionClient = cursorSessionClient{Client: a.acpClient, adapter: a}
 	}
+	a.promptFrames = &promptFrameWriter{Writer: a.stdin}
 	a.acpConn = acpclient.NewClientSideConnectionWithLogger(
 		sessionClient,
-		a.stdin,
+		a.promptFrames,
 		a.stdout,
 		slog.Default().With("component", "acp-conn"),
 		connectionOptions...,

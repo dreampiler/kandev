@@ -47,6 +47,7 @@ import {
   defaultLinearState,
   defaultOfficeState,
   defaultFeaturesState,
+  defaultEnvironmentSetupState,
   defaultAuthState,
   defaultAutomationsState,
   defaultCoordinatorsState,
@@ -87,9 +88,11 @@ import type {
   NeedsYouInboxBootSeed,
 } from "./slices";
 import type { TaskOverviewSlice } from "./slices/task-overview-types";
+import type { AgentSubscriptionsSlice } from "./slices/agent-subscriptions/agent-subscriptions-slice";
 import type { AppStateExtraActions } from "./app-state-extra-actions";
 import type { TurnChangeSetSummary } from "@/lib/types/turn-changes";
 import type { AgentProjectsSlice } from "./slices/agent-projects/types";
+import type { EnvironmentSetupSlice } from "./slices/environment-setup/types";
 import type { GitStatusRefreshState } from "./slices/session-runtime/types";
 import type {
   ConfigurationFeedbackActions,
@@ -188,6 +191,7 @@ export type AppState = KanbanSlice & {
   sessionPollMode: (typeof defaultSessionRuntimeState)["sessionPollMode"];
   embeddedVscodeSupport: (typeof defaultSessionRuntimeState)["embeddedVscodeSupport"];
   workspaceRootFiles: (typeof defaultSessionRuntimeState)["workspaceRootFiles"];
+  workspaceIgnoredFiles: (typeof defaultSessionRuntimeState)["workspaceIgnoredFiles"];
   backgroundWork: (typeof defaultSessionRuntimeState)["backgroundWork"];
 
   // GitHub slice
@@ -220,6 +224,9 @@ export type AppState = KanbanSlice & {
 
   // Office slice
   office: (typeof defaultOfficeState)["office"];
+
+  // Environment setup slice
+  environmentSetup: (typeof defaultEnvironmentSetupState)["environmentSetup"];
 
   // Feature flags slice
   features: (typeof defaultFeaturesState)["features"];
@@ -411,6 +418,10 @@ export type AppState = KanbanSlice & {
   clearShellOutput: (sessionId: string) => void;
   appendProcessOutput: (processId: string, data: string) => void;
   setWorkspaceRootFiles: import("./slices/session-runtime/types").SessionRuntimeSliceActions["setWorkspaceRootFiles"];
+  setWorkspaceIgnoredFiles: (
+    environmentId: string,
+    listing: import("@/lib/types/workspace-files").WorkspaceIgnoredListing,
+  ) => void;
   upsertProcessStatus: (status: ProcessStatusEntry) => void;
   clearProcessOutput: (processId: string) => void;
   setActiveProcess: (sessionId: string, processId: string) => void;
@@ -810,8 +821,10 @@ export type AppState = KanbanSlice & {
   clearEnvironmentApplyPending: UIA["clearEnvironmentApplyPending"];
   clearTaskEnvironmentApplyPending: UIA["clearTaskEnvironmentApplyPending"];
   setEnvironmentFreshness: UIA["setEnvironmentFreshness"];
-} & AgentProjectsSlice &
+} & EnvironmentSetupSlice &
+  AgentProjectsSlice &
   TaskOverviewSlice &
+  AgentSubscriptionsSlice &
   AppStateExtraActions &
   ConfigurationFeedbackState &
   ConfigurationFeedbackActions &
