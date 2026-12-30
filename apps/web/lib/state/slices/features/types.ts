@@ -27,6 +27,7 @@ export const defaultFeatureFlags = {
   coordinatorPhase3: false,
   coordinatorPhase31: false,
   codexAppServer: false,
+  terminalPrimaryQueueHandoff: false,
   sessionMemoryGuard: false,
   usageHistory: false,
   reviewWriterExclusion: false,
