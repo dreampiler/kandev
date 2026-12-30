@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "./phone-task-navigation";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -90,6 +91,9 @@ export async function verifyAutomaticRestartRecovery({
     expect(savedDraft).toEqual(
       expect.arrayContaining([[`kandev.chatDraft.text.${active.id}`, JSON.stringify("/slow 1s")]]),
     );
+    // Workspace requests from the open task can renew the journal owner during fixture setup.
+    await initialPage.close();
+    expect(context.pages()).toHaveLength(0);
     await api.stopSession({ session_id: active.id, force: true });
     await expect
       .poll(
@@ -139,7 +143,6 @@ export async function verifyAutomaticRestartRecovery({
       );
     });
 
-    await initialPage.close();
     expect(context.pages()).toHaveLength(0);
     await backend.restart();
 
@@ -452,7 +455,7 @@ async function expectRestartWarning(
   const mobile = testIsMobile(page);
   let row: Locator;
   if (mobile) {
-    await page.getByTestId("mobile-task-picker-trigger").tap();
+    await openPhoneTaskSwitcher(page);
     const drawer = page.getByRole("dialog", { name: "Tasks", exact: true });
     row = drawer.getByTestId("sidebar-task-item").filter({ hasText: taskTitle });
   } else {

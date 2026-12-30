@@ -13,6 +13,7 @@ import type {
   TaskState,
   TaskSessionState,
   WorkflowAgentOverrides,
+  WorkflowProfileSnapshot,
 } from "@/lib/types/http";
 import type { TaskStatusSummary } from "@/lib/types/task-status-summary";
 
@@ -34,6 +35,7 @@ export type TaskLike = {
   workflow_id?: string;
   workflow_step_id?: string;
   workflow_agent_overrides?: WorkflowAgentOverrides;
+  workflow_profile_snapshot?: WorkflowProfileSnapshot;
   title?: string;
   identifier?: string;
   description?: string | null;
@@ -72,6 +74,8 @@ export type TaskLike = {
   task_pending_action?: TaskPendingAction | null;
   /** True when the task's session was mid-turn when the backend died. */
   interrupted?: boolean;
+  /** Opaque identity for the currently visible restart warning. */
+  interruption_stamp?: string;
   /** True when a workflow step's auto_start_agent on_enter action failed to
    *  launch a run for this task. */
   auto_start_failed?: boolean;
@@ -311,6 +315,7 @@ export function toKanbanTask(source: TaskLike, options?: KanbanTaskProjectionOpt
     workflowId: source.workflow_id,
     workflowStepId: source.workflow_step_id ?? "",
     workflowAgentOverrides: source.workflow_agent_overrides,
+    workflowProfileSnapshot: source.workflow_profile_snapshot,
     title: source.title ?? "",
     identifier: source.identifier ?? undefined,
     description: source.description ?? undefined,
@@ -330,6 +335,7 @@ export function toKanbanTask(source: TaskLike, options?: KanbanTaskProjectionOpt
     primarySessionPendingAction: pickPendingAction(source.primary_session_pending_action),
     taskPendingAction: pickPendingAction(source.task_pending_action),
     interrupted: source.interrupted,
+    interruptionStamp: source.interruption_stamp,
     autoStartFailed: source.auto_start_failed,
     workspaceOrphaned: source.workspace_orphaned,
     foregroundActivity: pickForegroundActivity(source.foreground_activity),

@@ -274,6 +274,10 @@ service Host {
   rpc ListWorkflowSteps(ListWorkflowStepsRequest) returns (ListWorkflowStepsResponse);
   rpc ListWorkflowTransitionGroups(ListWorkflowTransitionGroupsRequest) returns (ListWorkflowTransitionGroupsResponse);
   rpc ListAgentProfiles(ListAgentProfilesRequest) returns (ListAgentProfilesResponse);
+  // Conditional write — capability api_write:agent_profiles. Replaces one model
+  // field of an instance-wide profile only while it holds expected_model and
+  // the profile itself offers the new model.
+  rpc ReplaceAgentProfileModel(ReplaceAgentProfileModelRequest) returns (ReplaceAgentProfileModelResponse);
   rpc ListExecutorProfiles(ListExecutorProfilesRequest) returns (ListExecutorProfilesResponse);
   // Operation-bound callbacks available only to executor-provider plugins.
   rpc CheckpointExecutorResource(CheckpointExecutorResourceRequest) returns (CheckpointExecutorResourceResponse);
@@ -2119,6 +2123,12 @@ message AgentProfile {
   string name = 4;
   string model = 5;
   string mode = 6;
+  // Model that a session switches to when the start model is unavailable.
+  string fallback_model = 7;
+  // "concrete" or "dynamic". A dynamic profile has no model of its own.
+  string kind = 8;
+  bool enabled = 9;
+  bool require_exact_model = 10;
 }
 message ListAgentProfilesRequest {
   Page page = 1;
@@ -2126,6 +2136,19 @@ message ListAgentProfilesRequest {
 message ListAgentProfilesResponse {
   repeated AgentProfile profiles = 1;
   PageInfo page_info = 2;
+}
+message ReplaceAgentProfileModelRequest {
+  string profile_id = 1;
+  // "start" or "fallback".
+  string field = 2;
+  string expected_model = 3;
+  string model = 4;
+}
+message ReplaceAgentProfileModelResponse {
+  // "replaced", "unchanged" or "conflict".
+  string outcome = 1;
+  // The saved value after the call.
+  string current_model = 2;
 }
 
 message ExecutorProfile {
@@ -2392,6 +2415,7 @@ message Session {
   optional string ended_at = 9;
   string agent_profile_name = 10; // profile name from the snapshot at run time
   string updated_at = 11;          // canonical session change timestamp
+  string agent_registry_id = 12;   // agent_name captured at launch, not the profile UUID
 }
 message SessionFilter {
   repeated string task_ids = 1;
@@ -2658,6 +2682,7 @@ message UsageCollectionTargetV1 {
   string source_scope_status = 11; // eligible | mixed | unknown; only eligible permits aggregate collection
   bytes ownership_source_handle = 12; // Host-issued opaque HMAC; may be present when source IDs are redacted
   UsageOwnershipPriorSourceV1 prior_ownership_source = 13; // Prior committed source metadata; contains no external identifier
+  string agent_registry_id = 14; // launch-time agent identity for eligible sources
 }
 
 message ListUsageCollectionTargetsV1Request {

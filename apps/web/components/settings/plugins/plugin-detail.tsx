@@ -3,7 +3,8 @@
 import { FilePreviewPolicySetting } from "./file-preview-policy";
 import { PluginRepositoryTransport } from "./plugin-repository-transport";
 
-import { useMemo, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
 import { IconArrowLeft, IconChevronRight } from "@tabler/icons-react";
 import { Trans, useTranslation } from "react-i18next";
 import { Button } from "@kandev/ui/button";
@@ -19,6 +20,7 @@ import { useSettingsSaveContributor } from "@/components/settings/settings-save-
 import { PluginConfigForm } from "./plugin-config-form";
 import { PluginManifestCard } from "./plugin-manifest-card";
 import { PluginShortcutsCard } from "./plugin-shortcuts-card";
+import { isOwnedByPlugin, useShortcutEditorTargets } from "./use-shortcut-editor-targets";
 import { PluginRepoLink } from "./plugin-repo-link";
 import { PluginStatusBadge } from "./plugin-status-badge";
 import { PluginCapabilityApproval } from "./plugin-capability-approval";
@@ -91,6 +93,29 @@ function usePluginPersonalSlotProps(
  * GetConfig RPC.
  */
 export function PluginDetail({ pluginId }: { pluginId: string }) {
+  return <PluginDetailContent key={pluginId} pluginId={pluginId} />;
+}
+
+function useInstallationFormTarget(
+  pluginId: string,
+  canManage: boolean,
+  form: ReturnType<typeof usePluginConfigForm>,
+) {
+  const [formTarget, setFormTarget] = useState<HTMLDivElement | null>(null);
+  const mountForm = useCallback(
+    (node: HTMLDivElement | null) => {
+      setFormTarget(isOwnedByPlugin(node, pluginId) ? node : null);
+    },
+    [pluginId],
+  );
+  const installationForm =
+    canManage && form.fields.length
+      ? { ref: mountForm, dirty: form.isDirty, savedRevision: form.savedRevision }
+      : undefined;
+  return { formTarget, installationForm };
+}
+
+function PluginDetailContent({ pluginId }: { pluginId: string }) {
   const canManage = useIsAdmin();
   const { items, loaded } = usePlugins();
   const router = useRouter();
@@ -101,6 +126,8 @@ export function PluginDetail({ pluginId }: { pluginId: string }) {
   const uninstallAnchorRef = useRef<HTMLButtonElement>(null);
   const form = usePluginConfigForm(canManage ? plugin : null);
   const personalSlotProps = usePluginPersonalSlotProps(plugin, canManage, router.push);
+  const { formTarget, installationForm } = useInstallationFormTarget(pluginId, canManage, form);
+  const { targets: shortcutTargets, shortcutEditor } = useShortcutEditorTargets(pluginId, plugin);
   useSettingsSaveContributor({
     id: `plugin-config:${pluginId}`,
     revision: form.revision,
@@ -122,27 +149,22 @@ export function PluginDetail({ pluginId }: { pluginId: string }) {
       {plugin.status === "active" && <PluginWorkspaceConnections pluginId={plugin.id} />}
 
       {/* Owner-scoped personal contribution. See plugins-authoring.md. */}
-      <PluginSlot
-        name="plugin-personal-settings"
-        ownerPluginId={plugin.id}
-        slotProps={personalSlotProps}
-      />
-      <PluginShortcutsCard plugin={plugin} plugins={items} />
+      <div className="contents" data-plugin-personal-owner={plugin.id}>
+        <PluginSlot
+          name="plugin-personal-settings"
+          ownerPluginId={plugin.id}
+          slotProps={{ ...personalSlotProps, installationForm, shortcutEditor }}
+        />
+      </div>
+      <PluginShortcutsCard plugin={plugin} plugins={items} inlineTargets={shortcutTargets} />
 
       {canManage && (
-        <>
-          {/* Legacy owner-scoped admin contribution; retained for older plugins. */}
-          <PluginSlot
-            name="plugin-settings"
-            ownerPluginId={plugin.id}
-            slotProps={{ pluginId: plugin.id, status: plugin.status }}
-          />
-          <PluginSettingsCard
-            plugin={plugin}
-            form={form}
-            busy={actions.busyId === plugin.id || actions.uninstallBusy}
-          />
-        </>
+        <InstallationSettings
+          target={formTarget}
+          plugin={plugin}
+          form={form}
+          busy={actions.busyId === plugin.id || actions.uninstallBusy}
+        />
       )}
       <PluginCapabilityApproval pluginId={plugin.id} />
       {pluginSupportsIdentityLinks(plugin) && <PluginIdentityLinks plugin={plugin} />}
@@ -268,6 +290,44 @@ type PluginSettingsCardProps = {
   form: ReturnType<typeof usePluginConfigForm>;
   busy: boolean;
 };
+
+function InstallationSettings({
+  plugin,
+  form,
+  busy,
+  target,
+}: PluginSettingsCardProps & { target: HTMLDivElement | null }) {
+  const presentation = plugin.config_schema?.["x-kandev-settings"];
+  const formFirst =
+    presentation &&
+    typeof presentation === "object" &&
+    "form_first" in presentation &&
+    presentation.form_first === true;
+  const slot = (
+    <PluginSlot
+      name="plugin-settings"
+      ownerPluginId={plugin.id}
+      slotProps={{ pluginId: plugin.id, status: plugin.status, savedRevision: form.savedRevision }}
+    />
+  );
+  // Keep the host form, draft and save contributor authoritative in both layouts.
+  const settings = target ? (
+    createPortal(<PluginSettingsBody plugin={plugin} form={form} busy={busy} />, target)
+  ) : (
+    <PluginSettingsCard plugin={plugin} form={form} busy={busy} />
+  );
+  return formFirst ? (
+    <>
+      {settings}
+      {slot}
+    </>
+  ) : (
+    <>
+      {slot}
+      {settings}
+    </>
+  );
+}
 
 function PluginSettingsCard({ plugin, form, busy }: PluginSettingsCardProps) {
   const { t } = useTranslation();

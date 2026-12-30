@@ -15,7 +15,13 @@ import { useChatInputContainer } from "./use-chat-input-container";
 import { SessionRecoveryCard } from "./session-recovery-card";
 import { useSessionComposerRecovery } from "./session-recovery-context";
 import { NewSessionDialog } from "@/components/task/new-session-dialog";
+import {
+  StartupRecoveryBar,
+  useStartupRecoveryBar,
+  useStopOutsideStartupRetry,
+} from "./startup-recovery-bar";
 import { SessionStoppedBanner } from "./session-stopped-banner";
+import { McpProgressSlot } from "./mcp-explorer/mcp-progress-slot";
 import { DeliveryHistoryNotice } from "./delivery-history-notice";
 import { useSessionRecoveryActions } from "@/hooks/domains/session/use-session-recovery-actions";
 import {
@@ -137,6 +143,8 @@ type ChatInputContainerProps = {
   needsRecovery?: boolean;
   /** The task-owned launch card renders the failed-start recovery. */
   launchErrorOwned?: boolean;
+  /** Active foreground recovery keeps the draft editable while dispatch stays blocked. */
+  recoveryDraftEditable?: boolean;
   executorUnavailable?: boolean;
   executorUnavailableReason?: string;
   contextItems?: ContextItem[];
@@ -225,6 +233,7 @@ function buildEditorAreaProps(
     submitDisabled: s.submitDisabled || p.submitDisabled === true,
     submitDisabledReason: p.submitDisabledReason ?? s.submitDisabledReason,
     hasPendingAttachmentUploads: s.hasPendingAttachmentUploads,
+    hasSubmitComments: s.hasPendingComments || p.hasContextComments,
     planModeEnabled: p.planModeEnabled,
     planModeAvailable: p.planModeAvailable ?? true,
     mcpServers: p.mcpServers ?? [],
@@ -373,6 +382,9 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
     const executorUnavailable = props.executorUnavailable ?? false;
     const isBusyVisual = isStarting || isMoving;
     const useUncertainDeliveryControls = props.uncertainDelivery && !p.isCompleted;
+    const startupRecovery = useStartupRecoveryBar(sessionId) && !useUncertainDeliveryControls;
+    const showCancelAgent = useStopOutsideStartupRetry(sessionId, p.showCancelAgent);
+    const recoveryEditing = startupRecovery || (props.recoveryDraftEditable ?? false);
 
     const s = useChatInputContainer({
       ref,
@@ -385,13 +397,18 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
       isPreparingEnvironment: props.isPreparingEnvironment ?? false,
       canQueueWhileStarting: props.canQueueWhileStarting ?? false,
       isMoving,
-      isFailed: p.isFailed && !props.isRestarting && !props.showComposerForStoppedSession,
-      needsRecovery: props.needsRecovery ?? false,
-      executorUnavailable,
+      isFailed:
+        p.isFailed &&
+        !props.isRestarting &&
+        !props.showComposerForStoppedSession &&
+        !recoveryEditing,
+      needsRecovery: startupRecovery || (props.needsRecovery ?? false),
+      recoveryDraftEditable: recoveryEditing,
+      executorUnavailable: executorUnavailable && !startupRecovery,
       isAgentBusy,
       supportsSteering: props.supportsSteering ?? false,
       hasAgentCommands: p.hasAgentCommands,
-      placeholder: props.placeholder,
+      placeholder: startupRecovery ? t("task:startupRecoveryDraftPlaceholder") : props.placeholder,
       contextItems: p.contextItems,
       pendingClarification: props.pendingClarification,
       onClarificationResolved: props.onClarificationResolved,
@@ -421,6 +438,7 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
     });
 
     if (
+      !startupRecovery &&
       !props.isRestarting &&
       shouldHideChatInputForLaunchError({
         isFailed: p.isFailed,
@@ -453,6 +471,7 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
       );
     } else if (
       !props.isRestarting &&
+      !composerRecovery?.bootstrapSetupError &&
       shouldRenderStoppedSessionBanner({
         isFailed: p.isFailed,
         isCompleted: p.isCompleted,
@@ -478,15 +497,28 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
       );
     }
 
-    if (stoppedRecoverySurface && !props.showComposerForStoppedSession) {
+    if (stoppedRecoverySurface && !props.showComposerForStoppedSession && !recoveryEditing) {
       return stoppedRecoverySurface;
     }
 
     return (
-      <>
-        {stoppedRecoverySurface}
+      <McpProgressSlot>
+        {!startupRecovery && stoppedRecoverySurface}
         <DeliveryHistoryNotice sessionId={sessionId} />
         <ChatInputBody
+          startupRecovery={
+            startupRecovery && sessionId && taskId ? (
+              <StartupRecoveryBar
+                taskId={taskId}
+                sessionId={sessionId}
+                canResume={!recoveryActions.busyAction}
+                onResume={() => void recoveryActions.handleRecover("resume")}
+                onFresh={() => void recoveryActions.handleRecover("fresh_start")}
+                onRestore={() => void recoveryActions.handleRestore()}
+                focusEditor={() => s.inputRef.current?.focus()}
+              />
+            ) : null
+          }
           keyboardDocked={p.keyboardDocked ?? false}
           containerRef={s.containerRef}
           height={s.height}
@@ -498,7 +530,9 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
           hasPendingComments={s.hasPendingComments}
           planModeEnabled={props.planModeEnabled}
           showFocusHint={s.showFocusHint && !(p.promptSuggestion && !s.value.trim())}
-          needsRecovery={(props.needsRecovery ?? false) || executorUnavailable}
+          needsRecovery={
+            ((props.needsRecovery ?? false) || executorUnavailable) && !recoveryEditing
+          }
           addFiles={s.addFiles}
           contextAreaProps={buildContextAreaProps(s, p)}
           promptResultRecovery={
@@ -511,16 +545,21 @@ export const ChatInputContainer = forwardRef<ChatInputContainerHandle, ChatInput
             ) : null
           }
           editorAreaProps={{
-            ...buildEditorAreaProps(s, p, {
-              mcpSelection,
-              onEnhancePrompt: promptEnhancement.handleEnhancePrompt,
-              isEnhancingPrompt: promptEnhancement.isEnhancingPrompt,
-              isUtilityConfigured: promptEnhancement.isUtilityConfigured,
-            }),
+            ...buildEditorAreaProps(
+              s,
+              { ...p, showCancelAgent },
+              {
+                mcpSelection,
+                onEnhancePrompt: promptEnhancement.handleEnhancePrompt,
+                isEnhancingPrompt: promptEnhancement.isEnhancingPrompt,
+                isUtilityConfigured: promptEnhancement.isUtilityConfigured,
+              },
+            ),
             escapeCancelsAgent,
+            submitDisabled: startupRecovery || s.submitDisabled || (p.submitDisabled ?? false),
           }}
         />
-      </>
+      </McpProgressSlot>
     );
   },
 );

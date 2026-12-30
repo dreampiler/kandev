@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { useSyncExternalStore, type ComponentProps } from "react";
 import { SelectionActionSlotProvider } from "@/components/shared/selection-action-slot";
+import { PhoneChatSession } from "../mobile/phone-chat-session";
 import { ChatStatusBar, shouldRenderChatStatusBar } from "./chat-status-bar";
 
 const USAGE_TRIGGER_TEST_ID = "conversation-usage-trigger";
@@ -222,7 +223,7 @@ describe("chat status bar goal visibility", () => {
 
 describe("conversation usage status control", () => {
   // @covers AC-UI-COMPOSER-ACTION-WRAP-001.2, .4, .5, .6, .7
-  it("preserves status, action, and utility instances when responsive order changes", () => {
+  it("preserves status and utility instances before the workflow action on resize", () => {
     const props: ComponentProps<typeof ChatStatusBar> = {
       todoItems: [],
       taskId: "task-1",
@@ -244,11 +245,11 @@ describe("conversation usage status control", () => {
       expect(screen.getByTestId(PROCEED_TEST_ID)).toBe(proceed);
       expect(screen.getByTestId(USAGE_TRIGGER_TEST_ID)).toBe(usage);
       expect(screen.getByTestId("registered-review-status")).toBe(review);
-      const order = proceed.compareDocumentPosition(usage);
-      expect(Boolean(order & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(isMobile);
+      const order = usage.compareDocumentPosition(proceed);
+      expect(Boolean(order & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
       expect(
-        Boolean(proceed.compareDocumentPosition(review) & Node.DOCUMENT_POSITION_FOLLOWING),
-      ).toBe(isMobile);
+        Boolean(review.compareDocumentPosition(proceed) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
     }
   });
 
@@ -390,4 +391,28 @@ describe("task graph composer action", () => {
       expect(screen.getByTestId(RIGHT_CONTROLS_TEST_ID).contains(graph)).toBe(true);
     }
   });
+});
+
+it("moves actions only for the session owned by the phone header", () => {
+  viewport.isMobile = true;
+  shareable.value = true;
+  const bar = (
+    <ChatStatusBar
+      todoItems={[]}
+      taskId="task-1"
+      sessionId="session-1"
+      sessionState="IDLE"
+      nextStepName={null}
+      onProceed={vi.fn()}
+      isAgentBusy={false}
+      hasPendingClarification={false}
+      isMoving={false}
+    />
+  );
+  const view = render(<PhoneChatSession value="session-1">{bar}</PhoneChatSession>);
+  expect(screen.queryByTestId(USAGE_TRIGGER_TEST_ID)).toBeNull();
+  expect(screen.queryByTestId(SHARE_BUTTON_TEST_ID)).toBeNull();
+  view.rerender(<PhoneChatSession value="other">{bar}</PhoneChatSession>);
+  expect(screen.getByTestId(USAGE_TRIGGER_TEST_ID)).toBeTruthy();
+  expect(screen.getByTestId(SHARE_BUTTON_TEST_ID)).toBeTruthy();
 });

@@ -122,6 +122,8 @@ func RegisterRoutes(
 	api.GET("/:id", ctrl.get)
 	api.GET("/:id/config", ctrl.getConfig)
 	api.POST("/:id/file-previews", ctrl.prepareFilePreview)
+	api.POST("/:id/file-previews/:previewID/range", ctrl.readFilePreviewRange)
+	api.POST("/:id/file-previews/:previewID/approve", ctrl.approveFilePreview)
 	api.POST("/:id/file-previews/:previewID/read", ctrl.readFilePreview)
 	api.DELETE("/:id/file-previews/:previewID", ctrl.cancelFilePreview)
 	api.GET("/:id/file-preview-policy", ctrl.getFilePreviewPolicy)
@@ -146,6 +148,9 @@ func RegisterRoutes(
 	// /settings is registered before /:id above: some gin/httprouter tree
 	// versions reject a static-ish sibling added after an existing wildcard.
 	registerUserStateRoutes(api, ctrl)
+	api.GET("/:id/cost-estimates", ctrl.costEstimates)
+	api.POST("/:id/cost-estimates", ctrl.costEstimates)
+	api.DELETE("/:id/cost-estimates", ctrl.costEstimates)
 	registerConversationRoutes(api, ctrl)
 	api.POST("/:id/webhooks/:key", ctrl.webhook)
 	api.GET("/:id/webhooks/:key", ctrl.webhook)
@@ -266,6 +271,7 @@ func (c *Controller) writeInstallError(ctx *gin.Context, err error) {
 		ctx.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.As(err, &badReq),
 		errors.Is(err, pkgtar.ErrManifestInvalid),
+		errors.Is(err, pkgtar.ErrPackageTooLarge),
 		errors.Is(err, pkgtar.ErrMissingChecksums),
 		errors.Is(err, pkgtar.ErrUnlistedFile),
 		errors.Is(err, pkgtar.ErrChecksumMismatch),

@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import { PanelRoot } from "./panel-primitives";
 import { useIsTaskArchived, ArchivedPanelPlaceholder } from "./task-archived-context";
 import { ChangesPanelHeader } from "./changes-panel-header";
@@ -11,6 +12,7 @@ import {
 } from "./changes-panel-helpers";
 import { useChangesPanelData, buildChangesPanelBodyProps } from "./changes-panel-data";
 import { ChangesPanelBody } from "./changes-panel-body";
+import { useChangesIgnored } from "./use-changes-ignored";
 import { useChangesFileFilter } from "./changes-panel-file-filter";
 import type {
   CommitDetailTarget,
@@ -41,6 +43,7 @@ type ChangesPanelProps = {
 };
 
 const ChangesPanel = memo(function ChangesPanel(props: ChangesPanelProps) {
+  const { t } = useTranslation();
   const isArchived = useIsTaskArchived();
   const data = useChangesPanelData();
   const isVisible = usePanelActive(props.panelId);
@@ -75,6 +78,7 @@ const ChangesPanel = memo(function ChangesPanel(props: ChangesPanelProps) {
       };
     }
   }, [comparisonRequestToken]);
+  const { viewSettings, ignored } = useChangesIgnored(data.activeSessionId);
   if (isArchived) return <ArchivedPanelPlaceholder />;
   return (
     <PanelRoot className="@container/changes-panel" data-testid="changes-panel">
@@ -115,10 +119,23 @@ const ChangesPanel = memo(function ChangesPanel(props: ChangesPanelProps) {
         remoteContributionUrl={data.selectedPR?.pr_url ?? data.existingPrUrl}
         remoteContributionNumber={data.selectedPR?.pr_number}
         fileFilter={fileFilter}
+        viewSettings={viewSettings}
       />
+      {data.git.gitReadsPaused && (
+        <div
+          role="status"
+          data-testid="changes-recovery-paused"
+          title={t("task:changesRecoveryPaused")}
+          className="mx-3 mt-1 text-xs text-muted-foreground"
+        >
+          {t("task:changesCached")}
+          <span className="sr-only"> {t("task:changesRecoveryPaused")}</span>
+        </div>
+      )}
       <ChangesPanelBody
         {...buildChangesPanelBodyProps(data, props)}
         fileQuery={fileFilter.deferredQuery}
+        ignored={ignored}
         comparisonRequestToken={comparisonRequestToken}
       />
     </PanelRoot>

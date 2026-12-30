@@ -2,8 +2,10 @@
 package sqlite
 
 import (
-	"github.com/jmoiron/sqlx"
 	"sync"
+	"sync/atomic"
+
+	"github.com/jmoiron/sqlx"
 )
 
 // Repository provides SQLite-based analytics operations.
@@ -11,18 +13,22 @@ type Repository struct {
 	db        *sqlx.DB // writer (for schema init)
 	ro        *sqlx.DB // reader (for all queries — this repo is pure reads)
 	admission analyticsAdmission
+	usageWake chan struct{}
 	// usageWriteMu serializes usage writes issued through one process. The
 	// database revision predicate below remains authoritative for multiple
 	// processes, while this lock avoids SQLite write races and makes the
 	// read/compare/write result deterministic for in-process callers.
 	usageWriteMu            sync.Mutex
 	usageHistoryEnabledFlag *bool
+	// stepUsage reads step evidence for workflow statistics.
+	stepUsage      StepUsageSource
+	usagePublished atomic.Pointer[usagePublishedCallback]
 }
 
 // NewWithDB creates a new analytics repository with existing database connections.
 // It automatically creates performance indexes for stats queries using the writer.
 func NewWithDB(writer, reader *sqlx.DB) (*Repository, error) {
-	repo := &Repository{db: writer, ro: reader}
+	repo := &Repository{db: writer, ro: reader, usageWake: make(chan struct{}, 1)}
 	if err := repo.ensureUsageSchema(); err != nil {
 		return nil, err
 	}
@@ -113,3 +119,14 @@ func (r *Repository) ensureStatsIndexes() error {
 
 	return nil
 }
+
+// NotifyUsageProjection wakes the projection worker without blocking.
+func (r *Repository) NotifyUsageProjection() {
+	select {
+	case r.usageWake <- struct{}{}:
+	default:
+	}
+}
+
+// UsageProjectionWake coalesces hints. Durable work is recovered by the timer.
+func (r *Repository) UsageProjectionWake() <-chan struct{} { return r.usageWake }

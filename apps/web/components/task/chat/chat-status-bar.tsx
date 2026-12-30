@@ -11,7 +11,8 @@
  */
 
 import type { WorkflowMovePreviewTarget } from "../workflow-move-preview-footer";
-import { useMemo, type ReactNode } from "react";
+import { PhoneChatSession } from "../mobile/phone-chat-session";
+import { useContext, useMemo, type ReactNode } from "react";
 import { useAppStore } from "@/components/state-provider";
 import { WorkflowMoveProceedButton } from "@/components/task/workflow-move-proceed-button";
 import type { WorkflowMoveEntryOptions } from "@/lib/api/domains/kanban-api";
@@ -29,21 +30,17 @@ import { useIsDeckThread } from "@/hooks/domains/threads/use-deck-thread";
 import { useSessionSubscriptionUsage } from "@/hooks/domains/session/use-session-subscription-usage";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { TodoIndicator } from "./todo-indicator";
+import type { TodoDisplayItem } from "./todo-progress";
 import { AutoScrollToggleButton } from "./auto-scroll-toggle-button";
 import { PRMergedBanner, PRClosedBanner } from "./pr-archive-banners";
 import { AutopilotChatChip, useTaskAutopilot } from "./task-autopilot-chat-chip";
 import { AgentGoalChip } from "./agent-goal-chip";
+import { WakeupHoldControl } from "./background-work/wakeup-hold";
 import { BackgroundWorkChip } from "./background-work/background-work-chip";
 import { shouldShowProceed } from "./types";
 import { getAgentGoal } from "@/lib/agent-goal";
 import { useComposerDisclosureContext } from "./composer-disclosure";
 import { cn } from "@/lib/utils";
-
-type TodoDisplayItem = {
-  text: string;
-  done?: boolean;
-  status?: "pending" | "in_progress" | "completed" | "failed";
-};
 
 /**
  * The status row belongs to the TASK, not to the session.
@@ -133,7 +130,10 @@ export type ChatStatusBarProps = {
   sessionState: string | null;
   previewTarget?: WorkflowMovePreviewTarget;
   nextStepName: string | null;
-  onProceed: (options?: WorkflowMoveEntryOptions) => boolean | void | Promise<boolean | void>;
+  onProceed: (
+    options?: WorkflowMoveEntryOptions,
+    stepAgentProfileId?: string,
+  ) => boolean | void | Promise<boolean | void>;
   isAgentBusy: boolean;
   hasPendingClarification: boolean;
   isMoving: boolean;
@@ -221,7 +221,8 @@ function ChatStatusBarRightControls({
   showScrollToStart,
   onScrollToStart,
 }: ChatStatusBarRightControlsProps) {
-  const subscriptionUsage = useSessionSubscriptionUsage(sessionId);
+  const headerOwnsActions = useContext(PhoneChatSession) === sessionId && !!sessionId;
+  const subscriptionUsage = useSessionSubscriptionUsage(headerOwnsActions ? null : sessionId);
   return (
     <div
       data-testid="chat-status-bar-right-controls"
@@ -230,7 +231,7 @@ function ChatStatusBarRightControls({
       {showThreadsLink && <OpenInThreadsButton taskId={taskId} sessionId={sessionId} />}
       {showAutoScrollControl && sessionId && <AutoScrollToggleButton sessionId={sessionId} />}
       <TranscriptNavGroup
-        canShare={canShare}
+        canShare={canShare && !headerOwnsActions}
         taskId={taskId}
         sessionId={sessionId}
         showJumpToLatest={showJumpToLatest}
@@ -241,7 +242,7 @@ function ChatStatusBarRightControls({
         showScrollToStart={showScrollToStart}
         onScrollToStart={onScrollToStart}
         usageControl={
-          showConversationUsage && taskId && sessionId ? (
+          !headerOwnsActions && showConversationUsage && taskId && sessionId ? (
             <ConversationUsageDisplay
               taskId={taskId}
               sessionId={sessionId}
@@ -257,7 +258,7 @@ function ChatStatusBarRightControls({
   );
 }
 
-/** Phones lead with progression and share one wrapping row with status and utilities. */
+/** Keep workflow progression at the trailing edge of the wrapping action group. */
 function ChatStatusBarActions({
   children,
   taskId,
@@ -283,12 +284,12 @@ function ChatStatusBarActions({
   const status = (
     <div
       key="status"
-      className="mr-auto flex min-w-0 max-w-full flex-wrap items-center gap-1.5 [&:not(:has(>_:not(:empty)))]:hidden"
+      className="mr-auto flex min-w-0 max-w-full flex-wrap items-center gap-1.5 max-md:contents [&:not(:has(>_:not(:empty)))]:hidden"
     >
       {children}
+      <ChatStatusBarArchiveBanners taskId={taskId} />
     </div>
   );
-  const banners = <ChatStatusBarArchiveBanners key="banners" taskId={taskId} />;
   const controls = showRightControls ? (
     <ChatStatusBarRightControls key="controls" {...rightControlProps} />
   ) : null;
@@ -310,7 +311,17 @@ function ChatStatusBarActions({
       data-testid="chat-status-bar-actions"
       className="ml-auto flex w-full min-w-0 flex-wrap items-center gap-1.5 md:justify-end"
     >
-      {isMobile ? [banners, proceed, status, controls] : [status, banners, controls, proceed]}
+      {status}
+      <div
+        className={cn(
+          isMobile
+            ? "ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 empty:hidden [*:has([data-terminal-notice])~&]:basis-full"
+            : "contents",
+        )}
+      >
+        {controls}
+        {proceed}
+      </div>
     </div>
   );
 }
@@ -329,6 +340,30 @@ function chatStatusBarClassName(compactKeyboardDocked: boolean) {
   return cn(
     "flex min-w-0 shrink-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground",
     compactKeyboardDocked ? "py-0" : "py-1",
+  );
+}
+
+function useBackgroundStatus(sessionId: string | null, hasQuestion: boolean) {
+  const commandWait = useAppStore((state) => {
+    const row = sessionId ? state.taskSessions.items[sessionId] : undefined;
+    return row?.state === "WAITING_FOR_INPUT" && !hasQuestion ? row.command_wait : null;
+  });
+  const processDetected = useAppStore((state) => {
+    const row = sessionId ? state.taskSessions.items[sessionId] : undefined;
+    return (
+      row?.state === "WAITING_FOR_INPUT" &&
+      row.parked_on_process === true &&
+      row.parked_on_background_work === true
+    );
+  });
+  return { commandWait, processDetected };
+}
+
+// A Todos panel is removed while the setting is off, and it lists the
+// workbench's active session.
+function useCanOpenTodosPanel(sessionId: string | null) {
+  return useAppStore(
+    (state) => !!state.userSettings.showTodoListPanel && state.tasks?.activeSessionId === sessionId,
   );
 }
 
@@ -362,10 +397,10 @@ export function ChatStatusBar({
   const showAutoScrollControl = useAppStore(
     (state) => state.userSettings.showTranscriptAutoScrollControl,
   );
-  // Asked here rather than inside the button so the cluster still renders when
-  // the Threads jump is the only right-hand control this session qualifies for.
   const showThreadsLink = useIsDeckThread(taskId, sessionId);
+  const canOpenTodosPanel = useCanOpenTodosPanel(sessionId);
   const activeGoal = useActiveAgentGoal(sessionId);
+  const backgroundStatus = useBackgroundStatus(sessionId, hasPendingClarification);
   const { canShare, showConversationUsage, showRightControls } = getRightControlVisibility({
     taskId,
     sessionId,
@@ -400,12 +435,10 @@ export function ChatStatusBar({
     showProceed,
     hasGoal: !!activeGoal,
   });
-  if (!renderStatusBar) {
-    return null;
-  }
-  // PRMergedBanner returns null internally when not applicable
+  if (!renderStatusBar) return null;
   return (
     <div data-testid="chat-status-bar" className={chatStatusBarClassName(compactKeyboardDocked)}>
+      <BlockedSessionNotice sessionId={sessionId} active={detailActive} focus={onFocusComposer} />
       <ChatStatusBarActions
         taskId={taskId}
         rightControlProps={rightControlProps}
@@ -416,12 +449,13 @@ export function ChatStatusBar({
         onProceed={onProceed}
         isMoving={isMoving}
       >
-        {showTodos && <TodoIndicator todos={todoItems} />}
+        {showTodos && <TodoIndicator todos={todoItems} canOpenPanel={canOpenTodosPanel} />}
         {autopilot && <AutopilotChatChip />}
         <TaskDependencyChip taskId={taskId} />
         {!separateCI && <ComposerCIStatus taskId={taskId} sessionId={sessionId} />}
         {activeGoal && <AgentGoalChip key={sessionId ?? "none"} goal={activeGoal} />}
         <BackgroundWorkChip
+          {...backgroundStatus}
           sessionId={sessionId}
           detailActive={detailActive}
           onRequestComposerFocus={onFocusComposer}
@@ -429,5 +463,26 @@ export function ChatStatusBar({
         {queueChip}
       </ChatStatusBarActions>
     </div>
+  );
+}
+
+function BlockedSessionNotice({
+  sessionId,
+  active,
+  focus,
+}: {
+  sessionId: string | null;
+  active: boolean;
+  focus?: () => void;
+}) {
+  if (!sessionId || !active) return null;
+  return (
+    <WakeupHoldControl
+      key={sessionId}
+      sessionId={sessionId}
+      hasRunningJobs={false}
+      surface="blocked"
+      onRequestComposerFocus={focus}
+    />
   );
 }

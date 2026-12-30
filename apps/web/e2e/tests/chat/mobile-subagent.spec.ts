@@ -1,9 +1,11 @@
+import { expandLastActivity } from "../../helpers/chat-activity";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 import {
   expectLateSubagentReadyAfterChild,
+  expectPromptReachesAgentDuringSubagentText,
   expectNoBackgroundJobsChip,
   expectSingleCompletedSubagentWorkload,
   expectSubagentWorkloadPreserved,
@@ -94,7 +96,7 @@ test.describe("Mobile subagent card", () => {
     await session.waitForLoad();
     await session.waitForChatIdle({ timeout: 30_000 });
 
-    await session.chat.getByRole("button", { name: /2 tool calls/ }).click();
+    await expandLastActivity(session.activeChat(), true);
     await expect(session.chat.getByText("Messaged subagent", { exact: true })).toBeVisible();
     await expect(session.chat.getByText("wait", { exact: true })).toBeVisible();
     const overflow = await testPage.evaluate(
@@ -190,6 +192,30 @@ test.describe("Mobile subagent card", () => {
     );
     try {
       await expectLateSubagentReadyAfterChild(testPage, apiClient, seedData, signalFile, testInfo);
+    } finally {
+      fs.rmSync(signalFile, { force: true });
+    }
+  });
+
+  test("delivers a message while a subagent keeps streaming text", async ({
+    testPage,
+    apiClient,
+    seedData,
+    backend,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const signalFile = path.join(
+      backend.tmpDir,
+      `mobile-streaming-subagent-${Date.now()}-${testInfo.workerIndex}.signal`,
+    );
+    try {
+      await expectPromptReachesAgentDuringSubagentText(
+        testPage,
+        apiClient,
+        seedData,
+        signalFile,
+        testInfo,
+      );
     } finally {
       fs.rmSync(signalFile, { force: true });
     }

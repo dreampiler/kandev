@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, type ReactNode } from "react";
+import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { StepDef, TaskLinkHandler, TaskSwitcherItem } from "./task-switcher-types";
 import { TaskFlagIndicator } from "./task-flag-indicator";
 import { useOpenTaskFlag } from "./task-flag-editor-provider";
@@ -157,6 +157,34 @@ function useTaskRowUnreadDot(
   });
 }
 
+function selectTaskFromRow(
+  event: MouseEvent | KeyboardEvent,
+  taskId: string,
+  isArchived: boolean,
+  selectedTaskIds: Set<string> | undefined,
+  handlers: Pick<SelectedTaskRowProps, "onSelectTask" | "onToggleSelectTask" | "onSelectTaskRange">,
+) {
+  dispatchSidebarRowClick(
+    event,
+    taskId,
+    !isArchived && (selectedTaskIds?.size ?? 0) > 0,
+    {
+      onSelectTask: handlers.onSelectTask,
+      onToggleSelectTask: archiveAware(handlers.onToggleSelectTask, isArchived),
+      onSelectTaskRange: archiveAware(handlers.onSelectTaskRange, isArchived),
+    },
+    isArchived,
+  );
+}
+
+function isOnLastWorkflowStep(
+  { workflowId, workflowStepId }: TaskRowItemProps["task"],
+  stepsByWorkflowId: TaskRowItemProps["stepsByWorkflowId"],
+): boolean {
+  const steps = workflowId ? stepsByWorkflowId?.[workflowId] : undefined;
+  return !!workflowStepId && steps?.at(-1)?.id === workflowStepId;
+}
+
 function TaskRowItem({
   task,
   isSubTask,
@@ -180,7 +208,6 @@ function TaskRowItem({
   archiveConfirmation,
   flag,
 }: TaskRowItemProps) {
-  const taskSteps = task.workflowId ? stepsByWorkflowId?.[task.workflowId] : undefined;
   const hasUnreadMessages = useTaskRowUnreadDot(
     task.unreadSessionIds,
     isSelected,
@@ -188,24 +215,16 @@ function TaskRowItem({
     unreadDotHideDelayMs,
     displayedSessionId,
   );
-  const stepId = task.workflowStepId;
-
   return (
     <TaskItem
       flag={flag}
       isMultiSelected={!isArchived && (selectedTaskIds?.has(task.id) ?? false)}
-      onSelect={(e) =>
-        dispatchSidebarRowClick(
-          e,
-          task.id,
-          !isArchived && (selectedTaskIds?.size ?? 0) > 0,
-          {
-            onSelectTask,
-            onToggleSelectTask: archiveAware(onToggleSelectTask, isArchived),
-            onSelectTaskRange: archiveAware(onSelectTaskRange, isArchived),
-          },
-          isArchived,
-        )
+      onSelect={(event) =>
+        selectTaskFromRow(event, task.id, isArchived, selectedTaskIds, {
+          onSelectTask,
+          onToggleSelectTask,
+          onSelectTaskRange,
+        })
       }
       title={task.title}
       autopilot={task.autopilot}
@@ -226,6 +245,7 @@ function TaskRowItem({
       remoteExecutorName={task.remoteExecutorName}
       taskId={task.id}
       workflowStepId={task.workflowStepId}
+      workflowStepTitle={task.workflowStepTitle}
       automaticColor={task.automaticColor}
       primarySessionId={task.primarySessionId ?? null}
       hasPendingClarification={task.hasPendingClarification}
@@ -246,9 +266,10 @@ function TaskRowItem({
       agentErrorMessage={task.agentErrorMessage}
       hasUnreadMessages={hasUnreadMessages}
       isSubTask={isSubTask}
-      isOnLastWorkflowStep={!!stepId && taskSteps?.at(-1)?.id === stepId}
+      isOnLastWorkflowStep={isOnLastWorkflowStep(task, stepsByWorkflowId)}
       depth={depth}
       subtaskCount={subtaskToggle?.subtaskCount}
+      runningSubtaskCount={task.runningSubtaskCount}
       subtasksCollapsed={subtaskToggle?.subtasksCollapsed}
       onToggleSubtasks={subtaskToggle?.onToggleSubtasks}
       onClick={() => onSelectTask(task.id)}

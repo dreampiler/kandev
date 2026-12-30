@@ -53,12 +53,26 @@ func spriteProjectSkillDir(metadata map[string]interface{}) string {
 }
 
 // createSprite creates a new sprite via the API (explicit POST, not lazy).
-func (r *SpritesExecutor) createSprite(ctx context.Context, client *sprites.Client, name string) (*sprites.Sprite, error) {
+func (r *SpritesExecutor) createSprite(
+	ctx context.Context,
+	client *sprites.Client,
+	token, name string,
+	metadata map[string]interface{},
+) (*sprites.Sprite, error) {
+	config, configured, err := spriteResourceConfig(metadata)
+	if err != nil {
+		return nil, err
+	}
 	stepCtx, cancel := context.WithTimeout(ctx, spriteStepTimeout)
 	defer cancel()
 
 	r.logger.Debug("creating sprite via API", zap.String("sprite", name))
-	sprite, err := client.CreateSprite(stepCtx, name, nil)
+	var sprite *sprites.Sprite
+	if configured {
+		sprite, err = r.createSpriteWithResources(stepCtx, client, token, name, config)
+	} else {
+		sprite, err = client.CreateSprite(stepCtx, name, nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sprite: %w", safeSpriteProviderError(err))
 	}
@@ -87,10 +101,16 @@ func (r *SpritesExecutor) uploadAgentctl(ctx, helperCtx context.Context, sprite 
 
 	// Verify the binary is present and executable.
 	if _, err := r.runSpriteCommandOutput(stepCtx, token, sprite, backend, "test", "-x", "/usr/local/bin/agentctl"); err != nil {
-		return fmt.Errorf("agentctl verification failed: %w", err)
+		return &spriteControllerProbeError{cause: err}
 	}
 	return nil
 }
+
+type spriteControllerProbeError struct{ cause error }
+
+func (e *spriteControllerProbeError) Error() string { return "agent controller verification failed" }
+
+func (e *spriteControllerProbeError) Unwrap() error { return e.cause }
 
 // uploadSkillFiles uploads office skill and instruction files to a sprite.
 // This is a no-op when the request metadata does not contain a skill manifest
@@ -285,7 +305,7 @@ func (r *SpritesExecutor) runPrepareScript(
 		outputMu.Lock()
 		outputBuf.Write(chunk)
 		if onOutput != nil {
-			onOutput(lastLines(outputBuf.String(), spriteOutputMaxLines))
+			onOutput(spritePrepareProgress(outputBuf.String(), req))
 		}
 		outputMu.Unlock()
 	}
@@ -295,7 +315,7 @@ func (r *SpritesExecutor) runPrepareScript(
 		writer := spriteOutputWriter(emitOutput)
 		v2cmd.Stdout, v2cmd.Stderr = writer, writer
 		if err := v2cmd.RunStreaming(stepCtx); err != nil {
-			return fmt.Errorf("prepare script failed: %w\n%s", safeSpriteCommandError(err), lastLines(outputBuf.String(), spriteOutputMaxLines))
+			return prepareScriptFailureError(err)
 		}
 		return nil
 	}
@@ -342,9 +362,25 @@ func (r *SpritesExecutor) runPrepareScript(
 	wg.Wait() // ensure all output is collected
 
 	if waitErr != nil {
-		return fmt.Errorf("prepare script failed: %w\n%s", waitErr, lastLines(outputBuf.String(), spriteOutputMaxLines))
+		return prepareScriptFailureError(waitErr)
 	}
 	return nil
+}
+
+func spritePrepareProgress(raw string, req *ExecutorCreateRequest) string {
+	output := stripPrepareANSI(raw)
+	if spriteHostLogin(req) && req.Env["GH_TOKEN"] != "" {
+		secret := req.Env["GH_TOKEN"]
+		output = strings.ReplaceAll(output, secret, "[REDACTED]")
+		// Hold a trailing fragment until the next chunk disambiguates it.
+		for length := min(len(secret)-1, len(output)); length > 0; length-- {
+			if strings.HasSuffix(output, secret[:length]) {
+				output = output[:len(output)-length]
+				break
+			}
+		}
+	}
+	return lastLines(output, spriteOutputMaxLines)
 }
 
 // resolvePrepareScript builds the resolved prepare script using scriptengine.
@@ -382,6 +418,11 @@ func (r *SpritesExecutor) resolvePrepareScript(req *ExecutorCreateRequest) (stri
 	}
 
 	installScripts := r.collectAgentInstallScripts(req)
+	injector := injectGitHubTokenIntoCloneURL
+	if spriteHostLogin(req) {
+		injector = spriteCloneURL
+		script = strings.ReplaceAll(script, "{{kandev.agentctl.start}}", "(\nunset GH_TOKEN GITHUB_TOKEN\n{{kandev.agentctl.start}}\n)")
+	}
 
 	resolver := scriptengine.NewResolver().
 		WithStatic(map[string]string{"repository.clone_url": "''"}).
@@ -405,7 +446,7 @@ func (r *SpritesExecutor) resolvePrepareScript(req *ExecutorCreateRequest) (stri
 			req.Metadata,
 			req.Env,
 			getGitRemoteURL,
-			injectGitHubTokenIntoCloneURL,
+			injector,
 		))
 
 	if req.StateLayout == string(models.TaskSessionStateLayoutDurableStateV1) &&
@@ -489,6 +530,12 @@ func spritesAgentctlCreateRequest(req *ExecutorCreateRequest) (agentctl.CreateIn
 	if err != nil {
 		return agentctl.CreateInstanceRequest{}, err
 	}
+	if spriteHostLogin(req) && !selectedCheckoutIsPullRequest(req.Metadata) {
+		instanceReq.Env, err = spriteGitLoginEnv(instanceReq.Env)
+		if err != nil {
+			return agentctl.CreateInstanceRequest{}, fmt.Errorf("compose Sprite Git configuration: %w", err)
+		}
+	}
 	instanceReq.DurableJournalPath = journalPath
 	instanceReq.DurableJournalInitialize = cloneBoolPointer(req.DurableJournalInitialize)
 	return instanceReq, nil
@@ -505,11 +552,9 @@ func (r *SpritesExecutor) createAgentInstance(
 	if err != nil {
 		return nil, err
 	}
-	reqJSON, err := json.Marshal(instanceReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal instance request: %w", err)
+	if err := r.prepareSpritePush(ctx, token, sprite, backend, req); err != nil {
+		return nil, err
 	}
-
 	stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -517,6 +562,12 @@ func (r *SpritesExecutor) createAgentInstance(
 		return r.runSpriteCommandOutput(ctx, token, sprite, backend, "curl", "-sf", fmt.Sprintf("http://localhost:%d/identity", r.agentctlPort))
 	}); err != nil {
 		return nil, err
+	}
+
+	instanceReq.RichOutputPublication = req.RichOutputPublication
+	reqJSON, err := json.Marshal(instanceReq)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal instance request: %w", err)
 	}
 
 	out, err := r.runSpriteCommandInput(stepCtx, token, sprite, backend, "sh", bytes.NewReader(reqJSON), "-c",
@@ -547,6 +598,7 @@ func agentctlInstanceRequest(req *ExecutorCreateRequest, workspacePath string) a
 		WorkspacePath:         workspacePath,
 		SessionID:             req.SessionID,
 		TaskID:                req.TaskID,
+		WorkspaceID:           req.WorkspaceID,
 		Protocol:              req.Protocol,
 		CodexAppServerEnabled: req.CodexAppServerEnabled,
 		AgentType:             agentTypeFromReq(req),
@@ -571,6 +623,7 @@ func agentctlInstanceRequest(req *ExecutorCreateRequest, workspacePath string) a
 		ContributionDestinations:   req.ContributionDestinations,
 		ComparisonTargets:          req.ComparisonTargets,
 		DeliveryStreamID:           req.DeliveryStreamID,
+		DeliveryJournalSetAsideID:  req.DeliveryJournalSetAsideID,
 		DeliveryIncarnationID:      req.DeliveryIncarnationID,
 		DeliveryHarnessGeneration:  req.DeliveryHarnessGeneration,
 		Env:                        selectedCheckoutAgentEnv(req.Env, req.Metadata),

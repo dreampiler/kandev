@@ -2,6 +2,7 @@ package acp
 
 import (
 	"github.com/coder/acp-go-sdk"
+	"github.com/kandev/kandev/internal/agentctl/acpcompat"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"time"
 )
@@ -38,6 +39,7 @@ type acpDialect struct {
 	contextWindow        func(map[string]any, []modelInfo, []streams.ConfigOption) (contextWindowSample, bool)
 	normalizePromptUsage func(*streams.PromptUsage, map[string]any) *streams.PromptUsage
 	subagentFrame        func(map[string]any, string, any) (subagentFrame, bool)
+	mcpWrapperName       string
 	mcpToolCall          func(map[string]any, any) (mcpToolCallFrame, bool)
 	cursorShellWatch     func(acp.SessionUpdate) (cursorShellWatchFrame, bool)
 	mcpToolResult        func(any) (any, bool)
@@ -64,8 +66,12 @@ type dialectConfigChange struct {
 }
 
 type dialectRPC struct {
-	request     acp.UnstableSetSessionModelRequest
-	formatError func(error) error
+	// advertisedID names an advertised option to apply with
+	// session/set_config_option. request is then sent only when the agent lacks
+	// that method; an empty request.ModelId means there is no legacy form.
+	advertisedID string
+	request      acp.UnstableSetSessionModelRequest
+	formatError  func(error) error
 }
 
 type contextWindowSample struct {
@@ -75,6 +81,13 @@ type contextWindowSample struct {
 
 func newACPDialect(agentID string) acpDialect {
 	switch agentID {
+	case acpcompat.AntigravityAgentID:
+		return acpDialect{
+			configurationCommand: modelConfigurationCommand,
+			mcpWrapperName:       "call_mcp_tool",
+			mcpToolCall:          parseAntigravityMCPToolCall,
+			normalizePromptUsage: normalizeAntigravityPromptUsage,
+		}
 	case grokAgentID:
 		return newGrokACPDialect()
 	case codexAgentID:
@@ -100,8 +113,8 @@ func (d acpDialect) parseSubagentFrame(meta map[string]any, title string, rawInp
 	return d.subagentFrame(meta, title, rawInput)
 }
 
-func (d acpDialect) parseMCPToolCall(meta map[string]any, rawInput any) (mcpToolCallFrame, bool) {
-	if d.mcpToolCall == nil {
+func (d acpDialect) parseMCPToolCall(name *string, meta map[string]any, rawInput any) (mcpToolCallFrame, bool) {
+	if d.mcpToolCall == nil || (d.mcpWrapperName != "" && (name == nil || *name != d.mcpWrapperName)) {
 		return mcpToolCallFrame{}, false
 	}
 	return d.mcpToolCall(meta, rawInput)

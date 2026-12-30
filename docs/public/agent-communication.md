@@ -49,6 +49,14 @@ By default, the message goes to the task's primary session. To target another se
 
 An explicit spawn creates a distinct session even when the workflow step is configured to reuse an earlier session.
 
+There is one exception. Opening a task that has not started yet prepares a session without starting an agent. A spawn starts that session, and returns its ID, when all of these are true:
+
+- It is the task's only session and has no conversation.
+- It uses the same agent profile and executor as the spawn.
+- No workflow step has recorded it as its session.
+
+The started session keeps the model and options it was prepared with, including when the workflow step has its own session settings.
+
 Kandev selects the spawn profile in this order:
 
 1. The supplied profile, which takes precedence over workflow profiles and session targets.
@@ -57,23 +65,23 @@ Kandev selects the spawn profile in this order:
 
 If no profile is available, normal launch defaults or errors apply. Ordinary workflow launches keep their configured profile precedence and session reuse.
 
-The returned `agent_profile_id` is the actual profile persisted and launched on the distinct new session.
+The returned `agent_profile_id` is the actual profile persisted and launched on the returned session.
 
 Additional spawns preserve the workflow's existing source-session binding, including when the current step pins a profile. Later workflow steps can still target the original conversation.
 
 Delivery behaviour depends on the target session's state at the moment of the call:
 
-| Target session state | What happens | Return value |
-|---|---|---|
-| Running or starting | Message is queued; delivered when the current turn ends | `"queued"` |
-| Running or starting, direct parent uses `delivery_mode="interrupt"` | Kandev queues the message, then tries to interrupt the current turn and deliver it immediately | `"sent"` if interrupted and delivered immediately; otherwise `"queued"` |
-| Waiting on a live clarification, default or queued delivery | Message waits behind the question and is delivered after its turn finishes or the question detaches | `"queued"` |
-| Idle with no live clarification (waiting for input, or turn just finished) | Message starts a new turn immediately | `"sent"` |
-| Waiting for input while restart recovery is still reconciling the runtime | Message is accepted into the session queue; delivered after recovery resolves under the normal queue policy | `"queued"` |
-| Created (agent not yet started) | Agent is started with this message as its first prompt | `"started"` |
-| Failed or cancelled | Error is returned | N/A |
+| Target session state                                                       | What happens                                                                                                | Return value                                                            |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Running or starting                                                        | Message is queued; delivered when the current turn ends                                                     | `"queued"`                                                              |
+| Running or starting, direct parent uses `delivery_mode="interrupt"`        | Kandev queues the message, then tries to interrupt the current turn and deliver it immediately              | `"sent"` if interrupted and delivered immediately; otherwise `"queued"` |
+| Waiting on a live clarification, default or queued delivery                | Message waits behind the question and is delivered after its turn finishes or the question detaches         | `"queued"`                                                              |
+| Idle with no live clarification (waiting for input, or turn just finished) | Message starts a new turn immediately                                                                       | `"sent"`                                                                |
+| Waiting for input while restart recovery is still reconciling the runtime  | Message is accepted into the session queue; delivered after recovery resolves under the normal queue policy | `"queued"`                                                              |
+| Created (agent not yet started)                                            | Agent is started with this message as its first prompt                                                      | `"started"`                                                             |
+| Failed or cancelled                                                        | Error is returned                                                                                           | N/A                                                                     |
 
-The `queued` outcome is normal and correct. It does not mean the message was dropped; it means the receiving agent will process it on its very next turn. Design your messages to be self-contained so that a small delay between delivery and processing does not matter.
+The `queued` outcome is normal and correct. It does not mean the message was dropped; it means the receiving agent will process it on its very next turn. When a `queued` response includes `queue_paused: true`, the target session's Auto-run was OFF when Kandev read the queue snapshot. The user can resume the queue at any time after that; absence of `queue_paused` means unknown or not paused, not proof that Auto-run is ON. Design your messages to be self-contained so that a small delay between delivery and processing does not matter.
 
 After a backend restart, Kandev may still be reconciling a target session's runtime. A
 follow-up that would otherwise start or resume that session is accepted into the same
@@ -122,13 +130,13 @@ After a timeout or lost response, call
 It reads the sending session's retained operation and delivers nothing.
 Use `operation_state` and `failure_code` to interpret the result.
 
-| Result | Meaning and next action |
-| --- | --- |
-| `pending` | The first attempt may still commit. Wait and read again. |
-| `committed` | Dispatch was accepted as `sent`, `queued`, or `started`. Do not resend; a queued receipt does not prove a provider reply. |
-| `failed/dispatch_rejected` | Definite rejection. `retry_safe=true` permits a fresh operation ID. |
-| `failed/outcome_unknown` | The delivery outcome remains unknown. Do not resend. |
-| `claimed=false` | No retained record exists. Bounded retention means this does not prove no historical delivery; `retry_safe=false`. |
+| Result                     | Meaning and next action                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `pending`                  | The first attempt may still commit. Wait and read again.                                                                  |
+| `committed`                | Dispatch was accepted as `sent`, `queued`, or `started`. Do not resend; a queued receipt does not prove a provider reply. |
+| `failed/dispatch_rejected` | Definite rejection. `retry_safe=true` permits a fresh operation ID.                                                       |
+| `failed/outcome_unknown`   | The delivery outcome remains unknown. Do not resend.                                                                      |
+| `claimed=false`            | No retained record exists. Bounded retention means this does not prove no historical delivery; `retry_safe=false`.        |
 
 A replay with the same retained ID returns its recorded outcome without another
 message, queue entry, turn, or interrupt. Different target task, prompt, delivery
@@ -149,7 +157,11 @@ critical decision, it calls `ask_parent_question_kandev`:
 ```json
 {
   "questions": [
-    {"id": "database", "prompt": "Which database should I use?", "options": ["SQLite", "Postgres"]}
+    {
+      "id": "database",
+      "prompt": "Which database should I use?",
+      "options": ["SQLite", "Postgres"]
+    }
   ],
   "context": "The migration needs a database choice before implementation."
 }
@@ -218,15 +230,17 @@ execution:
   "layout": {
     "selected_option": "q1_opt1",
     "selected_label": "Approve",
-    "attachments": [{
-      "attachment_id": "opaque-id",
-      "type": "image",
-      "name": "screenshot.png",
-      "mime_type": "image/png",
-      "size_bytes": 123,
-      "delivery_mode": "path",
-      "path": "/workspace/.kandev/attachments/<session>/screenshot.png"
-    }]
+    "attachments": [
+      {
+        "attachment_id": "opaque-id",
+        "type": "image",
+        "name": "screenshot.png",
+        "mime_type": "image/png",
+        "size_bytes": 123,
+        "delivery_mode": "path",
+        "path": "/workspace/.kandev/attachments/<session>/screenshot.png"
+      }
+    ]
   }
 }
 ```
@@ -301,19 +315,31 @@ For example, pass this payload to `ask_user_question_kandev`:
     {
       "id": "layout",
       "prompt": "Approve this layout?",
-      "images": [{"id": "screen", "path": "design/screen.png", "alt": "Proposed account page"}],
+      "images": [
+        {
+          "id": "screen",
+          "path": "design/screen.png",
+          "alt": "Proposed account page"
+        }
+      ],
       "options": [
-        {"label": "Approve", "description": "Keep this layout"},
-        {"label": "Revise", "description": "Change the layout"}
+        { "label": "Approve", "description": "Keep this layout" },
+        { "label": "Revise", "description": "Change the layout" }
       ]
     },
     {
       "id": "copy",
       "prompt": "Does the heading need a change?",
-      "images": [{"id": "screen", "path": "design/screen.png", "alt": "Proposed account page"}],
+      "images": [
+        {
+          "id": "screen",
+          "path": "design/screen.png",
+          "alt": "Proposed account page"
+        }
+      ],
       "options": [
-        {"label": "Keep", "description": "Keep this heading"},
-        {"label": "Shorten", "description": "Use fewer words"}
+        { "label": "Keep", "description": "Keep this heading" },
+        { "label": "Shorten", "description": "Use fewer words" }
       ]
     }
   ]
@@ -354,22 +380,36 @@ control opens inspection without selecting, advancing, or submitting an answer.
 
 ```json
 {
-  "questions": [{
-    "id": "layout",
-    "prompt": "Which layout do you prefer?",
-    "options": [
-      {
-        "label": "Wide layout",
-        "description": "Arrange the cards side by side",
-        "images": [{"id": "wide", "path": "design/wide.png", "alt": "Cards arranged side by side"}]
-      },
-      {
-        "label": "Compact layout",
-        "description": "Arrange the cards in one column",
-        "images": [{"id": "compact", "path": "design/compact.png", "alt": "Cards arranged in one column"}]
-      }
-    ]
-  }]
+  "questions": [
+    {
+      "id": "layout",
+      "prompt": "Which layout do you prefer?",
+      "options": [
+        {
+          "label": "Wide layout",
+          "description": "Arrange the cards side by side",
+          "images": [
+            {
+              "id": "wide",
+              "path": "design/wide.png",
+              "alt": "Cards arranged side by side"
+            }
+          ]
+        },
+        {
+          "label": "Compact layout",
+          "description": "Arrange the cards in one column",
+          "images": [
+            {
+              "id": "compact",
+              "path": "design/compact.png",
+              "alt": "Cards arranged in one column"
+            }
+          ]
+        }
+      ]
+    }
+  ]
 }
 ```
 
@@ -403,19 +443,39 @@ still pick two of them to compare. Parent questions do not accept `image_groups`
   "id": "screens",
   "prompt": "Approve the settings change and the two new screens?",
   "images": [
-    {"id": "before", "path": "shots/settings-before.png", "alt": "Settings before", "label": "before"},
-    {"id": "after", "path": "shots/settings-after.png", "alt": "Settings after", "label": "after"},
-    {"id": "billing", "path": "shots/billing.png", "alt": "New billing screen", "label": "billing"},
-    {"id": "invoices", "path": "shots/invoices.png", "alt": "New invoices screen", "label": "invoices"}
+    {
+      "id": "before",
+      "path": "shots/settings-before.png",
+      "alt": "Settings before",
+      "label": "before"
+    },
+    {
+      "id": "after",
+      "path": "shots/settings-after.png",
+      "alt": "Settings after",
+      "label": "after"
+    },
+    {
+      "id": "billing",
+      "path": "shots/billing.png",
+      "alt": "New billing screen",
+      "label": "billing"
+    },
+    {
+      "id": "invoices",
+      "path": "shots/invoices.png",
+      "alt": "New invoices screen",
+      "label": "invoices"
+    }
   ],
   "image_groups": [
-    {"kind": "pair", "image_ids": ["before", "after"]},
-    {"kind": "single", "image_ids": ["billing"]},
-    {"kind": "single", "image_ids": ["invoices"]}
+    { "kind": "pair", "image_ids": ["before", "after"] },
+    { "kind": "single", "image_ids": ["billing"] },
+    { "kind": "single", "image_ids": ["invoices"] }
   ],
   "options": [
-    {"label": "Approve", "description": "Ship all three"},
-    {"label": "Revise", "description": "Request changes"}
+    { "label": "Approve", "description": "Ship all three" },
+    { "label": "Revise", "description": "Request changes" }
   ]
 }
 ```
@@ -474,7 +534,7 @@ text:
 - resume context after a long pause;
 - audit what was actually communicated.
 
-By default this reads the task's **primary** session. A task can have several sessions. `spawn_session_kandev` adds one, and each runs its own conversation. A call never merges them. Pass `session_id` to read a specific one, and use `list_task_sessions_kandev(task_id)` to discover the IDs: it returns every session newest-first with `session_id`, `name`, `state`, `is_primary` (the one both this tool and `message_task_kandev` default to) and `is_current` (your own session). The same `session_id` addresses a sibling session with `message_task_kandev`.
+By default this reads the task's **primary** session. A task can have several sessions. `spawn_session_kandev` adds one, except when it starts the task's unused prepared session, in which case the spawned conversation is the primary one. Each session runs its own conversation. A call never merges them. Pass `session_id` to read a specific one, and use `list_task_sessions_kandev(task_id)` to discover the IDs: it returns every session newest-first with `session_id`, `name`, `state`, `is_primary` (the one both this tool and `message_task_kandev` default to) and `is_current` (your own session). The same `session_id` addresses a sibling session with `message_task_kandev`.
 
 Pagination and filtering are available via `limit`, `before`, `after`, `sort`, and `message_types` parameters. `message_types=["message"]` returns every regular chat/prompt row; the same `message` type covers ordinary user turns and cross-task deliveries alike, so this filter alone does not isolate coordination traffic. To identify a message that arrived via `message_task_kandev`, check the returned message's `metadata.sender_task_id` (and `sender_task_title`): messages sent within the same task have no `sender_task_id`. Include `"tool_call"` in `message_types` to see tool outputs too.
 
@@ -584,10 +644,10 @@ Task B processes each incoming message as a normal turn. When it receives Agent 
 
 Kandev normalizes the object, omits empty optional strings, and validates the destination with its options.
 
-| Option | Effect |
-| --- | --- |
-| `reset_context` | Adds a reset. It cannot remove a reset required by the destination step. |
-| `instructions` | Adds one instruction block after the normal destination prompt. |
+| Option             | Effect                                                                                                                                                                                                |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reset_context`    | Adds a reset. It cannot remove a reset required by the destination step.                                                                                                                              |
+| `instructions`     | Adds one instruction block after the normal destination prompt.                                                                                                                                       |
 | `skip_step_prompt` | Suppresses the destination prompt and task-description fallback. With instructions, the agent starts a turn with them. Without instructions, the task moves without starting a turn and remains idle. |
 
 - `disposition: "deferred"` means the source session is `RUNNING` or `STARTING` and a step change waits for the turn to end. Deferred options persist through the turn boundary, WIP promotion, and backend restart.
@@ -605,12 +665,40 @@ Kandev normalizes the object, omits empty optional strings, and validates the de
   A step accepts options when it has an `auto_start_agent`, `queue_run`, `queue_run_for_each_participant`, or `run_code_review` entry action, or a pull source.
 
   </details>
+
 - A rejected move names a recognized reason, such as a WIP limit, an active session, an archived task, a different workspace, or a step outside the requested workflow. Other failures return generic text.
 - Pull-request draft and review status are not generic move options.
 
 **No secrets or large dumps.** Messages are coordination, not a code-delivery channel. Do not send credentials, private keys, or large file contents through cross-task messages. Reference files by path; share access via the repository, not the message.
 
 **Failed/cancelled tasks cannot receive messages.** If `message_task_kandev` returns an error, the target task is in a terminal state. Create a fresh task with `create_task_kandev` and start over.
+
+## Subscribe to session and task activity
+
+Messaging sends a prompt to a task; a subscription instead queues a wake in
+your own session when another session or task changes. With the optional
+`kandev-subscriptions` package, use `subscribe_kandev` for `session:<id>` or
+`task:<id>` targets and the `settled`, `needs_input`, or `failed` events.
+`list_subscriptions_kandev` shows your active watches, and
+`unsubscribe_kandev` stops one. See [Task MCP](automation-and-mcp.md#subscribe-to-session-and-task-activity)
+for package availability and limits.
+
+New subscriptions default to `observe`, so an open watch does not keep its
+owner unsettled. Use `mode: "wait"` when the owner should remain unsettled
+until the subscription ends. Existing subscriptions retain their blocking
+behavior after upgrade. Subscribing again without a mode preserves its mode.
+
+Read the current target state when a wake arrives. Multiple undelivered
+changes of the same kind coalesce into the latest notification. Deduplication
+retains a bounded set of recent keys, and recovery can replay a wake with the
+same occurrence ID. An observation can still trigger another turn after the
+owner settles, so avoid watching your own task's `settled` event or setting up
+mutual `settled` watches unless you intend recurring wakes.
+
+Kandev retries temporary delivery failures with increasing delays. The
+Subscriptions panel shows the mode and delivery status, including pending
+wakes with no eligible recipient and retries that take longer than expected.
+You can remove a subscription while delivery is pending.
 
 ## Related built-in actions
 
@@ -624,7 +712,7 @@ These tools complement cross-task communication for common coordination patterns
 | `list_task_sessions_kandev` | List a task's sessions to find the `session_id` for the two tools above |
 | `list_related_tasks_kandev` | Discover parent / child / sibling / blocker task IDs |
 | `create_task_kandev` | Delegate work to a new subtask; returns the new task's ID |
-| `spawn_session_kandev` | Start another session on an existing task; returns `{task_id, session_id, state, agent_profile_id}`, where `agent_profile_id` is the actual profile used by the distinct new session; use the `session_id` field to message the new session directly |
+| `spawn_session_kandev` | Start another session on an existing task; returns `{task_id, session_id, state, agent_profile_id}`, where `agent_profile_id` is the actual profile used by the returned session; use the `session_id` field to message the new session directly |
 | `move_task_kandev` | Hand off a task to a workflow step with optional one-time entry options for the receiving agent |
 | `create_task_plan_kandev` | Record an agreed implementation plan (both tasks can create/update their own plans) |
 | `get_task_plan_kandev` | Read the whole plan or an exact bounded range using `offset`/`limit`; pin later pages with `expected_version` |

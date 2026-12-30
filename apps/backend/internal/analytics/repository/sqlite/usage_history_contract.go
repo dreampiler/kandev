@@ -38,11 +38,17 @@ func (r *Repository) ReportUsageObservations(ctx context.Context, collector stri
 		return pluginsdk.UsageObservationBatchResultV1{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, _, err := r.MutateUsageObservationsTx(ctx, tx, collector, batch)
+	result, mutations, err := r.MutateUsageObservationsTx(ctx, tx, collector, batch)
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return result, err
+	}
+	if len(mutations) > 0 {
+		r.NotifyUsageProjection()
+	}
+	return result, nil
 }
 
 // MutateUsageObservationsTx returns replay input and old/new invalidations in
@@ -426,7 +432,8 @@ func contractWorkIdentity(target retainedTarget, source string, identity *plugin
 }
 
 func contractWorkIdentityWithProvenance(target retainedTarget, source string, identity *pluginsdk.UsageWorkIdentityV1, internalOwnership bool) (string, string) {
-	if identity == nil || (identity.Scheme == "transcript_binding" && identity.ID != "" && (identity.ID == target.ExternalSessionID || identity.ID == target.BindingID)) {
+	transcriptAggregate := internalOwnership && target.ExternalSessionID != "" && isSessionCostTranscriptAggregate(source, identity)
+	if identity == nil || transcriptAggregate || (identity.Scheme == "transcript_binding" && identity.ID != "" && (identity.ID == target.ExternalSessionID || identity.ID == target.BindingID)) {
 		return transcriptUsageWork(target.ScopeID, target.SubjectID, target.ExternalSessionID), usageIdentityProven
 	}
 	if internalOwnership && identity.Scheme == "ownership_key" && identity.ID != "" && identity.Authority != nil && *identity.Authority != "" {

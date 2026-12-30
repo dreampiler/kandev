@@ -46,8 +46,11 @@ with a Luna profile can retain a later Astra model selection when reused.
 - **AC-TASKS-WORKFLOW-MOVE-PREVIEW-001.3:** Applicable conditional settings shall
   produce a before/after model summary without implying a new conversation.
   Set shall retain unnamed fields; keep and no-match shall retain current
-  values; restore-original shall use the original effective snapshot. Rules
-  inapplicable to a different session or passthrough shall not predict application.
+  values; Restore original shall show starting values. Restore user settings shall overlay manual choices.
+  For the two restore operations, predicted new sessions shall show unchanged launch values without a
+  missing snapshot warning. An applicable Set rule shall still change the predicted model and options.
+  Existing sessions missing the snapshot shall show either restore as unavailable, even with manual choices.
+  Unmatched and passthrough rules shall not predict application.
 - **AC-TASKS-WORKFLOW-MOVE-PREVIEW-001.4:** Additional effective setting changes
   shall appear as a count with accessible details showing field names and
   before/after values. Context reset and source-session retirement shall be
@@ -82,10 +85,13 @@ with a Luna profile can retain a later Astra model selection when reused.
 - **AC-TASKS-WORKFLOW-MOVE-PREVIEW-002.1:** The collapsed desktop preview shall
   use two centered summary lines below actions and capabilities: session outcome,
   then model/settings with an icon-only details button.
-  Details shall remain opt-in. Long labels shall truncate with full accessible
+  Details shall remain opt-in. In move options, the
+  [simplified outcome line](workflow-step-profile-pinning.md) replaces this wording
+  and layout, and phone places it above Move. Long labels shall truncate with full accessible
   text. Existing Options and capability/progress content shall remain usable.
-  The next-step options popover and touch drawer shall show the same footer
-  below their Move action, using the destination and draft of that action.
+  The next-step options popover shall show the same footer below its Move
+  action, and the touch drawer above it, using the destination and draft of
+  that action.
 - **AC-TASKS-WORKFLOW-MOVE-PREVIEW-002.2:** Hover, keyboard focus, and activation
   shall expose desktop feedback. Phones and coarse pointers shall expose the
   same information and details in the step drawer, without requiring hover.
@@ -105,6 +111,7 @@ with a Luna profile can retain a later Astra model selection when reused.
 
 - [Session lifecycle](workflow-profile-session-lifecycle.md)
 - [Conditional settings](workflow-session-settings.md)
+- [Pinned profiles and step choice](workflow-step-profile-pinning.md)
 - [Design](../system-design/workflow-move-preview.md)
 - [Implementation plan](../../../plans/workflow-move-preview/plan.md)
 - [Preview stability repair](../../../plans/workflow-move-preview-stability/plan.md)

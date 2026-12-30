@@ -279,15 +279,30 @@ func (e *Executor) buildLastAgentError(
 	}
 	occurredAt := time.Now().UTC()
 	details := ""
+	var causes []models.AgentErrorCause
+	var bootstrapFailure *agentruntime.BootstrapFailure
 	if launchErr != nil {
-		details = routingerr.Sanitize(launchErr.Error())
+		if errors.As(launchErr, &bootstrapFailure) && bootstrapFailure != nil {
+			causes, _ = bootstrapFailureCause(launchErr, false)
+			details = bootstrapFailure.SafeDetail()
+			if details == "" {
+				details = classification.message
+			}
+		} else {
+			details = routingerr.Sanitize(launchErr.Error())
+			if errors.Is(launchErr, agentruntime.ErrDeliveryJournalDamaged) {
+				causes, _ = bootstrapFailureCause(launchErr, true)
+			}
+		}
 	}
+	details = models.NormalizeAgentErrorDetails(details, causes)
 	return models.LastAgentError{
 		Message:    classification.message,
 		OccurredAt: occurredAt,
 		Scope:      models.ErrorScopeSession,
 		Phase:      models.LaunchErrorPhaseBootstrap,
 		Code:       classification.code,
+		Causes:     causes,
 		Details:    details,
 		RecoveryActions: func() []string {
 			if classification.noRetry {
@@ -405,6 +420,12 @@ func bootstrapFailureCause(launchErr error, fromResume bool) ([]models.AgentErro
 	operation := models.AgentErrorCauseOperationStart
 	if fromResume {
 		operation = models.AgentErrorCauseOperationResume
+	}
+	if errors.Is(launchErr, agentruntime.ErrDeliveryJournalDamaged) {
+		return []models.AgentErrorCause{{
+			Operation: operation,
+			Code:      models.AgentErrorCauseCodeDeliveryRecordDamaged,
+		}}, models.AgentErrorCauseCodeDeliveryRecordDamaged
 	}
 	class := agentruntime.ClassifyUnknownBootstrapError(launchErr)
 	return []models.AgentErrorCause{{

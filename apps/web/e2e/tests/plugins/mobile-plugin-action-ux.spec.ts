@@ -31,10 +31,11 @@ test.describe("Plugin action UX, composer on phone", () => {
     statusBarBaseline = undefined;
   });
 
-  test("keeps actions beside the composer with touch targets and working busy stop", async ({
+  test("preserves plugin controls across More dismissal and supports busy stop", async ({
     testPage,
     apiClient,
     seedData,
+    prCapture,
   }) => {
     test.setTimeout(120_000);
     await installFixturePlugin(testPage);
@@ -55,8 +56,20 @@ test.describe("Plugin action UX, composer on phone", () => {
     await session.waitForLoad();
     await session.composerReady();
     const chat = session.activeChat();
-    const action = chat.getByTestId("e2e-standard-composer-action");
-    const busyStop = chat.getByTestId("e2e-busy-stop-action");
+    // @covers AC-UI-PHONE-COMPOSER-001.10
+    const more = chat.getByTestId("phone-composer-more");
+    const toolbar = chat.getByTestId("mobile-chat-input-toolbar");
+    await session.waitForChatIdle({ timeout: 30000 });
+    const bounds = await toolbar.boundingBox();
+    expect(bounds!.height).toBeLessThanOrEqual(46);
+    const shell = chat.getByTestId("chat-input-editor-shell");
+    await expect(shell).toHaveCSS("height", "110px");
+    await expect(shell.getByTestId("submit-message-button")).toBeDisabled();
+    await prCapture.screenshot("compact");
+    await more.tap();
+    const tools = testPage.getByRole("dialog", { name: "More actions" });
+    const action = tools.getByTestId("e2e-standard-composer-action");
+    const busyStop = tools.getByTestId("e2e-busy-stop-action");
     const attach = chat.getByTestId("chat-attachments-button");
     await expect(action).toBeVisible();
     await expect(busyStop).toBeEnabled();
@@ -75,10 +88,16 @@ test.describe("Plugin action UX, composer on phone", () => {
     expectTouchDimension(actionBox!.width);
     expect(actionBox!.width).toBeCloseTo(actionBox!.height, 1);
 
+    await prCapture.screenshot("tools");
     await action.tap();
     await expect(action).toHaveAttribute("aria-pressed", "true");
+    await tools.getByRole("button", { name: "Close", exact: true }).tap();
+    await expect(more).toBeFocused();
+    await more.tap();
+    await expect(action).toHaveAttribute("aria-pressed", "true");
+    await prCapture.screenshot("reopened");
     await busyStop.tap();
-    await expect(chat.getByTestId("e2e-composer-action")).toHaveAttribute(
+    await expect(tools.getByTestId("e2e-composer-action")).toHaveAttribute(
       "data-status",
       "busy-stop-activated",
     );
@@ -211,6 +230,7 @@ test.describe("Plugin action UX, composer on phone", () => {
   test("status: plugin actions use touch-sized native Status drawer rows", async ({
     testPage,
     apiClient,
+    prCapture,
   }) => {
     test.setTimeout(90_000);
     statusBarBaseline = await captureAppStatusBarSettings(apiClient);
@@ -237,6 +257,9 @@ test.describe("Plugin action UX, composer on phone", () => {
     await expect(busyAction).toBeEnabled();
     await expect(disabledAction).toBeDisabled();
     await assertGlyphSize(action, 16);
+    await prCapture.screenshot("phone-status-disabled", {
+      caption: "The phone Status drawer keeps the disabled plugin action visibly inert.",
+    });
 
     for (const control of [action, busyAction, disabledAction]) {
       const box = await control.boundingBox();

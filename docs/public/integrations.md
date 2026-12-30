@@ -241,8 +241,13 @@ path on desktop hover or focus and in a touch-accessible drawer on mobile.
   GitHub** when it does not. Both entry points show **Task Git access**.
 - **Managed workspace credentials** use the selected PAT, named GitHub CLI account, or GitHub App
   through Kandev's task/repository-scoped broker. Kandev provides a short-lived Git helper and `gh`
-  shim; stored PATs and App private keys are not exposed to the task. An executor-profile
+  shim. An executor-profile
   `GH_TOKEN` or `GITHUB_TOKEN` takes precedence.
+- In tasks without repositories, authorized users can run `gh` as the workspace's
+  named CLI account or PAT. The CLI receives the account's full permissions,
+  including writes to accessible repositories. Use only trusted executors.
+  Attach a repository for GitHub App access. If managed access is unavailable,
+  `gh` reports an error instead of using the computer's active login.
 - Managed leases expire after 12 hours without use. Eligible launches receive a 30-day bearer
   capability for automatic lease recovery by default. The signer is derived from the installation's
   `master.key`; configuration, backup, and retained-process recovery guidance is in
@@ -360,6 +365,32 @@ copyable settings for that pending import. It is short-lived and single-use.
 
 If the App is already in the catalog, Kandev directs you to the known registration instead of
 storing a second copy of the same root credentials.
+
+#### Connect an already-installed App through the API
+
+Use this API path when an App is already installed on GitHub and its new-installation page opens access settings without returning to Kandev. You need an active App registration in Kandev, its existing GitHub installation ID, permission to configure the destination workspace, and GitHub user access to that installation. Keep the registration's existing installation callback URL configured and reachable.
+
+1. Send an authenticated request to `POST /api/v1/github/app/install/start` with your workspace, Kandev registration ID, and GitHub installation ID:
+
+   ```json
+   {
+     "workspace_id": "<workspace-id>",
+     "app_registration_id": "<registration-id>",
+     "installation_id": 123456
+   }
+   ```
+
+   Replace `123456` with the existing installation ID. Optional `team_managed` retains the normal workspace management rules. Omitting `installation_id`, or sending null, starts the existing new-installation flow; a supplied ID must be a positive integer.
+
+2. Open the returned `url` in your browser and authorize the App. Kandev verifies the authorizing user's access to the selected installation before replacing the workspace connection. Do not add an installation ID to the callback or change the registered redirect URL.
+3. Read `GET /api/v1/github/connections?workspace_id=<workspace-id>` using your authenticated Kandev session. Confirm `automation` identifies the expected `app_registration_id`, `installation_id`, and status. A suspended installation remains suspended.
+4. Repeat the start and browser authorization for each independently configured workspace that should use the same installation.
+
+This procedure reuses the existing GitHub installation without reinstalling the App or changing its repository grant. It does not create a personal **My GitHub** connection or change task Git access. Verify managed task credentials separately; explicit executor-profile GitHub tokens continue to take precedence.
+
+Leaving the browser flow unfinished preserves the current connection. Pending attempts expire after ten minutes and survive a backend restart. Failed or consumed attempts require a new start. Changing the destination connection or losing management permission while authorization is pending prevents the old attempt from replacing the current connection. Disconnecting one workspace leaves the other workspace connections and the GitHub installation intact.
+
+Use this procedure only when one compatible backend serves start, callback, and disconnect requests. Before reverting to a version without existing-installation onboarding while retaining the database, stop the backend and keep it stopped for at least ten minutes before starting the older version. Older versions cannot cancel these pending attempts on disconnect; waiting lets all unused attempts expire. After upgrading again, start fresh browser authorizations. If a browser result is missing, read back the workspace connection before retrying because the write may have completed before the redirect.
 
 Each registration uses its own ID in every public route. The UI supplies complete URLs; these path
 templates are useful when checking a proxy or GitHub setting:
@@ -562,9 +593,11 @@ On desktop, hovering the MR topbar control for a task with one linked MR opens a
 
 GitLab settings include **Merge request review watches** and **Issue watches**. Each watch selects a workflow and initial step, optional repository/base branch and profile overrides, a task prompt, project paths, raw GitLab query parameters, a 60–3,600 second poll interval, an optional maximum in-flight task count, and an **Auto**, **Always**, or **Never** cleanup policy. Issue watches can also require labels. Leaving project paths empty searches every project visible to the connected user.
 
+When the watch's repository is the merge request's own GitLab project, a review watch also tries to link each task it creates to the merge request that triggered it. The link gives the task its MR badge and controls. If linking fails, the task stays and the watch does not create it again, so link the merge request from the task yourself. Manual linking also needs a task repository that matches the merge request's project. Without one, add the matching repository to the task first.
+
 With no custom query, a review watch searches open MRs that directly request the connected user as reviewer; an issue watch searches open issues assigned to that user. A custom query replaces those default constraints. GitLab has no team review-request equivalent, so the broader **Direct and group-compatible requests** setting currently behaves like direct user requests.
 
-A new match creates at most one task for that watch and external item. MR-created tasks are linked to the MR; issue-created tasks retain issue metadata but are not durable issue associations. Watch controls let you edit, pause/enable, run now, reset, and delete. Invalid or removed workspace dependencies self-disable the affected watch and leave its error visible.
+A new match creates at most one task for that watch and external item. MR-created tasks are linked to the MR when their repository matches; issue-created tasks retain issue metadata but are not durable issue associations. Watch controls let you edit, pause/enable, run now, reset, and delete. Invalid or removed workspace dependencies self-disable the affected watch and leave its error visible.
 
 You can close a review or issue watch dialog while its Save is pending. The
 submitted change can still finish and report its result. If you open another

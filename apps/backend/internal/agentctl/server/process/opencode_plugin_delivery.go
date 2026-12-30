@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"go.uber.org/zap"
@@ -81,6 +82,72 @@ func (m *Manager) SetOpenCodePluginHost(host *opencodeplugin.Host) {
 		}
 	}
 	m.openCodePluginMu.Unlock()
+	if setter, ok := m.adapter.(interface {
+		SetAutomaticControl(func(context.Context, string, uint64, string) (string, error))
+	}); ok {
+		setter.SetAutomaticControl(m.sendAutomaticControl)
+	}
+}
+
+func (m *Manager) sendAutomaticControl(ctx context.Context, id string, generation uint64, mode string) (string, error) {
+	host := m.openCodePlugin()
+	if !host.SupportsControl() {
+		handshakeDone := host != nil && host.Ready()
+		if mode == "interrupt" && !handshakeDone && m.expectsAutomaticControl() {
+			return "", fmt.Errorf("OpenCode interruption unconfirmed")
+		}
+		return "", nil
+	}
+	source, ok := m.GetAdapter().(openCodePluginScheduledBindingSource)
+	if !ok {
+		return "", errOpenCodePluginStaleAdmission
+	}
+	current := func() bool {
+		b, ok := source.OpenCodePluginScheduledBinding()
+		return ok && b.NativeSessionID == id && b.NativeGeneration == generation && host == m.openCodePlugin()
+	}
+	if !current() {
+		return "", errOpenCodePluginStaleAdmission
+	}
+	result, err := host.Control(ctx, opencodeplugin.AutomaticControlBinding{Mode: mode, NativeSessionID: id, NativeGeneration: generation})
+	if !current() {
+		return "", errOpenCodePluginStaleAdmission
+	}
+	return result, err
+}
+
+func (m *Manager) ControlWakeups(ctx context.Context, req streams.BackgroundWorkActionRequest) streams.BackgroundWorkActionResponse {
+	resp := streams.BackgroundWorkActionResponse{WorkID: req.WorkID, RunID: req.RunID, Action: req.Action, Success: req.Data == "inspect", Wakeups: "none"}
+	adapter := m.GetAdapter()
+	if req.Data == streams.WakeupPaused || req.Data == streams.WakeupEnabled {
+		if controller, ok := adapter.(interface{ SetWakeupHoldPaused(bool) bool }); ok &&
+			controller.SetWakeupHoldPaused(req.Data == streams.WakeupPaused) {
+			resp.Success = true
+			resp.Wakeups = req.Data
+			return resp
+		}
+	}
+	a, ok := adapter.(interface {
+		openCodePluginScheduledBindingSource
+		OpenCodePluginScheduledTurnActive() bool
+		ControlWakeups(context.Context, opencodeplugin.ScheduledTurnBinding, streams.BackgroundWorkActionRequest) (string, error)
+	})
+	if !ok {
+		return resp
+	}
+	b, bound := a.OpenCodePluginScheduledBinding()
+	if !bound || a.OpenCodePluginScheduledTurnActive() {
+		return resp
+	}
+	state, err := a.ControlWakeups(ctx, b, req)
+	if err != nil {
+		resp.Success = false
+		resp.Error = err.Error()
+		return resp
+	}
+	resp.Success = req.Data == "inspect" || state != "none"
+	resp.Wakeups = state
+	return resp
 }
 
 func (m *Manager) openCodePlugin() *opencodeplugin.Host {
@@ -147,6 +214,21 @@ func (m *Manager) composeOpenCodePluginShellConfig(
 		return nil, false, false
 	}
 	claims := source.OpenCodePluginClaims()
+	// Unqualified runtimes cannot observe a timeout candidate. Release its
+	// slot immediately so explicit launches retain their terminal tracking.
+	if host := m.openCodePlugin(); host != nil && !host.CommandWaitEnabled() {
+		if retirer, ok := agentAdapter.(openCodePluginClaimRetirer); ok {
+			retained := claims[:0]
+			for _, c := range claims {
+				if !c.Candidate {
+					retained = append(retained, c)
+					continue
+				}
+				retirer.RetireOpenCodePluginClaim(opencodeplugin.Admission{BehaviorID: opencodeplugin.BehaviorShellOutcomes, NativeSessionID: c.NativeSessionID, NativeGeneration: c.NativeGeneration, ClaimKey: c.ShellID, Observation: streams.WorkloadRunObservation{WorkID: c.WorkID}})
+			}
+			claims = retained
+		}
+	}
 	for index := range claims {
 		if claims[index].SubmissionID == "" {
 			claims[index].SubmissionID = m.submissionForGeneration(claims[index].PromptGeneration)

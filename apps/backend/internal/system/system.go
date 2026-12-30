@@ -14,9 +14,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -37,6 +39,7 @@ import (
 	"github.com/kandev/kandev/internal/system/info"
 	"github.com/kandev/kandev/internal/system/jobs"
 	"github.com/kandev/kandev/internal/system/logbundle"
+	"github.com/kandev/kandev/internal/system/maintenance"
 	"github.com/kandev/kandev/internal/system/metrics"
 	systempersistence "github.com/kandev/kandev/internal/system/persistence"
 	"github.com/kandev/kandev/internal/system/queuesettings"
@@ -51,6 +54,12 @@ import (
 )
 
 const e2eNPMRegistryURLEnv = "KANDEV_E2E_NPM_REGISTRY_URL"
+
+// E2E backends must not contact real release feeds or emit unsolicited update
+// notifications while tests are exercising unrelated UI.
+func e2eDisablesUpdatesPoller() bool {
+	return os.Getenv("KANDEV_E2E_MOCK") == "true"
+}
 
 // BuildInfo holds the ldflag-injected build metadata that cmd/kandev
 // passes to Provide.
@@ -103,6 +112,7 @@ type Service struct {
 	Jobs                 *jobs.Tracker
 	Disk                 *disk.Service
 	Database             *database.Service
+	Maintenance          *maintenance.Registry
 	Backups              *backups.Service
 	LogBundles           *logbundle.Service
 	FrontendErrors       *frontenderrors.Service
@@ -252,7 +262,8 @@ func Provide(cfg *config.Config, log *logger.Logger, pool *db.Pool, eventBus bus
 		BackupRequirement: func(ctx context.Context) (int64, error) {
 			return cleanupBackupRequirement(ctx, databasePath, dataDir)
 		},
-		ShrinkReserve: 64 << 20,
+		BackupContentBytes: backupContentBytes(wiring.HistoryBackup),
+		ShrinkReserve:      64 << 20,
 		Log: func(ctx context.Context, message string, err error) {
 			if log != nil {
 				log.Error(message, zap.Error(err))
@@ -280,6 +291,7 @@ func Provide(cfg *config.Config, log *logger.Logger, pool *db.Pool, eventBus bus
 		Jobs:          tracker,
 		Disk:          disk.NewService(homeDir, tracker, log),
 		Database:      dbSvc,
+		Maintenance:   maintenance.NewRegistry(time.Now),
 		Backups:       backupsSvc,
 		ToolRetention: retentionSvc,
 		DataRetention: dataRetentionSvc,
@@ -339,6 +351,7 @@ func (s *Service) RegisterRoutes(router *gin.Engine, log *logger.Logger) {
 
 	g.GET("/database", database.HandleStats(s.Database))
 	g.POST("/database/refresh", database.HandleRefreshStats(s.Database))
+	g.GET("/database/maintenance", handleMaintenanceProgress(s.Maintenance, s.shrinkFileSpace()))
 	admin.POST("/database/vacuum", database.HandleVacuum(s.Database))
 	admin.POST("/database/optimize", database.HandleOptimize(s.Database))
 	admin.POST("/database/reset", database.HandleReset(s.Database))
@@ -414,7 +427,7 @@ func (s *Service) StartBackground(ctx context.Context) {
 	if s.LogBundles != nil {
 		s.LogBundles.Start(ctx)
 	}
-	if s.Updates != nil {
+	if s.Updates != nil && !e2eDisablesUpdatesPoller() {
 		s.Updates.StartPoller(ctx)
 	}
 	if s.StorageRuntime != nil {
@@ -454,6 +467,28 @@ func (s *Service) StopBackground() {
 	}
 }
 
+// shrinkFileSpace reads SQLite file space for the shrink suggestion. A nil
+// database service leaves the suggestion unavailable.
+func (s *Service) shrinkFileSpace() fileSpaceReader {
+	if s.Database == nil {
+		return nil
+	}
+	return s.Database.SQLiteFileSpace
+}
+
+// handleMaintenanceProgress serves the in-memory progress of every registered
+// database maintenance operation in registration order. The shrink suggestion
+// reads the file space only after a long run has finished.
+func handleMaintenanceProgress(registry *maintenance.Registry, read fileSpaceReader) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var shrink any
+		if suggestion := readShrinkSuggestion(c.Request.Context(), registry, read); suggestion != nil {
+			shrink = suggestion
+		}
+		c.JSON(http.StatusOK, gin.H{"operations": registry.Statuses(), "shrink": shrink})
+	}
+}
+
 func provideToolRetention(pool *db.Pool, snapshots *backups.Service, eventBus bus.EventBus, log *logger.Logger, wiring Wiring) *toolretention.Service {
 	return toolretention.New(pool, toolretention.Options{
 		CreateBackup: retentionBackupCreator(snapshots, log),
@@ -476,6 +511,13 @@ func provideDataRetention(pool *db.Pool, snapshots *backups.Service, eventBus bu
 		Report:       func(ctx context.Context, op *dataretention.Operation) { reportDataRetention(ctx, eventBus, log, op) },
 		Log:          retentionLogger(log),
 	})
+}
+
+func backupContentBytes(sources backups.RetentionSources) func(context.Context) (int64, error) {
+	if sources == nil {
+		return nil
+	}
+	return sources.RetentionContentBytes
 }
 
 func cleanupBackupRequirement(ctx context.Context, databasePath, dataDir string) (int64, error) {

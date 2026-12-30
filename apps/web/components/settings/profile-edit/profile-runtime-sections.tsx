@@ -53,6 +53,9 @@ type DockerNetworksFormSlice = {
 };
 
 type DockerStorageFormSlice = {
+  dockerMemoryLimit: string;
+  setDockerMemoryLimit: (value: string) => void;
+  baselineDockerMemoryLimit: string;
   dockerTmpSize: string;
   setDockerTmpSize: (value: string) => void;
   baselineDockerTmpSize: string;
@@ -134,6 +137,7 @@ type SpritesSectionsProps = {
   onConfigBundleChange: (ids: string[]) => void;
   isSSH?: boolean;
   agentEnvVars: Record<string, string | null>;
+  hasGitHubToken?: boolean;
   baselineAgentEnvVars?: Record<string, string | null>;
   onAgentEnvVarChange: (agentId: string, secretId: string | null) => void;
   gitIdentityMode: GitIdentityMode;
@@ -148,6 +152,7 @@ type SpritesSectionsProps = {
   localGitIdentity: GitIdentityState;
   secrets: SecretListItem[];
   llmProxy?: LLMProxyCredentialsConfig;
+  remoteCredentialsDiscoveryTargetId?: string;
 };
 
 export function SpritesSections({
@@ -170,6 +175,7 @@ export function SpritesSections({
   onConfigBundleChange,
   isSSH,
   agentEnvVars,
+  hasGitHubToken,
   baselineAgentEnvVars,
   onAgentEnvVarChange,
   gitIdentityMode,
@@ -184,6 +190,7 @@ export function SpritesSections({
   localGitIdentity,
   secrets,
   llmProxy,
+  remoteCredentialsDiscoveryTargetId,
 }: SpritesSectionsProps) {
   return (
     <>
@@ -203,6 +210,7 @@ export function SpritesSections({
         onConfigBundleChange={onConfigBundleChange}
         isSSH={isSSH}
         agentEnvVars={agentEnvVars}
+        hasGitHubToken={hasGitHubToken}
         baselineAgentEnvVars={baselineAgentEnvVars}
         onAgentEnvVarChange={onAgentEnvVarChange}
         secrets={secrets}
@@ -217,6 +225,7 @@ export function SpritesSections({
         onGitUserEmailChange={onGitUserEmailChange}
         localGitIdentity={localGitIdentity}
         llmProxy={llmProxy}
+        discoveryTargetId={remoteCredentialsDiscoveryTargetId}
       />
       {isSprites && (
         <NetworkPoliciesCard

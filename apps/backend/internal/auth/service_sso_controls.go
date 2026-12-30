@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"sort"
@@ -14,9 +15,14 @@ import (
 
 	"github.com/kandev/kandev/internal/auth/authn"
 	"github.com/kandev/kandev/internal/auth/store"
+	"github.com/kandev/kandev/internal/authz"
+	"github.com/kandev/kandev/internal/db"
+	"github.com/kandev/kandev/internal/orgunit"
 	usermodels "github.com/kandev/kandev/internal/user/models"
 	userstore "github.com/kandev/kandev/internal/user/store"
 )
+
+const ssoModeActiveValue = "active"
 
 var (
 	ErrSSOControlConflict = errors.New("SSO control revision changed")
@@ -37,12 +43,15 @@ type SSOControlBinding struct {
 	Issuer                string              `json:"issuer"`
 	AuthorizationEndpoint string              `json:"authorization_endpoint"`
 	CanonicalOrigin       string              `json:"canonical_origin"`
+	CallbackURL           string              `json:"callback_url"`
 	ClientID              string              `json:"client_id"`
 	GroupClaim            string              `json:"group_claim"`
 	DefaultRole           string              `json:"default_role"`
 	AdmissionDomains      []string            `json:"admission_domains"`
 	AdmissionGroups       []string            `json:"admission_groups"`
 	RoleRules             []store.SSORoleRule `json:"role_rules"`
+	RequiredGroups        []string            `json:"required_groups"`
+	RequiredGroupsSHA256  string              `json:"required_groups_sha256"`
 	TrustUnverifiedEmail  bool                `json:"trust_unverified_email"`
 	SyncRole              bool                `json:"sync_role"`
 	OrgID                 string              `json:"org_id"`
@@ -50,13 +59,32 @@ type SSOControlBinding struct {
 	PackageDigest         string              `json:"package_digest"`
 	Revision              int64               `json:"revision"`
 	Enabled               bool                `json:"enabled"`
+	Suspended             bool                `json:"suspended"`
 	ConfigSHA256          string              `json:"config_sha256"`
 	ApprovedDigest        string              `json:"approved_digest"`
+	CoverageSHA256        string              `json:"coverage_sha256"`
+	CoverageApproved      bool                `json:"coverage_approved"`
+	Status                string              `json:"status"`
+	RecoveryReady         bool                `json:"recovery_ready"`
+	PendingWrite          bool                `json:"pending_write"`
+}
+
+// SSOControlLink is the redacted link readback exposed to local operators.
+type SSOControlLink struct {
+	ID             string `json:"id"`
+	BindingID      string `json:"binding_id"`
+	UserID         string `json:"user_id"`
+	LinkGeneration int64  `json:"link_generation"`
+	MappedOrgAdmin bool   `json:"mapped_org_admin"`
+	ManagedGrants  int    `json:"managed_grants"`
 }
 
 // SSOControlBindings returns only the redacted configuration visible to an
 // independent local password authority.
 func (s *Service) SSOControlBindings(ctx context.Context, actor authn.Identity) ([]SSOControlBinding, error) {
+	if s.store.SSOSchemaVersion() != 3 {
+		return nil, ErrSSODenied
+	}
 	bindings := make([]SSOControlBinding, 0)
 	err := s.store.WithAuthMutation(ctx, func(tx *sqlx.Tx) error {
 		if err := s.checkSSOControlAuthority(ctx, tx, actor, "", false); err != nil {
@@ -67,7 +95,7 @@ func (s *Service) SSOControlBindings(ctx context.Context, actor authn.Identity) 
 			return err
 		}
 		for _, binding := range stored {
-			bindings = append(bindings, redactSSOControlBinding(binding))
+			bindings = append(bindings, s.ssoControlBindingInTransaction(ctx, tx, binding))
 		}
 		return nil
 	})
@@ -77,12 +105,59 @@ func (s *Service) SSOControlBindings(ctx context.Context, actor authn.Identity) 
 	return bindings, nil
 }
 
+// SSOControlLinks returns redacted link and managed-grant readback for one
+// binding after the same local authority check as binding listing.
+func (s *Service) SSOControlLinks(
+	ctx context.Context, actor authn.Identity, bindingID string,
+) ([]SSOControlLink, error) {
+	if s.store.SSOSchemaVersion() != 3 {
+		return nil, ErrSSODenied
+	}
+	links := make([]SSOControlLink, 0)
+	err := s.store.WithAuthMutation(ctx, func(tx *sqlx.Tx) error {
+		if err := s.checkSSOControlAuthority(ctx, tx, actor, "", false); err != nil {
+			return err
+		}
+		if _, err := store.GetSSOProviderBindingInTransaction(ctx, tx, bindingID); err != nil {
+			return err
+		}
+		var stored []store.SSOLink
+		if err := tx.SelectContext(ctx, &stored, tx.Rebind(`SELECT id, binding_id, issuer, subject, user_id,
+			mapped_org_admin, credential_provenance, created_at, link_generation, last_sequence
+			FROM auth_sso_links WHERE binding_id = ? ORDER BY id`), bindingID); err != nil {
+			return err
+		}
+		ready, err := unitAuthorityTablesReady(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, link := range stored {
+			count := 0
+			if ready {
+				if err := tx.GetContext(ctx, &count, tx.Rebind(`SELECT COUNT(*) FROM sso_unit_grants WHERE link_id = ?`), link.ID); err != nil {
+					return err
+				}
+			}
+			links = append(links, SSOControlLink{
+				ID: link.ID, BindingID: link.BindingID, UserID: link.UserID,
+				LinkGeneration: link.LinkGeneration, MappedOrgAdmin: link.MappedOrgAdmin,
+				ManagedGrants: count,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return links, nil
+}
+
 // WithSSOControlMutation runs one control write under the shared account
 // writer after a fresh password proof and a durable authority recheck.
 func (s *Service) WithSSOControlMutation(
 	ctx context.Context, actor authn.Identity, freshPassword string, apply func(*sqlx.Tx) error,
 ) error {
-	if freshPassword == "" || apply == nil {
+	if s.store.SSOSchemaVersion() != 3 || freshPassword == "" || apply == nil {
 		return ErrSSODenied
 	}
 	return s.store.WithAuthMutation(ctx, func(tx *sqlx.Tx) error {
@@ -97,6 +172,9 @@ func (s *Service) WithSSOControlMutation(
 // requiring a fresh password proof. Shared host controls call this at their
 // service boundary; direct SSO policy writes still require WithSSOControlMutation.
 func (s *Service) SSOControlAuthority(ctx context.Context, actor authn.Identity) (bool, bool, error) {
+	if s.store.SSOSchemaVersion() != 3 {
+		return false, false, nil
+	}
 	if s.SSOMode() != store.SSOModeActive {
 		return false, false, nil
 	}
@@ -119,6 +197,9 @@ func (s *Service) SSOControlAuthority(ctx context.Context, actor authn.Identity)
 func (s *Service) SSOControlAuthorityInTransaction(
 	ctx context.Context, tx *sqlx.Tx, actor authn.Identity,
 ) (bool, bool, error) {
+	if s.store.SSOSchemaVersion() != 3 {
+		return false, false, nil
+	}
 	if s.SSOMode() != store.SSOModeActive {
 		return false, false, nil
 	}
@@ -163,6 +244,7 @@ func (s *Service) UpdateSSOPolicy(
 		return SSOControlBinding{}, ErrSSOPolicyInvalid
 	}
 	var updated store.SSOProviderBinding
+	var affectedUsers []string
 	err := s.WithSSOControlMutation(ctx, actor, freshPassword, func(tx *sqlx.Tx) error {
 		current, err := store.GetSSOProviderBindingInTransaction(ctx, tx, bindingID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -174,14 +256,23 @@ func (s *Service) UpdateSSOPolicy(
 		if current.Revision != expectedRevision || current.Revision == math.MaxInt64 {
 			return ErrSSOControlConflict
 		}
+		if err := s.validateSSOBindingForControl(ctx, tx, current, actor); err != nil {
+			return err
+		}
 		canonical, err := validateSSOPolicyUpdate(current, update)
 		if err != nil {
+			return err
+		}
+		if err := s.checkTenantDeletionFenceInTransaction(ctx, tx, current.OrgID); err != nil {
 			return err
 		}
 		if canonical.Enabled {
 			if err := s.requireBindingRecoveryAuthority(ctx, tx, current); err != nil {
 				return err
 			}
+		}
+		if err := validateSSOPolicyTargetsInTransaction(ctx, tx, current.ID, canonical.RoleRules); err != nil {
+			return err
 		}
 		updated, err = store.UpdateSSOProviderBindingPolicyInTransaction(ctx, tx, bindingID,
 			expectedRevision, canonical.AdmissionDomains, canonical.AdmissionGroups,
@@ -192,21 +283,115 @@ func (s *Service) UpdateSSOPolicy(
 		if err != nil || updated.Revision == current.Revision {
 			return err
 		}
+		removedRules, err := s.syncRuleTargetsInTransaction(ctx, tx, updated, canonical.RoleRules)
+		if err != nil {
+			return err
+		}
+		if err := store.ExpireSSOAttemptsForBindingInTransaction(ctx, tx, bindingID); err != nil {
+			return err
+		}
+		sequence, err := store.AllocateSSOSequenceInTransaction(ctx, tx)
+		if err != nil {
+			return err
+		}
+		affectedUsers, err = linkedUserIDsInTransaction(ctx, tx, bindingID)
+		if err != nil {
+			return err
+		}
+		sourceJSON, err := json.Marshal(removedRules)
+		if err != nil {
+			return err
+		}
 		return store.InsertSSOAuditEventInTransaction(ctx, tx, &store.SSOAuditEvent{
 			OperationID: uuid.NewString(), ActorUserID: actor.UserID, Kind: "policy_update",
-			BindingID: bindingID, Outcome: "success", CreatedAt: time.Now().UTC(),
+			BindingID: bindingID, Outcome: "success", CreatedAt: s.nowTime(),
+			BindingRevision: updated.Revision, Sequence: sequence, TenantID: updated.OrgID,
+			SourceIDsJSON: string(sourceJSON),
 		})
 	})
 	if err != nil {
 		return SSOControlBinding{}, err
 	}
-	return redactSSOControlBinding(updated), nil
+	if s.SSOMode() == store.SSOModeActive {
+		s.notifyRevocation(ctx, affectedUsers...)
+	}
+	return s.ssoControlBindingResponse(ctx, updated), nil
+}
+
+func (s *Service) syncRuleTargetsInTransaction(
+	ctx context.Context, tx *sqlx.Tx, binding store.SSOProviderBinding, rules []store.SSORoleRule,
+) ([]string, error) {
+	targets := make([]orgunit.UnitRuleTarget, 0)
+	for _, rule := range rules {
+		if !isSSOUnitGrantRole(rule.Role) {
+			continue
+		}
+		targets = append(targets, orgunit.UnitRuleTarget{RuleID: rule.ID, UnitID: rule.UnitID})
+	}
+	ready, err := db.TableExistsContext(ctx, tx, "sso_unit_rule_targets")
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		if len(targets) > 0 {
+			return nil, ErrSSOPolicyInvalid
+		}
+		return nil, nil
+	}
+	if !binding.Enabled {
+		if len(targets) > 0 {
+			if err := orgunit.ValidateRuleTargetsInTransaction(ctx, tx, binding.ID, targets); err != nil {
+				return nil, ErrSSOPolicyInvalid
+			}
+		}
+		if err := orgunit.DeleteRuleTargetsForBindingInTransaction(ctx, tx, binding.ID); err != nil {
+			return nil, err
+		}
+		return orgunit.DeleteStaleBindingGrantsInTransaction(ctx, tx, binding.ID, targets)
+	}
+	if err := orgunit.ReplaceRuleTargetsInTransaction(ctx, tx, binding.ID, targets); err != nil {
+		return nil, ErrSSOPolicyInvalid
+	}
+	return orgunit.DeleteStaleBindingGrantsInTransaction(ctx, tx, binding.ID, targets)
+}
+
+func validateSSOPolicyTargetsInTransaction(
+	ctx context.Context, tx *sqlx.Tx, bindingID string, rules []store.SSORoleRule,
+) error {
+	targets := make([]orgunit.UnitRuleTarget, 0)
+	for _, rule := range rules {
+		if !isSSOUnitGrantRole(rule.Role) {
+			continue
+		}
+		targets = append(targets, orgunit.UnitRuleTarget{RuleID: rule.ID, UnitID: rule.UnitID})
+	}
+	ready, err := db.TableExistsContext(ctx, tx, "sso_unit_rule_targets")
+	if err != nil {
+		return err
+	}
+	if !ready {
+		if len(targets) > 0 {
+			return ErrSSOPolicyInvalid
+		}
+		return nil
+	}
+	if err := orgunit.ValidateRuleTargetsInTransaction(ctx, tx, bindingID, targets); err != nil {
+		return ErrSSOPolicyInvalid
+	}
+	return nil
+}
+
+func linkedUserIDsInTransaction(ctx context.Context, tx *sqlx.Tx, bindingID string) ([]string, error) {
+	var users []string
+	err := tx.SelectContext(ctx, &users, tx.Rebind(`SELECT DISTINCT user_id FROM auth_sso_links
+		WHERE binding_id = ? ORDER BY user_id`), bindingID)
+	return users, err
 }
 
 func (s *Service) checkSSOControlAuthority(
 	ctx context.Context, tx *sqlx.Tx, actor authn.Identity, password string, requireProof bool,
 ) error {
-	if s.Mode() != ModeEnabled || !ssoControlActorAllowed(actor) {
+	if s.store.SSOSchemaVersion() != 3 || s.Mode() != ModeEnabled || !ssoControlActorAllowed(actor) {
 		return ErrSSODenied
 	}
 	if err := validateSSOControlMode(ctx, tx); err != nil {
@@ -351,24 +536,42 @@ func validSSOGroupIDs(groups []string) bool {
 }
 
 func validSSORoleRules(binding store.SSOProviderBinding, update SSOPolicyUpdate) bool {
-	seen := make(map[string]struct{}, len(update.RoleRules))
+	seenGroups := make(map[string]struct{}, len(update.RoleRules))
+	seenIDs := make(map[string]struct{}, len(update.RoleRules))
 	for _, rule := range update.RoleRules {
-		if !validSSOOpaque(rule.Group, 256) || strings.ContainsAny(rule.Group, "\r\n") ||
-			(rule.Role != string(usermodels.RoleMember) && rule.Role != string(usermodels.RoleAdmin)) {
+		if !validSSOOpaque(rule.Group, 256) || strings.ContainsAny(rule.Group, "\r\n") {
 			return false
 		}
-		if rule.Role == string(usermodels.RoleAdmin) && binding.ScopeKind != ssoScopeOrganization {
+		switch rule.Role {
+		case string(usermodels.RoleMember), string(usermodels.RoleAdmin):
+			if rule.UnitID != "" || (rule.Role == string(usermodels.RoleAdmin) && binding.ScopeKind != ssoScopeOrganization) {
+				return false
+			}
+			if _, ok := seenGroups[rule.Group]; ok {
+				return false
+			}
+			seenGroups[rule.Group] = struct{}{}
+		case string(authz.WorkspaceRoleViewer), string(authz.WorkspaceRoleCollaborator), string(authz.WorkspaceRoleMaintainer):
+			if !validSSOUnitRuleID(rule) || rule.UnitID == "" {
+				return false
+			}
+			if _, ok := seenIDs[rule.ID]; ok {
+				return false
+			}
+			seenIDs[rule.ID] = struct{}{}
+		default:
 			return false
 		}
-		if _, ok := seen[rule.Group]; ok {
-			return false
-		}
-		seen[rule.Group] = struct{}{}
 	}
 	if len(update.AdmissionDomains) == 0 && adminRuleMatchesAdmissionGroup(update.AdmissionGroups, update.RoleRules) {
 		return false
 	}
-	sort.Slice(update.RoleRules, func(i, j int) bool { return update.RoleRules[i].Group < update.RoleRules[j].Group })
+	sort.Slice(update.RoleRules, func(i, j int) bool {
+		if update.RoleRules[i].ID != "" || update.RoleRules[j].ID != "" {
+			return update.RoleRules[i].ID < update.RoleRules[j].ID
+		}
+		return update.RoleRules[i].Group < update.RoleRules[j].Group
+	})
 	return true
 }
 
@@ -387,16 +590,47 @@ func adminRuleMatchesAdmissionGroup(groups []string, rules []store.SSORoleRule) 
 	return false
 }
 
-func redactSSOControlBinding(binding store.SSOProviderBinding) SSOControlBinding {
+func redactSSOControlBinding(binding store.SSOProviderBinding, mode store.SSOMode) SSOControlBinding {
+	required := store.SSORequiredGroups(binding.AdmissionGroups, binding.RoleRules)
+	requiredDigest := store.SSOCoverageSHA256(binding.AdmissionGroups, binding.RoleRules)
+	approved := binding.CoverageSHA256 != "" && binding.CoverageSHA256 == requiredDigest
+	status := ssoBindingStatus(binding, approved, mode)
 	return SSOControlBinding{
 		ID: binding.ID, PluginID: binding.PluginID, ProviderID: binding.ProviderID,
 		Issuer: binding.Issuer, AuthorizationEndpoint: binding.AuthorizationEndpoint,
-		CanonicalOrigin: binding.CanonicalOrigin, ClientID: binding.ClientID, GroupClaim: binding.GroupClaim,
+		CanonicalOrigin: binding.CanonicalOrigin, CallbackURL: ssoCallbackURL(binding.CanonicalOrigin, binding.ID),
+		ClientID: binding.ClientID, GroupClaim: binding.GroupClaim,
 		DefaultRole: binding.DefaultRole, AdmissionDomains: binding.AdmissionDomains,
 		AdmissionGroups: binding.AdmissionGroups, RoleRules: binding.RoleRules,
+		RequiredGroups: required, RequiredGroupsSHA256: requiredDigest,
 		TrustUnverifiedEmail: binding.TrustUnverifiedEmail, SyncRole: binding.SyncRole,
 		OrgID: binding.OrgID, ScopeKind: binding.ScopeKind, PackageDigest: binding.PackageDigest,
-		Revision: binding.Revision, Enabled: binding.Enabled, ConfigSHA256: binding.ConfigSHA256,
-		ApprovedDigest: binding.ApprovedDigest,
+		Revision: binding.Revision, Enabled: binding.Enabled, Suspended: binding.Suspended,
+		ConfigSHA256: binding.ConfigSHA256, ApprovedDigest: binding.ApprovedDigest,
+		CoverageSHA256: binding.CoverageSHA256, CoverageApproved: approved, Status: status,
+		PendingWrite: binding.PendingWriteID != "",
 	}
+}
+
+func ssoCallbackURL(origin, bindingID string) string {
+	return ssoRedirectURI(origin, bindingID)
+}
+
+func ssoBindingStatus(binding store.SSOProviderBinding, approved bool, mode store.SSOMode) string {
+	if binding.Suspended || (binding.Enabled && !approved) {
+		return "suspended"
+	}
+	if !binding.Enabled {
+		if approved {
+			return "inactive"
+		}
+		if binding.Revision > 1 {
+			return "disabled"
+		}
+		return "draft"
+	}
+	if mode == store.SSOModeActive {
+		return ssoModeActiveValue
+	}
+	return "ready_for_cutover"
 }

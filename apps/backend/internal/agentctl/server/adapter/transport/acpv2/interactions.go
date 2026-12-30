@@ -10,26 +10,105 @@ import (
 	"github.com/google/uuid"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"go.uber.org/zap"
 )
+
+// interactionScope owns agent-started permission and form callbacks for one
+// live root notification cycle while no foreground promptTurn exists.
+type interactionScope struct {
+	root   wire.SessionID
+	ctx    context.Context
+	cancel context.CancelFunc
+	// blocked rejects new callbacks for this cycle after an explicit Cancel
+	// until its terminal idle state retires the scope.
+	blocked bool
+	// interaction records that a validated provider callback was dispatched for
+	// this cycle. Ordinary prompts stay queued from then until idle settlement.
+	interaction bool
+	// unlisted marks a blocked child scope whose subagent left the root list.
+	// It keeps the block if the subagent is listed again before the next prompt.
+	unlisted bool
+}
+
+// interactionOwner is the active foreground prompt turn, the live unsolicited
+// root scope, or the scope of the listed background subagent child. Its context
+// is cancelled when the owner ends.
+type interactionOwner struct {
+	turn  *promptTurn
+	scope *interactionScope
+	child wire.SessionID
+	root  wire.SessionID
+	ctx   context.Context
+}
+
+type permissionHandlerResult struct {
+	response *types.PermissionResponse
+	err      error
+}
+
+type elicitationHandlerResult struct {
+	response *types.UserInputResponse
+	err      error
+}
 
 func (a *Adapter) requestPermission(ctx context.Context, request wire.RequestPermissionRequest) (wire.RequestPermissionResponse, error) {
 	result := wire.RequestPermissionResponse{Outcome: wire.CancelledPermission()}
 	a.mu.Lock()
-	turn, handler := a.interactionTurn(request.SessionID), a.approval
-	a.mu.Unlock()
-	if turn == nil || handler == nil {
+	owner := a.interactionOwnerLocked(request.SessionID)
+	handler := a.approval
+	if owner == nil || handler == nil {
+		a.mu.Unlock()
+		a.logInteractionRefused("permission", owner)
 		return result, nil
 	}
-	normalized, err := permissionRequest(turn.session, request)
+	normalized, err := permissionRequest(owner.root, request)
 	if err != nil {
+		a.mu.Unlock()
 		return result, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, a.cfg.GetPermissionTimeout())
+	normalized.Background = owner.child != ""
+	// A validated request dispatched to its configured handler is unsolicited
+	// foreground activity. Record it under the adapter lock before the handler
+	// can lazily start a Kandev turn while persisting the request. A background
+	// permission opens no turn, so it leaves nothing for an idle to settle.
+	if owner.scope != nil && owner.child == "" {
+		a.state.unsolicitedActivity = true
+		a.state.unsolicitedOtherActivity = true
+		owner.scope.interaction = true
+	}
+	a.mu.Unlock()
+	if !a.interactionOwnerStillLive(owner) {
+		a.logInteractionCancelled("permission", "stale_owner")
+		return result, nil
+	}
+
+	handlerCtx, cancel := context.WithTimeout(ctx, a.cfg.GetPermissionTimeout())
 	defer cancel()
-	unlink := context.AfterFunc(turn.ctx, cancel)
+	unlink := context.AfterFunc(owner.ctx, cancel)
 	defer unlink()
-	reply, err := handler(ctx, normalized)
-	if err != nil || ctx.Err() != nil || turn.ctx.Err() != nil || reply == nil || reply.Cancelled {
+	results := make(chan permissionHandlerResult, 1)
+	go func() {
+		response, err := handler(handlerCtx, normalized)
+		results <- permissionHandlerResult{response: response, err: err}
+	}()
+
+	var reply *types.PermissionResponse
+	select {
+	case outcome := <-results:
+		reply, err = outcome.response, outcome.err
+	case <-handlerCtx.Done():
+		a.logInteractionCancelled("permission", interactionCancellationReason(ctx, owner.ctx, handlerCtx))
+		return result, nil
+	}
+	if err != nil || ctx.Err() != nil || owner.ctx.Err() != nil || handlerCtx.Err() != nil {
+		a.logInteractionCancelled("permission", interactionCancellationReason(ctx, owner.ctx, handlerCtx))
+		return result, nil
+	}
+	if reply == nil || reply.Cancelled {
+		return result, nil
+	}
+	if !a.interactionOwnerStillLive(owner) {
+		a.logInteractionCancelled("permission", "stale_owner")
 		return result, nil
 	}
 	for _, option := range normalized.Options {
@@ -41,17 +120,111 @@ func (a *Adapter) requestPermission(ctx context.Context, request wire.RequestPer
 	return result, nil
 }
 
-// interactionTurn validates native identity with mu held. Callbacks are
-// linked to the captured turn and to the SDK's request context.
-func (a *Adapter) interactionTurn(session wire.SessionID) *promptTurn {
-	turn := a.turn
-	if turn == nil || a.blocked || turn.terminal || a.ctx.Err() != nil {
+// interactionOwnerLocked validates native identity with mu held.
+func (a *Adapter) interactionOwnerLocked(session wire.SessionID) *interactionOwner {
+	if !a.connectionAcceptsInteractionsLocked() {
 		return nil
 	}
-	if session == turn.session || a.state.children[session].toolCallID != "" {
-		return turn
+	child := a.topLevelChildLocked(session)
+	if scope := a.childScopes[child]; scope != nil {
+		if scope.blocked || scope.ctx.Err() != nil {
+			return nil
+		}
+		return &interactionOwner{scope: scope, child: child, root: scope.root, ctx: scope.ctx}
 	}
-	return nil
+	if a.turn != nil {
+		return a.promptInteractionOwnerLocked(session, a.turn)
+	}
+	return a.scopeInteractionOwnerLocked(session)
+}
+
+func (a *Adapter) connectionAcceptsInteractionsLocked() bool {
+	if a.blocked || a.ctx.Err() != nil || a.client == nil {
+		return false
+	}
+	select {
+	case <-a.client.Done():
+		return false
+	default:
+		return true
+	}
+}
+
+func (a *Adapter) knownInteractionSessionLocked(session, root wire.SessionID) bool {
+	return session == root || a.state.children[session].toolCallID != ""
+}
+
+func (a *Adapter) promptInteractionOwnerLocked(session wire.SessionID, turn *promptTurn) *interactionOwner {
+	if turn.terminal || turn.ctx.Err() != nil || !a.knownInteractionSessionLocked(session, turn.session) {
+		return nil
+	}
+	return &interactionOwner{turn: turn, root: turn.session, ctx: turn.ctx}
+}
+
+func (a *Adapter) scopeInteractionOwnerLocked(session wire.SessionID) *interactionOwner {
+	scope := a.scope
+	if scope == nil || scope.blocked || scope.ctx.Err() != nil ||
+		!a.knownInteractionSessionLocked(session, scope.root) {
+		return nil
+	}
+	return &interactionOwner{scope: scope, root: scope.root, ctx: scope.ctx}
+}
+
+func (a *Adapter) interactionOwnerStillLive(owner *interactionOwner) bool {
+	if owner == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.connectionAcceptsInteractionsLocked() {
+		return false
+	}
+	if owner.turn != nil {
+		return a.turn == owner.turn && !owner.turn.terminal && owner.turn.ctx.Err() == nil
+	}
+	current := a.scope
+	if owner.child != "" {
+		current = a.childScopes[owner.child]
+	}
+	return owner.scope != nil && current == owner.scope && !owner.scope.blocked &&
+		owner.scope.ctx.Err() == nil
+}
+
+func interactionCancellationReason(requestCtx, ownerCtx, handlerCtx context.Context) string {
+	switch {
+	case ownerCtx.Err() != nil:
+		return "scope_cancelled"
+	case requestCtx.Err() != nil:
+		return "request_withdrawn"
+	case handlerCtx.Err() == context.DeadlineExceeded:
+		return "permission_timeout"
+	case handlerCtx.Err() != nil:
+		return "handler_cancelled"
+	default:
+		return string(wire.StopReasonCancelled)
+	}
+}
+
+func (a *Adapter) logInteractionCancelled(kind, reason string) {
+	if a == nil || a.log == nil {
+		return
+	}
+	a.log.Debug("ACP v2 interaction cancelled",
+		zap.String("interaction", kind), zap.String("reason", reason))
+}
+
+// logInteractionRefused records a request that no handler saw. The provider can
+// report such a refusal to its model as a user decision.
+func (a *Adapter) logInteractionRefused(kind string, owner *interactionOwner) {
+	if a == nil || a.log == nil {
+		return
+	}
+	reason := "no_live_owner"
+	if owner != nil {
+		reason = "no_handler"
+	}
+	a.log.Warn("ACP v2 interaction refused without a decision",
+		zap.String("interaction", kind), zap.String("reason", reason))
 }
 
 func permissionRequest(root wire.SessionID, req wire.RequestPermissionRequest) (*types.PermissionRequest, error) {
@@ -97,23 +270,63 @@ func (a *Adapter) createElicitation(ctx context.Context, req wire.CreateElicitat
 		return wire.CreateElicitationResponse{}, acp.NewInvalidParams(nil)
 	}
 	a.mu.Lock()
-	turn, handler := a.interactionTurn(*req.SessionID), a.input
-	a.mu.Unlock()
-	if turn == nil || handler == nil {
+	owner := a.interactionOwnerLocked(*req.SessionID)
+	handler := a.input
+	if owner == nil || handler == nil {
+		a.mu.Unlock()
+		a.logInteractionRefused("elicitation", owner)
 		return wire.CreateElicitationResponse{Action: wire.ElicitationCancel}, nil
 	}
 	questions, ok := projectQuestions(req.Message, req.RequestedSchema)
 	if !ok {
+		a.mu.Unlock()
 		return wire.CreateElicitationResponse{Action: wire.ElicitationDecline}, nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	// Only a supported form dispatched to its handler marks unsolicited
+	// foreground activity; invalid projections stay side-effect free. A form
+	// opens a turn when none is active, including one from a background child.
+	turnOwned := a.turn != nil
+	if !turnOwned {
+		a.state.unsolicitedActivity = true
+		a.state.unsolicitedOtherActivity = true
+		owner.scope.interaction = true
+	}
+	a.mu.Unlock()
+	if !a.interactionOwnerStillLive(owner) {
+		a.logInteractionCancelled("elicitation", "stale_owner")
+		return wire.CreateElicitationResponse{Action: wire.ElicitationCancel}, nil
+	}
+
+	handlerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	unlink := context.AfterFunc(turn.ctx, cancel)
+	unlink := context.AfterFunc(owner.ctx, cancel)
 	defer unlink()
-	answer, err := handler(ctx, &types.UserInputRequest{
-		ThreadID: string(*req.SessionID), ItemID: uuid.NewString(), Questions: questions, ScopedCancellation: true,
-	})
-	if err != nil || ctx.Err() != nil || turn.ctx.Err() != nil || answer == nil {
+	results := make(chan elicitationHandlerResult, 1)
+	go func() {
+		answer, err := handler(handlerCtx, &types.UserInputRequest{
+			ThreadID: string(*req.SessionID), ItemID: uuid.NewString(), Questions: questions, ScopedCancellation: true,
+			TurnOwned: turnOwned,
+		})
+		results <- elicitationHandlerResult{response: answer, err: err}
+	}()
+
+	var answer *types.UserInputResponse
+	var err error
+	select {
+	case outcome := <-results:
+		answer, err = outcome.response, outcome.err
+	case <-handlerCtx.Done():
+		a.logInteractionCancelled("elicitation", interactionCancellationReason(ctx, owner.ctx, handlerCtx))
+		return wire.CreateElicitationResponse{Action: wire.ElicitationCancel}, nil
+	}
+	if err != nil || ctx.Err() != nil || owner.ctx.Err() != nil || handlerCtx.Err() != nil || answer == nil {
+		if err != nil || ctx.Err() != nil || owner.ctx.Err() != nil || handlerCtx.Err() != nil {
+			a.logInteractionCancelled("elicitation", interactionCancellationReason(ctx, owner.ctx, handlerCtx))
+		}
+		return wire.CreateElicitationResponse{Action: wire.ElicitationCancel}, nil
+	}
+	if !a.interactionOwnerStillLive(owner) {
+		a.logInteractionCancelled("elicitation", "stale_owner")
 		return wire.CreateElicitationResponse{Action: wire.ElicitationCancel}, nil
 	}
 	return projectAnswer(questions, answer), nil

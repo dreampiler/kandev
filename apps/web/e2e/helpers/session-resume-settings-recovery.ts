@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
-import { closeModelConfigSheetIfOpen } from "./model-config-sheet";
+import { closeModelConfigSheetIfOpen, waitForModelConfigSheetSettled } from "./model-config-sheet";
 import { expectTouchControl } from "./control-sizing";
 import fs from "node:fs";
 import path from "node:path";
@@ -470,6 +470,12 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
       message: "The unadvertised saved model and mode must fail ordinary strict resume",
       timeout: 60_000,
     });
+    const firstRecoveryMetadata = readTaskSessionMetadata(backend.tmpDir, sessionId);
+    expect(firstRecoveryMetadata.last_agent_error).toEqual(
+      expect.objectContaining({ phase: "bootstrap", stamp: expect.any(String) }),
+    );
+    const firstRecoveryStamp = (firstRecoveryMetadata.last_agent_error as Record<string, unknown>)
+      .stamp as string;
 
     const startupRecoveryCard = session.activeChat().getByTestId("session-recovery-card");
     await expect(
@@ -656,6 +662,9 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     await expect(session.idleInput()).toBeVisible();
     await expect(recoveryCard).toHaveCount(0);
 
+    expect(readTaskSessionMetadata(backend.tmpDir, sessionId).recovery_resolutions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ error_stamp: firstRecoveryStamp })]),
+    );
     const persistedOverrides = readTaskSessionMetadata(backend.tmpDir, sessionId)
       .runtime_config_overrides as typeof savedOverrides;
     expect(persistedOverrides).toEqual(savedOverrides);
@@ -670,6 +679,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
       expect((await modelSelector.boundingBox())?.height).toBeGreaterThanOrEqual(44);
     }
     await activate(modelSelector, mobile);
+    if (mobile) await waitForModelConfigSheetSettled(page);
     const modelOption = page.getByRole("option", { name: /Mock Smart/ });
     await expect(modelOption).toBeVisible();
     if (mobile) {
@@ -789,6 +799,19 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     await expect(
       session.activeChat().getByTestId("session-recovery-resolved").first(),
     ).toBeVisible();
+    const laterRecoveryMetadata = readTaskSessionMetadata(backend.tmpDir, sessionId);
+    expect(laterRecoveryMetadata.last_agent_error).toEqual(
+      expect.objectContaining({ phase: "bootstrap", stamp: expect.any(String) }),
+    );
+    const laterRecoveryStamp = (laterRecoveryMetadata.last_agent_error as Record<string, unknown>)
+      .stamp as string;
+    expect(laterRecoveryStamp).not.toBe(firstRecoveryStamp);
+    expect(laterRecoveryMetadata.recovery_resolutions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ error_stamp: firstRecoveryStamp })]),
+    );
+    expect(laterRecoveryMetadata.recovery_resolutions).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ error_stamp: laterRecoveryStamp })]),
+    );
     await expectProviderRestoredResumeNotice(page, backend.tmpDir, sessionId, 1);
     expect(readTaskSessionMetadata(backend.tmpDir, sessionId).runtime_config_overrides).toEqual(
       savedOverrides,
@@ -834,7 +857,10 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
 }
 
 async function selectRecoveredPlanMode(page: Page, modelSelector: Locator, mobile: boolean) {
-  if (mobile) await modelSelector.tap();
+  if (mobile) {
+    await modelSelector.tap();
+    await waitForModelConfigSheetSettled(page);
+  }
   const modeSelector = page.getByTestId("session-mode-selector");
   await expect(modeSelector).toBeVisible();
   if (mobile) {

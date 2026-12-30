@@ -60,7 +60,7 @@ it("keeps phone rows intact while archive hands off from the menu to a sheet", a
   const actions = await screen.findByTestId("sidebar-task-action-sheet");
   expect(onArchiveTask).not.toHaveBeenCalled();
   fireEvent.click(within(actions).getByRole("button", { name: /archive/i }));
-  await screen.findByRole("dialog", { name: /Archive task/ });
+  await screen.findByRole("dialog", { name: /Archive “Task 1”/ });
   expect(screen.queryByTestId("sidebar-task-action-sheet")).toBeNull();
   expect(screen.getByTestId("task-row").getAttribute("data-inline-confirmation")).toBe("false");
   expect(onArchiveTask).not.toHaveBeenCalled();
@@ -243,7 +243,13 @@ describe("TaskItemWithContextMenu — grouped bulk actions", () => {
       <StateProvider>
         <ToastProvider>
           <TaskItemWithContextMenu
-            task={task({ workflowId: WORKFLOW_ID, workflowStepId: STEP_ID })}
+            task={task({
+              workflowId: WORKFLOW_ID,
+              workflowStepId: STEP_ID,
+              state: "REVIEW",
+              interrupted: true,
+              interruptionStamp: "stamp-1",
+            })}
             selectedTaskIds={new Set(["task-1", "task-2"])}
             workflows={[
               { id: WORKFLOW_ID, name: WORKFLOW_1_NAME },
@@ -280,6 +286,7 @@ describe("TaskItemWithContextMenu — grouped bulk actions", () => {
       "Archive 2 tasks",
       "Delete 2 tasks",
     ]);
+    expect(screen.queryByTestId("task-context-dismiss-interruption")).toBeNull();
 
     const directChildren = Array.from(menu.children);
     const separators = directChildren.filter(
@@ -288,6 +295,41 @@ describe("TaskItemWithContextMenu — grouped bulk actions", () => {
     expect(separators).toHaveLength(2);
     expect(directChildren[0]?.getAttribute("data-slot")).not.toBe(SEPARATOR_SLOT);
     expect(directChildren.at(-1)?.getAttribute("data-slot")).not.toBe(SEPARATOR_SLOT);
+  });
+});
+
+describe("TaskItemWithContextMenu — observed interruption identity", () => {
+  it("removes dismissal when the warning changes while the menu is open", async () => {
+    const initialTask = task({
+      state: "REVIEW",
+      interrupted: true,
+      interruptionStamp: "stamp-1",
+    });
+    const rendered = render(
+      <StateProvider>
+        <ToastProvider>
+          <TaskItemWithContextMenu task={initialTask}>
+            <ArchiveAwareRow />
+          </TaskItemWithContextMenu>
+        </ToastProvider>
+      </StateProvider>,
+    );
+    fireEvent.contextMenu(screen.getByTestId("task-row"));
+    expect(await screen.findByTestId("task-context-dismiss-interruption")).not.toBeNull();
+
+    rendered.rerender(
+      <StateProvider>
+        <ToastProvider>
+          <TaskItemWithContextMenu task={{ ...initialTask, interruptionStamp: "stamp-2" }}>
+            <ArchiveAwareRow />
+          </TaskItemWithContextMenu>
+        </ToastProvider>
+      </StateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("task-context-dismiss-interruption")).toBeNull();
+    });
   });
 });
 
@@ -382,7 +424,7 @@ describe("TaskItemWithContextMenu — pointer containment", () => {
 
     expect(onArchiveTask).not.toHaveBeenCalled();
     const dialog = await screen.findByRole("alertdialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: /^Archive$/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Archive task$/ }));
     await waitFor(() => {
       expect(onArchiveTask).toHaveBeenCalledTimes(1);
       expect(onArchiveTask).toHaveBeenCalledWith("task-1", { cascade: false });

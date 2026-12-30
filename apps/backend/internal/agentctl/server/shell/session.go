@@ -15,6 +15,7 @@ import (
 
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/common/ptyexec"
+	"github.com/kandev/kandev/internal/common/subproc"
 	"go.uber.org/zap"
 )
 
@@ -339,19 +340,27 @@ func (s *Session) cleanupShellProcessGroup(
 	if s.killGroupFn != nil {
 		killGroup = s.killGroupFn
 	}
-	if err := killGroup(process); err != nil {
-		s.logger.Debug("shell session process group cleanup failed",
+	// A signal error is inconclusive: macOS returns EPERM while the remaining
+	// members are already exiting. Only group absence decides the outcome.
+	killErr := killGroup(process)
+	if killErr != nil {
+		s.logger.Debug("shell session process group signal failed; confirming exit",
 			zap.Int("pid", pid),
 			zap.String("reason", reason),
-			zap.Error(err))
-		return err
+			zap.Error(killErr))
 	}
+	waitGroupExit := waitShellProcessGroupExit
 	if s.waitGroupExitFn != nil {
-		if !s.waitGroupExitFn(process) {
-			return fmt.Errorf("shell process group %d remains alive after force kill", pid)
-		}
-		return nil
+		waitGroupExit = s.waitGroupExitFn
 	}
+	if !waitGroupExit(process) {
+		return errors.Join(
+			fmt.Errorf("shell process group %d remains alive after force kill", pid), killErr)
+	}
+	return nil
+}
+
+func waitShellProcessGroupExit(process *os.Process) bool {
 	deadline := time.NewTimer(shellReapGrace)
 	defer deadline.Stop()
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -359,11 +368,11 @@ func (s *Session) cleanupShellProcessGroup(
 	for shellProcessGroupAlive(process) {
 		select {
 		case <-deadline.C:
-			return fmt.Errorf("shell process group %d remains alive after force kill", pid)
+			return false
 		case <-ticker.C:
 		}
 	}
-	return nil
+	return true
 }
 
 // Write sends input to the shell
@@ -637,6 +646,7 @@ func (s *Session) respawn() error {
 
 // buildShellEnv creates the environment for the shell process
 func buildShellEnv(workDir string, overrides map[string]string) []string {
+	overrides = subproc.WithoutAutolaunchSessionBus(overrides)
 	env := os.Environ()
 	for key, value := range overrides {
 		env = upsertShellEnv(env, key, value)

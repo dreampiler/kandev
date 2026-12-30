@@ -12,9 +12,14 @@ let mockExecutorName: string | undefined;
 let mockExecutorProfileName: string | undefined;
 let mockHasPrepareState = true;
 let mockSessionError: string | undefined;
+let mockSessionMetadata: Record<string, unknown> | undefined;
 const CREATE_WORKTREE = "Create worktree";
 const MCP_VERIFICATION_KIND = "agent_mcp_verification";
+const UPLOADING_CREDENTIALS = "Uploading credentials";
+const ENVIRONMENT_SETUP_FAILED = "Environment setup failed";
 const SHOW_PREPARATION_DETAILS = "Show preparation details";
+const UNSUPPORTED_ON_DEMAND_RECOVERY =
+  "This Git server does not support on-demand downloads. Set this repository to Standard and retry.";
 
 vi.mock("@/components/state-provider", () => ({
   useAppStore: (selector: (state: Record<string, unknown>) => unknown) =>
@@ -40,6 +45,7 @@ vi.mock("@/components/state-provider", () => ({
             executor_name: mockExecutorName,
             executor_profile_name: mockExecutorProfileName,
             error_message: mockSessionError,
+            metadata: mockSessionMetadata,
           },
         },
       },
@@ -71,7 +77,7 @@ vi.mock("@/hooks/use-responsive-breakpoint", () => ({
 
 vi.mock("@/lib/state/dockview-store", () => ({ useDockviewStore: () => vi.fn() }));
 
-import { PrepareProgress } from "./prepare-progress";
+import { deriveStatus, PrepareProgress } from "./prepare-progress";
 
 function resetPrepareProgressMocks() {
   cleanup();
@@ -80,8 +86,50 @@ function resetPrepareProgressMocks() {
   mockExecutorName = undefined;
   mockExecutorProfileName = undefined;
   mockSessionError = undefined;
+  mockSessionMetadata = undefined;
   mockHasPrepareState = true;
 }
+
+describe("deriveStatus", () => {
+  it("lets a terminal session state override an unfinished restored step", () => {
+    expect(
+      deriveStatus({
+        prepareStatus: "preparing",
+        sessionState: "FAILED",
+        agentctlStatus: undefined,
+        hasFailedStep: false,
+        hasWarnings: false,
+        hasRunningStep: true,
+      }),
+    ).toBe("failed");
+  });
+
+  it("lets a ready controller retire an unfinished marker after launch", () => {
+    expect(
+      deriveStatus({
+        prepareStatus: "preparing",
+        sessionState: "RUNNING",
+        agentctlStatus: "ready",
+        hasFailedStep: false,
+        hasWarnings: false,
+        hasRunningStep: true,
+      }),
+    ).toBe("completed");
+  });
+
+  it("keeps the active stage while a new session is still starting", () => {
+    expect(
+      deriveStatus({
+        prepareStatus: "preparing",
+        sessionState: "STARTING",
+        agentctlStatus: "ready",
+        hasFailedStep: false,
+        hasWarnings: false,
+        hasRunningStep: true,
+      }),
+    ).toBe("preparing");
+  });
+});
 
 describe("PrepareProgress", () => {
   afterEach(resetPrepareProgressMocks);
@@ -105,7 +153,7 @@ describe("PrepareProgress", () => {
     mockSessionState = "STARTING";
     mockSteps = [
       {
-        name: "Uploading credentials",
+        name: UPLOADING_CREDENTIALS,
         status: "skipped",
       },
       {
@@ -116,7 +164,7 @@ describe("PrepareProgress", () => {
 
     render(<PrepareProgress sessionId="session-1" />);
 
-    expect(screen.queryByText("Uploading credentials")).toBeNull();
+    expect(screen.queryByText(UPLOADING_CREDENTIALS)).toBeNull();
     expect(screen.getByText("Waiting for agent controller")).toBeTruthy();
   });
 
@@ -169,7 +217,7 @@ describe("PrepareProgress", () => {
     mockSessionState = "RUNNING";
     mockSteps = [
       {
-        name: "Uploading credentials",
+        name: UPLOADING_CREDENTIALS,
         status: "completed",
         warning: "Some credentials skipped",
       },
@@ -184,6 +232,23 @@ describe("PrepareProgress", () => {
 
 describe("PrepareProgress failure details", () => {
   afterEach(resetPrepareProgressMocks);
+
+  it("shows checkout-mode recovery guidance for unsupported on-demand clones", () => {
+    mockPrepareStatus = "failed";
+    mockSessionState = "FAILED";
+    mockSteps = [
+      {
+        name: "Clone repository",
+        kind: "repository_clone",
+        failureCode: "unsupported_filter",
+        status: "failed",
+      },
+    ];
+
+    render(<PrepareProgress sessionId="session-1" />);
+
+    expect(screen.getByText(UNSUPPORTED_ON_DEMAND_RECOVERY)).toBeTruthy();
+  });
 
   it("keeps failed preparation diagnostics collapsed until requested", () => {
     mockPrepareStatus = "failed";
@@ -201,14 +266,112 @@ describe("PrepareProgress failure details", () => {
 
     render(<PrepareProgress sessionId="session-1" />);
 
-    expect(screen.getByText("Environment setup failed")).toBeTruthy();
+    expect(screen.getByText(ENVIRONMENT_SETUP_FAILED)).toBeTruthy();
     expect(screen.queryByText(/branch feature\/very-long-name not found/)).toBeNull();
     expect(screen.queryByText(CREATE_WORKTREE)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
 
     expect(screen.getByText(/branch feature\/very-long-name not found/)).toBeTruthy();
+    expect(screen.getByText("fatal: could not resolve host github.com")).toBeTruthy();
     expect(screen.getByText(CREATE_WORKTREE)).toBeTruthy();
+  });
+
+  it("keeps a distinct failure summary beside a generic credential-transfer step error", () => {
+    mockPrepareStatus = "failed";
+    mockSessionState = "FAILED";
+    mockPrepareError = "credential source file could not be read: /tmp/source.json";
+    mockSteps = [
+      {
+        name: UPLOADING_CREDENTIALS,
+        status: "failed",
+        error: "credential files could not be transferred safely",
+      },
+    ];
+
+    render(<PrepareProgress sessionId="session-1" />);
+    fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
+
+    expect(
+      screen.getByText("credential source file could not be read: /tmp/source.json"),
+    ).toBeTruthy();
+    expect(screen.getByText("credential files could not be transferred safely")).toBeTruthy();
+  });
+
+  it("suppresses only a summary that duplicates the displayed failed-step error", () => {
+    mockPrepareStatus = "failed";
+    mockSessionState = "FAILED";
+    mockPrepareError = "prepare script failed: exit status 137";
+    mockSteps = [
+      {
+        name: "Running prepare script",
+        status: "failed",
+        error: "prepare script failed: exit status 137",
+      },
+    ];
+
+    render(<PrepareProgress sessionId="session-1" />);
+    fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
+
+    expect(screen.getAllByText("prepare script failed: exit status 137")).toHaveLength(1);
+  });
+});
+
+describe("PrepareProgress failure summary rendering", () => {
+  afterEach(resetPrepareProgressMocks);
+
+  it("keeps the top-level error summary when no failed step carries its own error", () => {
+    mockPrepareStatus = "failed";
+    mockSessionState = "FAILED";
+    mockPrepareError = "environment setup failed: no usable sandbox";
+    mockSteps = [{ name: CREATE_WORKTREE, status: "failed" }];
+
+    render(<PrepareProgress sessionId="session-1" />);
+    fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
+
+    expect(screen.getByText("environment setup failed: no usable sandbox")).toBeTruthy();
+  });
+
+  it("strips ANSI escapes from output, errors, warning details, and summary", () => {
+    mockPrepareStatus = "failed";
+    mockSessionState = "FAILED";
+    mockPrepareError = "\u001b[36menvironment setup failed\u001b[0m";
+    mockSteps = [
+      {
+        name: CREATE_WORKTREE,
+        status: "failed",
+        output: "\u001b[36mInstalling dependencies...\u001b[0m",
+        error: "\u001b[31mexit status 137\u001b[0m",
+        warning: "Check output",
+        warningDetail: "\u001b[33mwarn detail\u001b[0m",
+      },
+    ];
+
+    const { container } = render(<PrepareProgress sessionId="session-1" />);
+    fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
+
+    expect(screen.getByText("Installing dependencies...")).toBeTruthy();
+    expect(screen.getByText("exit status 137")).toBeTruthy();
+    expect(screen.getByText("Check output")).toBeTruthy();
+    fireEvent.click(screen.getByText("Details"));
+    expect(screen.getByText("warn detail")).toBeTruthy();
+    expect(container.textContent).not.toContain("\u001b");
+    expect(container.textContent).not.toContain("[36m");
+    expect(screen.getByText("environment setup failed")).toBeTruthy();
+  });
+
+  it("strips ANSI escapes from the top summary when no step carries an error", () => {
+    mockPrepareStatus = "failed";
+    mockSessionState = "FAILED";
+    mockPrepareError = "\u001b[36menvironment setup failed\u001b[0m";
+    mockSteps = [{ name: CREATE_WORKTREE, status: "failed" }];
+
+    const { container } = render(<PrepareProgress sessionId="session-1" />);
+    fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
+
+    expect(screen.getByText("environment setup failed")).toBeTruthy();
+    expect(container.textContent).not.toContain("\u001b");
+    expect(container.textContent).not.toContain("[36m");
   });
 });
 
@@ -229,6 +392,30 @@ describe("PrepareProgress failed preparation reload", () => {
     fireEvent.click(screen.getByRole("button", { name: SHOW_PREPARATION_DETAILS }));
 
     expect(screen.getByText(/fixture denied/)).toBeTruthy();
+  });
+
+  it("hides a generic completion row for a fresh Sprite controller failure without prepare_result", () => {
+    mockHasPrepareState = false;
+    mockSessionState = "FAILED";
+    mockSessionMetadata = {
+      agent_start_attempt_id: "start-attempt-1",
+      last_agent_error: {
+        scope: "session",
+        message: "The agent could not start.",
+        phase: "bootstrap",
+        causes: [
+          {
+            operation: "start",
+            code: "unknown",
+            reason: "sprite_controller_digest_mismatch",
+          },
+        ],
+      },
+    };
+
+    render(<PrepareProgress sessionId="session-1" />);
+
+    expect(screen.queryByTestId("prepare-progress-panel")).toBeNull();
   });
 });
 
@@ -412,6 +599,7 @@ describe("PrepareProgress per-repo setup script", () => {
 
     render(<PrepareProgress sessionId="session-1" />);
 
+    expect(screen.getByTestId("prepare-progress-header-spinner")).toBeTruthy();
     expect(screen.getByText("Run repository setup script")).toBeTruthy();
     expect(screen.getByText("make install")).toBeTruthy();
   });

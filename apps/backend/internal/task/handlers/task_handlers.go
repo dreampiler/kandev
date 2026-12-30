@@ -59,6 +59,7 @@ type TaskHandlers struct {
 	agentProfileRecentUseRecorder agentProfileRecentUseRecorder
 	repositoryRecentUseRecorder   repositoryRecentUseRecorder
 	sidebarSettingsReader         sidebarTaskSettingsReader
+	taskPRAutomationSummaryReader TaskPRAutomationSummaryReader
 	onTaskCreatedWithPR           func(ctx context.Context, taskID, sessionID, prURL, branch string)
 	officeTaskPolicy              OfficeTaskPolicy
 	externalAgents                ExternalAgentAgentLister
@@ -67,6 +68,7 @@ type TaskHandlers struct {
 	externalManagement            *ExternalManagementResources
 	externalProfiles              *externalprofiles.Service
 	externalMCP                   *externalmcp.Service
+	agentReadiness                AgentReadinessEvaluator
 	logger                        *logger.Logger
 }
 
@@ -231,6 +233,10 @@ func (h *TaskHandlers) SetSidebarTaskSettingsReader(reader sidebarTaskSettingsRe
 	h.sidebarSettingsReader = reader
 }
 
+func (h *TaskHandlers) SetTaskPRAutomationSummaryReader(reader TaskPRAutomationSummaryReader) {
+	h.taskPRAutomationSummaryReader = reader
+}
+
 func (h *TaskHandlers) recordSuccessfulTaskCreateProfileAsync(ctx context.Context, profileID string) {
 	if h.agentProfileRecentUseRecorder == nil || profileID == "" {
 		return
@@ -324,9 +330,14 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.GET("/workspaces/:id/tasks/by-external-id", h.httpGetTaskByExternalID)
 	api.DELETE("/workspaces/:id/tasks/by-external-id", h.httpReleaseTaskExternalID)
 	api.GET("/tasks/:id", h.httpGetTask)
+	api.GET("/tasks/:id/subscriptions", h.httpGetAgentSubscriptions)
+	api.DELETE("/agent-subscriptions/:id", h.httpDeleteAgentSubscription)
 	api.GET("/tasks/:id/management-claim", h.httpGetTaskManagementClaim)
 	api.POST("/tasks/:id/management-claim", h.httpChangeTaskManagementClaim)
 	api.GET("/tasks/:id/completion-gate", h.httpGetTaskCompletionGate)
+	api.GET("/tasks/:id/workflow-completion", h.httpGetWorkflowCompletionRecovery)
+	api.POST("/tasks/:id/workflow-completion/retry", h.httpRetryWorkflowCompletion)
+	api.POST("/tasks/:id/workflow-completion/selection", h.httpSelectWorkflowCompletionLink)
 	api.GET("/tasks/:id/completion-gate/history", h.httpListTaskCompletionGateHistory)
 	api.PUT("/tasks/:id/completion-gate/criteria", h.httpSetTaskCompletionCriteria)
 	api.PUT("/tasks/:id/completion-gate/criteria/:criterion_id/evidence", h.httpVerifyTaskCompletionCriterion)
@@ -335,6 +346,7 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.GET("/task-sessions/:id", h.httpGetTaskSession)
 	api.POST("/task-sessions/:id/last-agent-error/dismiss", h.httpDismissLastAgentError)
 	api.POST("/tasks/:id/turn-error/dismiss", h.httpDismissTaskTurnError)
+	api.POST("/tasks/:id/interruption/dismiss", h.httpDismissTaskInterruption)
 	api.POST("/task-sessions/:id/mark-read", h.httpMarkSessionRead)
 	api.GET("/tasks/:id/sessions", h.httpListTaskSessions)
 	api.POST("/tasks/:id/sessions/ensure", h.httpEnsureTaskSession)
@@ -373,6 +385,7 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	// Task-cost-ledger read surface (docs/specs/task-cost-ledger/spec.md
 	// AC-18): per-task and per-session usage/cost totals.
 	api.GET("/tasks/:id/usage", h.httpGetTaskUsageTotals)
+	api.GET("/tasks/:id/usage/workflow", h.httpGetTaskWorkflowUsage)
 	api.GET("/tasks/:id/sessions/:sessionId/usage", h.httpGetTaskSessionUsageTotals)
 	api.GET("/tasks/:id/sessions/:sessionId/usage/turns", h.httpGetTaskSessionUsageTurns)
 	api.GET("/tasks/:id/sessions/:sessionId/usage/turns/:turnId", h.httpGetTaskSessionUsageTurn)

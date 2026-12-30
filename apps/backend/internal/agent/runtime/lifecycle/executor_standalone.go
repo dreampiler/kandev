@@ -294,6 +294,7 @@ func buildStandaloneCreateInstanceRequest(
 		McpServers:                  req.McpServers,
 		SessionID:                   req.SessionID,
 		TaskID:                      req.TaskID,
+		WorkspaceID:                 req.WorkspaceID,
 		DisableAskQuestion:          disableAskQuestion,
 		AssumeMcpSse:                assumeMcpSse,
 		AssumeMcpHttp:               assumeMcpHttp,
@@ -318,6 +319,7 @@ func buildStandaloneCreateInstanceRequest(
 		ContributionDestinations:    req.ContributionDestinations,
 		ComparisonTargets:           req.ComparisonTargets,
 		DeliveryStreamID:            req.DeliveryStreamID,
+		DeliveryJournalSetAsideID:   req.DeliveryJournalSetAsideID,
 		DeliveryIncarnationID:       req.DeliveryIncarnationID,
 		DeliveryHarnessGeneration:   req.DeliveryHarnessGeneration,
 		WorkspaceSourceRoots:        req.WorkspaceSourceRoots,
@@ -444,7 +446,7 @@ func (r *StandaloneExecutor) CreateInstance(ctx context.Context, req *ExecutorCr
 		return nil, fmt.Errorf("failed to create standalone instance: %w", err)
 	}
 	if lease != nil {
-		if err := lease.CheckCurrent(); err != nil {
+		if err := lease.CheckBound(); err != nil {
 			return nil, fmt.Errorf("standalone instance creation outcome is uncertain after runtime retirement: %w", err)
 		}
 	}

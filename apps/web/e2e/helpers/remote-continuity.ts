@@ -259,7 +259,7 @@ export async function remoteContinuityProfilesScenario(options: ScenarioOptions)
       /offline|budget|minutes?|journal|cancellation|output recovery/i,
     );
     await durableOption.click();
-    const trigger = dialog.getByRole("button", { name: "View recovery estimates" });
+    const trigger = dialog.getByRole("button", { name: "View recovery estimates", exact: true });
     const estimate = mobile
       ? page
           .getByRole("dialog", { name: "Recovery estimates" })
@@ -675,6 +675,7 @@ async function verifyTaskDetailsPanel(
   });
   if (mobile) {
     const close = detailsPanel.getByRole("button", { name: "Close", exact: true });
+    await waitForFiniteAnimations(detailsPanel);
     expect((await close.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     await close.tap();
   } else {
@@ -1103,7 +1104,7 @@ async function openTaskCloud(page: Page, mobile: boolean) {
   const trigger = page.getByTestId("executor-settings-button");
   await expect(trigger).toBeVisible();
   if (mobile) await trigger.tap();
-  else await trigger.hover();
+  else await trigger.click();
   const surface = page.getByTestId(
     mobile ? "executor-settings-drawer" : "executor-settings-popover",
   );
@@ -1112,11 +1113,14 @@ async function openTaskCloud(page: Page, mobile: boolean) {
 }
 
 async function closeTaskCloud(page: Page, mobile: boolean) {
-  if (mobile) {
-    await page.getByTestId("executor-settings-drawer").getByRole("button", { name: "Close" }).tap();
-    return;
+  const surface = page.getByTestId(
+    mobile ? "executor-settings-drawer" : "executor-settings-popover",
+  );
+  if (await surface.isVisible()) {
+    if (mobile) await surface.getByRole("button", { name: "Close" }).tap();
+    else await page.getByTestId("executor-settings-button").click();
   }
-  await page.getByTestId("chat-input-editor").hover();
+  await expect(surface).toBeHidden();
 }
 
 async function activateForViewport(locator: Locator, mobile: boolean) {
@@ -1249,13 +1253,14 @@ export async function remoteContinuityTaskScenario(options: ScenarioOptions) {
     const summaryRow = page.getByTestId("remote-continuity-summary");
     await expect(summaryRow).toHaveCount(0);
     const { surface: cloudSurface, facts: cloudFacts } = await openTaskCloud(page, mobile);
-    await expect(cloudSurface.getByText("ready", { exact: true })).toBeVisible();
+    await expect(cloudSurface.getByText("Unknown", { exact: true })).toBeVisible();
     await expect(cloudFacts).toBeVisible();
     await expect(cloudFacts).toContainText("Connected");
     await expect(cloudFacts).toContainText("Last saved");
     await expect(cloudFacts).toContainText("Files stay until the workspace is removed");
     await prCapture.screenshot(`remote-continuity-cloud-${testInfo.project.name}`, {
-      caption: "The task cloud groups sandbox readiness with the active session's recovery facts.",
+      caption:
+        "The task cloud shows an unknown provider status alongside the active session’s saved recovery facts.",
     });
     await verifyTaskCloudReset({ page, surface: cloudSurface, mobile, prCapture, testInfo });
     await closeTaskCloud(page, mobile);

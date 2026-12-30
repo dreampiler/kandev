@@ -1,6 +1,7 @@
 /* eslint-disable max-lines -- native scroll behavior and regression cases share one harness. */
-import { useCallback, useLayoutEffect, useRef, type Ref } from "react";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { SessionPanelContent } from "@kandev/ui/pannel-session";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "@/lib/types/http";
 import type { RenderItem } from "@/hooks/use-processed-messages";
@@ -106,12 +107,18 @@ vi.mock("@/components/state-provider", () => ({
   }),
 }));
 
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
 import {
   shouldRenderTurnChangeFallback,
   shouldShowTurnChangedFiles,
+  hasTimedCompletedTail,
   TranscriptReadingAnchorBoundary,
   turnChangeFallbackIndex,
   useScrollToDividerOrBottom,
+  wrapCompletedRows,
 } from "./message-list-native";
 import { useTranscriptEdgeTracking } from "./message-list-native";
 import { getItemKey, type LastPromptEdge } from "./message-list-shared";
@@ -142,6 +149,100 @@ const LATEST_MESSAGE_ID = "latest-message";
 const TEST_MESSAGES = [{} as Message];
 /** Always returns false: the harness never locks programmatic scrolling. */
 const NEVER_LOCKED = () => false;
+
+function StatefulDisclosure() {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <button
+      type="button"
+      data-testid="nested-output"
+      aria-expanded={expanded}
+      onClick={() => setExpanded(true)}
+    >
+      output
+    </button>
+  );
+}
+
+describe("completed turn row placement", () => {
+  it("keeps nested expanded output focused when a completed summary appears", () => {
+    const items = [
+      { type: "message", message: { id: "prompt" } as Message },
+      { type: "message", message: { id: "read" } as Message },
+      { type: "message", message: { id: "reply" } as Message },
+    ] as RenderItem[];
+    const rows = items.map((item, index) => (
+      <div key={getItemKey(item)}>{index === 1 ? <StatefulDisclosure /> : index}</div>
+    ));
+    let canHoldPosition = true;
+    const openByKey = new Map<string, boolean>();
+    const options = {
+      sessionId: "session-1",
+      dividerBeforeItemKey: null,
+      inspected: () => false,
+      canHoldReadingPosition: () => canHoldPosition,
+      openByKey,
+      onOpenChange: (key: string, open: boolean) => openByKey.set(key, open),
+    };
+    const view = render(<>{wrapCompletedRows(rows, items, new Map(), options)}</>);
+    const output = screen.getByTestId("nested-output");
+    fireEvent.click(output);
+    output.focus();
+
+    const spans = new Map([[1, { id: "turn-1", end: 2, seconds: null }]]);
+    view.rerender(<>{wrapCompletedRows(rows, items, spans, options)}</>);
+    canHoldPosition = false;
+    view.rerender(<>{wrapCompletedRows(rows, items, spans, options)}</>);
+
+    expect(view.container.querySelector('[data-testid="nested-output"]')).toBe(output);
+    expect(output.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(output);
+  });
+
+  it("keeps an initially closed turn closed when reading position changes", () => {
+    const items = [
+      { type: "message", message: { id: "prompt" } as Message },
+      { type: "message", message: { id: "read" } as Message },
+      { type: "message", message: { id: "reply" } as Message },
+    ] as RenderItem[];
+    const rows = items.map((item, index) => (
+      <div key={getItemKey(item)}>{index === 1 ? <StatefulDisclosure /> : index}</div>
+    ));
+    let canHoldPosition = false;
+    const openByKey = new Map<string, boolean>();
+    const options = {
+      sessionId: "session-1",
+      dividerBeforeItemKey: null,
+      inspected: () => false,
+      canHoldReadingPosition: () => canHoldPosition,
+      openByKey,
+      onOpenChange: (key: string, open: boolean) => openByKey.set(key, open),
+    };
+    const view = render(<>{wrapCompletedRows(rows, items, new Map(), options)}</>);
+    const output = screen.getByTestId("nested-output");
+    fireEvent.click(output);
+
+    const spans = new Map([[1, { id: "turn-1", end: 2, seconds: null }]]);
+    view.rerender(<>{wrapCompletedRows(rows, items, spans, options)}</>);
+    expect(output.parentElement?.hasAttribute("hidden")).toBe(true);
+    canHoldPosition = true;
+    view.rerender(<>{wrapCompletedRows(rows, items, spans, options)}</>);
+    expect(output.parentElement?.hasAttribute("hidden")).toBe(true);
+
+    fireEvent.click(screen.getByTestId("completed-turn-toggle"));
+    view.rerender(<>{wrapCompletedRows(rows, items, spans, options)}</>);
+    expect(output.parentElement?.hasAttribute("hidden")).toBe(false);
+    expect(output.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("completed turn footer duration", () => {
+  it("hides the footer duration only when a timed summary reaches the transcript tail", () => {
+    expect(hasTimedCompletedTail([{ id: "turn-1", end: 2, seconds: null }], 3)).toBe(false);
+    expect(hasTimedCompletedTail([{ id: "turn-1", end: 2, seconds: 0 }], 3)).toBe(true);
+    expect(hasTimedCompletedTail([{ id: "turn-1", end: 1, seconds: 12 }], 3)).toBe(false);
+  });
+});
 
 describe("turn change transcript fallback placement", () => {
   it("does not render a fallback before user settings load", () => {
@@ -399,6 +500,7 @@ type NativeScrollMetrics = {
 function useNativeScrollMetrics(
   scrollRef: { current: HTMLDivElement | null },
   metrics?: NativeScrollMetrics,
+  clampScrollTop = false,
 ) {
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -410,11 +512,13 @@ function useNativeScrollMetrics(
         configurable: true,
         get: () => metrics.scrollTop,
         set: (value: number) => {
-          metrics.scrollTop = value;
+          metrics.scrollTop = clampScrollTop
+            ? Math.max(0, Math.min(value, metrics.scrollHeight - metrics.clientHeight))
+            : value;
         },
       },
     });
-  }, [metrics, scrollRef]);
+  }, [clampScrollTop, metrics, scrollRef]);
 }
 
 function useNativeScrollHarnessPlacement({
@@ -427,10 +531,9 @@ function useNativeScrollHarnessPlacement({
   isProgrammaticScrollLocked,
   isVisible,
   historyRefreshPending,
+  onDividerScroll,
   claimReaderPosition,
   isReaderPositionClaimed,
-  clampScrollTop,
-  metrics,
 }: {
   scrollRef: { current: HTMLDivElement | null };
   items: RenderItem[];
@@ -441,10 +544,9 @@ function useNativeScrollHarnessPlacement({
   isProgrammaticScrollLocked: () => boolean;
   isVisible: boolean;
   historyRefreshPending: boolean;
+  onDividerScroll: () => void;
   claimReaderPosition: () => void;
   isReaderPositionClaimed: () => boolean;
-  clampScrollTop: boolean;
-  metrics?: NativeScrollMetrics;
 }) {
   useScrollToDividerOrBottom(
     scrollRef,
@@ -457,37 +559,144 @@ function useNativeScrollHarnessPlacement({
       isProgrammaticScrollLocked,
       isVisible,
       historyRefreshPending,
+      onDividerScroll,
       onUserScrollIntent: includeDividerPlacement ? claimReaderPosition : undefined,
       isReaderPositionClaimed: includeDividerPlacement ? isReaderPositionClaimed : undefined,
     },
   );
-  useLayoutEffect(() => {
-    const element = scrollRef.current;
-    if (!clampScrollTop || !element || !metrics) return;
-    Object.defineProperty(element, "scrollTop", {
-      configurable: true,
-      get: () => metrics.scrollTop,
-      set: (value: number) => {
-        metrics.scrollTop = Math.max(
-          0,
-          Math.min(value, metrics.scrollHeight - metrics.clientHeight),
-        );
-      },
+}
+
+function interruptActivation(mode: string, root: Element, metrics: NativeScrollMetrics) {
+  const interrupted = ["interrupt", "thumb", "key"].includes(mode);
+  if (interrupted) {
+    if (mode === "interrupt") fireEvent.wheel(root, { deltaY: -30 });
+    if (mode === "thumb") fireEvent.pointerDown(root);
+    if (mode === "key") fireEvent.keyDown(root, { key: "ArrowUp" });
+    metrics.scrollTop -= 30;
+    fireEvent.scroll(root);
+  }
+  return interrupted;
+}
+
+const SECOND_RETURN = "two returns";
+function activationScrollTop(mode: string) {
+  if (mode === "target") return 0;
+  if (mode === "paused unread" || mode === "paused") return 970;
+  if (mode === "disabled") return 1000;
+  return 1600;
+}
+
+function activationPanel(mode: string, metrics: NativeScrollMetrics) {
+  const items = [transcriptMessage("tab")];
+  const messages: Message[] = [];
+  const inspectRef = { current: null } as {
+    current: ReturnType<typeof useNativeScrollManagement>["pauseForInspection"] | null;
+  };
+  const latestRef: { current: (() => boolean) | null } = { current: null };
+  const panel = (visible: boolean, refreshing = false) => (
+    <NativeScrollManagementHarness
+      realPanel
+      messages={refreshing ? [{ id: "missed" } as Message] : messages}
+      historyRefreshPending={refreshing}
+      items={items}
+      sessionId="tab"
+      metrics={metrics}
+      clampScrollTop
+      inspectRef={inspectRef}
+      latestRef={latestRef}
+      includeDividerPlacement={mode.endsWith("unread")}
+      dividerBeforeItemKey={
+        mode.endsWith("unread") && metrics.scrollHeight === 2000 ? "boundary" : null
+      }
+      hasUnreadDivider={mode.endsWith("unread") && metrics.scrollHeight === 2000}
+      enabled={mode !== "disabled"}
+      isVisible={visible}
+    />
+  );
+  return { panel, latestRef, inspectRef };
+}
+
+function prepareReader(
+  mode: string,
+  metrics: NativeScrollMetrics,
+  root: Element,
+  latestRef: NonNullable<NativeHarnessProps["latestRef"]>,
+) {
+  metrics.scrollTop = 1000;
+  if (mode.startsWith("paused")) {
+    fireEvent.wheel(root, { deltaY: -30 });
+    metrics.scrollTop = 970;
+  }
+  if (mode === "claimed unread")
+    act(() => {
+      latestRef.current?.();
     });
-  }, [clampScrollTop, metrics, scrollRef]);
+  if (mode === "disabled") fireEvent.wheel(root, { deltaY: 10 });
+  fireEvent.scroll(root);
+}
+
+function panelFrames() {
+  const frames: FrameRequestCallback[] = [];
+  const observers = new Map<ResizeObserverCallback, Set<Element>>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      nodes = new Set<Element>();
+      constructor(private callback: ResizeObserverCallback) {
+        observers.set(callback, this.nodes);
+      }
+      observe(el: Element) {
+        this.nodes.add(el);
+      }
+      unobserve(el: Element) {
+        this.nodes.delete(el);
+      }
+      disconnect() {
+        observers.delete(this.callback);
+      }
+    },
+  );
+  vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+  const tick = () =>
+    act(() => {
+      for (const frame of frames.splice(0)) frame(0);
+    });
+  const resize = (root: Element, metrics: NativeScrollMetrics, height: number) =>
+    act(() => {
+      metrics.clientHeight = height;
+      const entry = {
+        target: root,
+        contentRect: { width: 400, height },
+      } as ResizeObserverEntry;
+      // An observer registered by a callback belongs to the next delivery.
+      const currentObservers = [...observers];
+      for (const [notify, nodes] of currentObservers)
+        if (nodes.has(root)) notify([entry], {} as ResizeObserver);
+    });
+
+  return { tick, emit: resize };
 }
 
 function NativeScrollHarnessContent({
+  realPanel,
   scrollRef,
   sentinelRef,
   sessionId,
   dividerBeforeItemKey,
 }: {
+  realPanel?: boolean;
   scrollRef: Ref<HTMLDivElement>;
   sentinelRef: Ref<HTMLDivElement>;
   sessionId: string | null;
   dividerBeforeItemKey: string | null;
 }) {
+  if (realPanel)
+    return (
+      <SessionPanelContent restoreScroll={false} ref={scrollRef}>
+        <div ref={sentinelRef} />
+        {dividerBeforeItemKey && <div id={`msg-${dividerBeforeItemKey}`} />}
+      </SessionPanelContent>
+    );
   return (
     <div
       className="chat-message-list"
@@ -503,7 +712,40 @@ function NativeScrollHarnessContent({
   );
 }
 
+type NativeHarnessProps = {
+  items: RenderItem[];
+  messages?: Message[];
+  metrics?: NativeScrollMetrics;
+  loadMore?: () => Promise<number>;
+  sessionId?: string | null;
+  isLoadingMore?: boolean;
+  recoveryRef?: { current: boolean };
+  isVisible?: boolean;
+  enabled?: boolean;
+  historyRefreshPending?: boolean;
+  hasUnreadDivider?: boolean;
+  hasMore?: boolean;
+  latestRef?: { current: (() => boolean) | null };
+  scrollToMessageRef?: {
+    current: ((messageId: string, options?: { align?: "start" | "center" }) => boolean) | null;
+  };
+  programmaticLockRef?: { current: (() => boolean) | null };
+  isWorking?: boolean;
+  inspectRef?: {
+    current: ReturnType<typeof useNativeScrollManagement>["pauseForInspection"] | null;
+  };
+  realPanel?: boolean;
+  clampScrollTop?: boolean;
+  includeDividerPlacement?: boolean;
+  dividerBeforeItemKey?: string | null;
+  motionEnabled?: boolean;
+  readerClaimRef?: { current: (() => void) | null };
+  internalScrollRef?: { current: ((scrollTop: number) => void) | null };
+};
+
 function NativeScrollManagementHarness({
+  inspectRef,
+  realPanel,
   items,
   messages = [],
   metrics,
@@ -526,34 +768,9 @@ function NativeScrollManagementHarness({
   motionEnabled = false,
   readerClaimRef,
   internalScrollRef,
-}: {
-  items: RenderItem[];
-  messages?: Message[];
-  metrics?: NativeScrollMetrics;
-  loadMore?: () => Promise<number>;
-  sessionId?: string | null;
-  isLoadingMore?: boolean;
-  recoveryRef?: { current: boolean };
-  isVisible?: boolean;
-  enabled?: boolean;
-  historyRefreshPending?: boolean;
-  hasUnreadDivider?: boolean;
-  hasMore?: boolean;
-  latestRef?: { current: (() => boolean) | null };
-  scrollToMessageRef?: {
-    current: ((messageId: string, options?: { align?: "start" | "center" }) => boolean) | null;
-  };
-  programmaticLockRef?: { current: (() => boolean) | null };
-  isWorking?: boolean;
-  clampScrollTop?: boolean;
-  includeDividerPlacement?: boolean;
-  dividerBeforeItemKey?: string | null;
-  motionEnabled?: boolean;
-  readerClaimRef?: { current: (() => void) | null };
-  internalScrollRef?: { current: ((scrollTop: number) => void) | null };
-}) {
+}: NativeHarnessProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  useNativeScrollMetrics(scrollRef, metrics);
+  useNativeScrollMetrics(scrollRef, metrics, clampScrollTop);
   const {
     sentinelRef,
     showRecovery,
@@ -562,6 +779,8 @@ function NativeScrollManagementHarness({
     claimReaderPosition,
     isReaderPositionClaimed,
     isProgrammaticScrollLocked,
+    markNotNearBottom,
+    pauseForInspection,
     noteInternalTranscriptScroll,
   } = useNativeScrollManagement({
     scrollRef,
@@ -589,18 +808,18 @@ function NativeScrollManagementHarness({
     isProgrammaticScrollLocked,
     isVisible,
     historyRefreshPending,
+    onDividerScroll: markNotNearBottom,
     claimReaderPosition,
     isReaderPositionClaimed,
-    clampScrollTop,
-    metrics,
   });
+  setOptionalRef(inspectRef, pauseForInspection);
   setOptionalRef(latestRef, scrollToLatest);
   setOptionalRef(scrollToMessageRef, handleScrollToMessage);
   setOptionalRef(programmaticLockRef, isProgrammaticScrollLocked);
   setOptionalRef(recoveryRef, showRecovery);
   setOptionalRef(readerClaimRef, claimReaderPosition);
   setOptionalRef(internalScrollRef, noteInternalTranscriptScroll);
-  const contentProps = { scrollRef, sentinelRef, sessionId, dividerBeforeItemKey };
+  const contentProps = { realPanel, scrollRef, sentinelRef, sessionId, dividerBeforeItemKey };
   return <NativeScrollHarnessContent {...contentProps} />;
 }
 
@@ -986,6 +1205,68 @@ describe("useNativeScrollManagement transcript pagination", () => {
     );
 
     expect(metrics.scrollTop).toBe(100);
+  });
+
+  it("keeps a disabled reader wheel across the initial placement listener change", () => {
+    const metrics = { scrollHeight: 1400, clientHeight: 400, scrollTop: 700 };
+    const props = {
+      metrics,
+      sessionId: "gesture",
+      items: [transcriptMessage("gesture")],
+      includeDividerPlacement: true,
+    };
+    const { rerender } = render(<NativeScrollManagementHarness {...props} historyRefreshPending />);
+    const root = screen.getByTestId(NATIVE_SCROLL_MANAGEMENT_TEST_ID);
+    fireEvent.wheel(root, { deltaY: -30 });
+    rerender(<NativeScrollManagementHarness {...props} />);
+    metrics.scrollTop = 670;
+    fireEvent.scroll(root);
+    rerender(<NativeScrollManagementHarness {...props} isWorking />);
+    expect(metrics.scrollTop).toBe(670);
+  });
+
+  it("lets a placed unread divider win on return", () => {
+    const { tick } = panelFrames();
+    const metrics = { scrollHeight: 1400, clientHeight: 400, scrollTop: 1000 };
+    const props = {
+      metrics,
+      sessionId: "unread",
+      items: [transcriptMessage("tab")],
+      includeDividerPlacement: true,
+      enabled: true,
+      clampScrollTop: true,
+    };
+    try {
+      const { rerender } = render(<NativeScrollManagementHarness {...props} />);
+      tick();
+      tick();
+      rerender(
+        <NativeScrollManagementHarness
+          {...props}
+          isVisible={false}
+          hasUnreadDivider
+          dividerBeforeItemKey="boundary"
+        />,
+      );
+      metrics.scrollTop = 0;
+      vi.spyOn(
+        document.getElementById("msg-boundary")!,
+        "getBoundingClientRect",
+      ).mockImplementation(() => createRect(320 - metrics.scrollTop, 20));
+      rerender(
+        <NativeScrollManagementHarness
+          {...props}
+          hasUnreadDivider
+          dividerBeforeItemKey="boundary"
+        />,
+      );
+      tick();
+      tick();
+      tick();
+      expect(metrics.scrollTop).toBe(320);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not confuse delegated initial placement with reader ownership", async () => {
@@ -1771,6 +2052,108 @@ describe("useNativeScrollManagement transcript pagination", () => {
       });
 
       expect(scrollContainer.scrollTop).toBe(1000);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // @covers AC-UI-TRANSCRIPT-AUTO-SCROLL-001.9, .10, .20
+  it.each([
+    "early resize",
+    "loading rows",
+    "refreshing history",
+    "late resize",
+    "zero height",
+    "paused",
+    "disabled",
+    "interrupt",
+    "thumb",
+    "key",
+    "target",
+    "claimed unread",
+    "paused unread",
+    SECOND_RETURN,
+    "hide again",
+  ])("restores follow before the first activation frame with %s", (mode) => {
+    const { tick, emit } = panelFrames();
+    const metrics = { scrollHeight: 1400, clientHeight: 400, scrollTop: 1000 };
+    const { panel, latestRef, inspectRef } = activationPanel(mode, metrics);
+    try {
+      const { container, rerender } = render(panel(true));
+      const root = container.querySelector(".overflow-y-auto")!;
+      const resize = (height: number) => emit(root, metrics, height);
+      tick();
+      tick();
+      prepareReader(mode, metrics, root, latestRef);
+      tick();
+      rerender(panel(false));
+      resize(0);
+      metrics.scrollHeight = 2000;
+      metrics.scrollTop = 0;
+      if (mode === "target") mockDockviewState.scrollTarget = { sessionId: "tab" };
+      if (!["zero height", "hide again", SECOND_RETURN].includes(mode)) metrics.clientHeight = 400;
+      rerender(panel(true));
+      if (mode === "hide again") {
+        rerender(panel(false));
+        resize(400);
+        tick();
+        tick();
+        expect(metrics.scrollTop).toBe(0);
+        return;
+      }
+      if (["zero height", SECOND_RETURN].includes(mode)) {
+        tick();
+        tick();
+        tick();
+        expect(sharedSentinelCalls.at(-1)?.[2]).toBe(true);
+        resize(400);
+        expect(sharedSentinelCalls.at(-1)?.[2]).toBe(false);
+      }
+      const target = activationScrollTop(mode);
+      expect(metrics.scrollTop).toBe(target);
+      if (mode === "refreshing history") {
+        tick();
+        tick();
+        metrics.scrollHeight += 57;
+        rerender(panel(true, true));
+        expect(metrics.scrollTop).toBe(1657);
+        return;
+      }
+      if (mode === "loading rows") {
+        metrics.scrollHeight += 32;
+        rerender(panel(true));
+        expect(metrics.scrollTop).toBe(1632);
+        return;
+      }
+      fireEvent.scroll(root);
+      if (mode === "target") mockDockviewState.scrollTarget = null;
+      const early = mode === "early resize";
+      if (early) resize(400);
+      tick();
+      if (!early) resize(400);
+      const interrupted = interruptActivation(mode, root, metrics);
+      if (mode === SECOND_RETURN) metrics.scrollHeight += 100;
+      tick();
+      tick();
+      if (mode !== SECOND_RETURN) {
+        expect(metrics.scrollTop).toBe(interrupted ? 1570 : target);
+        return;
+      }
+      act(() =>
+        inspectRef.current?.({
+          anchor: root.firstElementChild as HTMLElement,
+          revealGroup: false,
+        }),
+      );
+      metrics.scrollHeight += 600;
+      tick();
+      expect(metrics.scrollTop).toBe(1700);
+      rerender(panel(false));
+      metrics.scrollTop = 0;
+      rerender(panel(true));
+      tick();
+      tick();
+      expect(metrics.scrollTop).toBe(1700);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -3345,10 +3728,12 @@ function ScrollToMessageHarness({
   rows,
   onHandle,
   motionEnabled = true,
+  children,
 }: {
   rows: string[];
   motionEnabled?: boolean;
   onHandle: (handle: ScrollToMessageHandle) => void;
+  children?: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const { scrollToMessage } = useScrollToMessage(
@@ -3361,11 +3746,42 @@ function ScrollToMessageHarness({
   }, [onHandle, scrollToMessage]);
   return (
     <div ref={scrollRef} data-testid={SCROLL_TO_MESSAGE_ROOT}>
-      {rows.map((id) => (
-        <div key={id} id={`msg-${id}`} />
-      ))}
+      {children ?? rows.map((id) => <div key={id} id={`msg-${id}`} />)}
     </div>
   );
+}
+
+function testOpensCompletedTurnBeforeNavigation(scrollReceivers: HTMLElement[]) {
+  let scroll!: ScrollToMessageHandle;
+  const handleToggle = vi.fn(() => {
+    const row = document.querySelector<HTMLElement>('[id="msg-completed-target"]');
+    if (row) row.hidden = false;
+  });
+  const view = render(
+    <ScrollToMessageHarness
+      rows={[]}
+      onHandle={(fn) => {
+        scroll = fn;
+      }}
+    >
+      <button
+        type="button"
+        data-testid="completed-turn-toggle"
+        aria-controls="msg-completed-target"
+        onClick={handleToggle}
+      />
+      <div id="msg-completed-target" data-completed-turn-row="session-1:turn-1" hidden />
+    </ScrollToMessageHarness>,
+  );
+  const row = view.container.querySelector<HTMLElement>('[id="msg-completed-target"]')!;
+
+  act(() => {
+    expect(scroll("completed-target")).toBe(true);
+  });
+
+  expect(handleToggle).toHaveBeenCalledOnce();
+  expect(row.hidden).toBe(false);
+  expect(scrollReceivers).toEqual([row]);
 }
 
 describe("useScrollToMessage — root-scoped row lookup", () => {
@@ -3484,6 +3900,25 @@ describe("useScrollToMessage — root-scoped row lookup", () => {
     expect(roots[1].contains(scrollReceivers[0])).toBe(false);
     expect(rows).toHaveLength(2);
   });
+});
+
+describe("completed turn scroll navigation", () => {
+  let scrollIntoView: ReturnType<typeof vi.spyOn>;
+  let scrollReceivers: HTMLElement[];
+
+  beforeEach(() => {
+    scrollReceivers = [];
+    scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      scrollReceivers.push(this);
+    });
+  });
+
+  afterEach(() => scrollIntoView.mockRestore());
+
+  it("opens a completed turn before navigating to one of its hidden rows", () =>
+    testOpensCompletedTurnBeforeNavigation(scrollReceivers));
 });
 
 // eslint-disable-next-line max-lines-per-function -- keeps both canceled-scroll regressions together.

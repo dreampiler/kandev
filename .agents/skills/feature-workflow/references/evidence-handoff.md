@@ -31,11 +31,17 @@ test or a changed plan alone cannot authorize a new expectation.
 
 ## Waiting for verification
 
-Run long checks once with an adequate timeout. For browser tests use
+Run long checks once. Use [resumable waits](../../../../VERIFICATION.md#wait-without-starting-another-build) for noninteractive jobs. For browser tests use
 `scripts/run-quiet e2e --summary -- <command>` from the repository root.
 Keep machine-readable reports separate. Retain the job handle, log location,
-inputs and exit status. Use the runner's completion notification or a
-bounded blocking wait on that handle. Collect every started job.
+inputs and exit status. Use bounded blocking waits on that handle until
+collected. End a turn with work pending only for an explicit handoff,
+a reported blocker or a confirmed trigger that resumes the responsible
+session for this job. For example, a host can acknowledge a registered
+completion callback that starts a turn in that session for the job ID.
+A background shell, log file or notification alone
+does not establish resumption. Pass the handle and remaining checks on
+handoff. On resume, collect finished jobs before starting new work.
 
 On timeout, check whether the job is still running before restarting it.
 Inspect a small log excerpt on failure or suspected stall. Avoid repeated
@@ -79,9 +85,9 @@ Require exit zero and `action=complete`. Pass the identity and base to the
 reviewer. Reconcile all reported paths. Preserve unrelated edits in place
 and use an isolated checkout for a mixed scope. Refresh evidence after any
 input or executable permission change. Keep proof in a private run directory.
-Retain failures with their hashes. Referenced attempts with sanitized
-captures or reports under the package's evidence directory can use PNG,
-JPG, WebM, TXT or JSON. Keep executable inputs explicit.
+Retain failures with their hashes. Keep captures private and include only
+bounded text reports in the package per [plan artifact limits](../../../../docs/specs/guide/plans-and-work-orders.md#plan-artifacts).
+Keep executable inputs explicit.
 
 Use `next --only ID` to report partial progress. A partial selection or
 legacy order without verified evidence cannot certify the entire package.

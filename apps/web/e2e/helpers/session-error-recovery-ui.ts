@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import type { AppState } from "@/lib/state/store";
 import { expect, test } from "../fixtures/test-base";
+import { waitForTaskSessionsSettled } from "./session-store";
 import { waitForSessionDone } from "./session";
 import { SessionPage } from "../pages/session-page";
 import { assertNoDocumentHorizontalOverflow } from "./layout-assertions";
@@ -149,7 +150,7 @@ export function runtimeCleanupFailureScenario() {
     await testPage.reload();
     await expect(card.getByRole("heading", { name: "Resume could not finish" })).toBeVisible();
     await expect(card).toHaveCount(1);
-    await expect(testPage.getByTestId("session-recovery-history")).toHaveCount(1);
+    await expect(testPage.getByTestId("session-recovery-history")).toHaveCount(0);
     await assertNoDocumentHorizontalOverflow(testPage, "reloaded cleanup failure");
     const resolvedAt = new Date().toISOString();
     await apiClient.seedTaskSession(task.id, {
@@ -556,6 +557,7 @@ export function recoveryDraftScenario() {
         buffer: Buffer.from("Preserve this attachment"),
       });
     await expect(testPage.getByText("recovery-draft.txt", { exact: false })).toBeVisible();
+    await waitForTaskSessionsSettled(testPage, task.id);
     await setDraftSessionError(testPage, task.session_id, "Connection lost");
     const card = testPage.getByTestId("session-recovery-card");
     await expect(card).toBeVisible();

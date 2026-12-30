@@ -263,6 +263,32 @@ func (h *TaskHandlers) httpListTasks(c *gin.Context) {
 	})
 }
 
+const maxListScopeIDs = 500
+
+// scopeQueryIDs reads a repeatable query parameter: values are trimmed, empties
+// dropped and duplicates removed; more than maxListScopeIDs distinct values is a
+// 400 response (ok=false).
+func scopeQueryIDs(c *gin.Context, key string) ([]string, bool) {
+	seen := map[string]struct{}{}
+	var ids []string
+	for _, raw := range c.QueryArray(key) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) > maxListScopeIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": key + ": at most 500 values allowed"})
+		return nil, false
+	}
+	return ids, true
+}
+
 func (h *TaskHandlers) httpListTasksByWorkspace(c *gin.Context) {
 	summary, ok := parseTaskListView(c)
 	if !ok {
@@ -284,26 +310,31 @@ func (h *TaskHandlers) httpListTasksByWorkspace(c *gin.Context) {
 
 	query := c.Query("query")
 	sort := usermodels.TasksListApiSort(c.Query("sort"))
-	workflowID := c.Query("workflow_id")
-	repositoryID := c.Query("repository_id")
+	workflowIDs, ok := scopeQueryIDs(c, "workflow_id")
+	if !ok {
+		return
+	}
+	repositoryIDs, ok := scopeQueryIDs(c, "repository_id")
+	if !ok {
+		return
+	}
 	includeArchived := c.Query("include_archived") == queryValueTrue
 	onlyArchived := c.Query("only_archived") == queryValueTrue
 	includeEphemeral := c.Query("include_ephemeral") == queryValueTrue
 	onlyEphemeral := c.Query("only_ephemeral") == queryValueTrue
 	excludeConfig := c.Query("exclude_config") == queryValueTrue
 	commandPanelVisible := c.Query("command_panel_visible") == queryValueTrue
-	if commandPanelVisible && (workflowID == "" || query != "") {
+	if commandPanelVisible && (len(workflowIDs) != 1 || query != "") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "command panel listing requires a workflow and empty query"})
 		return
 	}
 
-	listTasks := h.service.ListTasksByWorkspaceWithArchiveMode
-	if commandPanelVisible {
-		listTasks = h.service.ListTasksByWorkspaceForCommandPanel
-	}
-	tasks, total, err := listTasks(
-		c.Request.Context(), c.Param("id"), workflowID, repositoryID, query, page, pageSize, sort, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived,
-	)
+	tasks, total, err := h.service.ListTasksByWorkspaceScoped(c.Request.Context(), models.TaskListParams{
+		WorkspaceID: c.Param("id"), WorkflowIDs: workflowIDs, RepositoryIDs: repositoryIDs, Query: query,
+		Page: page, PageSize: pageSize, Sort: sort, IncludeArchived: includeArchived,
+		IncludeEphemeral: includeEphemeral, OnlyEphemeral: onlyEphemeral, ExcludeConfig: excludeConfig,
+		OnlyArchived: onlyArchived, CommandPanelVisible: commandPanelVisible,
+	})
 	if err != nil {
 		handleNotFound(c, h.logger, err, "tasks not found")
 		return
@@ -891,14 +922,41 @@ func (h *TaskHandlers) httpDismissLastAgentError(c *gin.Context) {
 	})
 }
 
-type dismissTaskTurnErrorRequest struct {
+type dismissTaskAttentionRequest struct {
 	Stamp string `json:"stamp"`
 }
 
 // httpDismissTaskTurnError acknowledges exactly the observed task turn-error
 // attention. Inline Chat and task-menu dismissal share this operation.
 func (h *TaskHandlers) httpDismissTaskTurnError(c *gin.Context) {
-	var req dismissTaskTurnErrorRequest
+	h.httpDismissTaskAttention(
+		c,
+		h.service.DismissTaskTurnError,
+		service.ErrTurnErrorStale,
+		service.ErrTurnErrorNotFound,
+		service.ErrTurnErrorStampRequired,
+		"turn error",
+	)
+}
+
+func (h *TaskHandlers) httpDismissTaskInterruption(c *gin.Context) {
+	h.httpDismissTaskAttention(
+		c,
+		h.service.DismissTaskInterruption,
+		service.ErrTaskInterruptionStale,
+		service.ErrTaskInterruptionNotFound,
+		service.ErrTaskInterruptionStampRequired,
+		"task interruption",
+	)
+}
+
+func (h *TaskHandlers) httpDismissTaskAttention(
+	c *gin.Context,
+	dismiss func(context.Context, string, string) error,
+	staleErr, notFoundErr, stampRequiredErr error,
+	attentionName string,
+) {
+	var req dismissTaskAttentionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON: " + err.Error()})
 		return
@@ -907,15 +965,15 @@ func (h *TaskHandlers) httpDismissTaskTurnError(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "stamp is required"})
 		return
 	}
-	err := h.service.DismissTaskTurnError(c.Request.Context(), c.Param("id"), req.Stamp)
+	err := dismiss(c.Request.Context(), c.Param("id"), req.Stamp)
 	switch {
 	case err == nil:
 		c.JSON(http.StatusOK, gin.H{"dismissed": true})
-	case errors.Is(err, service.ErrTurnErrorStale):
-		c.JSON(http.StatusConflict, gin.H{"error": "turn error stamp is stale"})
-	case errors.Is(err, service.ErrTurnErrorNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "turn error not found"})
-	case errors.Is(err, service.ErrTurnErrorStampRequired):
+	case errors.Is(err, staleErr):
+		c.JSON(http.StatusConflict, gin.H{"error": attentionName + " stamp is stale"})
+	case errors.Is(err, notFoundErr):
+		c.JSON(http.StatusNotFound, gin.H{"error": attentionName + " not found"})
+	case errors.Is(err, stampRequiredErr):
 		c.JSON(http.StatusBadRequest, gin.H{"error": "stamp is required"})
 	default:
 		handleNotFound(c, h.logger, err, "task not found")
@@ -1468,6 +1526,15 @@ func (h *TaskHandlers) executeTaskCreate(c *gin.Context, body httpCreateTaskRequ
 		}
 	}
 
+	if body.StartAgent && !isExternalCreateSurface(c) {
+		if blocked := h.checkCreateStartReadiness(
+			c.Request.Context(), body.WorkspaceID, body.WorkflowID, body.AgentProfileID,
+			body.ExecutorProfileID, body.ExecutorID, body.WorkflowAgentOverrides,
+		); blocked != nil {
+			writeAgentReadinessBlockedHTTP(c, blocked)
+			return createTaskResponse{}, false
+		}
+	}
 	req := h.buildServiceCreateRequest(body, labels, metadata, wsPolicy, repos, deferredLaunch)
 	req.WorkspaceSources = workspaceSources
 	result, err := h.service.CreateTask(c.Request.Context(), req)
@@ -2467,6 +2534,7 @@ type httpMoveTaskRequest struct {
 	Position           int                                        `json:"position"`
 	EntryOptions       *workflowmove.EntryOptions                 `json:"entry_options,omitempty"`
 	WorkflowChange     *models.WorkflowChangeRequest              `json:"workflow_change,omitempty"`
+	StepAgentProfileID *string                                    `json:"step_agent_profile_id,omitempty"`
 	CompletionOverride *service.TaskCompletionMoveOverrideRequest `json:"completion_override,omitempty"`
 }
 
@@ -2548,6 +2616,7 @@ func (h *TaskHandlers) httpMoveTask(c *gin.Context) {
 			StepHistoryActor:          wfmodels.StepTransitionActorHuman,
 			EntryOptions:              body.EntryOptions,
 			WorkflowChange:            body.WorkflowChange,
+			StepAgentProfileID:        body.StepAgentProfileID,
 			CompletionOverride:        body.CompletionOverride,
 		},
 	)

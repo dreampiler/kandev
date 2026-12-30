@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { test, expect } from "../../fixtures/test-base";
 import type { SeedData } from "../../fixtures/test-base";
 import type { ApiClient } from "../../helpers/api-client";
 import { dwell, watchWs } from "../../helpers/causal-waits";
+import { checkTouchReturn } from "./panel-return";
 import { waitForSessionDone } from "../../helpers/session";
 import { SessionPage } from "../../pages/session-page";
 import { waitForStableActiveSession } from "../../helpers/session-store";
@@ -41,7 +43,7 @@ function mobileOverflowScript(prefix: string): string {
 }
 
 async function switchMobileTask(testPage: Page, title: string): Promise<void> {
-  await testPage.getByTestId("mobile-task-picker-trigger").tap();
+  await openPhoneTaskSwitcher(testPage);
   const sheet = testPage.getByRole("dialog", { name: "Tasks" });
   const taskRow = sheet.getByTestId("sidebar-task-item").filter({ hasText: title });
   await expect(taskRow).toBeVisible({ timeout: 15_000 });
@@ -492,6 +494,10 @@ test.describe("Mobile transcript auto-scroll toggle", () => {
       await gate.release();
       await expect(markerMessages).toHaveCount(2, { timeout: 15_000 });
       await waitForAgentReply(activeChat, marker, 15_000);
+      // The disabled transcript re-applies its frozen offset on every message and
+      // working-state render, so the turn ending is the render to await first.
+      // Wait without reloading: a reload would restore the offset being checked.
+      await expect(session.anyIdleInput()).toBeVisible({ timeout: 30_000 });
 
       await expect
         .poll(
@@ -681,7 +687,7 @@ test.describe("Mobile transcript auto-scroll toggle", () => {
   });
 
   // @covers AC-UI-TRANSCRIPT-AUTO-SCROLL-001.23
-  test("hold-row: mobile keeps a visible history row stable when the preparation row disappears", async ({
+  test("hold-row: mobile keeps a visible history row stable through turn completion", async ({
     testPage,
     apiClient,
     seedData,
@@ -731,9 +737,8 @@ test.describe("Mobile transcript auto-scroll toggle", () => {
     await writeFile(releaseFile, "release");
     await replyAdded;
     await waitForAgentReply(chat, "HOLD-ROW-REPLY", 30_000);
-    await expect(chat.locator("[id^='msg-prepare-progress-']")).toHaveCount(0, {
-      timeout: 20_000,
-    });
+    // Loaded history is kept at turn end, so the preparation row stays anchored.
+    await expect(chat.locator("[id^='msg-prepare-progress-']")).toHaveCount(1);
     await expect
       .poll(() => list.evaluate((element) => element.scrollHeight))
       .toBeGreaterThan(beforeHeight);
@@ -755,6 +760,7 @@ test.describe("Mobile transcript auto-scroll toggle", () => {
     apiClient,
     seedData,
     prCapture,
+    backend,
   }) => {
     await testPage.emulateMedia({ reducedMotion: "reduce" });
     const session = await seedOverflowingTask(
@@ -771,83 +777,100 @@ test.describe("Mobile transcript auto-scroll toggle", () => {
       )
       .toBeLessThan(5);
 
-    await session.sendMessageViaButton(
-      'e2e:message("MOBILE-LIVE-FOLLOW-START")\ne2e:delay(2500)\ne2e:message("MOBILE-LIVE-FOLLOW-TAIL")',
-    );
-    const agentMessages = activeChat.getByTestId("agent-message-highlight");
-    await expect(
-      agentMessages.getByText("MOBILE-LIVE-FOLLOW-START", { exact: false }),
-    ).toBeVisible();
-    const runningStatus = list.getByRole("status", { name: "Agent is running" });
-    await expect(runningStatus).toBeVisible({ timeout: 10_000 });
-    await expect
-      .poll(async () =>
-        list.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight),
-      )
-      .toBeLessThan(5);
-    const listBox = await list.boundingBox();
-    const statusBox = await runningStatus.boundingBox();
-    expect(listBox).not.toBeNull();
-    expect(statusBox).not.toBeNull();
-    expect(statusBox!.y).toBeGreaterThanOrEqual(listBox!.y - 1);
-    expect(statusBox!.y + statusBox!.height).toBeLessThanOrEqual(listBox!.y + listBox!.height + 1);
+    const liveTail = mockTurnGate(backend.tmpDir, "MOBILE-LIVE-FOLLOW-TAIL", {
+      announceStart: false,
+    });
+    const finish = mockTurnGate(backend.tmpDir, "MOBILE-LIVE-FOLLOW-FINAL", {
+      announceStart: false,
+    });
+    try {
+      await session.sendMessageViaButton(
+        ['e2e:message("MOBILE-LIVE-FOLLOW-START")', liveTail.prompt, finish.prompt].join("\n"),
+      );
+      const agentMessages = activeChat.getByTestId("agent-message-highlight");
+      await expect(
+        agentMessages.getByText("MOBILE-LIVE-FOLLOW-START", { exact: false }),
+      ).toBeVisible();
+      const runningStatus = list.getByRole("status", { name: /Working|Agent is running/ });
+      await expect(runningStatus).toBeVisible({ timeout: 10_000 });
+      await expect
+        .poll(async () =>
+          list.evaluate(
+            (element) => element.scrollHeight - element.scrollTop - element.clientHeight,
+          ),
+        )
+        .toBeLessThan(5);
+      const listBox = await list.boundingBox();
+      const statusBox = await runningStatus.boundingBox();
+      expect(listBox).not.toBeNull();
+      expect(statusBox).not.toBeNull();
+      expect(statusBox!.y).toBeGreaterThanOrEqual(listBox!.y - 1);
+      expect(statusBox!.y + statusBox!.height).toBeLessThanOrEqual(
+        listBox!.y + listBox!.height + 1,
+      );
 
-    const startTop = await list.evaluate((element) => element.scrollTop);
-    const box = await list.boundingBox();
-    expect(box).not.toBeNull();
-    await list.evaluate((element) => {
-      const events = ((
-        window as Window & { __transcriptTouchEvents?: { start: number; move: number } }
-      ).__transcriptTouchEvents = { start: 0, move: 0 });
-      element.addEventListener("touchstart", () => events.start++, { capture: true });
-      element.addEventListener("touchmove", () => events.move++, { capture: true });
-    });
-    const scrollEnded = list.evaluate(
-      (element) =>
-        new Promise<void>((resolve) => {
-          element.addEventListener("scrollend", () => resolve(), { once: true });
-        }),
-    );
-    const client = await testPage.context().newCDPSession(testPage);
-    const point = { x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 };
-    await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-    await client.send("Input.dispatchTouchEvent", {
-      type: "touchMove",
-      touchPoints: [{ ...point, y: point.y + 30 }],
-    });
-    await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await client.detach();
-    await scrollEnded;
-    const touchEvents = await testPage.evaluate(
-      () =>
-        (
-          window as Window & {
-            __transcriptTouchEvents?: { start: number; move: number };
-          }
-        ).__transcriptTouchEvents,
-    );
-    expect(touchEvents?.start).toBeGreaterThan(0);
-    expect(touchEvents?.move).toBeGreaterThan(0);
-    await expect
-      .poll(async () => startTop - (await list.evaluate((element) => element.scrollTop)))
-      .toBeGreaterThan(5);
-    const readerTop = await list.evaluate((element) => element.scrollTop);
+      const startTop = await list.evaluate((element) => element.scrollTop);
+      const box = await list.boundingBox();
+      expect(box).not.toBeNull();
+      await list.evaluate((element) => {
+        const events = ((
+          window as Window & { __transcriptTouchEvents?: { start: number; move: number } }
+        ).__transcriptTouchEvents = { start: 0, move: 0 });
+        element.addEventListener("touchstart", () => events.start++, { capture: true });
+        element.addEventListener("touchmove", () => events.move++, { capture: true });
+      });
+      const scrollEnded = list.evaluate(
+        (element) =>
+          new Promise<void>((resolve) => {
+            element.addEventListener("scrollend", () => resolve(), { once: true });
+          }),
+      );
+      const client = await testPage.context().newCDPSession(testPage);
+      const point = { x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 };
+      await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await client.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ ...point, y: point.y + 30 }],
+      });
+      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await client.detach();
+      await scrollEnded;
+      const touchEvents = await testPage.evaluate(
+        () =>
+          (
+            window as Window & {
+              __transcriptTouchEvents?: { start: number; move: number };
+            }
+          ).__transcriptTouchEvents,
+      );
+      expect(touchEvents?.start).toBeGreaterThan(0);
+      expect(touchEvents?.move).toBeGreaterThan(0);
+      await expect
+        .poll(async () => startTop - (await list.evaluate((element) => element.scrollTop)))
+        .toBeGreaterThan(5);
+      await stabilizeTranscriptLayout(testPage, list);
+      const readerTop = await list.evaluate((element) => element.scrollTop);
+      await liveTail.release();
 
-    await expect(agentMessages.getByText("MOBILE-LIVE-FOLLOW-TAIL", { exact: false })).toBeVisible({
-      timeout: 10_000,
-    });
-    await expect
-      .poll(
-        async () => Math.abs((await list.evaluate((element) => element.scrollTop)) - readerTop),
-        {
-          timeout: 2_000,
-          message: "new live output must not pull a phone reader back to the latest message",
-        },
-      )
-      .toBeLessThanOrEqual(3);
-    await prCapture.screenshot("held-reading-phone", {
-      caption: "Phone transcript retains the reading position after upward touch and new output.",
-    });
+      await expect(
+        agentMessages.getByText("MOBILE-LIVE-FOLLOW-TAIL", { exact: false }),
+      ).toBeVisible({
+        timeout: 10_000,
+      });
+      await stabilizeTranscriptLayout(testPage, list);
+      const afterTail = await list.evaluate((element) => element.scrollTop);
+      expect(
+        Math.abs(afterTail - readerTop),
+        "new live output must not pull a phone reader back to the latest message",
+      ).toBeLessThanOrEqual(3);
+      await expect(runningStatus).toBeVisible();
+      await prCapture.screenshot("held-reading-phone", {
+        caption: "Phone transcript retains the reading position after upward touch and new output.",
+      });
+    } finally {
+      await liveTail.release();
+      await finish.release();
+    }
   });
 });
 
@@ -861,3 +884,7 @@ for (const mode of ["animated", "instant", "reduced"] as const) {
     await checkThinkingPosition(testPage, apiClient, seedData, true, mode);
   });
 }
+
+test("panel return touch recovery", async ({ testPage, apiClient, seedData }) => {
+  await checkTouchReturn(testPage, apiClient, seedData);
+});

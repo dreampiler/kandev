@@ -11,6 +11,13 @@ requirements:
 
 # OpenCode background-work continuity
 
+The [qualified command wait extension](../../disambiguate-waiting/system-design/command-wait.md)
+supersedes the terminal-only, explicit background input and liveness limits
+below for negotiated ACP 1 shell claims. A foreground timeout can supply a
+candidate. Live status additionally requires the native snapshot. All other
+paths retain the baseline contract below.
+
+
 ## Purpose and boundaries
 
 Agents owns OpenCode workload identity and its protocol observations. This design
@@ -462,3 +469,74 @@ The existing ownership decisions cover full continuity. The separate
 compatibility module and its automatic launch integration. The upstream
 producer proposal remains a dependency for automatic responses and verified
 activity. Plugin conformance does not satisfy that producer gate.
+
+## User stop during automatic execution
+
+For REQ-AGENTS-BACKGROUND-WORK-008, distinguish the root automatic execution
+from the prompt that launched the shell and from the job itself. Use the
+[private integration](../../../decisions/2026-10-28-opencode-integration-plugin.md)
+and existing ACP adapter. Prefer equivalent native ACP capabilities. Before
+enabling the behavior, prove all of the following with the packaged runtime:
+
+- Bind native start and terminal evidence to the current root session, launch
+  generation and execution identity, including shell results without automation
+  IDs. Keep scheduled transcript attribution unchanged. A shell exit or an
+  inferred idle timer alone proves neither start nor interruption.
+- Interrupt the current execution independently of opt-in wake suppression.
+  Test the installed plugin against shell results and scheduled prompts.
+  An automatic execution may start internally. No automatic model or tool
+  request may escape once pause is acknowledged.
+
+### Stop and eligibility
+
+In runTurnCancellationOwned serialize with user admission. Capture turn,
+execution, launch generation and activity epoch. Revalidate around I/O and
+before finishSilentCancelledAgentTurn. Coalesce repeated clicks under the
+existing operation. A departing waiter detaches. Preserve ordinary ACP cancel.
+For automatic work without a prompt RPC, use the bound plugin session interrupt
+and matching terminal evidence within the existing deadline. A nil waiter,
+notification write or local escalation alone cannot prove termination. Preserve
+natural completion and successor ownership. Report uncertain cancellation and
+allow retry on timeout or lost binding.
+
+The [wakeup hold](wakeup-hold.md) decides when a session is held and when the
+hold ends. It does not depend on visible jobs, schedules or this plugin.
+
+### Native control and recovery
+
+The hold sets this control after every confirmed manual Stop and owns the
+persisted state, revisions, authorization and queue rule. The control is an
+earlier block. If it is absent or unconfirmed, the hold's process guard applies.
+
+Use the existing private host configuration and a static versioned behavior.
+Require explicit evidence from the bound plugin that hooks cover this root before
+treating it as paused. Ignore stale lease, session or revision.
+
+Use session model.request and tool execute.before hooks in the Kandev plugin.
+Bind to the exact root before replay. While paused, hold outgoing user sends
+until explicit continuation is acknowledged. Reject automatic requests before
+transport or tool effects. Keep shell outcomes. Correlate each rejection with
+native execution evidence in the ordered journal. Suppress only identified
+guard failures and their synthetic activity before turn creation, including
+scheduled projections. Preserve unrelated errors and history. Verify native
+failures do not trigger retries, workflow transitions or poison later context.
+
+Negotiate control from capabilities, not a release list. Before the handshake,
+register all three hooks and check the storage and interrupt functions. Offer
+control only if every step succeeds. Otherwise dispose of any registered hook
+and omit control.
+
+| Handshake result | Interrupt and pause behavior |
+| --- | --- |
+| Complete, with control | Use native control. Confirm from its result. |
+| Complete, without control | Use ordinary cancel and the hold's process guard. |
+| Missing or incomplete on an eligible runtime | Report interruption as unconfirmed. |
+
+Run packaged conformance against the managed version on every pin change.
+
+Restore the native pause before replay on reconnect or replacement. Ending the
+hold resumes the plugin before the next model request. Deliver queued messages
+once in order and never replay suppressed wakes. A failed resume retains the draft
+and the hold. Log owner, revision and outcome only.
+
+The shared hold control replaces the OpenCode composer control.

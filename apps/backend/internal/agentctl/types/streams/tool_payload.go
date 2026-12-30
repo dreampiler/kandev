@@ -3,6 +3,7 @@ package streams
 import (
 	"encoding/json"
 	"reflect"
+	"time"
 )
 
 // ToolKind categorizes the normalized tool operation
@@ -77,7 +78,8 @@ type NormalizedPayload struct {
 	mcpTool bool
 	// toolName is transient provider tool identity used for later enrichment
 	// when an update frame omits the programmatic name. It is never persisted.
-	toolName string
+	toolName          string
+	toolCallStartedAt time.Time
 }
 
 // --- Getters for NormalizedPayload ---
@@ -139,6 +141,7 @@ func (p *NormalizedPayload) Snapshot() *NormalizedPayload {
 		monitor:           cloneMonitorPayload(p.monitor),
 		mcpTool:           p.mcpTool,
 		toolName:          p.toolName,
+		toolCallStartedAt: p.toolCallStartedAt,
 	}
 }
 
@@ -283,6 +286,10 @@ func cloneBackgroundWorkPayload(src *BackgroundWorkPayload) *BackgroundWorkPaylo
 		return nil
 	}
 	clone := *src
+	if src.StartedAt != nil {
+		startedAt := *src.StartedAt
+		clone.StartedAt = &startedAt
+	}
 	return &clone
 }
 
@@ -518,6 +525,8 @@ type ShellExecOutput struct {
 	// what it has sent so far, not against Stdout, which may already have
 	// had a leading command echo stripped for display.
 	RawTerminalOutput string `json:"-"`
+	// TerminalLaunchPath holds a validated launch file until the matching tool completes.
+	TerminalLaunchPath string `json:"-"`
 }
 
 // CodeSearchOutput contains the result of a code search operation.
@@ -563,6 +572,7 @@ const (
 
 // GenericPayload is the fallback for unrecognized tools.
 type GenericPayload struct {
+	PublicationEcho bool            `json:"publication_echo,omitempty"`
 	Name            string          `json:"name"`
 	Input           any             `json:"input,omitempty"`
 	Output          any             `json:"output,omitempty"`

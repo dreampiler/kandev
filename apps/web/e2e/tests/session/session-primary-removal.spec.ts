@@ -1,28 +1,26 @@
 import { randomUUID } from "node:crypto";
-import { test, expect } from "../../fixtures/test-base";
+import { test, expect, setupPage } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 import { KanbanPage } from "../../pages/kanban-page";
 import { dwell, watchWs } from "../../helpers/causal-waits";
 import {
+  applyRemovalSettings,
   expectLastStoppedSessionRemoval,
   expectLatePromotionAfterRemoval,
-} from "../../helpers/session-removal";
-import {
   holdRemovalMembership,
   observeRemovalSelection,
   holdParkedLayoutFrames,
   holdInitialMembership,
   holdInitialTaskIdentity,
+  registerRemovalSettingsHooks,
   REMOVAL_PRIMARY_TEXT,
   seedOlderRemovalSibling,
   seedRemovalChoiceTask,
 } from "../../helpers/session-removal";
 import { waitForActiveTaskSession, waitForTaskSessionsSettled } from "../../helpers/session-store";
 import {
-  captureUnreadSettings,
   observeReadTraffic,
   sessionReadState,
-  type UnreadSettings,
   cleanupFailingResumeTask,
   seedFailingResumeTask,
   waitForFailedResume,
@@ -36,6 +34,8 @@ import {
   expectPrimarySwapDuringRouteAdmission,
 } from "../../helpers/session-route-admission";
 import { expectBootConversationRoute } from "../../helpers/session-route-boot";
+
+registerRemovalSettingsHooks(test, { applyDefaults: false });
 
 // Following confirmed removal must not require a full document reload.
 test("follows a stopped primary deleted from another client without reloading", async ({
@@ -168,28 +168,9 @@ test("fills a retired session slot after the later primary promotion", async ({
 });
 
 test.describe("owned removal transcript visibility", () => {
-  let baseline: UnreadSettings = {};
-  let preventAutoStart = false;
-  let previewEnabled = false;
   test.beforeEach(async ({ testPage, apiClient }) => {
     await new KanbanPage(testPage).goto();
-    baseline = await captureUnreadSettings(apiClient);
-    const { settings } = await apiClient.getUserSettings();
-    preventAutoStart = settings.prevent_auto_start_agent_on_open === true;
-    previewEnabled = settings.enable_preview_on_click === true;
-    await apiClient.saveUserSettings({
-      unread_divider: false,
-      unread_task_dot: true,
-      unread_task_dot_hide_delay_seconds: 0,
-      prevent_auto_start_agent_on_open: true,
-    });
-  });
-  test.afterEach(async ({ apiClient }) => {
-    await apiClient.saveUserSettings({
-      ...baseline,
-      prevent_auto_start_agent_on_open: preventAutoStart,
-      enable_preview_on_click: previewEnabled,
-    });
+    await applyRemovalSettings(apiClient);
   });
 
   for (const local of [false, true]) {
@@ -436,22 +417,20 @@ test.describe("owned removal transcript visibility", () => {
   // @covers AC-TASKS-TASK-UNREAD-DOT-001.6, AC-TASKS-TASK-UNREAD-DOT-001.17
   test("uses the post-swap primary across independent initial HTTP legs", async ({
     testPage,
-    desktopTestPage,
     apiClient,
     seedData,
   }) => {
-    await expectPrimarySwapDuringRouteAdmission(testPage, desktopTestPage, apiClient, seedData);
+    await expectPrimarySwapDuringRouteAdmission(testPage, apiClient, seedData);
     await testPage.screenshot({ path: test.info().outputPath("primary-snapshot-reconciled.png") });
   });
 
   // @covers AC-TASKS-TASK-UNREAD-DOT-001.6, AC-TASKS-TASK-UNREAD-DOT-001.17
   test("uses a primary created after the initial membership snapshot", async ({
     testPage,
-    desktopTestPage,
     apiClient,
     seedData,
   }) => {
-    await expectPrimarySwapDuringRouteAdmission(testPage, desktopTestPage, apiClient, seedData, {
+    await expectPrimarySwapDuringRouteAdmission(testPage, apiClient, seedData, {
       createAfterMembership: true,
     });
     await testPage.screenshot({ path: test.info().outputPath("created-primary-reconciled.png") });
@@ -460,11 +439,10 @@ test.describe("owned removal transcript visibility", () => {
   // @covers AC-TASKS-TASK-UNREAD-DOT-001.6, AC-TASKS-TASK-UNREAD-DOT-001.17
   test("keeps a proven conversation despite unrelated primary refresh failure", async ({
     testPage,
-    desktopTestPage,
     apiClient,
     seedData,
   }) => {
-    await expectPrimarySwapDuringRouteAdmission(testPage, desktopTestPage, apiClient, seedData, {
+    await expectPrimarySwapDuringRouteAdmission(testPage, apiClient, seedData, {
       explicitMember: true,
     });
     await testPage.screenshot({ path: test.info().outputPath("explicit-member-primary-skew.png") });
@@ -1166,6 +1144,7 @@ test.describe("owned removal transcript visibility", () => {
   // @covers AC-TASKS-TASK-UNREAD-DOT-001.6, AC-TASKS-TASK-UNREAD-DOT-001.11
   test("keeps a terminal passthrough fallback unread until explicit selection", async ({
     testPage,
+    backend,
     apiClient,
     seedData,
   }) => {
@@ -1242,13 +1221,20 @@ test.describe("owned removal transcript visibility", () => {
         "Preview must preserve its read-only policy for a terminal passthrough transcript",
       );
       expect((await sessionReadState(apiClient, fallback.id)).cursor).toBe(tail.messageId);
-      await testPage.goto(`/t/${task.task_id}`);
-      await expect(session.activeChat()).toHaveAttribute("data-session-id", primary.session_id);
-      await session.sessionTabBySessionId(fallback.id).click();
+      const freshPage = await testPage.context().newPage();
+      await setupPage(freshPage, backend);
+      const freshSession = new SessionPage(freshPage);
+      await freshPage.goto(`/t/${task.task_id}`);
+      await expect(freshSession.activeChat()).toHaveAttribute(
+        "data-session-id",
+        primary.session_id,
+      );
+      expect((await sessionReadState(apiClient, fallback.id)).cursor).toBe(tail.messageId);
+      await freshSession.sessionTabBySessionId(fallback.id).click();
       await expect
         .poll(async () => (await sessionReadState(apiClient, fallback.id)).cursor)
         .toBe(previewTail.messageId);
-      await testPage.screenshot({ path: test.info().outputPath("passthrough-explicit-read.png") });
+      await freshPage.screenshot({ path: test.info().outputPath("passthrough-explicit-read.png") });
     } finally {
       await proof.dispose();
     }

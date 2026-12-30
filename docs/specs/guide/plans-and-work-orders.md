@@ -34,6 +34,20 @@ Use a separate work order when work has an independent result or verification
 boundary. Do not split work only by backend and frontend layers when a vertical
 slice can remain functional.
 
+## Plan artifacts
+
+Keep `docs/plans/**` to UTF-8 text, at most 1 MiB (1,048,576 bytes) per
+file. Use Markdown summaries and Mermaid source, not images (including SVG),
+recordings, archives, binaries or embedded base64. Keep raw logs and traces
+in temporary storage or CI artifacts. Retain private proof under
+the [temporary files folder](../../../TOOLING-GUIDANCE.md#temporary-files). Stage sanitized captures for publication in
+ignored `apps/web/.pr-assets/` and use the [PR skill](../../../.agents/skills/pr/SKILL.md)
+to publish native GitHub attachments. Link evidence rather than copying it.
+
+Run `python3 scripts/lint-plan-artifacts.py --staged` to check the index.
+The required harness job checks the proposed merge. Untouched legacy files
+and deletions pass; move new evidence out of the package before retrying.
+
 ## Execution and evidence
 
 Use the exact sibling work-order ID or an explicit relative path to a
@@ -54,7 +68,7 @@ and continuation rules](../../../.agents/skills/planner-orchestration/SKILL.md#c
 Legacy orders remain readable with unknown evidence. A versioned order
 requires verified prerequisites. The latest passing attempt must provide a
 `sha256` map keyed by each evidence and capture path. Use nonempty files
-inside the repository or `~/.cache/kdev-control/runs/` without symlinks. Validate the selected package again
+inside the repository or that folder, without symlinks. Validate the selected package again
 after updating proof, scope or dependencies.
 
 Assign each required scenario once to the order that can observe the effect.
@@ -103,7 +117,7 @@ verification manifest. No second checklist is needed.
   candidate. Add separate checks only for distinct acceptance risks.
 - List every contributor directly. Include shared runtime/configuration files
   wherever they can invalidate results. Keep unrelated checks in separate
-  orders. A change to an order input invalidates all its attempts for reuse.
+  orders. By default an input change invalidates all attempts in its order.
   Shared plan or spec edits can require wider rechecks. Preserve earlier
   attempts. Reopen stale orders and recheck adjacent behavior when needed.
 - Local proof can advance eligible work. Keep unfinished obligations visible
@@ -115,6 +129,38 @@ manifest. Plain `validate` recognizes matching historical receipts and reports
 `historical_receipts` without authorizing execution. On resume reopen only the
 affected orders, retain the history and record new attempts. Never copy a
 new digest onto old proof. Archived plans need no bulk rewrite.
+
+## Batch checkpoint
+
+For a version 1 `in_progress` order with coding complete, keep its checkbox
+open and add `"code_complete": true` to the existing Resume JSON alongside
+progress, files, evidence, remaining and next. Identify the unrun checks and
+compatible orders. Remove the flag when coding resumes. Never record a pass
+for a scheduled command.
+
+`plan.py next` and `context` list eligible checkpoints in `verification_pending`.
+They prefer independent coding, then return to the pending group. Run compatible
+checks together and attach actual proof per scenario before closing each order.
+Only unattempted, non-early Implement checks with present inputs qualify.
+Failed or stale proof needs attention first. No start dependency, approval,
+phase deadline or full handoff requirement changes.
+
+## Focused receipts
+
+Follow [focused verification](../../../VERIFICATION.md) for phase selection.
+Prefer ordinary order receipts unless several focused local Implement checks
+have demonstrably disjoint dependencies. Each participating scenario can list
+`private_inputs`, a nonempty subset of canonical paths from the order's
+`inputs` used only by that scenario. For example, two checks can each name
+their own fixture. Never include a shared helper, runtime or configuration.
+Review the dependency split before using it. If unsure, omit the field.
+
+For a new attempt use the scenario's `digest` from `plan.py context` when
+present, otherwise use `focus.digest`. Only opted-in checks exclude the
+other participants' private paths. All declarations, shared inputs, linked
+specs and workflow documents still count. Missing inputs block execution.
+Early, integrated, external and CI-linked checks retain full scope. Review
+and Delivery identities always bind the full order. Never relabel prior proof.
 
 ## Phased scenarios
 

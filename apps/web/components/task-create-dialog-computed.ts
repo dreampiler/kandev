@@ -152,7 +152,7 @@ export function filterCompatibleAgentProfiles(
   );
   if (!selectedExecutorProfile || !authLoaded) return selectable;
   return selectable.filter((profile) =>
-    isAgentConfiguredOnExecutor(profile, selectedExecutorProfile, authSpecs),
+    isAgentConfiguredOnExecutor(profile, selectedExecutorProfile, authSpecs, agentProfiles),
   );
 }
 
@@ -217,6 +217,7 @@ function useExecutorProfileCompat(
   const { agentProfileId: selectedAgentProfileId, agentProfiles, workflowAgentLocked } = selection;
   const executorProfileOptions = useExecutorProfileOptions(allExecutorProfiles, {
     disabledReasonFor,
+    showRecoveryEstimateAction: true,
   });
   const selectedExecutorProfile = useMemo(
     () => allExecutorProfiles.find((p) => p.id === selectedProfileId) ?? null,

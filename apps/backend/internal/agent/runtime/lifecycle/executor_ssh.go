@@ -209,6 +209,17 @@ func (r *SSHExecutor) CreateInstance(ctx context.Context, req *ExecutorCreateReq
 		return nil, fmt.Errorf("invalid agentctl startup configuration: %w", err)
 	}
 	resumed, ok := r.resumedStateForCreate(req)
+	lockPath := "tasks/" + sshTaskDirName(req)
+	if req.WorkspaceReuseRequired {
+		lockPath = getMetadataString(req.Metadata, MetadataKeySSHRemoteTaskDir)
+	} else if ok {
+		lockPath = resumed.remoteTaskDir
+	}
+	releaseWorkspace, err := sshWorkspaces.acquireLaunch(ctx, lockPath)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseWorkspace()
 	if ok {
 		r.mu.Lock()
 		lost := resumed.transportLost
@@ -241,6 +252,7 @@ func (r *SSHExecutor) CreateInstance(ctx context.Context, req *ExecutorCreateReq
 		return nil, fmt.Errorf("ssh: connect: %s: %w", ClassifyDialError(err), err)
 	}
 	var runtimeAPITunnel *sshRuntimeAPITunnel
+	generatedSSHBranchCreated := false
 	released := false
 	defer func() {
 		if !released {
@@ -286,7 +298,8 @@ func (r *SSHExecutor) CreateInstance(ctx context.Context, req *ExecutorCreateReq
 		if err := r.maybeUploadCredentials(baseCtx, client, req, platform); err != nil {
 			return nil, fmt.Errorf("ssh: prepare initial-mode configuration: %w", err)
 		}
-		if err := r.runPrepareScript(baseCtx, client, taskDir, req, platform, agentctlBin); err != nil {
+		generatedSSHBranchCreated, err = r.runPrepareScriptWithResult(baseCtx, client, taskDir, req, platform, agentctlBin)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -333,6 +346,7 @@ func (r *SSHExecutor) CreateInstance(ctx context.Context, req *ExecutorCreateReq
 	port, controlPort, pid, fwd, authToken := launch.instancePort, launch.controlPort, launch.pid, launch.forwarder, launch.authToken
 	instance := r.buildInstance(req, target, fwd, taskDir, sessionDir, port, controlPort, pid, workdir, authToken,
 		launch.receipt, launch.createResponse)
+	instance.generatedSSHBranchCreated = generatedSSHBranchCreated
 	instance.ReleaseRuntimeInventory = abandon
 	if platform.isKnown() {
 		instance.Metadata[MetadataKeySSHRemotePlatform] = platform.String()
@@ -1212,6 +1226,11 @@ func (r *SSHExecutor) ResumeRemoteInstance(ctx context.Context, req *ExecutorCre
 	if pidStr == "" || portStr == "" || sessionDir == "" || taskDir == "" {
 		return nil // not a resume — proceed with normal create
 	}
+	releaseWorkspace, err := sshWorkspaces.acquireLaunch(ctx, taskDir)
+	if err != nil {
+		return err
+	}
+	defer releaseWorkspace()
 	pid, err := strconv.Atoi(pidStr)
 	if err != nil || pid <= 0 {
 		return fmt.Errorf("ssh resume: invalid remote agentctl pid %q", pidStr)

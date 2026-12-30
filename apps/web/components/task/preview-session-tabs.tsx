@@ -23,6 +23,7 @@ import {
 import { PassthroughToolbar } from "./passthrough-toolbar";
 import { PreviewSessionTabMenu } from "./preview-session-tab-menu";
 import { SessionTabDialogs } from "./session-tab-menu";
+import { useSessionTitles } from "./use-session-titles";
 import { TabRenameInput } from "./tab-rename-input";
 import { PreviewPlanPanel, usePreviewPlanSummary } from "./preview-plan-panel";
 import { PreviewRecoveryRegion } from "./preview-plan-recovery";
@@ -39,6 +40,7 @@ import {
   sortSessions,
 } from "./session-sort";
 import { useTranslation } from "react-i18next";
+import { TimedSessionRecoveryIndicator } from "./session-recovery-indicator";
 
 const LABEL_SEPARATOR = " \u2022 ";
 const PLAN_TAB_ID = "plan";
@@ -139,21 +141,31 @@ function useBuildPreviewTabs({
   isPrimarySession: (session: TaskSession) => boolean;
   dialogs: PreviewDialogsState;
 }): SessionTab[] {
+  const titles = useSessionTitles(sortedSessions);
   return useMemo(
     () =>
       sortedSessions.map((session) => {
         const profile = session.agent_profile_id ? profilesById[session.agent_profile_id] : null;
-        // Custom name wins over the agent-derived label, mirroring the
-        // full-page tab title (resolveSessionTabTitle) so a rename is
-        // visible here, not just persisted.
-        const label = session.name || resolveProfileSubLabel(session, profile, agentLabelsById);
+        const label =
+          titles[session.id] || resolveProfileSubLabel(session, profile, agentLabelsById);
+
         return {
           id: session.id,
+          truncate: !session.name,
           label,
-          icon: isSessionActive(session.state) ? (
-            <RunningSpinner />
-          ) : (
-            <SessionAgentLogo profile={profile} />
+          icon: (
+            <span className="inline-flex min-w-0 items-center gap-1">
+              {isSessionActive(session.state) ? (
+                <RunningSpinner />
+              ) : (
+                <SessionAgentLogo profile={profile} />
+              )}
+              <TimedSessionRecoveryIndicator
+                session={session}
+                sessionName={label}
+                testId={`preview-session-tab-recovery-${session.id}`}
+              />
+            </span>
           ),
           testId: `preview-session-tab-${session.id}`,
           className: PREVIEW_TAB_CLASS_NAME,
@@ -171,7 +183,7 @@ function useBuildPreviewTabs({
           content:
             dialogs.renamingSessionId === session.id ? (
               <TabRenameInput
-                initial={label}
+                initial={session.name || label}
                 seqBadge={null}
                 onCommit={dialogs.handleCommitRename}
                 onCancel={() => dialogs.setRenamingSessionId(null)}
@@ -181,7 +193,7 @@ function useBuildPreviewTabs({
             ) : undefined,
         };
       }),
-    [sortedSessions, agentLabelsById, profilesById, taskId, isPrimarySession, dialogs],
+    [sortedSessions, titles, agentLabelsById, profilesById, taskId, isPrimarySession, dialogs],
   );
 }
 
@@ -217,10 +229,10 @@ function PreviewSessionTabDialogHost({
     : null;
   return (
     <SessionTabDialogs
-      confirmDelete={false}
-      menuDeleteOpen={dialogs.menuDeleteState !== null}
-      menuDeleteAnchorRef={dialogs.menuDeleteAnchorRef}
-      menuDeleteFocusBoundaryRef={dialogs.menuDeleteFocusBoundaryRef}
+      deleteOpen={dialogs.menuDeleteState !== null}
+      deleteAnchorRef={dialogs.menuDeleteAnchorRef}
+      deleteFocusBoundaryRef={dialogs.menuDeleteFocusBoundaryRef}
+      sessionState={deleteTargetSession?.state ?? null}
       setConfirmDelete={dialogs.handleMenuDeleteOpenChange}
       isPrimary={deleteTargetSession ? isPrimarySession(deleteTargetSession) : false}
       sessionCount={sortedSessions.length}

@@ -1,3 +1,4 @@
+import { openPhoneTaskContext, openPhoneTaskSwitcher } from "../helpers/phone-task-navigation";
 import { type Locator, type Page, errors, expect } from "@playwright/test";
 import { FileTreePage } from "./file-tree-page";
 import { NewSessionDialogPage } from "./new-session-dialog-page";
@@ -49,8 +50,8 @@ export class SessionPage {
   get portForwardingMenuItem() {
     return this.page.getByTestId("port-forwarding-menu-item");
   }
-  get mobileSessionMenu() {
-    return this.page.getByTestId("mobile-task-picker-trigger");
+  openPhoneTaskSwitcher(action: "tap" | "click" = "tap") {
+    return openPhoneTaskSwitcher(this.page, action);
   }
   get mobilePanels() {
     return this.page.getByTestId("mobile-task-views-trigger");
@@ -458,11 +459,18 @@ export class SessionPage {
       .filter({ has: this.page.getByTestId(testId) });
   }
 
-  /** Foreground or detached-background working status indicator. */
-  agentStatus(): Locator {
-    return this.page.getByRole("status", {
-      name: /Agent is (starting|running)|Background work is running/,
-    });
+  /** Active work indicator, shown on the current activity or during a quiet gap. */
+  agentStatus(scope: Page | Locator = this.page): Locator {
+    return scope
+      .getByRole("status", {
+        name: /Working|Agent is (starting|running)|Background work is running/,
+      })
+      .or(scope.getByTestId("activity-active-indicator"));
+  }
+
+  /** Status announcement for detached background work. */
+  backgroundWorkStatus(): Locator {
+    return this.page.getByRole("status", { name: "Background work is running" });
   }
 
   /** Divider that appears after the "New session started" status message is rendered. */
@@ -1002,11 +1010,14 @@ export class SessionPage {
     );
   }
 
-  /** Header unlink control for the selected PR in the multi-PR popover. */
+  /** Actions menu button in the selected PR's popover header. */
+  prPopoverActions(): Locator {
+    return this.prTopbarPopoverAggregate().getByTestId("pr-popover-menu");
+  }
+
+  /** Unlink item in the selected PR's actions menu, which renders in a portal. */
   prMultiPopoverRemove(owner: string, repo: string, prNumber: number): Locator {
-    return this.prTopbarPopoverAggregate().getByTestId(
-      `pr-popover-remove-${owner}-${repo}-${prNumber}`,
-    );
+    return this.page.getByTestId(`pr-popover-remove-${owner}-${repo}-${prNumber}`);
   }
 
   /**
@@ -1172,7 +1183,11 @@ export class SessionPage {
   /** Open the Changes Diff action in its direct or width-aware overflow presentation. */
   async openChangesDiff(): Promise<void> {
     const direct = this.changes.getByRole("button", { name: "Diff", exact: true });
-    const overflow = this.changes.getByTestId("panel-header-overflow").first();
+    // The view settings button is also inline; it offers Diff only while overflowed.
+    const overflow = this.changes
+      .locator('[data-testid="changes-panel-toolbar"][data-panel-overflow="true"]')
+      .getByTestId("changes-view-settings")
+      .first();
     await expect
       .poll(async () => (await direct.isVisible()) || (await overflow.isVisible()), {
         timeout: 15_000,
@@ -1823,7 +1838,7 @@ export class SessionPage {
 
   /** Open handoff dialog via mobile session row actions menu. */
   async openMobileHandoffDialog(sessionId: string, profileId: string): Promise<void> {
-    await this.page.getByTestId("mobile-sessions-pill").click();
+    await openPhoneTaskContext(this.page, "click");
     const row = this.page.getByTestId(`mobile-session-row-${sessionId}`);
     await row.getByRole("button", { name: "Session actions" }).click();
     await this.handoffSubmenu().hover();
@@ -1832,9 +1847,10 @@ export class SessionPage {
 
   /** Open the New Agent dialog from the phone session controls. */
   async openMobileNewSessionDialog(): Promise<void> {
-    await this.page.getByTestId("mobile-sessions-pill").tap();
+    await openPhoneTaskContext(this.page);
     const launchButton = this.page.getByTestId("mobile-launch-session");
     await expect(launchButton).toBeVisible();
+    expect((await launchButton.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
     await launchButton.tap();
     await expect(this.page.getByTestId("task-description-input")).toBeVisible();
   }

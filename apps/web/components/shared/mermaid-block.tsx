@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, useCallback, type ReactNode } from "react";
+import {
+  useMemo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useCallback,
+  type ReactNode,
+} from "react";
 import { useTheme } from "@/components/theme/app-theme";
 import { IconZoomIn, IconZoomOut, IconCode } from "@tabler/icons-react";
 import {
@@ -13,12 +21,39 @@ import {
 } from "./mermaid-utils";
 import { bindMermaidFrameResize } from "./mermaid-frame-resize";
 import { bindMermaidPinch } from "./mermaid-pinch";
-import { useMermaidScale, useMermaidViewportWidth } from "./mermaid-block-hooks";
+import {
+  useMermaidFrameAllowance,
+  useMermaidScale,
+  useMermaidViewportWidth,
+} from "./mermaid-block-hooks";
 import { useToast } from "@/components/toast-provider";
 import { showMermaidErrorToast } from "./mermaid-error-toast";
 import { useTranslation } from "react-i18next";
 
 type MermaidAPI = typeof import("mermaid").default;
+
+function mermaidConfig(darkMode: boolean): import("mermaid").MermaidConfig {
+  return {
+    startOnLoad: false,
+    securityLevel: "loose",
+    theme: "base",
+    themeVariables: {
+      darkMode,
+      fontFamily: "system-ui, sans-serif",
+      fontSize: "16px",
+      background: darkMode ? "#1c1c1e" : "#ffffff",
+      primaryColor: darkMode ? "#18343e" : "#ecf9fc",
+      primaryBorderColor: darkMode ? "#4595a9" : "#4793a5",
+      primaryTextColor: darkMode ? "#e1f6fc" : "#163a46",
+      lineColor: darkMode ? "#9baec0" : "#526579",
+      edgeLabelBackground: darkMode ? "#1c1c1e" : "#ffffff",
+      secondaryColor: darkMode ? "#273646" : "#eaf1fa",
+      tertiaryColor: darkMode ? "#222830" : "#f5f8fc",
+      doneTaskBkgColor: darkMode ? "#273646" : "#eaf1fa",
+    },
+    themeCSS: ".node rect.basic { rx: 8px; ry: 8px; }",
+  };
+}
 
 let mermaidPromise: Promise<MermaidAPI> | null = null;
 let mermaidIdCounter = 0;
@@ -94,7 +129,6 @@ function useMermaidRender(
     }
 
     let cancelled = false;
-    const theme = resolvedTheme === "dark" ? "dark" : "default";
     let sanitizedCode = sanitizeMermaidCode(code);
 
     const timer = setTimeout(() => {
@@ -107,7 +141,7 @@ function useMermaidRender(
               })
             : { diagramSource: code };
           if (cancelled) return null;
-          mermaid.initialize({ startOnLoad: false, theme, securityLevel: "loose" });
+          mermaid.initialize(mermaidConfig(resolvedTheme === "dark"));
           sanitizedCode = sanitizeMermaidCode(selection.diagramSource);
           const rendered = await mermaid.render(id, sanitizedCode);
           return { rendered, selection };
@@ -212,11 +246,14 @@ export function MermaidBlock({ code, taskId, renderFollowingMarkdown }: MermaidB
       allowRecovery: renderFollowingMarkdown !== undefined,
     },
   );
+  // A fresh innerHTML object would replace the SVG on every streamed text update.
+  const svgMarkup = useMemo(() => ({ __html: svg ?? "" }), [svg]);
   const viewportWidth = useMermaidViewportWidth(scrollRegionElement);
   const { scale, fitScale, zoomBy, zoomIn, zoomOut, zoomReset, resetAutoScale } = useMermaidScale(
     svgSize,
     viewportWidth,
   );
+  const frameAllowance = useMermaidFrameAllowance(svgSize, fitScale, viewportWidth);
 
   useLayoutEffect(() => {
     if (scrollRegionElement && svg && !showCode)
@@ -271,16 +308,12 @@ export function MermaidBlock({ code, taskId, renderFollowingMarkdown }: MermaidB
           style={{
             display: showCode ? "none" : undefined,
             height: svgSize
-              ? `var(--mermaid-frame-height, min(calc(${svgSize.h * fitScale}px + 1.5rem), 50dvh))`
+              ? `var(--mermaid-frame-height, calc(${svgSize.h * fitScale + frameAllowance}px + 1.5rem))`
               : undefined,
           }}
         >
-          <div style={wrapperStyle}>
-            <div
-              ref={containerRef}
-              style={containerStyle}
-              dangerouslySetInnerHTML={{ __html: svg ?? "" }}
-            />
+          <div className="mx-auto" style={wrapperStyle}>
+            <div ref={containerRef} style={containerStyle} dangerouslySetInnerHTML={svgMarkup} />
           </div>
         </div>
         {svg && !showCode && scrollRegionElement && (

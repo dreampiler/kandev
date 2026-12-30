@@ -33,6 +33,7 @@ import (
 	"github.com/kandev/kandev/internal/common/mcpurl"
 	"github.com/kandev/kandev/internal/common/opencode"
 	"github.com/kandev/kandev/internal/common/sshlaunch"
+	"github.com/kandev/kandev/internal/common/subproc"
 	"github.com/kandev/kandev/internal/gitconfigenv"
 	"github.com/kandev/kandev/internal/githubauth"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
@@ -348,6 +349,10 @@ type InstanceConfig struct {
 	// AutoApprovePermissions auto-approves permission requests
 	AutoApprovePermissions bool
 
+	// PermissionTimeout overrides how long provider permission callbacks wait.
+	// Zero uses the adapter default.
+	PermissionTimeout time.Duration `json:"-"`
+
 	// ShellEnabled enables auto-shell feature
 	ShellEnabled bool
 
@@ -405,6 +410,10 @@ type InstanceConfig struct {
 	// TaskID is the task ID for this agent instance (used in MCP plan tool calls)
 	TaskID string
 
+	// WorkspaceID is the stable host workspace owner bound to this instance.
+	// It scopes provider usage identity separately from per-session IDs.
+	WorkspaceID string
+
 	// ContinueCommand is the command template for follow-up prompts in one-shot agents.
 	// When set, the adapter spawns a new process per prompt using this command for
 	// continuation (thread ID appended at runtime). No production adapter is
@@ -445,7 +454,9 @@ type InstanceConfig struct {
 	McpProviders []string
 
 	// McpProfile is the backend-owned typed MCP tool profile.
-	McpProfile *mcpprofile.Context
+	RichOutputPublication bool
+	McpProfile            *mcpprofile.Context
+	ProviderMCP           *ProviderMCPConfig `json:"-"`
 
 	// ProjectMCPDelivery is execution-bound evidence that the host materialized
 	// the bound built-in packages into a project configuration file. It is
@@ -518,6 +529,8 @@ type InstanceConfig struct {
 	// DeliveryStreamID is the generation-scoped durable event stream identity.
 	// It remains stable when agentctl is replaced within the same generation.
 	DeliveryStreamID string
+	// DeliveryJournalSetAsideID authorizes replacing a damaged journal.
+	DeliveryJournalSetAsideID string
 
 	// DeliveryIncarnationID identifies the owning Kandev session incarnation.
 	DeliveryIncarnationID string
@@ -887,6 +900,9 @@ func applyOverrides(cfg *InstanceConfig, overrides *InstanceOverrides) {
 	if overrides.TaskID != "" {
 		cfg.TaskID = overrides.TaskID
 	}
+	if overrides.WorkspaceID != "" {
+		cfg.WorkspaceID = overrides.WorkspaceID
+	}
 	if overrides.DisableAskQuestion {
 		cfg.DisableAskQuestion = true
 	}
@@ -911,6 +927,7 @@ func applyOverrides(cfg *InstanceConfig, overrides *InstanceOverrides) {
 	if overrides.McpProviders != nil {
 		cfg.McpProviders = mcpproviders.Normalize(overrides.McpProviders)
 	}
+	cfg.RichOutputPublication = overrides.RichOutputPublication
 	if overrides.McpProfile != nil {
 		profileContext := mcpprofile.Normalize(*overrides.McpProfile)
 		cfg.McpProfile = &profileContext
@@ -960,6 +977,9 @@ func applyOverrides(cfg *InstanceConfig, overrides *InstanceOverrides) {
 	if overrides.DurableJournalInitialize != nil {
 		value := *overrides.DurableJournalInitialize
 		cfg.DurableJournalInitialize = &value
+	}
+	if overrides.DeliveryJournalSetAsideID != "" {
+		cfg.DeliveryJournalSetAsideID = overrides.DeliveryJournalSetAsideID
 	}
 	if overrides.DeliveryStreamID != "" {
 		cfg.DeliveryStreamID = overrides.DeliveryStreamID
@@ -1015,6 +1035,7 @@ type InstanceOverrides struct {
 	McpServers                   []McpServerConfig
 	SessionID                    string
 	TaskID                       string
+	WorkspaceID                  string
 	DisableAskQuestion           bool
 	PromptSuggestions            bool
 	CopilotNativeSessionEvents   bool
@@ -1023,6 +1044,7 @@ type InstanceOverrides struct {
 	AssumeMcpHttp                bool
 	McpMode                      string
 	McpProviders                 []string
+	RichOutputPublication        bool
 	McpProfile                   *mcpprofile.Context
 	NamespacesMCPToolsByServer   bool
 	RequiresProcessKill          bool
@@ -1038,6 +1060,7 @@ type InstanceOverrides struct {
 	TaskWorkspaceRoot            string
 	DurableJournalPath           string
 	DurableJournalInitialize     *bool
+	DeliveryJournalSetAsideID    string
 	DeliveryStreamID             string
 	DeliveryIncarnationID        string
 	DeliveryHarnessGeneration    uint64
@@ -1158,6 +1181,7 @@ func destinationEnvMap() map[string]string {
 }
 
 func collectAgentEnvWithPolicy(additional map[string]string, instance bool, policy InstanceAgentEnvPolicy) ([]string, error) {
+	additional = subproc.WithoutAutolaunchSessionBus(additional)
 	envMap := destinationEnvMap()
 
 	if instance {
@@ -1176,7 +1200,10 @@ func collectAgentEnvWithPolicy(additional map[string]string, instance bool, poli
 	if err != nil {
 		return nil, fmt.Errorf("compose indexed Git config: %w", err)
 	}
-	if envMap[githubauth.CredentialBrokerURLEnv] != "" {
+	if envMap[githubauth.CredentialBrokerURLEnv] != "" || envMap[githubauth.CredentialScratchDeniedEnv] == "1" {
+		if envMap[githubauth.CredentialCLIShimDirEnv] == "" && (envMap[githubauth.CredentialScratchDeniedEnv] == "1" || githubauth.HasScratchCLIScope(envMap)) {
+			return nil, fmt.Errorf("managed workspace GitHub CLI is unavailable: restart agentctl")
+		}
 		ActivateManagedGitTools(
 			envMap,
 			envMap[githubauth.CredentialCLIShimDirEnv],

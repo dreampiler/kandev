@@ -181,6 +181,7 @@ type Submission struct {
 type Journal struct {
 	mu                       sync.RWMutex
 	db                       *bolt.DB
+	file                     os.FileInfo
 	pageSize                 int64
 	config                   Config
 	diskCapacityMu           sync.Mutex
@@ -190,6 +191,7 @@ type Journal struct {
 	diskPendingBytes         int64
 	diskReusablePendingBytes int64
 	diskWrittenBytes         int64
+	coverage                 operationCoverage
 }
 
 func Open(config Config) (journal *Journal, err error) {
@@ -242,12 +244,12 @@ func Open(config Config) (journal *Journal, err error) {
 			return os.OpenFile(path, flags&^os.O_CREATE, mode)
 		}
 	}
-	db, err := bolt.Open(config.Path, 0o600, options)
+	db, file, err := openDatabase(config.Path, options)
 	if err != nil {
 		return nil, newOpenError(config.Path, config.OpenTimeout, time.Since(started), fmt.Errorf("open delivery journal: %w", err))
 	}
 	// Page size is immutable; Info also reads the mapping, so capture it before concurrent writes.
-	journal = &Journal{db: db, pageSize: int64(db.Info().PageSize), config: config}
+	journal = &Journal{db: db, file: file, pageSize: int64(db.Info().PageSize), config: config}
 	err = journal.openValidated(legacyOwner)
 	if err != nil {
 		_ = db.Close()
@@ -261,6 +263,10 @@ func Open(config Config) (journal *Journal, err error) {
 		if markerErr := writeJournalInitializedMarker(config.Path); markerErr != nil {
 			_ = db.Close()
 			return nil, newOpenError(config.Path, config.OpenTimeout, time.Since(started), markerErr)
+		}
+		// An abandoned copy only uses space, so it must not prevent recovery.
+		if scratchErr := removeAbandonedReclaim(config.Path); scratchErr != nil {
+			RecordJournalError(classifyJournalError(scratchErr))
 		}
 	}
 	journal.refreshMetrics()
@@ -467,10 +473,13 @@ func validateExistingJournal(tx *bolt.Tx, meta *bolt.Bucket, version []byte) err
 		return ErrJournalCorrupt
 	}
 	switch got := binary.BigEndian.Uint32(version); {
-	case got > CurrentVersion:
+	case got > providerMCPJournalVersion:
 		return ErrJournalNewerVersion
 	case got < 1:
 		return ErrJournalCorrupt
+	}
+	if err := validateProviderReaderRequirement(tx, binary.BigEndian.Uint32(version)); err != nil {
+		return err
 	}
 	if err := validateJournalBuckets(tx); err != nil {
 		return err
@@ -485,7 +494,11 @@ func validateExistingJournal(tx *bolt.Tx, meta *bolt.Bucket, version []byte) err
 		return err
 	}
 	var encoded [4]byte
-	binary.BigEndian.PutUint32(encoded[:], CurrentVersion)
+	required := CurrentVersion
+	if binary.BigEndian.Uint32(version) > required {
+		required = binary.BigEndian.Uint32(version)
+	}
+	binary.BigEndian.PutUint32(encoded[:], required)
 	return meta.Put(keyVersion, encoded[:])
 }
 
@@ -505,10 +518,13 @@ func validateExistingJournalReadOnly(tx *bolt.Tx, meta *bolt.Bucket, version []b
 		return ErrJournalCorrupt
 	}
 	switch got := binary.BigEndian.Uint32(version); {
-	case got > CurrentVersion:
+	case got > providerMCPJournalVersion:
 		return ErrJournalNewerVersion
 	case got < 1:
 		return ErrJournalCorrupt
+	}
+	if err := validateProviderReaderRequirement(tx, binary.BigEndian.Uint32(version)); err != nil {
+		return err
 	}
 	if err := validateJournalBuckets(tx); err != nil {
 		return err
@@ -551,6 +567,11 @@ func calculateJournalAccounting(tx *bolt.Tx) (total, legacyEventOnly int64, err 
 	}); err != nil {
 		return 0, 0, ErrJournalCorrupt
 	}
+	receipts, err := providerReceiptAccounting(tx)
+	if err != nil {
+		return 0, 0, err
+	}
+	total += receipts
 	if operations := tx.Bucket(bucketOperations); operations != nil {
 		if err := operations.ForEach(func(streamID, value []byte) error {
 			if value != nil {
@@ -644,19 +665,19 @@ func (j *Journal) Compact(ctx context.Context) error {
 	}
 	j.db = nil
 	if err := os.Rename(temporaryPath, j.config.Path); err != nil {
-		reopened, reopenErr := bolt.Open(j.config.Path, 0o600, &bolt.Options{Timeout: j.config.OpenTimeout, NoSync: false})
+		reopened, file, reopenErr := openDatabase(j.config.Path, &bolt.Options{Timeout: j.config.OpenTimeout, NoSync: false})
 		if reopenErr == nil {
-			j.db = reopened
+			j.db, j.file = reopened, file
 			j.pageSize = int64(reopened.Info().PageSize)
 		}
 		return errors.Join(fmt.Errorf("replace compacted journal: %w", err), reopenErr)
 	}
-	reopened, err := bolt.Open(j.config.Path, 0o600, &bolt.Options{Timeout: j.config.OpenTimeout, NoSync: false})
+	reopened, file, err := openDatabase(j.config.Path, &bolt.Options{Timeout: j.config.OpenTimeout, NoSync: false})
 	if err != nil {
 		j.db = nil
 		return fmt.Errorf("reopen compacted journal: %w", err)
 	}
-	j.db = reopened
+	j.db, j.file = reopened, file
 	j.pageSize = int64(reopened.Info().PageSize)
 	return nil
 }

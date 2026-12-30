@@ -61,6 +61,7 @@ import type { TaskCreateLastUsedSourceApi } from "@/lib/types/http-user-settings
 import type { ExecutorSourcePolicy } from "@/components/task-create-dialog-executor-source-policy";
 import type { RepositoryCloneSourceState } from "@/hooks/domains/repositories/use-repository-clone-source";
 import type { TaskCreateRecovery } from "@/components/task-create-dialog-recovery";
+import type { EnvironmentSetupReadinessResponse } from "@/lib/api/domains/environment-setup-api";
 
 export type TaskCreateSubmit = (
   payload: Parameters<typeof createTask>[0],
@@ -80,6 +81,7 @@ export type TaskEditTarget = {
   descriptionTruncated?: boolean;
   workflowStepId: string;
   state?: Task["state"];
+  priority?: TaskPriority;
   manualStartRequired?: boolean;
   repositoryId?: string;
   repositories?: TaskRepositorySnapshot[];
@@ -174,6 +176,7 @@ export type TaskCreateWorkflowStepsResult = {
 export type TaskCreateDialogInitialValues = {
   title: string;
   description?: string;
+  priority?: TaskPriority;
   /** Create-mode source preset: start without a repository in a scratch workspace. */
   noRepository?: boolean;
   /** Create-mode launch hint; the dialog resolves a capable local profile by type. */
@@ -539,6 +542,10 @@ export type DialogFormState = {
   setWorkflowAgentProfileId: (v: string) => void;
   /** Clear draft on successful submission (before closing dialog) */
   clearDraft: () => void;
+  /** Preserve edited repository contents before the cancel handler resets the form. */
+  preserveRepositoryDraft?: () => void;
+  /** Skip last-used sources for the workspace while its canceled draft is restored. */
+  isRepositoryDraftRestoredForWorkspace?: (workspaceId: string | null) => boolean;
   /** Local executor only: opt-in to discard local changes and start the task on a new branch */
   freshBranchEnabled: boolean;
   setFreshBranchEnabled: (v: boolean) => void;
@@ -657,6 +664,8 @@ export type SubmitHandlersDeps = {
   setFetchedSteps: (v: null) => void;
   setInitialWorkspaceLayout: (v: InitialWorkspaceLayout) => void;
   clearDraft: () => void;
+  /** Preserve the current source selection before cancel resets the form. */
+  preserveRepositoryDraft?: () => void;
   freshBranchEnabled: boolean;
   isLocalExecutor: boolean;
   /** True when the selected executor materializes local repositories from origin. */
@@ -705,7 +714,22 @@ import type { useKeyboardShortcutHandler } from "@/hooks/use-keyboard-shortcut";
  * orchestrator over many sibling modules and this is the largest type
  * surface left in it.
  */
+export type TaskCreateEnvironmentSetupReadinessView = {
+  profileId: string;
+  profileName?: string | null;
+  startingAgentProfileId?: string;
+  loading: boolean;
+  error?: boolean;
+  response: EnvironmentSetupReadinessResponse | null;
+  onTestAgent: (agentProfileId: string) => void | Promise<void>;
+  onRetry?: () => void;
+};
+
 export type DialogFormBodyProps = {
+  /** Enables the phone writing canvas and fixed options drawer entry point. */
+  mobileWritingSpace?: boolean;
+  mobileOptionsOpen?: boolean;
+  onMobileOptionsOpenChange?: (open: boolean) => void;
   isSessionMode: boolean;
   isCreateMode: boolean;
   isEditMode: boolean;
@@ -731,6 +755,7 @@ export type DialogFormBodyProps = {
   workflows: WorkflowsState["items"];
   snapshots: KanbanMultiState["snapshots"];
   effectiveWorkflowId: string | null;
+  effectiveAgentProfileId: string;
   launchPreview: TaskCreateLaunchPreview | null;
   fs: DialogFormState;
   editDependencies: TaskEditDialogDependenciesState;
@@ -825,4 +850,6 @@ export type DialogFormBodyProps = {
   runnerIneligibleReason: string;
   /** Whether the parent workspace layout control is available for this form. */
   initialWorkspaceLayoutMode: InitialWorkspaceLayoutMode;
+  /** Workflow agent readiness rows evaluated for a remote profile. */
+  environmentSetupReadiness?: TaskCreateEnvironmentSetupReadinessView;
 };

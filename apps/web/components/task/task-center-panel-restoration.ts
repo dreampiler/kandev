@@ -3,7 +3,8 @@
 import {
   shouldOpenFilePreview,
   previewFileState,
-  canFindViewerForFileType,
+  canRestoreFilePreview,
+  tooLargeFileState,
 } from "@/lib/plugins/file-viewer-selection";
 
 import type { StoreApi } from "zustand";
@@ -114,8 +115,10 @@ export async function loadSavedFileTabs(
               ? savedTab.renderedPreview
               : undefined,
         });
-      } catch {
-        if (canFindViewerForFileType(savedTab.path)) {
+      } catch (error) {
+        const tooLarge = tooLargeFileState(error, savedTab.path, savedTab.repo);
+        if (tooLarge) loadedTabs[index] = installFileEditorTab(tooLarge);
+        else if (isCurrent() && (await canRestoreFilePreview(savedTab.path)) && isCurrent()) {
           loadedTabs[index] = installFileEditorTab(previewFileState(savedTab.path, savedTab.repo));
         }
       }

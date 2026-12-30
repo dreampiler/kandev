@@ -1,8 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { TokenUsageDisplay } from "./token-usage-display";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  IconAlertTriangle,
   IconAt,
   IconCheck,
   IconDots,
@@ -18,9 +21,14 @@ import { MobilePickerSheet } from "../mobile/mobile-picker-sheet";
 import type { MobileToolbarProps } from "./chat-input-toolbar-mobile";
 import { ContextPopover } from "./context-popover";
 import { ResetContextButton } from "./reset-context-button";
+import { McpProgressMarker } from "./mcp-explorer/mcp-composer-progress";
 import { ChatInputPluginActions } from "./chat-input-plugin-actions";
 import { McpServerExplorer } from "./mcp-explorer/mcp-server-explorer";
-import { buildMcpExplorerServers } from "./mcp-explorer/mcp-explorer-view-model";
+import { McpPolicyBadge } from "./mcp-explorer/mcp-policy-notice";
+import {
+  buildMcpExplorerServers,
+  mcpPolicyExclusions,
+} from "./mcp-explorer/mcp-explorer-view-model";
 import {
   mcpSelectionMarker,
   mcpSelectionStateLabelKey,
@@ -55,8 +63,7 @@ function PlanCommands({ toolbar, close }: { toolbar: MobileToolbarProps; close: 
   );
 }
 
-function KeyboardDockedPluginActions({ toolbar }: { toolbar: MobileToolbarProps }) {
-  if (!toolbar.keyboardDocked || toolbar.hideAgentControls) return null;
+function PhonePluginActions({ toolbar }: { toolbar: MobileToolbarProps }) {
   return (
     <ChatInputPluginActions
       sessionId={toolbar.sessionId}
@@ -72,21 +79,10 @@ function KeyboardDockedPluginActions({ toolbar }: { toolbar: MobileToolbarProps 
   );
 }
 
-function ToolRows({
-  toolbar,
-  close,
-  resetPending,
-  setResetPending,
-  launch,
-}: {
-  toolbar: MobileToolbarProps;
-  close: () => void;
-  resetPending: boolean;
-  setResetPending: (pending: boolean) => void;
-  launch: () => void;
-}) {
+type PhoneToolsProps = MobileToolbarProps & { compactUsage: boolean };
+
+function PlanTools({ toolbar, close }: { toolbar: MobileToolbarProps; close: () => void }) {
   const { t } = useTranslation();
-  const state = toolbar.mcpSelection?.state;
   return (
     <>
       {!toolbar.hidePlanMode && (
@@ -109,7 +105,87 @@ function ToolRows({
         </Button>
       )}
       <PlanCommands toolbar={toolbar} close={close} />
-      <KeyboardDockedPluginActions toolbar={toolbar} />
+    </>
+  );
+}
+
+function PhoneMcpRow({
+  toolbar,
+  policyBlocked,
+  close,
+  launch,
+}: {
+  toolbar: PhoneToolsProps;
+  policyBlocked: boolean;
+  close: () => void;
+  launch: () => void;
+}) {
+  const { t } = useTranslation();
+  const state = toolbar.mcpSelection?.state;
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className={row}
+      data-testid="mcp-status-trigger"
+      onClick={() => {
+        close();
+        launch();
+      }}
+    >
+      <IconPlugConnected />
+      {t("task:mcpServers")}
+      {policyBlocked && (
+        <IconAlertTriangle
+          data-testid="mcp-policy-row-warning"
+          className="shrink-0 text-amber-600 dark:text-amber-400"
+          aria-label={t("task:mcpPolicyHint")}
+          role="img"
+        />
+      )}
+      {state && <span className="ml-auto text-xs">{t(mcpSelectionStateLabelKey(state))}</span>}
+    </Button>
+  );
+}
+
+function ToolRows({
+  policyBlocked,
+  pluginHost,
+  toolbar,
+  close,
+  resetPending,
+  setResetPending,
+  launch,
+}: {
+  policyBlocked: boolean;
+  pluginHost: HTMLDivElement;
+  toolbar: PhoneToolsProps;
+  close: () => void;
+  resetPending: boolean;
+  setResetPending: (pending: boolean) => void;
+  launch: () => void;
+}) {
+  const { t } = useTranslation();
+  const mountPlugins = useCallback(
+    (target: HTMLDivElement | null) => {
+      if (!target) return;
+      target.appendChild(pluginHost);
+      return () => pluginHost.remove();
+    },
+    [pluginHost],
+  );
+  return (
+    <>
+      <PlanTools toolbar={toolbar} close={close} />
+      <div ref={mountPlugins} />
+      {toolbar.compactUsage && (
+        <TokenUsageDisplay
+          sessionId={toolbar.sessionId}
+          detailActive={false}
+          variant="row"
+          className={row + " px-3"}
+        />
+      )}
       <Button
         type="button"
         variant="ghost"
@@ -121,20 +197,7 @@ function ToolRows({
         {t("task:sessionContext")}
         {toolbar.contextCount > 0 && <span className="ml-auto">{toolbar.contextCount}</span>}
       </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        className={row}
-        data-testid="mcp-status-trigger"
-        onClick={() => {
-          close();
-          launch();
-        }}
-      >
-        <IconPlugConnected />
-        {t("task:mcpServers")}
-        {state && <span className="ml-auto text-xs">{t(mcpSelectionStateLabelKey(state))}</span>}
-      </Button>
+      <PhoneMcpRow toolbar={toolbar} policyBlocked={policyBlocked} close={close} launch={launch} />
       {!toolbar.isAgentBusy && (
         <>
           <Button
@@ -170,12 +233,102 @@ function ToolRows({
   );
 }
 
-export function PhoneComposerTools(props: MobileToolbarProps) {
+function MoreIcon({ toolbar: props, usageId }: { toolbar: PhoneToolsProps; usageId: string }) {
+  const { t } = useTranslation();
+  const marker = mcpSelectionMarker(props.mcpSelection?.state);
+  return (
+    <>
+      {props.compactUsage && (
+        <span id={usageId} className="contents">
+          <TokenUsageDisplay
+            sessionId={props.sessionId}
+            detailActive={props.detailActive}
+            variant="indicator"
+          />
+        </span>
+      )}
+      <IconDots />
+      {props.mcpSelection?.state && (
+        <span className="sr-only" role="status">
+          {t(mcpSelectionStateLabelKey(props.mcpSelection.state))}
+        </span>
+      )}
+      <McpProgressMarker>
+        {(props.contextCount > 0 || props.planModeEnabled || marker) && (
+          <span
+            data-testid={marker ? "mcp-selection-marker" : undefined}
+            data-state={marker}
+            className="absolute right-0 top-0 rounded-full bg-primary px-1 text-[10px] text-primary-foreground"
+          >
+            {marker ? "!" : props.contextCount || <IconFileTextSpark className="size-3" />}
+          </span>
+        )}
+      </McpProgressMarker>
+    </>
+  );
+}
+
+function usePhonePlugins(capability: MobileToolbarProps["composerCapability"], context: boolean) {
+  // The sheet unmounts on dismissal. A session-owned portal keeps active tools alive.
+  const [pluginHost] = useState(() => {
+    const host = document.createElement("div");
+    host.className = "flex flex-wrap items-center gap-1";
+    return host;
+  });
+  const [open, setOpen] = useState(false);
+  const restoreEditor = useRef(false);
+  // Plugins can retain the capability while Session context owns focus.
+  const contextOpen = useRef(context);
+  useLayoutEffect(() => {
+    contextOpen.current = context;
+    if (context) restoreEditor.current = false;
+  }, [context]);
+  const composer = useMemo(
+    () =>
+      capability && {
+        ...capability,
+        focus: () => {
+          if (contextOpen.current) return { status: "unavailable" as const };
+          const result = capability.focus();
+          if (result.status === "focused") {
+            restoreEditor.current = true;
+            setOpen(false);
+          }
+          return result;
+        },
+      },
+    [capability],
+  );
+  return { pluginHost, composer, open, setOpen, restoreEditor };
+}
+
+function CloseToolsButton({ close }: { close: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <Button
+      type="button"
+      size="icon"
+      variant="ghost"
+      className="min-h-11 min-w-11"
+      aria-label={t("common:close")}
+      onClick={close}
+    >
+      <IconX />
+    </Button>
+  );
+}
+
+export function PhoneComposerTools(props: PhoneToolsProps) {
+  const usageId = useId();
+  const policyId = useId();
+  const exclusions = mcpPolicyExclusions(props.mcpAttachmentHistory);
+  const { pluginHost, composer, open, setOpen, restoreEditor } = usePhonePlugins(
+    props.composerCapability,
+    props.contextPopoverOpen,
+  );
   const { t } = useTranslation();
   const [resetPending, setResetPending] = useState(false);
-  const [open, setOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
-  const marker = mcpSelectionMarker(props.mcpSelection?.state);
   const context = props.contextPopoverOpen;
   const title = t("task:moreActions");
   function close() {
@@ -183,87 +336,83 @@ export function PhoneComposerTools(props: MobileToolbarProps) {
     if (context) props.onContextPopoverOpenChange(false);
   }
   return (
-    <McpServerExplorer
-      trigger={null}
-      servers={buildMcpExplorerServers(props.mcpServers, props.mcpAttachmentHistory)}
-      selection={props.mcpSelection}
-      phoneLauncher={(launch, exploring) => (
-        <>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            ref={ref}
-            data-testid="phone-composer-more"
-            aria-label={title}
-            aria-expanded={open || context}
-            aria-haspopup="dialog"
-            className="relative min-h-11 min-w-11"
-            onClick={() => setOpen(true)}
-          >
-            <IconDots />
-            {props.mcpSelection?.state && (
-              <span className="sr-only" role="status">
-                {t(mcpSelectionStateLabelKey(props.mcpSelection.state))}
-              </span>
-            )}
-            {(props.contextCount > 0 || props.planModeEnabled || marker) && (
-              <span
-                data-testid={marker ? "mcp-selection-marker" : undefined}
-                data-state={marker}
-                className="absolute right-0 top-0 rounded-full bg-primary px-1 text-[10px] text-primary-foreground"
-              >
-                {marker ? "!" : props.contextCount || <IconFileTextSpark className="size-3" />}
-              </span>
-            )}
-          </Button>
-          <MobilePickerSheet
-            confirmationHost
-            open={open || context}
-            onOpenChange={(next) => {
-              if (!next) close();
-            }}
-            title={context ? t("task:sessionContext") : title}
-            onCloseAutoFocus={(e) => {
-              e.preventDefault();
-              if (!exploring) ref.current?.focus({ preventScroll: true });
-            }}
-            headerAction={
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className="min-h-11 min-w-11"
-                aria-label={t("common:close")}
-                onClick={close}
-              >
-                <IconX />
-              </Button>
-            }
-          >
-            {context ? (
-              <ContextPopover
-                open
-                onOpenChange={props.onContextPopoverOpenChange}
-                trigger={null}
-                sessionId={props.sessionId}
-                planContextEnabled={props.planContextEnabled}
-                contextFiles={props.contextFiles}
-                onToggleFile={props.onToggleFile}
-              />
-            ) : (
-              <ToolRows
-                resetPending={resetPending}
-                setResetPending={setResetPending}
-                toolbar={props}
-                close={close}
-                launch={launch}
-              />
-            )}
-          </MobilePickerSheet>
-        </>
+    <>
+      {createPortal(
+        <PhonePluginActions toolbar={{ ...props, composerCapability: composer }} />,
+        pluginHost,
       )}
-      phoneFocusRef={ref}
-    />
+      <McpServerExplorer
+        trigger={null}
+        exclusions={exclusions}
+        servers={buildMcpExplorerServers(props.mcpServers, props.mcpAttachmentHistory)}
+        selection={props.mcpSelection}
+        phoneLauncher={(launch, exploring) => (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              ref={ref}
+              data-testid="phone-composer-more"
+              aria-label={title}
+              aria-describedby={
+                [props.compactUsage && usageId, exclusions.length > 0 && policyId]
+                  .filter(Boolean)
+                  .join(" ") || undefined
+              }
+              aria-expanded={open || context}
+              aria-haspopup="dialog"
+              className="relative min-h-11 min-w-11"
+              onClick={() => {
+                restoreEditor.current = false;
+                setOpen(true);
+              }}
+            >
+              <McpPolicyBadge id={policyId} active={exclusions.length > 0} />
+              <MoreIcon toolbar={props} usageId={usageId} />
+            </Button>
+            <MobilePickerSheet
+              compactShort
+              bodyClassName="overscroll-contain"
+              confirmationHost
+              open={open || context}
+              onOpenChange={(next) => {
+                if (!next) close();
+              }}
+              title={context ? t("task:sessionContext") : title}
+              onCloseAutoFocus={(e) => {
+                e.preventDefault();
+                if (restoreEditor.current) props.composerCapability?.focus();
+                else if (!exploring) ref.current?.focus({ preventScroll: true });
+              }}
+              headerAction={<CloseToolsButton close={close} />}
+            >
+              {context ? (
+                <ContextPopover
+                  open
+                  onOpenChange={props.onContextPopoverOpenChange}
+                  trigger={null}
+                  sessionId={props.sessionId}
+                  planContextEnabled={props.planContextEnabled}
+                  contextFiles={props.contextFiles}
+                  onToggleFile={props.onToggleFile}
+                />
+              ) : (
+                <ToolRows
+                  policyBlocked={exclusions.length > 0}
+                  pluginHost={pluginHost}
+                  resetPending={resetPending}
+                  setResetPending={setResetPending}
+                  toolbar={props}
+                  close={close}
+                  launch={launch}
+                />
+              )}
+            </MobilePickerSheet>
+          </>
+        )}
+        phoneFocusRef={ref}
+      />
+    </>
   );
 }

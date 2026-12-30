@@ -192,11 +192,21 @@ func (m *Manager) drainAfterDeliveryFailure(
 				return false, false, nil
 			}
 			m.recordAdapterStage()
+			if update.DeliveryFence != nil {
+				update.DeliveryFence(errDeliveryFenceUncertified)
+				continue
+			}
 			update.DeliverySubmissionID = m.deliverySubmissionIDForEvent(update)
 			if !isTerminalDeliveryEvent(update) {
 				if update.DeliverySubmissionID != "" && update.DeliverySubmissionID != failedSubmissionID {
 					// A successor submission owns its own output; leave the drain
 					// and carry it back to the normal loop.
+					return true, false, &update
+				}
+				continue
+			}
+			if update.DeliverySubmissionID != failedSubmissionID {
+				if update.DeliverySubmissionID != "" {
 					return true, false, &update
 				}
 				continue
@@ -215,6 +225,7 @@ func (m *Manager) drainAfterDeliveryFailure(
 }
 
 func (m *Manager) commitDrainedTerminal(update adapter.AgentEvent) bool {
+	m.prepareProviderEvent(&update)
 	update = m.attachDeliveryFailureStorage(update)
 	persisted, err := m.persistDeliveryEvent(update)
 	if err != nil {

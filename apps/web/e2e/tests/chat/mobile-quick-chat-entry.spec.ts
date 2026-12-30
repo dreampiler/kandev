@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { waitForFiniteAnimations } from "../../helpers/animations";
 /**
  * Mobile entry points for Quick Chat.
@@ -18,6 +19,7 @@ import { readDialogRenderingMetrics } from "../../helpers/dialog-webkit-metrics"
 import { SessionPage } from "../../pages/session-page";
 import { assertNoDocumentHorizontalOverflow } from "../../helpers/layout-assertions";
 import {
+  expandBulkTurn,
   readQuickChatViewportLayout,
   sendQuickChatMessage,
   startQuickChatFromSetup,
@@ -90,6 +92,7 @@ test.describe("Quick Chat entry points on mobile", () => {
     await expect(dialog.getByText(/Done\. Emitted 20 messages/)).toBeVisible({ timeout: 30_000 });
     await expect(editor).toHaveText("", { timeout: 15_000 });
 
+    await expandBulkTurn(dialog, true);
     const longChatLayout = await readQuickChatViewportLayout(dialog);
     expect(longChatLayout.messageScrollerScrollHeight).toBeGreaterThan(
       longChatLayout.messageScrollerClientHeight,
@@ -248,7 +251,7 @@ test.describe("Quick Chat entry points on mobile", () => {
     const session = new SessionPage(testPage);
     await session.waitForLoad();
 
-    await testPage.getByTestId("mobile-task-picker-trigger").tap();
+    await openPhoneTaskSwitcher(testPage);
     const sheet = testPage.getByRole("dialog", { name: "Tasks" });
     await expect(sheet).toBeVisible();
     const chat = testPage.getByTestId("mobile-sheet-quick-chat");

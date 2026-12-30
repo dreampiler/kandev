@@ -1,3 +1,4 @@
+import { AutomaticControl, type ControlRuntime } from "./automatic-control.js";
 import {
   CONTEXT_WINDOW_BEHAVIOR,
   CONTEXT_WINDOW_VERSION,
@@ -45,6 +46,7 @@ export function supportsContextWindow(runtimeVersion: string): boolean {
 }
 
 export interface ProductionBehaviorOptions {
+  readonly runtime?: ControlRuntime;
   readonly lookupModelLimit?: ContextModelLimitLookup;
 }
 
@@ -57,9 +59,18 @@ export function productionBehaviors(
   runtimeVersion?: string,
   options: ProductionBehaviorOptions = {},
 ): Behavior[] {
-  const behaviors: Behavior[] = [new ShellOutcomesBehavior()];
+  const behaviors: Behavior[] = [
+    new ShellOutcomesBehavior(
+      supportsMinimumVersion(runtimeVersion ?? "", { major: 2, minor: 6, patch: 7 })
+        ? options.runtime
+        : undefined,
+    ),
+  ];
+  // Control is not gated on the release: its prepare step proves the primitives.
+  const control = options.runtime ? new AutomaticControl(options.runtime) : undefined;
+  if (control) behaviors.push(control);
   if (runtimeVersion === undefined || supportsScheduledTurns(runtimeVersion)) {
-    behaviors.push(new ScheduledTurnsBehavior());
+    behaviors.push(new ScheduledTurnsBehavior((id) => control?.paused(id) ?? false));
   }
   if (runtimeVersion === undefined || supportsContextWindow(runtimeVersion)) {
     behaviors.push(

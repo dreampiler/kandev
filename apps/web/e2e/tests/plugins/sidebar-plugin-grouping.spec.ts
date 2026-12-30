@@ -5,6 +5,7 @@ import { SidebarFilterPopoverPage } from "../../pages/sidebar-filter-popover";
 import {
   SIDEBAR_GROUPING,
   groupingValueKey,
+  waitForGroupedSidebar,
   seedLargeDisclosure,
   seedCompleteGrouping,
   readGroupingPage,
@@ -129,6 +130,7 @@ test("Save as preserves collapsed plugin groups through reload independently of 
   await seedCompleteGrouping(apiClient, seedData);
   await saveGroupingView(apiClient, seedData.workspaceId);
   await testPage.goto(`/?workspaceId=${seedData.workspaceId}`);
+  await waitForGroupedSidebar(testPage);
   const header = testPage
     .getByTestId("task-sidebar")
     .locator(`[data-testid="sidebar-group-header"][data-group-key="${groupingValueKey("late")}"]`);
@@ -154,6 +156,7 @@ test("Save as preserves collapsed plugin groups through reload independently of 
     })
     .toEqual([groupingValueKey("late")]);
   await testPage.reload();
+  await waitForGroupedSidebar(testPage);
   await expect(header).toHaveAttribute("aria-expanded", "false");
   await header.click();
   await expect(header).toHaveAttribute("aria-expanded", "true");
@@ -245,6 +248,7 @@ test("groups the whole saved forest before pagination and recovers without rewri
   expect(first.total_tasks).toBe(plain.total_tasks);
   expect(first.grouping_revision).toBe("r1");
   await testPage.goto(`/?workspaceId=${seedData.workspaceId}`);
+  await waitForGroupedSidebar(testPage);
   await testPage
     .getByRole("separator", { name: "Resize sidebar navigation", exact: true })
     .press("Home");
@@ -342,6 +346,7 @@ test("groups the whole saved forest before pagination and recovers without rewri
     })
     .toEqual([groupingValueKey("late")]);
   await testPage.reload();
+  await waitForGroupedSidebar(testPage);
   await expect(alpha.getByTestId("sidebar-group-header")).toHaveAttribute("aria-expanded", "false");
   await bulk.getByTestId("sidebar-group-header").click();
   await expect(sidebar.getByRole("button", { name: "Next", exact: true })).toHaveCount(0);
@@ -479,6 +484,7 @@ test("overlapping combination values repeat whole trees before pagination", asyn
   expect(grouped.total_visible_tasks).toBe(2 + 2 + (data.roots.length + 1) + 1);
 
   await testPage.goto(`/?workspaceId=${seedData.workspaceId}`);
+  await waitForGroupedSidebar(testPage);
   const sidebar = testPage.getByTestId("task-sidebar");
   const group = (id: string) =>
     sidebar.locator(`[data-testid="sidebar-group"][data-group-key="${groupingValueKey(id)}"]`);
@@ -527,6 +533,7 @@ test("overlapping combination values repeat whole trees before pagination", asyn
     })
     .toEqual([groupingValueKey("set-ab")]);
   await testPage.reload();
+  await waitForGroupedSidebar(testPage);
   await expect(combined).toHaveAttribute("aria-expanded", "false");
 
   // Removing B from the root drops it from B and A+B; the unchanged A survives.
@@ -567,15 +574,18 @@ test("long provider value disclosure survives the bounded public query and reloa
   await installFixturePlugin(testPage);
   const task = await seedLargeDisclosure(apiClient, seedData);
   await testPage.goto(`/?workspaceId=${seedData.workspaceId}`);
+  await waitForGroupedSidebar(testPage);
   const sidebar = testPage.getByTestId("task-sidebar");
   const first = sidebar.getByTestId("sidebar-group-header").filter({ hasText: "Long group 000" });
   await expect(first).toHaveAttribute("aria-expanded", "false");
   await testPage.reload();
+  await waitForGroupedSidebar(testPage);
   await expect(first).toHaveAttribute("aria-expanded", "false");
   await first.click();
   await expect(first).toHaveAttribute("aria-expanded", "true");
   await expect(sidebar.getByTestId("sidebar-task-item")).toContainText(task.title);
   await testPage.reload();
+  await waitForGroupedSidebar(testPage);
   await expect(first).toHaveAttribute("aria-expanded", "true");
   await testPage.screenshot({ path: testInfo.outputPath("long-disclosure.png") });
 });

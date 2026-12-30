@@ -14,7 +14,7 @@ A fixed step profile is a session-routing instruction.
 This instruction does not depend on the ACP or CLI-passthrough transport.
 The agent runtime controls how each selected session starts and stops its process.
 
-Conditional session settings are separate. They modify the original session without changing its profile and do not use this routing flow.
+Conditional session settings are separate. They modify the active session without changing its profile and do not use this routing flow.
 
 ## Requirement mapping
 
@@ -112,6 +112,11 @@ Profile changes emit the existing structured switch log.
 The log contains the task, source session, current profile, and destination profile.
 Preflight and preparation errors use the existing workflow transition error paths.
 This change does not require a new metric.
+
+## Related designs
+
+- [Conditional workflow step agent](workflow-conditional-agent.md) proposes
+  initial-agent rules that resolve before the task substitution and step profile.
 
 ## Related decisions
 

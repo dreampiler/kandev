@@ -456,7 +456,7 @@ func assertFreshStartSubmissionReplay(t *testing.T, scenario freshStartSubmissio
 			Repository: repo, sessionID: sessionID,
 			listMessagesEntered: make(chan struct{}), allowListMessages: make(chan struct{}),
 		}
-		svc.repo = queueAdmissionBarrier
+		svc.repo = newRepoDouble(queueAdmissionBarrier)
 		t.Cleanup(func() {
 			select {
 			case <-queueAdmissionBarrier.allowListMessages:
@@ -623,7 +623,7 @@ func assertFreshStartSubmissionReplay(t *testing.T, scenario freshStartSubmissio
 	if scenario.currentFirstLaunchPolicy {
 		require.Contains(t, capturedPrompt, taskID)
 		require.Contains(t, capturedPrompt, sessionID)
-		require.Contains(t, capturedPrompt, "step_complete_kandev")
+		require.NotContains(t, capturedPrompt, "step_complete_kandev")
 		require.Contains(t, capturedPrompt, "ask_user_question_kandev")
 		require.Contains(t, capturedPrompt, "set_task_title_kandev")
 	}
@@ -677,7 +677,7 @@ func assertFreshStartSubmissionReplay(t *testing.T, scenario freshStartSubmissio
 }
 
 type freshStartListMessagesBarrierRepo struct {
-	*sqliterepo.Repository
+	Repository          *sqliterepo.Repository
 	sessionID           string
 	listMessagesEntered chan struct{}
 	allowListMessages   chan struct{}

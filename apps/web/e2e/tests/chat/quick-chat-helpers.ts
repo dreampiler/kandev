@@ -1,3 +1,4 @@
+import { revealTurnRow } from "../../helpers/chat-activity";
 import { type Locator, type Page, type Response } from "@playwright/test";
 import { expect } from "../../fixtures/test-base";
 import type { ApiClient } from "../../helpers/api-client";
@@ -197,9 +198,14 @@ export async function addQuickChatRepository(
     `[data-testid="task-repository-local-option"][data-repository-id="${repositoryId}"]`,
   );
   await expect(option).toBeVisible();
-  if (mobile) await option.tap();
-  else await option.click();
-  await expect(sourceSurface).toBeHidden();
+  // Selecting is idempotent (an already-selected repository is ignored), so retrying a lost tap is safe.
+  await expect(async () => {
+    if (await option.isVisible()) {
+      if (mobile) await option.tap();
+      else await option.click();
+    }
+    await expect(sourceSurface).toBeHidden({ timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
 }
 
 export async function addQuickChatFolder(
@@ -281,11 +287,18 @@ export async function addQuickChatRemoteRepository(
 export async function waitForQuickChatComposerReady(dialog: Locator): Promise<Locator> {
   const editor = dialog.locator(".tiptap.ProseMirror:visible").first();
   await expect(editor).toBeVisible({ timeout: 15_000 });
-  await expect(dialog.locator('[data-testid="submit-message-button"]:visible').first()).toBeEnabled(
-    {
-      timeout: 30_000,
-    },
-  );
+  const send = dialog.getByTestId("submit-message-button");
+  await expect(send).toBeVisible({ timeout: 30000 });
+  if (await dialog.getByTestId("phone-composer-more").isVisible()) {
+    // An empty phone draft disables Send even after startup finishes.
+    await expect(dialog.getByTestId("chat-input-area")).toHaveAttribute(
+      "data-input-mode",
+      "direct",
+      { timeout: 30000 },
+    );
+  } else {
+    await expect(send).toBeEnabled({ timeout: 30000 });
+  }
   await expect(editor).toHaveAttribute("contenteditable", "true", { timeout: 30_000 });
   return editor;
 }
@@ -299,7 +312,9 @@ export async function waitForQuickChatDirectInput(dialog: Locator): Promise<void
   await expect(dialog.getByTestId("chat-input-area")).toHaveAttribute("data-input-mode", "direct", {
     timeout: 15_000,
   });
-  await expect(dialog.getByTestId("submit-message-button")).toBeEnabled({ timeout: 15_000 });
+  if (!(await dialog.getByTestId("phone-composer-more").isVisible())) {
+    await expect(dialog.getByTestId("submit-message-button")).toBeEnabled({ timeout: 15_000 });
+  }
   const idlePlaceholder = dialog
     .locator(
       '[data-placeholder="Continue working on the task..."]:visible, [data-placeholder="Continue working on the plan..."]:visible, [data-placeholder="Continue working on the file..."]:visible',
@@ -373,8 +388,16 @@ export async function sendQuickChatMessage(dialog: Locator, page: Page, text: st
       )
       .toBe(text);
   }).toPass({ timeout: 30_000, intervals: [250, 500, 1_000] });
+  await expect(dialog.getByTestId("submit-message-button")).toBeEnabled({ timeout: 15000 });
   await dialog.getByTestId("submit-message-button").click();
   await expect(editor).toHaveText("", { timeout: 15_000 });
+}
+
+export async function expandBulkTurn(dialog: Locator, mobile: boolean) {
+  const row = dialog
+    .locator("[data-completed-turn-row]")
+    .filter({ hasText: "Bulk message 20 of 20" });
+  await revealTurnRow(dialog, row, mobile);
 }
 
 export async function readQuickChatViewportLayout(dialog: Locator) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { IconAlertTriangle } from "@tabler/icons-react";
+import { IconInfoCircle } from "@tabler/icons-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@kandev/ui/button";
 import type { ConfigureSessionOperation } from "@/lib/types/workflow-actions";
@@ -19,13 +19,14 @@ export function SessionConfigCarryWarningPanel({
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
+  const actionClassName = settingsActionClassName("cursor-pointer");
   return (
     <div
-      className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-3"
+      className="space-y-2 rounded-md border border-border/70 bg-muted/20 p-3"
       data-testid="session-config-carry-warning"
     >
-      <div className="flex items-start gap-2 text-xs text-amber-800 dark:text-amber-100">
-        <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+      <div className="flex items-start gap-2 text-xs">
+        <IconInfoCircle className="size-4 shrink-0 text-muted-foreground" />
         <span>{t("workflows:sessionConfigCarryForwardWarning")}</span>
       </div>
       <div className="space-y-2">
@@ -42,12 +43,12 @@ export function SessionConfigCarryWarningPanel({
                 agentName: warning.agentName,
               })}
             </span>
-            <div className="flex shrink-0 flex-wrap gap-1.5">
+            <div className="flex min-w-0 flex-wrap gap-1.5 sm:justify-end">
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className={settingsActionClassName("cursor-pointer")}
+                className={actionClassName}
                 disabled={readOnly || disabled}
                 onClick={() => onChoose(warning, "keep")}
               >
@@ -57,7 +58,7 @@ export function SessionConfigCarryWarningPanel({
                 type="button"
                 size="sm"
                 variant="outline"
-                className={settingsActionClassName("cursor-pointer")}
+                className={actionClassName}
                 disabled={readOnly || disabled}
                 onClick={() => onChoose(warning, "restore_original")}
               >
@@ -67,7 +68,17 @@ export function SessionConfigCarryWarningPanel({
                 type="button"
                 size="sm"
                 variant="outline"
-                className={settingsActionClassName("cursor-pointer")}
+                className={actionClassName}
+                disabled={readOnly || disabled}
+                onClick={() => onChoose(warning, "restore_user_settings")}
+              >
+                {t("workflows:sessionConfigRestoreUserSettings")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className={actionClassName}
                 disabled={readOnly || disabled}
                 onClick={() => onChoose(warning, "set")}
               >

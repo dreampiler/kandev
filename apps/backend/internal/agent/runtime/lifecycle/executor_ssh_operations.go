@@ -937,6 +937,7 @@ func buildSSHCreateInstanceRequest(
 		WorkspacePath:         workspacePath,
 		SessionID:             req.SessionID,
 		TaskID:                req.TaskID,
+		WorkspaceID:           req.WorkspaceID,
 		Protocol:              req.Protocol,
 		CodexAppServerEnabled: req.CodexAppServerEnabled,
 		AgentType:             sshAgentTypeFromReq(req),
@@ -950,6 +951,7 @@ func buildSSHCreateInstanceRequest(
 		CopilotNativeSessionEvents: req.CopilotNativeSessionEvents,
 		SessionNotices:             req.SessionNotices,
 		McpProviders:               req.McpProviders,
+		RichOutputPublication:      req.RichOutputPublication,
 		McpProfile:                 req.McpProfile,
 		NamespacesMCPToolsByServer: namespacesMCPToolsByServerFromReq(req),
 		RequiresProcessKill:        requiresProcessKillFromReq(req),
@@ -961,6 +963,7 @@ func buildSSHCreateInstanceRequest(
 		ContributionDestinations:   req.ContributionDestinations,
 		ComparisonTargets:          req.ComparisonTargets,
 		DeliveryStreamID:           req.DeliveryStreamID,
+		DeliveryJournalSetAsideID:  req.DeliveryJournalSetAsideID,
 		DeliveryIncarnationID:      req.DeliveryIncarnationID,
 		DeliveryHarnessGeneration:  req.DeliveryHarnessGeneration,
 		Env:                        selectedCheckoutAgentEnv(sshRemoteContributionEnv(req, agentctlBin), req.Metadata),
@@ -1000,11 +1003,6 @@ func createRemoteAgentInstance(
 	authToken string,
 	log *logger.Logger,
 ) (*agentctl.CreateInstanceResponse, error) {
-	body, err := json.Marshal(buildSSHCreateInstanceRequest(req, workspacePath, agentctlBin))
-	if err != nil {
-		return nil, fmt.Errorf("ssh: marshal create-instance: %w", err)
-	}
-
 	// HTTP-over-direct-tcpip: every request dials a fresh SSH channel to the
 	// remote control port. Keep-alives are disabled so the channel closes
 	// after the response.
@@ -1021,6 +1019,11 @@ func createRemoteAgentInstance(
 	if err := requireSSHBuiltinHelper(ctx, httpClient, controlPort, authToken, req); err != nil {
 		return nil, err
 	}
+	body, err := json.Marshal(buildSSHCreateInstanceRequest(req, workspacePath, agentctlBin))
+	if err != nil {
+		return nil, fmt.Errorf("ssh: marshal create-instance: %w", err)
+	}
+
 	url := fmt.Sprintf("http://127.0.0.1:%d/api/v1/instances", controlPort)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {

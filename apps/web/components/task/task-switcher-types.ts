@@ -43,6 +43,8 @@ export type TaskSwitcherItem = {
   foregroundActivity?: ForegroundActivity | null;
   /** True when the task's session was mid-turn when the backend died. */
   interrupted?: boolean;
+  /** Opaque identity for the currently visible restart warning. */
+  interruptionStamp?: string;
   /** True when parked on background work (spec docs/specs/disambiguate-waiting). */
   parkedOnBackgroundWork?: boolean;
   description?: string;
@@ -84,6 +86,8 @@ export type TaskSwitcherItem = {
   continuationParentTitle?: string;
   /** Number of filtered descendants reported by the paged sidebar query. */
   subtaskCount?: number;
+  /** Number of filtered descendants with a running session, from the same query. */
+  runningSubtaskCount?: number;
   workspaceMode?: "inherit_parent" | "new_workspace" | "shared_group";
   prInfo?: { number: number; state: string; aggregateState?: string };
   /** Number of prompts currently en-queued for this task (mail badge). */

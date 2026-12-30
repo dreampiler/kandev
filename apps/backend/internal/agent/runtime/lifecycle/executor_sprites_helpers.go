@@ -61,6 +61,14 @@ func isTransientUploadError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var cleanupErr *spriteTransferCleanupError
+	if errors.As(err, &cleanupErr) {
+		return false
+	}
+	var transportErr *spriteCommandTransportError
+	if errors.As(err, &transportErr) {
+		return true
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
@@ -211,6 +219,9 @@ func newSpritesStepReporter(onProgress PrepareProgressCallback, plan *spritesPro
 		idx := plan.index(key)
 		if idx < 0 {
 			return
+		}
+		if step.Kind == "" {
+			step.Kind = string(key)
 		}
 		onProgress(step, idx, plan.total())
 	}
