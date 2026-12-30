@@ -84,9 +84,9 @@ func (c *persistedWatcherTaskCreator) CreateIssueTask(ctx context.Context, req *
 }
 
 type failFirstWatcherTaskReadRepo struct {
-	*sqliterepo.Repository
-	err    error
-	failed atomic.Bool
+	Repository *sqliterepo.Repository
+	err        error
+	failed     atomic.Bool
 }
 
 func (r *failFirstWatcherTaskReadRepo) GetTask(ctx context.Context, taskID string) (*models.Task, error) {
@@ -115,7 +115,8 @@ func newWatcherAutoStartFixture(t *testing.T, options watcherAutoStartOptions) *
 	}
 	if err := repo.CreateWorkflow(ctx, &models.Workflow{
 		ID: "watch-workflow", WorkspaceID: workspace.ID, Name: "Watch workflow",
-		CreatedAt: now, UpdatedAt: now,
+		AgentProfileID: options.workflowAgentProfileID,
+		CreatedAt:      now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatalf("create workflow: %v", err)
 	}
@@ -166,7 +167,7 @@ func newWatcherAutoStartFixture(t *testing.T, options watcherAutoStartOptions) *
 	}
 	svc.SetIssueTaskCreator(creator)
 	if options.failFirstTaskRead != nil {
-		svc.repo = &failFirstWatcherTaskReadRepo{Repository: repo, err: options.failFirstTaskRead}
+		svc.repo = newRepoDouble(&failFirstWatcherTaskReadRepo{Repository: repo, err: options.failFirstTaskRead})
 	}
 	event := sampleSentryEvent()
 	event.WorkspaceID = workspace.ID

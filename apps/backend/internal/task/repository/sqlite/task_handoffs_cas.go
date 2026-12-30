@@ -114,6 +114,7 @@ var protectedLiveMetadataKeys = []string{
 	models.MetaKeyInterruptedSessions,
 	models.MetaKeyLegacyInterruptedAt,
 	models.MetaKeyReviewSource,
+	models.MetaKeyWorkflowInitialAgent,
 }
 
 // preserveProtectedLiveMetadata overwrites protectedLiveMetadataKeys in

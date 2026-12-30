@@ -3,6 +3,7 @@ status: current
 system: agents
 created: 2026-11-12
 requirements:
+  - REQ-AGENTS-SESSION-AUTHENTICATION-002
   - REQ-AGENTS-SESSION-AUTHENTICATION-001
   - REQ-AGENTS-AGENT-RESUME-RUNTIME-RECOVERY-006
   - REQ-AGENTS-AGENT-RESUME-RUNTIME-RECOVERY-007
@@ -232,6 +233,20 @@ The existing boundaries and this scoped design preserve the rationale; no separa
 
 Session connections and capability probes accept the advisory agent-to-client
 `auth/status_update` notification. Only an operation's actual authentication
-rejection establishes a recovery cause. The shared connection uses the SDK's
+rejection establishes a recovery cause. The v1 connection uses the SDK's
 exact notification allowlist, which leaves request dispatch and authentication
 error responses intact.
+
+The pinned v2 dispatcher does not consult the v1 allowlist. The bounded
+`updateOrderingReader` consumes the exact JSON-RPC 2.0 advisory notification
+before SDK dispatch, without recording its contents or advancing session
+update counters. Forward requests, responses, invalid frames and other
+methods unchanged. Preserve read errors and the ordering barrier for requests.
+
+## Keep auth status advisory
+
+Delivered for REQ-AGENTS-SESSION-AUTHENTICATION-002. See the [delivery plan](../../../plans/acp-schema-upgrade/plan.md).
+
+Keep the original notification-only scope in Kandev. No polling, account cache or recovery consumer is needed. The SDK offers opt-in status calls and callbacks for external clients. For each pin dispatch a known notification with no handler as success before payload decoding. Preserve request direction checks. In v1 known methods bypass the vendor allowlist, so implement this rule in generated dispatch. Test the task client and both shared utility connection sites. In v2 keep the reader filter until equivalent SDK handling is proven in the same adoption change. Retain the early advisory guard if still needed.
+
+For subscribers replace the full connection snapshot on every delivery, tolerate absent or malformed account arrays and skip bad items individually. Do not log raw parameters on validation failures. Repeated advisories cannot trigger login, retry or a recovery card.

@@ -3,23 +3,26 @@ package codexappserver
 import (
 	"context"
 	"encoding/json"
-
-	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/stretchr/testify/require"
 )
 
 func TestProviderReplacementRequiresSettledNativeHistoryAndFreshCatalog(t *testing.T) {
-	for _, scenario := range []string{"settled", "running", "empty", "disconnected", "paginated", "wrong-thread", "unknown-child", "settled-child"} {
+	for _, scenario := range []string{
+		"settled", "running", "empty", "disconnected", "paginated", "wrong-thread", "unknown-child", "settled-child",
+		"terminals-unsupported", "terminals-omitted", "terminals-null", "terminals-next-page-null",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			server := newProtocolServer(t, func(req map[string]json.RawMessage, write func(any) error) error {
 				id := req["id"]
 				switch readString(req, "method") {
 				case "initialize":
-					return write(resultFrame(id, map[string]any{"userAgent": "codex/0.166.0"}))
+					return write(resultFrame(id, map[string]any{"userAgent": "codex/0.999.0"}))
 				case "initialized":
 					return nil
 				case "model/list":
@@ -39,7 +42,7 @@ func TestProviderReplacementRequiresSettledNativeHistoryAndFreshCatalog(t *testi
 					}
 					return write(resultFrame(id, map[string]any{"thread": map[string]any{"id": thread, "turns": turns}}))
 				case "thread/backgroundTerminals/list":
-					return write(resultFrame(id, map[string]any{"data": []any{}}))
+					return writeReplacementTerminals(req, write, scenario)
 				case "mcpServerStatus/list":
 					state := "connected"
 					if scenario == "disconnected" {
@@ -79,7 +82,8 @@ func TestProviderReplacementRequiresSettledNativeHistoryAndFreshCatalog(t *testi
 			})
 			require.True(t, ok, "native transport must expose verified replacement support")
 			err := replacement.ProviderMCPReplacementReady(ctx)
-			if scenario == "running" || scenario == "empty" || scenario == "wrong-thread" || scenario == "unknown-child" {
+			if scenario == "running" || scenario == "empty" || scenario == "wrong-thread" || scenario == "unknown-child" ||
+				strings.HasPrefix(scenario, "terminals-") {
 				require.Error(t, err)
 				return
 			}
@@ -102,14 +106,27 @@ func TestProviderReplacementRequiresSettledNativeHistoryAndFreshCatalog(t *testi
 	}
 }
 
-func TestProviderReplacementSupportRequiresProvenNativeVersion(t *testing.T) {
-	a := NewAdapter(&shared.Config{}, logger.Default())
-	support, ok := any(a).(interface{ ProviderMCPReplacementSupported() bool })
-	require.True(t, ok, "support must be separate from current activity")
-	for _, version := range []string{"codex/0.162.1", "codex/0.166.0", "codex/0.167.0", "codex/0.169.0", "codex/0.169.1", "codex/0.172.0", "codex/0.174.0", "codex/0.174.1", ""} {
-		a.mu.Lock()
-		a.providerVersion = version
-		a.mu.Unlock()
-		require.Equal(t, (version == "codex/0.166.0" || version == "codex/0.169.0" || version == "codex/0.172.0" || version == "codex/0.174.0") && shared.ProviderWorkloadProbeSupported(), support.ProviderMCPReplacementSupported())
+func writeReplacementTerminals(req map[string]json.RawMessage, write func(any) error, scenario string) error {
+	var params struct {
+		Cursor *string `json:"cursor"`
+	}
+	if err := json.Unmarshal(req["params"], &params); err != nil {
+		return err
+	}
+	id := req["id"]
+	switch scenario {
+	case "terminals-unsupported":
+		return write(errorFrame(id, -32601, "unsupported"))
+	case "terminals-omitted":
+		return write(resultFrame(id, map[string]any{}))
+	case "terminals-null":
+		return write(resultFrame(id, map[string]any{"data": nil}))
+	case "terminals-next-page-null":
+		if params.Cursor == nil {
+			return write(resultFrame(id, map[string]any{"data": []any{}, "nextCursor": "next"}))
+		}
+		return write(resultFrame(id, map[string]any{"data": nil}))
+	default:
+		return write(resultFrame(id, map[string]any{"data": []any{}}))
 	}
 }

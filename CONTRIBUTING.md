@@ -44,8 +44,10 @@ coverage.
    risk surface, make review easier, and reduce maintainer burden.
 3. **Update public docs when behavior changes.** User-facing docs live in `docs/public/**`. If your change affects CLI commands, config keys, install/deploy flows, workflows, executors, APIs, screenshots, or user-facing terminology, update the relevant public docs in the same PR. See the [public docs contribution guide](docs/public/README.md) when editing navigation or adding a page.
 4. **Test your changes.** Follow [focused verification](VERIFICATION.md).
-   Format and lint changed files, run the affected regressions and verify
-   the integrated outcome. Use matching PR CI jobs for broad suites. UI candidate PRs
+   Format changed files, batch affected regressions and verify the integrated
+   outcome. PR CI runs backend lint. For local diagnostics use
+   `pre-commit run --hook-stage manual go-lint --files <backend-go-paths>`.
+   Open complete contributions ready for review unless a draft is needed. UI candidate PRs
    must include a fresh screenshot as an HTTPS Markdown image with descriptive
    alt text under `## Screenshots`; this rule also applies to fork PRs. The
    check verifies presence. Reviewers assess freshness, visibility, relevance,
@@ -54,6 +56,33 @@ coverage.
    change affects UI behavior, add or update Playwright e2e coverage in
    `apps/web/e2e/`.** Run the affected journeys with the managed runner. See [docs/test_e2e_web.md](docs/test_e2e_web.md) for
    patterns and fixtures.
+
+### Requesting full PR verification
+
+When maintainers enable review-first CI for the repository, open and update
+events continue to run quick checks. After review is complete for the current
+PR head, a maintainer adds the `run-full-ci` label to request the full backend,
+frontend, E2E, and applicable SSO suites. Contributors without label
+permission should ask a maintainer on the PR. A fork run that GitHub holds for
+approval remains held until an authorized maintainer approves it.
+
+The label stays active. Each later commit gets the full suites once its six
+quick checks pass, without adding the label again. Remove the label to stop
+this, for example while a change still needs review. A completed successful set
+for the same head is not started again, and a failed set needs targeted
+recovery. Until maintainers enable review-first CI, the existing automatic
+checks continue to run.
+
+Movement of `main` alone does not require a branch update, rebase or another CI
+run while the PR head, the tested merge SHA and the successful checks for that
+SHA are unchanged. GitHub's `BLOCKED` merge state can mean an outstanding check
+or review; it is not by itself a conflict.
+
+If GitHub regenerates the test merge SHA, earlier results do not count for the
+new SHA, and `Full CI Gate` stays pending and names the check. Let running jobs
+for the new SHA finish and retry only a diagnosed failed one. A rerun keeps its
+original SHA, so if nothing ran for the new SHA, update the PR branch.
+
 
 ## Bug Reports
 

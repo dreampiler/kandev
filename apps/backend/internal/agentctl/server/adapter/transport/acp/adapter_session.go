@@ -264,7 +264,15 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer, 
 	}
 	a.emitAcceptedSessionServers(ctx, decisions, filteredServers)
 
-	return a.finishNewSession(span, resp, priorSessionID, priorPromptTurn)
+	sessionID, err := a.finishNewSession(span, resp, priorSessionID, priorPromptTurn)
+	if err != nil {
+		return "", err
+	}
+	a.replaceSessionBuiltinMCPServers(sessionID, filteredServers)
+	if priorSessionID != sessionID {
+		a.clearSessionBuiltinMCPServers(priorSessionID)
+	}
+	return sessionID, nil
 }
 
 // initialSessionModelState resolves the initial model state for a session.
@@ -592,6 +600,8 @@ func (a *Adapter) LoadSessionWithAdditionalDirectories(ctx context.Context, sess
 	}
 	priorPromptTurn := a.currentPromptTurn()
 
+	restoreCursorTodos := a.snapshotCursorTodos()
+	defer func() { restoreCursorTodos() }()
 	a.resetPendingSessionWork(priorSessionID, sessionID)
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.restore")
 	defer span.End()
@@ -623,6 +633,7 @@ func (a *Adapter) LoadSessionWithAdditionalDirectories(ctx context.Context, sess
 	delete(a.usageBySession, sessionID)
 	a.mu.Unlock()
 
+	previousBuiltinServers := a.replaceSessionBuiltinMCPServers(sessionID, filteredServers)
 	resp, replayed, err := a.restoreSessionState(ctx, conn, capabilities, acp.LoadSessionRequest{
 		SessionId:             acp.SessionId(sessionID),
 		Cwd:                   a.cfg.WorkDir,
@@ -632,19 +643,31 @@ func (a *Adapter) LoadSessionWithAdditionalDirectories(ctx context.Context, sess
 	})
 
 	if err != nil {
+		a.restoreSessionBuiltinMCPServers(sessionID, previousBuiltinServers)
 		a.handleFailedSessionLoad(ctx, decisions, filteredServers, err)
 		span.RecordError(err)
 		return &SessionRestoreError{Reason: sessionRestoreReason(err), Cause: err}
 	}
 	a.emitAcceptedSessionServers(ctx, decisions, filteredServers)
-
-	return a.finishSessionLoad(span, resp, priorSessionID, sessionID, priorPromptTurn, settingsPolicy, replayed)
+	if err := a.finishSessionLoad(span, resp, priorSessionID, sessionID, priorPromptTurn, settingsPolicy, replayed); err != nil {
+		a.restoreSessionBuiltinMCPServers(sessionID, previousBuiltinServers)
+		return err
+	}
+	if priorSessionID != sessionID {
+		a.clearSessionBuiltinMCPServers(priorSessionID)
+	}
+	restoreCursorTodos = func() {}
+	return nil
 }
 
 // ResumeSession reconnects an existing ACP session without requesting history
 // replay. It is used for idle MCP reconfiguration when initialize advertised
 // sessionCapabilities.resume.
 func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
+	if err := a.lockSessionTransition(ctx); err != nil {
+		return err
+	}
+	defer a.sessionTransitionMu.Unlock()
 	a.configChangeMu.Lock()
 	defer a.configChangeMu.Unlock()
 	a.mu.Lock()
@@ -679,6 +702,7 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	a.pendingCopilotNativeDropped = false
 	a.clearCopilotSkillBudgetWarningEchoLocked()
 	a.mu.Unlock()
+	previousBuiltinServers := a.replaceSessionBuiltinMCPServers(sessionID, filteredServers)
 	_, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
 		SessionId: acp.SessionId(sessionID), Cwd: a.cfg.WorkDir,
 		McpServers: toACPMcpServers(filteredServers),
@@ -704,19 +728,15 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 		if !a.syncNotifQueueThen(clearFailedResume) {
 			clearFailedResume()
 		}
+		a.restoreSessionBuiltinMCPServers(sessionID, previousBuiltinServers)
 		span.RecordError(err)
 		return fmt.Errorf("failed to resume session: %w", err)
 	}
 	a.emitAcceptedSessionServers(ctx, decisions, filteredServers)
-	a.mu.Lock()
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
-	a.configGeneration++
-	a.mu.Unlock()
+	retiredWatches := a.finishNativeSessionResume(sessionID)
 	a.invalidateScheduledTurnOwnership()
 	a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents)
+	a.recordProviderSettlementStart(sessionID)
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
 	}
@@ -729,6 +749,25 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 		Data:          map[string]any{"session_status": streams.SessionStatusResumed, "init": true},
 	})
 	return nil
+}
+
+func (a *Adapter) finishNativeSessionResume(sessionID string) []AgentEvent {
+	a.openCodeChildDispatchMu.Lock()
+	defer a.openCodeChildDispatchMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var retired []AgentEvent
+	// Reattaching MCP on the bound OpenCode conversation keeps the same
+	// process, shell claims and child notification stream.
+	if a.agentID != openCodeAgentID || a.sessionID != sessionID || a.nativeGeneration == 0 {
+		retired = a.advanceNativeGenerationLocked(sessionID)
+	}
+	clear(a.contextSamples)
+	clear(a.nativeGaugeMaxSize)
+	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
+	a.configGeneration++
+	return retired
 }
 
 // ResetSession creates a new session on the existing connection, effectively resetting
@@ -1388,28 +1427,16 @@ func (a *Adapter) setModelWithConnResult(
 	if err != nil {
 		return result, err
 	}
-	if rpc != nil {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		_, err = conn.UnstableSetSessionModel(ctx, rpc.request)
-		if !a.isCurrentConfigChange(sessionID, generation) {
-			return result, nil
-		}
-		if err != nil {
-			return result, rpc.formatError(err)
-		}
-		a.finalizeSetModel(
-			sessionmodel.MethodSetModel,
-			sessionID,
-			modelID,
-			available,
-			cachedConfig,
-			configOptionIDModel,
-			nil,
-			generation,
-		)
-		return result, nil
+	if rpc != nil && rpc.advertisedID == "" {
+		return a.applyConfigOptionRPC(ctx, configOptionApplyRequest{
+			conn:         conn,
+			sessionID:    sessionID,
+			configID:     result.ConfigID,
+			value:        modelID,
+			cachedModels: available,
+			cachedConfig: cachedConfig,
+			generation:   generation,
+		}, rpc)
 	}
 
 	if err := validateAvailableModelIfKnown(available, modelID); err != nil {
@@ -1419,12 +1446,21 @@ func (a *Adapter) setModelWithConnResult(
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if rpc != nil {
+		conn = legacyRequestConn{SDKConn: conn, request: rpc.request}
+	}
 	method, responseConfig, configID, err := applySessionModelWithConfigOptions(ctx, conn, sessionID, modelID, cachedConfig)
 	if !a.isCurrentConfigChange(sessionID, generation) {
 		return result, nil
 	}
 	if err != nil {
+		if rpc != nil {
+			return result, rpc.formatError(err)
+		}
 		return result, fmt.Errorf("set session model failed via %s: %w", method, err)
+	}
+	if rpc != nil && method == sessionmodel.MethodSetModel {
+		cachedConfig = withoutAdvertised(cachedConfig)
 	}
 	result = configurationResultFromOptions(convertACPConfigOptions(responseConfig), configID, modelID)
 	result.ModelState = a.finalizeSetModel(method, sessionID, modelID, available, cachedConfig, configID, responseConfig, generation)
@@ -1697,6 +1733,9 @@ func (a *Adapter) applyConfigOptionRPC(
 	result := streams.ConfigurationResult{ConfigID: request.configID, Requested: request.value}
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if rpc.advertisedID != "" {
+		return a.applyAdvertisedOption(ctx, request, rpc)
 	}
 	_, err := request.conn.UnstableSetSessionModel(ctx, rpc.request)
 	if !a.isCurrentConfigChange(request.sessionID, request.generation) {

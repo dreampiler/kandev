@@ -34,6 +34,20 @@ Use a separate work order when work has an independent result or verification
 boundary. Do not split work only by backend and frontend layers when a vertical
 slice can remain functional.
 
+## Plan artifacts
+
+Keep `docs/plans/**` to UTF-8 text, at most 1 MiB (1,048,576 bytes) per
+file. Use Markdown summaries and Mermaid source, not images (including SVG),
+recordings, archives, binaries or embedded base64. Keep raw logs and traces
+in temporary storage or CI artifacts. Retain private proof under
+the [temporary files folder](../../../TOOLING-GUIDANCE.md#temporary-files). Stage sanitized captures for publication in
+ignored `apps/web/.pr-assets/` and use the [PR skill](../../../.agents/skills/pr/SKILL.md)
+to publish native GitHub attachments. Link evidence rather than copying it.
+
+Run `python3 scripts/lint-plan-artifacts.py --staged` to check the index.
+The required harness job checks the proposed merge. Untouched legacy files
+and deletions pass; move new evidence out of the package before retrying.
+
 ## Execution and evidence
 
 Use the exact sibling work-order ID or an explicit relative path to a
@@ -54,7 +68,7 @@ and continuation rules](../../../.agents/skills/planner-orchestration/SKILL.md#c
 Legacy orders remain readable with unknown evidence. A versioned order
 requires verified prerequisites. The latest passing attempt must provide a
 `sha256` map keyed by each evidence and capture path. Use nonempty files
-inside the repository or `~/.cache/kdev-control/runs/` without symlinks. Validate the selected package again
+inside the repository or that folder, without symlinks. Validate the selected package again
 after updating proof, scope or dependencies.
 
 Assign each required scenario once to the order that can observe the effect.
@@ -115,6 +129,21 @@ manifest. Plain `validate` recognizes matching historical receipts and reports
 `historical_receipts` without authorizing execution. On resume reopen only the
 affected orders, retain the history and record new attempts. Never copy a
 new digest onto old proof. Archived plans need no bulk rewrite.
+
+## Batch checkpoint
+
+For a version 1 `in_progress` order with coding complete, keep its checkbox
+open and add `"code_complete": true` to the existing Resume JSON alongside
+progress, files, evidence, remaining and next. Identify the unrun checks and
+compatible orders. Remove the flag when coding resumes. Never record a pass
+for a scheduled command.
+
+`plan.py next` and `context` list eligible checkpoints in `verification_pending`.
+They prefer independent coding, then return to the pending group. Run compatible
+checks together and attach actual proof per scenario before closing each order.
+Only unattempted, non-early Implement checks with present inputs qualify.
+Failed or stale proof needs attention first. No start dependency, approval,
+phase deadline or full handoff requirement changes.
 
 ## Focused receipts
 

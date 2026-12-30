@@ -20,6 +20,7 @@ import type {
 import type { OnEnterActionType, StepEvents } from "./workflow-actions";
 import type { EntityReference } from "./entity-reference";
 import type { TaskStatusSummary } from "./task-status-summary";
+import type { SessionMetadataProjection } from "./background-work";
 import type { AgentGoalReconciliation } from "@/lib/agent-goal";
 export type {
   AgentProject,
@@ -55,6 +56,7 @@ export type {
   ThreadViewSortApi,
   ThreadViewApi,
   ThreadViewDraftApi,
+  MarkdownPreviewWidth,
   LspStatusLocation,
   LastSeenDisplay,
   MessageTimeDisplay,
@@ -153,6 +155,7 @@ export type StepDefinition = {
   route_reason?: string;
   downstream_acp_session_id?: string;
   complete_task_on_enter?: boolean;
+  completion_conditions?: WorkflowCompletionConditions | null;
   auto_advance_requires_signal?: boolean;
   cancel_triggers_turn_complete?: boolean;
   wip_limit?: number;
@@ -178,6 +181,7 @@ export type WorkflowStep = {
   disable_unclassified_fallback?: boolean;
   session_target?: WorkflowSessionTarget | null;
   complete_task_on_enter?: boolean;
+  completion_conditions?: WorkflowCompletionConditions | null;
   wip_limit?: number;
   pull_from_step_id?: string | null;
   /**
@@ -200,6 +204,14 @@ export type WorkflowStep = {
   cancel_triggers_turn_complete?: boolean;
   created_at: string;
   updated_at: string;
+};
+
+export type WorkflowCompletionConditions = {
+  version: number;
+  state: "open" | "draft" | "ready";
+  required_ci: boolean;
+  resolved_threads: boolean;
+  human_approval: boolean;
 };
 
 // Session Step History - audit trail
@@ -256,11 +268,30 @@ export type WorkflowAgentOverrideBinding = {
   step_id: string;
   source_profile_id: string;
   replacement_profile_id: string;
+  /** Set when the agent was picked in a move; absent for a creation-time replacement. */
+  chosen?: boolean;
 };
 
 export type WorkflowAgentOverrides = {
   workflow_id: string;
   steps: WorkflowAgentOverrideBinding[];
+};
+
+export type WorkflowProfileSnapshotRule = {
+  initial_agent_name: string;
+  profile_id: string;
+};
+
+export type WorkflowProfileSnapshotStep = {
+  step_id: string;
+  profile_id: string;
+  agent_rules?: WorkflowProfileSnapshotRule[];
+};
+
+export type WorkflowProfileSnapshot = {
+  workflow_id: string;
+  default_profile_id: string;
+  steps: WorkflowProfileSnapshotStep[];
 };
 
 export function normalizeWorkflowProfileSessionStartPolicy(
@@ -472,6 +503,8 @@ export type Task = ActiveSubagentCountFields & {
   workflow_step_id: string;
   /** Task-only replacements for fixed workflow step agent profiles. */
   workflow_agent_overrides?: WorkflowAgentOverrides;
+  /** Workflow profiles pinned at the task's first agent start. */
+  workflow_profile_snapshot?: WorkflowProfileSnapshot;
   position: number;
   title: string;
   /** Card identifier (e.g. "KAN-42"); shown in place of the title where the UI calls for it. */
@@ -621,6 +654,7 @@ export type WorkflowStepDTO = {
   wip_limit?: number;
   pull_from_step_id?: string | null;
   complete_task_on_enter: boolean;
+  completion_conditions?: WorkflowCompletionConditions | null;
   auto_advance_requires_signal: boolean;
   cancel_triggers_turn_complete: boolean;
   /**
@@ -765,6 +799,18 @@ export type RecoveryTurnDisposition =
   | "stopped"
   | "unknown";
 export type RecoverySafeAction = "none" | "resume" | "start_fresh" | "storage";
+export type RecoveryStage = "checking" | "waking" | "attaching" | "verifying" | "replaying";
+export type RecoveryReason =
+  | "provider_asleep"
+  | "provider_missing"
+  | "controller_unavailable"
+  | "provider_timeout"
+  | "provider_auth"
+  | "owner_mismatch"
+  | "missing_submission"
+  | "replay_gap"
+  | "provider_unavailable"
+  | "recovery_blocked";
 
 /** Preflight expectations derived from an authorized executor profile. */
 export type RecoveryEstimate = {
@@ -792,6 +838,11 @@ export type RecoverySummary = {
   safe_action: RecoverySafeAction;
   workspace_lost?: boolean;
   send_blocked?: boolean;
+  /** Optional foreground recovery progress. Older servers omit these fields. */
+  stage?: RecoveryStage;
+  reason?: RecoveryReason;
+  last_progress_at?: string;
+  recheck_allowed?: boolean;
 };
 
 /** Runtime-only advisory storage state owned by the lifecycle observation. */
@@ -912,6 +963,8 @@ export type TaskSession = ActiveSubagentCountFields & {
    * Outranked by pending-input and any live foreground_activity.
    */
   parked_on_background_work?: boolean;
+  command_wait?: CommandWait | null;
+  parked_on_process?: boolean;
   /**
    * Process-local transition generation for parked_on_background_work; used
    * to reject stale snapshots. Deliberately named `revision`, not
@@ -933,7 +986,7 @@ export type TaskSession = ActiveSubagentCountFields & {
   /** Cross-channel logical clock for pending_action snapshots. */
   pending_action_revision?: TaskPendingActionRevision;
   error_message?: string;
-  metadata?: Record<string, unknown> | null;
+  metadata?: SessionMetadataProjection | null;
   /** Frontend-only ordering guard for live ACP goal updates and stale hydration. */
   goal_reconciliation?: AgentGoalReconciliation;
   agent_profile_snapshot?: Record<string, unknown> | null;
@@ -1162,6 +1215,7 @@ export type SidebarTaskPageEntry = {
   wip_queue_position?: number;
   wip_queue_total?: number;
   subtask_count?: number;
+  running_subtask_count?: number;
 };
 
 export type SidebarTaskPageResponse = {
@@ -1459,6 +1513,7 @@ export type StepPortable = {
   disable_unclassified_fallback?: boolean;
   session_target?: { kind: "initial" } | { kind: "step"; step_position: number } | null;
   complete_task_on_enter: boolean;
+  completion_conditions?: WorkflowCompletionConditions | null;
   auto_advance_requires_signal: boolean;
   cancel_triggers_turn_complete: boolean;
   wip_limit?: number;
@@ -1532,3 +1587,18 @@ export function stepHasOnEnterAction(
   return step.events?.on_enter?.some((a) => a.type === actionType) ?? false;
 }
 export * from "./http-usage-history";
+
+export interface CommandWait {
+  live_work_ids?: string[];
+  finished_work_ids?: string[];
+  unconfirmed_work_ids?: string[];
+  last_confirmed?: number;
+  phase: "live" | "awaiting" | "inspect" | "lost" | "unknown";
+  active: number;
+  started: number;
+  observed: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  deadline?: number;
+}

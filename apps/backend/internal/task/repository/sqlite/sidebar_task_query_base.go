@@ -11,7 +11,7 @@ import (
 )
 
 type sidebarBaseNeeds struct {
-	state, activity, executor                  bool
+	state, statusSort, activity, executor      bool
 	color                                      bool
 	repositoryGroup, repositoryFilter          bool
 	diff, pullRequest, reviewWatch, issueWatch bool
@@ -19,8 +19,10 @@ type sidebarBaseNeeds struct {
 }
 
 func sidebarBaseNeedsFor(query models.SidebarTaskViewQuery) sidebarBaseNeeds {
+	statusSort := sidebarQueryHasSort(query, sidebarStateKey)
 	needs := sidebarBaseNeeds{
-		state:            query.Group == sidebarStateKey || sidebarQueryHasSort(query, sidebarStateKey) || sidebarQueryHasFilter(query, sidebarStateKey),
+		statusSort:       statusSort,
+		state:            query.Group == sidebarStateKey || statusSort || sidebarQueryHasFilter(query, sidebarStateKey),
 		activity:         sidebarQueryHasSort(query, sidebarActivitySortField),
 		color:            sidebarQueryHasSort(query, "color"),
 		repositoryGroup:  query.Group == sidebarRepositoryKey,
@@ -119,10 +121,11 @@ func sidebarStateFields(driver string, needs sidebarBaseNeeds) []string {
 		return nil
 	}
 	primary := `COALESCE(NULLIF(` + dialect.JSONExtractPath(driver, "summary.summary", "primary_session", sidebarStateKey) + `, ''), '')`
-	fields := []string{}
-	if needs.state {
-		fields = append(fields, "t.state")
-		fields = append(fields, primary+" AS primary_session_state")
+	fields := []string{"t.state", primary + " AS primary_session_state"}
+	if needs.statusSort {
+		pending := dialect.JSONExtractPath(driver, "summary.summary", "pending_action")
+		activity := dialect.JSONExtractPath(driver, "summary.summary", "foreground_activity")
+		fields = append(fields, "CASE WHEN "+pending+" IN ('permission','clarification') THEN 'prompt' ELSE "+activity+" END AS status_activity")
 	}
 	bucket := `CASE
 		WHEN COALESCE(` + primary + `, '') IN ('WAITING_FOR_INPUT', 'COMPLETED', 'FAILED', 'CANCELLED') THEN 'review'
@@ -489,7 +492,7 @@ func sidebarPageSelectSQL(groupNone bool) string {
 		COALESCE(tree.parent_id, ''), COALESCE(parent.title, ''),
 		` + groupCountExpr + `, tree.depth, tree.order_path > group_start.first_order_path,
 		0, 0,
-		COALESCE(subtask_counts.subtask_count, 0),
+		COALESCE(subtask_counts.subtask_count, 0), COALESCE(subtask_counts.running_subtask_count, 0),
 		page_summary.total_tasks, page_summary.total_visible_tasks, page_summary.total_groups, page_options.page
 	FROM page_window tree
 	JOIN page_group_starts group_start ON group_start.group_order = tree.group_order

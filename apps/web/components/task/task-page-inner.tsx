@@ -13,11 +13,8 @@ import { isDebugUI } from "@/lib/config";
 import { TooltipProvider } from "@kandev/ui/tooltip";
 import { useAppStore } from "@/components/state-provider";
 import type { UseEnsureTaskSessionResult } from "@/hooks/domains/session/use-ensure-task-session";
-import {
-  getSessionRecoveryRetry,
-  SessionRecoveryFeedback,
-} from "@/components/task/ensure-session-error";
 import type { Layout } from "react-resizable-panels";
+import type { useSessionResumption } from "@/hooks/domains/session/use-session-resumption";
 import { TaskArchivedProvider } from "./task-archived-context";
 import { TaskCommands } from "@/components/task-commands";
 import { SessionCommands } from "@/components/session-commands";
@@ -26,7 +23,8 @@ import { useEmbeddedVscodeSupport } from "@/components/task/task-page-editor-cap
 import { VcsDialogsProvider } from "@/components/vcs/vcs-dialogs";
 import { PortForwardingVisibilityProvider } from "@/components/task/port-forwarding-visibility-provider";
 import { TaskLaunchErrorProvider } from "@/components/task/task-launch-error-context";
-import { SessionBootstrapRecoveryCard } from "@/components/task/chat/session-bootstrap-recovery-card";
+import { SpriteFocusContext, type SpriteFocus } from "./sprite-focus-context";
+import { TaskPageRecoveryFeedback, spriteFeedbackKind } from "@/components/task/task-page-feedback";
 import { TaskSharedError } from "@/components/task/task-shared-error";
 import {
   buildArchivedValue,
@@ -35,6 +33,7 @@ import {
   useTaskActionsMenuBoardRow,
   selectWorkspaceRepositories,
   shouldReservePageLevelMobileFeedbackOffset,
+  shouldShowTaskPageBootstrapRecoveryCard,
 } from "@/components/task/task-page-content-helpers";
 import {
   buildTaskLayoutProps,
@@ -43,7 +42,6 @@ import {
   resolveRemoteExecutor,
   type RemoteExecutorStatus,
 } from "./task-page-inner-helpers";
-import type { useSessionResumption } from "@/hooks/domains/session/use-session-resumption";
 import type { useSessionAgentctl } from "@/hooks/domains/session/use-session-agentctl";
 import type {
   useWorkflowStepsMapped,
@@ -61,6 +59,7 @@ import {
   type TaskNavigationReadRecovery,
 } from "@/components/task/task-navigation-read-feedback";
 import { TaskPageEntryFeedback } from "@/components/task/task-page-entry-feedback";
+import { useTaskSubscriptions } from "@/hooks/domains/task/use-task-subscriptions";
 import { useAutomaticRecoveryChatOwner } from "@/hooks/domains/session/use-automatic-recovery-chat-owner";
 import { useWorkspaceScope } from "@/components/workspace-scope-provider";
 import { useInOffice } from "@/hooks/use-in-office";
@@ -104,52 +103,6 @@ function TaskDebugOverlay({ entries }: { entries: ReturnType<typeof maybeBuildDe
   const { t } = useTranslation();
   if (!entries) return null;
   return <DebugOverlay title={t("task:taskDebug")} entries={entries} />;
-}
-
-function TaskPageRecoveryFeedback({
-  ownedByChat,
-  taskId,
-  sessionId,
-  resumption,
-  bootstrapRecoveryError,
-  workspaceId,
-  isPassthrough,
-}: {
-  taskId: string;
-  sessionId: string | null;
-  resumption: TaskPageInnerProps["resumption"];
-  ownedByChat: boolean;
-  bootstrapRecoveryError: ReturnType<typeof resolveTaskPageBootstrapRecoveryError>;
-  workspaceId: string | null;
-  isPassthrough: boolean;
-}) {
-  if (bootstrapRecoveryError && sessionId && isPassthrough) {
-    return (
-      <SessionBootstrapRecoveryCard
-        taskId={taskId}
-        sessionId={sessionId}
-        workspaceId={workspaceId}
-        error={bootstrapRecoveryError}
-        automaticRecovery={resumption}
-      />
-    );
-  }
-  if (bootstrapRecoveryError) {
-    return null;
-  }
-  return (
-    <SessionRecoveryFeedback
-      ownedByChat={ownedByChat}
-      error={resumption.error}
-      notice={resumption.notice}
-      recoveryFailure={resumption.recoveryFailure}
-      onRetry={getSessionRecoveryRetry(resumption)}
-      retryDisabled={
-        resumption.resumptionState === "checking" || resumption.resumptionState === "resuming"
-      }
-      workspaceId={workspaceId}
-    />
-  );
 }
 
 function useWaitingChatLayout(
@@ -316,17 +269,23 @@ function useTaskPageRecoveryFeedback(
     effectiveSessionId,
     activeSessionMetadata,
   );
+  const hasBootstrapRecoveryCard = shouldShowTaskPageBootstrapRecoveryCard(
+    bootstrapRecoveryError,
+    effectiveSessionId,
+    sessionPanel.isSessionPassthrough,
+  );
   const hasPageLevelMobileFeedback = shouldReservePageLevelMobileFeedbackOffset({
     isMobile,
     hasTaskMoveError: taskMoveError !== null,
     hasEnsureSessionError: ensureSession.status === "error",
     hasBootstrapRecoveryError: bootstrapRecoveryError !== null,
+    hasBootstrapRecoveryCard,
     hasTaskReadRecovery: Boolean(taskReadRecovery?.exhausted),
-    effectiveSessionId,
-    isSessionPassthrough: sessionPanel.isSessionPassthrough,
     hasComposerRecoveryOwner: automaticRecoveryOwnedByChat,
     hasResumptionError: Boolean(resumption.error),
-    hasResumptionNotice: Boolean(resumption.notice),
+    hasResumptionNotice: Boolean(resumption.notice) && resumption.noticeKind !== "sprite_pending",
+    hasSpriteFeedback:
+      spriteFeedbackKind(resumption, effectiveSessionId, bootstrapRecoveryError) === "unknown",
     hasStatusUnavailable: resumption.recoveryFailure?.outcome === "status_unavailable",
   });
   return {
@@ -337,17 +296,60 @@ function useTaskPageRecoveryFeedback(
   };
 }
 
+type TaskPageRecoveryFeedback = ReturnType<typeof useTaskPageRecoveryFeedback>;
+
+function useTaskPageRecoveryFeedbackForPage(props: TaskPageInnerProps, taskMoveError: unknown) {
+  return useTaskPageRecoveryFeedback(
+    {
+      task: props.task,
+      effectiveSessionId: props.effectiveSessionId,
+      resumption: props.resumption,
+      sessionPanel: props.sessionPanel,
+      isMobile: props.isMobile,
+      ensureSession: props.ensureSession,
+      taskReadRecovery: props.taskReadRecovery,
+    },
+    taskMoveError,
+  );
+}
+
+function buildTaskPageDebugEntries(
+  input: Pick<
+    TaskPageInnerProps,
+    | "showDebugOverlay"
+    | "connectionStatus"
+    | "task"
+    | "effectiveSessionId"
+    | "merged"
+    | "resumption"
+    | "sessionPanel"
+    | "agentctlStatus"
+  > &
+    Pick<TaskPageRecoveryFeedback, "activeSessionMetadata">,
+) {
+  return maybeBuildDebugEntries({
+    isVisible: isDebugUI() && input.showDebugOverlay,
+    connectionStatus: input.connectionStatus,
+    task: input.task,
+    effectiveSessionId: input.effectiveSessionId,
+    activeSessionMetadata: input.activeSessionMetadata,
+    merged: input.merged,
+    resumption: input.resumption,
+    sessionPanel: input.sessionPanel,
+    agentctlStatus: input.agentctlStatus,
+  });
+}
+
 /**
  * Derives everything the task page renders from its inputs: the resolved task
  * props plus the three prop bundles handed to the debug overlay, top bar, and
  * layout. Kept out of `TaskPageInner` so that component stays a wiring shell.
  */
-function useTaskPageDerivedProps(
-  {
+function useTaskPageDerivedProps(input: TaskPageInnerProps, taskMoveError: unknown) {
+  const {
     task,
     effectiveSessionId,
     ensureSession,
-    isMobile,
     repository,
     merged,
     resumption,
@@ -365,10 +367,7 @@ function useTaskPageDerivedProps(
     onTaskUnarchived,
     taskCanvases,
     taskCanvasesStatus,
-    taskReadRecovery,
-  }: TaskPageInnerProps,
-  taskMoveError: unknown,
-) {
+  } = input;
   const workspaceRepositories = useAppStore((state) =>
     selectWorkspaceRepositories(state.repositories.itemsByWorkspaceId, task?.workspace_id),
   );
@@ -381,20 +380,9 @@ function useTaskPageDerivedProps(
     bootstrapRecoveryError,
     automaticRecoveryOwnedByChat,
     hasPageLevelMobileFeedback,
-  } = useTaskPageRecoveryFeedback(
-    {
-      task,
-      effectiveSessionId,
-      resumption,
-      sessionPanel,
-      isMobile,
-      ensureSession,
-      taskReadRecovery,
-    },
-    taskMoveError,
-  );
-  const debugEntries = maybeBuildDebugEntries({
-    isVisible: isDebugUI() && showDebugOverlay,
+  } = useTaskPageRecoveryFeedbackForPage(input, taskMoveError);
+  const debugEntries = buildTaskPageDebugEntries({
+    showDebugOverlay,
     connectionStatus,
     task,
     effectiveSessionId,
@@ -419,7 +407,9 @@ function useTaskPageDerivedProps(
     onTaskUnarchived,
   });
   const layoutProps = buildTaskLayoutProps({
+    task,
     taskProps,
+    workflowSteps,
     repository,
     effectiveSessionId,
     initialScripts,
@@ -454,6 +444,11 @@ function useTaskMoveError(taskId?: string) {
   return { taskMoveError, clearTaskMoveError, reportTaskMoveError };
 }
 
+function TaskSubscriptionsLoader({ taskId }: { taskId: string }) {
+  useTaskSubscriptions(taskId);
+  return null;
+}
+
 export function TaskPageInner(props: TaskPageInnerProps) {
   const { effectiveSessionId, task, merged, sessionPanel, archivedValue, isMobile, ensureSession } =
     props;
@@ -469,7 +464,8 @@ export function TaskPageInner(props: TaskPageInnerProps) {
   } = useTaskPageDerivedProps(props, taskMoveError);
   if (!task) return null;
 
-  return (
+  const focus = resolveSpriteFocus(props, bootstrapRecoveryError);
+  const content = (
     <TooltipProvider>
       <PortForwardingVisibilityProvider
         taskId={taskProps.taskId}
@@ -492,6 +488,7 @@ export function TaskPageInner(props: TaskPageInnerProps) {
               className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-background"
               style={hasPageLevelMobileFeedback ? PAGE_LEVEL_MOBILE_FEEDBACK_STYLE : undefined}
             >
+              <TaskSubscriptionsLoader taskId={task.id} />
               <TaskPageCommandSurfaces
                 taskProps={taskProps}
                 debugEntries={debugEntries}
@@ -550,4 +547,15 @@ export function TaskPageInner(props: TaskPageInnerProps) {
       </PortForwardingVisibilityProvider>
     </TooltipProvider>
   );
+  return <SpriteFocusContext.Provider value={focus}>{content}</SpriteFocusContext.Provider>;
+}
+
+function resolveSpriteFocus(
+  { effectiveSessionId, resumption }: TaskPageInnerProps,
+  error: Parameters<typeof spriteFeedbackKind>[2],
+): SpriteFocus | null {
+  const phase = spriteFeedbackKind(resumption, effectiveSessionId, error);
+  return effectiveSessionId && phase && phase !== "unknown"
+    ? { sessionId: effectiveSessionId, phase, retry: resumption.retrySessionStatus }
+    : null;
 }

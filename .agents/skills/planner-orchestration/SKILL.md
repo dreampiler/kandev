@@ -1,6 +1,6 @@
 ---
 name: planner-orchestration
-description: Enforce Kandev's single-session, user-controlled model workflow for feature, fix, debug, review, verification, and delivery work.
+description: Keep model choice and handoffs user-controlled in one session for features, fixes, reviews and delivery.
 ---
 
 # Single-Session Orchestration
@@ -74,6 +74,10 @@ for subagents, a compact work packet. They must include requirement IDs,
 system-design references, scope, dependencies, owned files, acceptance,
 verification, and risks. They must not name an agent role or model tier.
 
+When handing work to another agent or session, link the work orders instead of
+restating them. Add only authorization, limits and facts they do not contain.
+Do not ask it to read the root `AGENTS.md`, which its harness already loads.
+
 ## User-Authorized Subagents
 
 Plans may label dependency waves and parallel-safe candidates. That is planning
@@ -143,8 +147,8 @@ for compact navigation. Read the selected work order and its Resume. Reuse
 unchanged guidance and proofs. Refresh after relevant changes, interruptions
 or blockers. Use `next --json` for full diagnostics and legacy details.
 Intersect `eligible` with the requested scope. For a subset repeat `--only ID` for each authorized
-order. Check errors and next before continuing. Prefer resuming your
-own interrupted order, then use plan order. Check that an active order is
+order. Check errors and follow `next` before continuing. Keep
+`verification_pending` orders open for the [shared check](../../../docs/specs/guide/plans-and-work-orders.md#batch-checkpoint). Check that an active order is
 yours. Never start a second session or delegate based on eligibility.
 Compare the checkpoint with the checkout and recheck changed inputs.
 On resume, reconcile current authority and the package's Decisions with the
@@ -181,7 +185,7 @@ example for each viewport. Omit review only for nonvisual scenarios.
 Before pausing put one fenced JSON object under Resume with nonempty text
 fields `progress`, `files`, `evidence`, `remaining`, `next` and set
 `pause_reason` in frontmatter. On resume recheck evidence and authority.
-Record lowercase SHA-256 hex for every evidence and capture path in the latest passing result. Use repo-relative files or private files under `~/.cache/kdev-control/runs/`.
+Record lowercase SHA-256 hex for every evidence and capture path in the latest passing result. Use repo-relative files or private files under the [temporary files folder](../../../TOOLING-GUIDANCE.md#temporary-files).
 Treat missing, expired or unreviewed captures and uncertain impact as gaps.
 For approved Review evidence follow [report-aware closure](../../../docs/specs/guide/plans-and-work-orders.md#report-aware-closure).
 Keep the approved report outside the checkout. Preserve the reviewed attempts.

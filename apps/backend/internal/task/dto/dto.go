@@ -202,15 +202,16 @@ type EnvironmentDTO struct {
 }
 
 type TaskDTO struct {
-	ExecutionGrade         string                         `json:"execution_grade"`
-	ID                     string                         `json:"id"`
-	WorkspaceID            string                         `json:"workspace_id"`
-	InitialWorkspaceLayout string                         `json:"initial_workspace_layout,omitempty"`
-	WorkflowID             string                         `json:"workflow_id"`
-	WorkflowStepID         string                         `json:"workflow_step_id"`
-	WorkflowAgentOverrides *models.WorkflowAgentOverrides `json:"workflow_agent_overrides,omitempty"`
-	Title                  string                         `json:"title"`
-	Description            string                         `json:"description"`
+	ExecutionGrade          string                          `json:"execution_grade"`
+	ID                      string                          `json:"id"`
+	WorkspaceID             string                          `json:"workspace_id"`
+	InitialWorkspaceLayout  string                          `json:"initial_workspace_layout,omitempty"`
+	WorkflowID              string                          `json:"workflow_id"`
+	WorkflowStepID          string                          `json:"workflow_step_id"`
+	WorkflowAgentOverrides  *models.WorkflowAgentOverrides  `json:"workflow_agent_overrides,omitempty"`
+	WorkflowProfileSnapshot *models.WorkflowProfileSnapshot `json:"workflow_profile_snapshot,omitempty"`
+	Title                   string                          `json:"title"`
+	Description             string                          `json:"description"`
 	// Projection is "summary" only on bounded list projections. It is omitted
 	// on canonical single-task records.
 	Projection string `json:"projection,omitempty"`
@@ -543,7 +544,9 @@ type TaskSessionDTO struct {
 	// ParkedOnBackgroundWork mirrors the orchestrator's runtime parked
 	// projection (spec: docs/specs/disambiguate-waiting/spec.md). Always
 	// serialized so a settled projection clears stale client state.
-	ParkedOnBackgroundWork bool `json:"parked_on_background_work"`
+	ParkedOnBackgroundWork bool                `json:"parked_on_background_work"`
+	CommandWait            *models.CommandWait `json:"command_wait"`
+	ParkedOnProcess        bool                `json:"parked_on_process"`
 	// Revision identifies the process-local parked-projection transition
 	// generation that produced ParkedOnBackgroundWork. Named "revision"
 	// rather than "parked_revision" for the session carrier — an accepted
@@ -736,7 +739,9 @@ type TaskSessionSummaryDTO struct {
 	CommandCount int `json:"command_count"`
 	// ParkedOnBackgroundWork mirrors TaskSessionDTO.ParkedOnBackgroundWork for
 	// list endpoints.
-	ParkedOnBackgroundWork bool `json:"parked_on_background_work"`
+	ParkedOnBackgroundWork bool                `json:"parked_on_background_work"`
+	CommandWait            *models.CommandWait `json:"command_wait"`
+	ParkedOnProcess        bool                `json:"parked_on_process"`
 	// Revision mirrors TaskSessionDTO.Revision.
 	Revision uint64 `json:"revision"`
 	// ParkedEpoch mirrors TaskSessionDTO.ParkedEpoch.
@@ -1200,6 +1205,10 @@ func FromTaskWithSessionInfo(
 	if task.WorkflowAgentOverrides != nil && task.WorkflowAgentOverrides.WorkflowID == task.WorkflowID {
 		workflowAgentOverrides = task.WorkflowAgentOverrides
 	}
+	var workflowProfileSnapshot *models.WorkflowProfileSnapshot
+	if task.WorkflowProfileSnapshot != nil && task.WorkflowProfileSnapshot.WorkflowID == task.WorkflowID {
+		workflowProfileSnapshot = task.WorkflowProfileSnapshot
+	}
 	if primaryExecutorProfileID == nil {
 		if value, ok := task.Metadata[models.MetaKeyExecutorProfileID].(string); ok && value != "" {
 			primaryExecutorProfileID = &value
@@ -1248,6 +1257,7 @@ func FromTaskWithSessionInfo(
 		WorkflowID:                  task.WorkflowID,
 		WorkflowStepID:              task.WorkflowStepID,
 		WorkflowAgentOverrides:      workflowAgentOverrides,
+		WorkflowProfileSnapshot:     workflowProfileSnapshot,
 		Title:                       task.Title,
 		Description:                 task.Description,
 		FlagNote:                    task.FlagNote,
@@ -1547,10 +1557,11 @@ type WorkflowStepDTO struct {
 	PullFromStepID              string                                   `json:"pull_from_step_id,omitempty"`
 	// StageType is a Phase 2 (ADR-0004) semantic hint for the frontend.
 	// Allowed values: "work" | "review" | "approval" | "custom".
-	StageType                  string `json:"stage_type,omitempty"`
-	AutoAdvanceRequiresSignal  bool   `json:"auto_advance_requires_signal"`
-	CancelTriggersTurnComplete bool   `json:"cancel_triggers_turn_complete"`
-	CompleteTaskOnEnter        bool   `json:"complete_task_on_enter"`
+	StageType                  string                         `json:"stage_type,omitempty"`
+	AutoAdvanceRequiresSignal  bool                           `json:"auto_advance_requires_signal"`
+	CancelTriggersTurnComplete bool                           `json:"cancel_triggers_turn_complete"`
+	CompleteTaskOnEnter        bool                           `json:"complete_task_on_enter"`
+	CompletionConditions       *wfmodels.CompletionConditions `json:"completion_conditions,omitempty"`
 	// OrderRevision lets a client seed its last-known revision for this step
 	// before accepting any task.reordered WS event, so a stale event received
 	// right after hydration cannot be mistaken for the first order this

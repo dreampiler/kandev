@@ -7,15 +7,53 @@
  * Observation-only scope: the producer ends delivery with the foreground
  * prompt, so History keeps unknown activity and no unsupported controls appear.
  */
+import { commandJourney } from "../../helpers/command-wait";
+import fs from "node:fs";
+import path from "node:path";
 import { expect, test } from "../../fixtures/test-base";
+import { waitForFiniteAnimations } from "../../helpers/animations";
 import type { ApiClient } from "../../helpers/api-client";
 import { SessionPage } from "../../pages/session-page";
 
 const OPENCODE_FIXTURE_SCRIPT = "/opencode-background-fixture auto";
 const SHELL_IDS = ["ses_e2e_shell_ci", "ses_e2e_shell_await", "ses_e2e_shell_tests"];
 const UNSENT_DRAFT = "keep this draft while I inspect the jobs";
+let releaseOpenCodeProvider: (() => Promise<void>) | undefined;
 
-async function createOpenCodeProfile(apiClient: ApiClient): Promise<string> {
+async function expectPersistedNestedOutcomes(
+  apiClient: ApiClient,
+  sessionId: string,
+): Promise<void> {
+  const reloadedMessages = (await apiClient.listSessionMessages(sessionId)).messages;
+  const persistedTask = (description: string) =>
+    reloadedMessages.find((message) => {
+      const normalized = message.metadata?.normalized as
+        | { subagent_task?: { description?: string; status?: string } }
+        | undefined;
+      return normalized?.subagent_task?.description === description;
+    });
+  const persistedExplore = persistedTask("Explore");
+  const persistedCheck = persistedTask("Check");
+  expect(persistedExplore).toBeDefined();
+  expect(persistedCheck).toBeDefined();
+  expect(persistedExplore?.metadata?.status).toBe("complete");
+  expect(persistedCheck?.metadata?.status).toBe("cancelled");
+  expect(persistedCheck?.metadata?.parent_tool_call_id).toBe(
+    persistedExplore?.metadata?.tool_call_id,
+  );
+  const persistedLateTool = reloadedMessages.find(
+    (message) => message.metadata?.tool_call_id === "ses_e2e_child_check:late-tool",
+  );
+  expect(persistedLateTool).toBeDefined();
+  expect(persistedLateTool?.metadata?.parent_tool_call_id).toBe(
+    persistedCheck?.metadata?.tool_call_id,
+  );
+}
+
+async function createOpenCodeProfile(
+  apiClient: ApiClient,
+  envVars?: Array<{ key: string; value: string }>,
+): Promise<string> {
   let agentId = "";
   await expect
     .poll(
@@ -30,17 +68,50 @@ async function createOpenCodeProfile(apiClient: ApiClient): Promise<string> {
 
   const profile = await apiClient.createAgentProfile(agentId, `OpenCode Mobile E2E ${Date.now()}`, {
     model: "mock-fast",
+    ...(envVars ? { env_vars: envVars } : {}),
   });
   return profile.id;
 }
 
 test.describe("OpenCode background inspection on a phone", () => {
   test.beforeAll(async ({ backend }) => {
-    await backend.restart({ KANDEV_MOCK_PROVIDERS: "opencode-acp" });
+    releaseOpenCodeProvider = await backend.useEnv({ KANDEV_MOCK_PROVIDERS: "opencode-acp" });
   });
 
-  test.afterAll(async ({ backend }) => {
-    await backend.restart();
+  test.afterAll(async () => {
+    await releaseOpenCodeProvider?.();
+  });
+
+  test("command wait takeover and questions", async ({
+    testPage,
+    apiClient,
+    seedData,
+    backend,
+  }, info) => {
+    test.setTimeout(120000);
+    const signal = path.join(
+      backend.tmpDir,
+      `command-wait-${Date.now()}-${info.workerIndex}.signal`,
+    );
+    try {
+      const profile = await createOpenCodeProfile(apiClient, [
+        { key: "E2E_MOCK_AGENT_OPENCODE_WAIT_SIGNAL_FILE", value: signal },
+      ]);
+      await commandJourney({ page: testPage, api: apiClient, seed: seedData }, profile, info, () =>
+        fs.writeFileSync(signal, "finish"),
+      );
+    } finally {
+      fs.rmSync(signal, { force: true });
+    }
+  });
+
+  test("command wait and recovery", async ({ testPage, apiClient, seedData }, info) => {
+    test.setTimeout(180000);
+    await commandJourney(
+      { page: testPage, api: apiClient, seed: seedData },
+      await createOpenCodeProfile(apiClient),
+      info,
+    );
   });
 
   test("independent Panels entry keeps unknown history and the full-height detail honest", async ({
@@ -214,5 +285,186 @@ test.describe("OpenCode background inspection on a phone", () => {
     await expect(panel).toHaveCount(0);
     await expect(editor).toHaveText(UNSENT_DRAFT);
     await expect(testPage.getByTestId("mobile-task-views-trigger")).toBeFocused();
+  });
+
+  test("nested OpenCode children expand and keep outcomes after reload on a phone", async ({
+    apiClient,
+    seedData,
+    testPage,
+    backend,
+    prCapture,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    const signalFile = path.join(
+      backend.tmpDir,
+      `mobile-opencode-child-${Date.now()}-${testInfo.workerIndex}.signal`,
+    );
+    fs.rmSync(signalFile, { force: true });
+    try {
+      const agentProfileId = await createOpenCodeProfile(apiClient, [
+        { key: "E2E_MOCK_AGENT_OPENCODE_CHILD_SIGNAL_FILE", value: signalFile },
+      ]);
+      const task = await apiClient.createTaskWithAgent(
+        seedData.workspaceId,
+        "OpenCode phone nested children",
+        agentProfileId,
+        {
+          description: "/opencode-background-fixture nested",
+          repository_ids: [seedData.repositoryId],
+          workflow_id: seedData.workflowId,
+          workflow_step_id: seedData.startStepId,
+        },
+      );
+      await testPage.goto(`/t/${task.id}`);
+      const session = new SessionPage(testPage);
+      await session.waitForLoad();
+      let sessionId = task.session_id ?? "";
+      if (!sessionId) {
+        await expect
+          .poll(async () => (await apiClient.listTaskSessions(task.id)).sessions[0]?.id ?? "")
+          .not.toBe("");
+        sessionId = (await apiClient.listTaskSessions(task.id)).sessions[0].id;
+      }
+      await session.expectChatResponseVisible("Started two nested OpenCode children.");
+      await session.waitForChatIdle({ timeout: 30_000 });
+      await session.waitForDirectInput(30_000);
+      await expect
+        .poll(async () => {
+          const { workloads } = await apiClient.listBackgroundWorkloads(sessionId);
+          return workloads.map((workload) => `${workload.title}:${workload.state}`).sort();
+        })
+        .toEqual(["Check:running", "Explore:running"]);
+
+      const cards = session.chat.locator('[data-testid="subagent-card"]');
+      await expect(cards).toHaveCount(1, { timeout: 30_000 });
+      const outerCard = cards.filter({ hasText: "Explore" });
+      await expect(outerCard).toHaveCount(1, { timeout: 30_000 });
+      await outerCard.getByRole("button").first().click();
+      const innerCard = outerCard.getByTestId("subagent-card");
+      await expect(innerCard).toHaveCount(1);
+      await innerCard.getByRole("button").first().click();
+
+      fs.writeFileSync(signalFile, "complete-outer");
+      await expect
+        .poll(async () => {
+          const { workloads } = await apiClient.listBackgroundWorkloads(sessionId);
+          return workloads.map((workload) => `${workload.title}:${workload.state}`).sort();
+        })
+        .toEqual(["Check:running", "Explore:completed"]);
+      await expect(testPage.getByTestId("background-work-chip")).toHaveAccessibleName(
+        "1 Background Job",
+      );
+
+      await expect(outerCard.getByLabel("Completed", { exact: true })).toHaveCount(1);
+      await expect(innerCard).toContainText("Working...");
+      await expect(innerCard.getByLabel("Completed", { exact: true })).toHaveCount(0);
+
+      const runningWorkloads = (await apiClient.listBackgroundWorkloads(sessionId)).workloads;
+      const runningCheckID = runningWorkloads.find(
+        (workload) => workload.title === "Check",
+      )?.work_id;
+      expect(runningCheckID).toBeTruthy();
+
+      await testPage.getByTestId("background-work-chip").tap();
+      await testPage.getByTestId(`background-work-open-button-${runningCheckID}`).tap();
+      const mobileDetail = testPage.getByTestId("background-work-drawer-detail");
+      await expect(mobileDetail).toBeVisible();
+      await expect(mobileDetail).not.toContainText("late-inner-text-marker");
+      fs.writeFileSync(signalFile, "late-tool");
+      await expect(mobileDetail).toContainText("late-inner-text-marker", { timeout: 30_000 });
+      await expect(
+        mobileDetail
+          .getByTestId("background-work-detail-scroll")
+          .getByTestId("background-work-activity"),
+      ).toContainText("late-inner-marker");
+      await waitForFiniteAnimations(testPage.getByTestId("background-work-drawer-content"));
+      const backBox = await testPage.getByTestId("background-work-drawer-back").boundingBox();
+      const closeBox = await testPage.getByTestId("background-work-drawer-close").boundingBox();
+      expect(backBox!.height).toBeGreaterThanOrEqual(44);
+      expect(backBox!.width).toBeGreaterThanOrEqual(44);
+      expect(closeBox!.height).toBeGreaterThanOrEqual(44);
+      expect(closeBox!.width).toBeGreaterThanOrEqual(44);
+      const phoneOverflow = await testPage.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(phoneOverflow).toBe(false);
+      await prCapture.screenshot("nested-phone-running", {
+        caption:
+          "Phone: running Check job detail shows tool activity and streamed text with 44px controls",
+      });
+
+      fs.writeFileSync(signalFile, "interrupt-inner");
+      await expect
+        .poll(async () => {
+          const { workloads } = await apiClient.listBackgroundWorkloads(sessionId);
+          return workloads.map((workload) => `${workload.title}:${workload.state}`).sort();
+        })
+        .toEqual(["Check:interrupted", "Explore:completed"]);
+      await expect(mobileDetail).toContainText("late-inner-text-marker");
+      await expect(mobileDetail.getByTestId("background-work-activity")).toContainText(
+        "late-inner-marker",
+      );
+      await testPage.getByTestId("background-work-drawer-close").tap();
+      await expect(testPage.getByTestId("background-work-chip")).toHaveCount(0);
+
+      const { workloads } = await apiClient.listBackgroundWorkloads(sessionId);
+      const exploreID = workloads.find((workload) => workload.title === "Explore")?.work_id ?? "";
+      const checkID = workloads.find((workload) => workload.title === "Check")?.work_id ?? "";
+      expect(exploreID).not.toBe("");
+      expect(checkID).not.toBe("");
+
+      await testPage.reload();
+      await session.waitForLoad();
+      await session.waitForChatIdle({ timeout: 30_000 });
+      await session.waitForDirectInput(30_000);
+      await expectPersistedNestedOutcomes(apiClient, sessionId);
+      const reloadedCards = session.chat.locator('[data-testid="subagent-card"]');
+      await expect(reloadedCards).toHaveCount(1, { timeout: 30_000 });
+      const reloadedOuter = reloadedCards.filter({ hasText: "Explore" });
+      await expect(reloadedOuter).toHaveCount(1, { timeout: 30_000 });
+      await reloadedOuter.getByRole("button").first().click();
+      const reloadedInner = reloadedOuter.getByTestId("subagent-card");
+      await expect(reloadedInner).toHaveCount(1);
+      await reloadedInner.getByRole("button").first().click();
+      await expect(reloadedInner).toContainText("late-inner-marker");
+      await expect(reloadedOuter.getByLabel("Completed", { exact: true })).toHaveCount(1);
+      await expect(reloadedInner.getByLabel("Cancelled", { exact: true })).toHaveCount(1);
+      await prCapture.screenshot("nested-phone-reloaded", {
+        caption:
+          "Phone after reload: expanded nested cards retain completed and cancelled outcomes with the late tool",
+      });
+
+      await testPage.getByTestId("mobile-task-views-trigger").tap();
+      await testPage.getByTestId("mobile-background-work-open").tap();
+      const panel = testPage.getByTestId("background-work-mobile-panel");
+      await expect(panel).toBeVisible();
+      await expect(testPage.getByTestId("background-work-tab-history")).toHaveAttribute(
+        "data-state",
+        "active",
+      );
+      await expect(testPage.getByTestId(`background-work-state-${exploreID}`)).toHaveText(
+        "Completed",
+      );
+      await expect(testPage.getByTestId(`background-work-state-${checkID}`)).toHaveText(
+        "Interrupted",
+      );
+      await testPage.getByTestId(`open-workload-${checkID}`).tap();
+      const reloadedDetail = testPage.getByTestId("background-work-drawer-detail");
+      await expect(reloadedDetail).toBeVisible();
+      await expect(reloadedDetail).toContainText("late-inner-text-marker");
+      await expect(reloadedDetail.getByTestId("background-work-activity")).toContainText(
+        "late-inner-marker",
+      );
+      const reloadedOverflow = await testPage.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(reloadedOverflow).toBe(false);
+      await prCapture.screenshot("nested-phone-detail-reloaded", {
+        caption:
+          "Phone after reload: settled Check job detail retains tool activity and streamed text",
+      });
+    } finally {
+      fs.rmSync(signalFile, { force: true });
+    }
   });
 });

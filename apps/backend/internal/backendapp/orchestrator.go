@@ -164,6 +164,7 @@ func provideOrchestrator(
 	}
 
 	orchestratorSvc := orchestrator.NewService(serviceCfg, eventBus, agentManagerClient, taskRepoAdapter, taskRepo, userSvc, secretStore, msgQueue, log)
+	orchestratorSvc.SetWorkflowCompletionStateStore(taskRepo)
 	orchestratorSvc.SetManagedRuntimeSingleUserOwner(singleUserManagedRuntimeOwner(authSvc))
 	orchestratorSvc.SetExecutionCapacity(sessionCapacityResolution.Effective)
 	orchestratorSvc.SetStartupRecoveryOwnerContextResolver(func(ctx context.Context, ownerID, orgID string) (context.Context, error) {
@@ -183,7 +184,13 @@ func provideOrchestrator(
 	}
 	orchestratorSvc.SetSessionAttachmentTransferer(taskSvc)
 	orchestratorSvc.SetTitleBranchRuntime(lifecycleMgr)
+	orchestratorSvc.SetPendingTaskTitleSetter(taskSvc)
+	orchestratorSvc.SetWorkflowProcessObserver(lifecycleMgr)
 	if githubSvc != nil {
+		orchestratorSvc.SetWorkflowCompletionVerifier(workflowCompletionEvidenceReader{
+			tasks: taskSvc, provider: githubSvc,
+			candidates: newTaskChangeRequestReader(taskSvc, githubSvc, nil),
+		})
 		orchestratorSvc.SetTaskGitCredentialPolicyResolver(githubExecutorCredentialPolicyAdapter{service: githubSvc})
 		orchestratorSvc.SetPRBaseResolver(githubPRBaseResolver{service: githubSvc})
 	}
@@ -288,6 +295,7 @@ func provideOrchestrator(
 	orchestratorSvc.SetTaskDependencyReader(taskSvc)
 	orchestratorSvc.SetBackgroundWorkObserver(taskSvc)
 	taskSvc.SetBackgroundWorkActionDispatcher(lifecycleMgr)
+	taskSvc.SetWakeupHoldActionDispatcher(orchestratorSvc)
 
 	// Let the task service read the orchestrator's task-level
 	// parked_on_background_work OR-aggregate and its own monotonic revision so
@@ -645,6 +653,8 @@ func (a githubExecutorCredentialPolicyAdapter) ResolveTaskGitCredentialPolicy(
 		return executorpkg.TaskGitCredentialPolicy{}, err
 	}
 	return executorpkg.TaskGitCredentialPolicy{
+		WorkspaceHost:   policy.WorkspaceHost,
+		Generation:      policy.Generation,
 		Mode:            policy.Mode,
 		WorkspaceMethod: policy.WorkspaceMethod,
 		WorkspaceActor:  policy.WorkspaceActor,

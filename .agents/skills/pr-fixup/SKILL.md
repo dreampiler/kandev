@@ -1,6 +1,6 @@
 ---
 name: pr-fixup
-description: Wait for CI and automated reviews on a PR, handle CI approval according to repository permissions, fix valid failures and comments, disposition every review thread, verify, and push.
+description: Monitor PR checks, fix CI failures, resolve review threads and push verified fixes.
 ---
 
 # PR Fixup
@@ -26,10 +26,10 @@ Create a visible checklist:
 
 1. Gather PR state and handle CI authorization
 2. Resolve an authorized PR merge conflict
-3. Fix failing CI checks
+3. Diagnose CI failures during the [initial review window](references/waiting.md#initial-review-window)
 4. Read new and edited PR conversation comments, reviews, and every open thread
-5. Apply valid fixes and record every disposition
-6. Commit, rerun affected checks, and push
+5. Batch accepted QA, CI and review fixes and record each disposition
+6. Run affected checks, commit and push once per batch
 7. Re-check the new head
 8. Report
 
@@ -48,9 +48,8 @@ all new or edited top-level PR comments using the
 [discussion pass](references/review-evidence.md#discussion-pass). This includes
 Claude and other bots even when no review threads or actionable counts appear.
 Carry unresolved findings across commits until verified against current code.
-For cross-repository PRs, use the snapshot's delivery fields as the push target.
-
-Then run `gh pr view <PR> --json state,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision`.
+Every confirmed work URL requires [task registration](../pr/references/task-registration.md). Cross-repository pushes use the snapshot's delivery fields.
+`gh pr view <PR> --json state,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision`.
 Require matching head SHAs before triage. Verify the base SHA against the
 current base-ref tip. Refresh mismatched metadata before attributing failures.
 If the PR is merged or closed, stop. For a merge, report
@@ -68,10 +67,10 @@ An explicit fixup request authorizes conflict resolution within that request.
 Otherwise, report the conflict without changing the branch.
 
 If the base advanced without conflicts, use that reference's advanced-base
-procedure. Base advancement alone does not require a branch update.
-Record the head, base, synthetic merge, and focused test results.
+procedure. Base advancement alone does not require a branch update or CI rerun.
+Record the head, base, and results of the steps that procedure required.
 If either input SHA changes, repeat the relevant validation.
-Keep the helper's exit code unchanged and report any separately verified base drift.
+Local results are advisory and never replace hosted exact-SHA checks.
 
 For related or stacked PRs, use the semantic-conflict procedure in the same
 reference. Reconcile changed contracts and stable IDs before delivery.
@@ -93,7 +92,8 @@ review comments, run local checks, and push permitted fixes, then report that
 CI awaits maintainer approval. If access is unknown or approval fails, report
 the blocker without calling CI clean. A read-only poller cannot approve runs.
 
-After promotion use the [post-ready waiter](references/waiting.md#after-marking-ready).
+Always use [`--after-ready` after promotion](references/waiting.md#after-marking-ready),
+including with the [pre-admission quick waiter](references/waiting.md#before-full-ci-admission).
 For pending checks or before cancellation, dispatch or retry, follow
 [waiting and retry limits](references/waiting.md#recover-a-slow-or-failed-run).
 Use `scripts/pr-await` and its final exit code.
@@ -418,8 +418,8 @@ exact-current-head review classification reports no unaddressed findings,
 `approval_required_runs=[]`, `actionable_issue_comment_count=0`,
 `unresolved_review_thread_count=0`, `hidden_unresolved_threads=[]`,
 there is no merge conflict, and `scripts/pr-resolve list <PR>` is empty.
-Require either `base_advanced_since_head=false` or recorded merge-result
-validation for the current head and current base, as defined in
+Require either `base_advanced_since_head=false` or a recorded integration
+review for the current head and current base, as defined in
 `references/merge-conflicts.md`. An unknown base relationship is not sufficient.
 Within
 the user's monitoring limit, continue checking after resolutions until automated
@@ -438,10 +438,10 @@ a body PATCH triggers workflows, including a possible duplicate
 
 If the user explicitly requested a persistent Kandev plan update and the task
 has an external Kandev plan, call `get_task_plan_kandev` before fixup and
-`update_task_plan_kandev` after fixup with the remediation commit, final
-exact-head check counts, resolved-thread state, and mergeability. Without that
-authorization, report the plan update as pending and do not invoke Kandev task
-or session APIs. Batch plan/task synchronization into the final documentation
+`update_task_plan_kandev` after fixup with the remediation commit, final checks,
+resolved-thread state and mergeability. Registration/readback stay required;
+without plan-update authorization, report the external plan update pending and
+avoid other task/session APIs. Batch plan synchronization into the final docs
 commit. Record the prior head's fixup evidence before a plan commit/push: that
 push restarts CI and invalidates the snapshot. For tracked `docs/plans/**`
 artifacts, keep prose head-agnostic and record remediation scope/local

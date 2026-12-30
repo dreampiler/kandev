@@ -180,6 +180,12 @@ type SessionModelStateProvider interface {
 	GetSessionModelState() *streams.SessionModelState
 }
 
+// SessionTitleSetter is an optional interface implemented by adapters whose
+// agent advertises session/set_title support.
+type SessionTitleSetter interface {
+	SetSessionTitle(ctx context.Context, sessionID, title string) (string, error)
+}
+
 // AuthenticatableAdapter is an optional interface implemented by adapters that
 // support ACP authentication (session/authenticate).
 type AuthenticatableAdapter interface {
@@ -336,6 +342,24 @@ type AgentAdapter interface {
 	// stdin closes, so their config sets this true to force an immediate
 	// process-group kill instead of waiting on a graceful stdin close.
 	RequiresProcessKill() bool
+}
+
+// NativeInterruptConfirmer reports when Cancel directly confirmed an
+// interruption through a provider-native control surface.
+type NativeInterruptConfirmer interface {
+	CancelWithEvidence(ctx context.Context) (nativeInterruptionConfirmed bool, err error)
+}
+
+// BackgroundRequestBlocker refuses later requests from the background subagents
+// that are running now, until the next prompt.
+type BackgroundRequestBlocker interface {
+	BlockBackgroundRequests()
+}
+
+// ProviderTurnEndEvidenceReporter reports whether this adapter can emit
+// explicit, normalized terminal evidence for an agent-started turn.
+type ProviderTurnEndEvidenceReporter interface {
+	SupportsProviderTurnEndEvidence() bool
 }
 
 // MCPAttachmentEventPublisher routes best-effort attachment diagnostics through

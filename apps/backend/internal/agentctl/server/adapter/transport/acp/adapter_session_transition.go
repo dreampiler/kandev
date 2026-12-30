@@ -94,7 +94,13 @@ func (a *Adapter) handleFailedSessionLoad(ctx context.Context, decisions []mcpSe
 		a.clearCopilotInterruptionLocked()
 		a.mu.Unlock()
 	}
-	if !a.syncNotifQueueThen(clearFailedLoad) {
+	waitCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), cancelQueueDrainTimeout)
+		defer cancel()
+	}
+	if a.syncNotifQueueThenContext(waitCtx, clearFailedLoad) != nil && a.lifetimeCtx.Err() != nil {
 		// Close cancels lifetimeCtx and drops the remaining queue. The
 		// barrier callback will not run in that case, so clean up directly.
 		clearFailedLoad()
@@ -118,27 +124,26 @@ func (a *Adapter) finishNewSession(span trace.Span, resp acp.NewSessionResponse,
 	}
 
 	initialModels, initialConfigOptions := a.initialSessionConfigState(resp.Meta, resp.ConfigOptions, resp.LegacyModels)
-	a.mu.Lock()
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.sessionSettingsPolicy = ""
-	a.configGeneration++
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	// Reset session-scoped model caches before computing the new session's
-	// state so a session without a model surface can't reuse the previous
-	// session's models / configOptions for validation in SetModel.
-	a.availableModels = nil
-	a.retainAvailableCommandsForSessionLocked(sessionID)
-	a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
-	a.modelCatalog = modelCatalogEvidence{}
-	a.resetSessionModeLocked()
-	if initialModels != nil {
-		a.availableModels = initialModels.AvailableModels
-	}
-	if resp.Modes == nil {
-		a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
-	}
-	a.mu.Unlock()
+	retiredWatches := a.withNativeGenerationTransition(sessionID, func() {
+		a.sessionSettingsPolicy = ""
+		a.configGeneration++
+		clear(a.contextSamples)
+		clear(a.nativeGaugeMaxSize)
+		// Reset session-scoped model caches before computing the new session's
+		// state so a session without a model surface can't reuse the previous
+		// session's models / configOptions for validation in SetModel.
+		a.availableModels = nil
+		a.retainAvailableCommandsForSessionLocked(sessionID)
+		a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
+		a.modelCatalog = modelCatalogEvidence{}
+		a.resetSessionModeLocked()
+		if initialModels != nil {
+			a.availableModels = initialModels.AvailableModels
+		}
+		if resp.Modes == nil {
+			a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
+		}
+	})
 	if sessionID != priorSessionID {
 		// Only a proven conversation replacement discards the prior suggestion
 		// window. A failed transition or a same-ID restore keeps the old
@@ -155,6 +160,7 @@ func (a *Adapter) finishNewSession(span trace.Span, resp acp.NewSessionResponse,
 		}
 		return "", fmt.Errorf("failed to bind new session notifications: %w", barrierErr)
 	}
+	a.recordProviderSettlementStart(sessionID)
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
 	}
@@ -196,29 +202,29 @@ func (a *Adapter) finishSessionLoad(span trace.Span, resp acp.LoadSessionRespons
 			zap.String("session_id", sessionID))
 	}
 
-	a.mu.Lock()
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.sessionSettingsPolicy = providerRestoredPolicy(settingsPolicy)
-	a.configGeneration++
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	a.consumeUsageBaselineLocked(sessionID)
-	replayPlan := a.loadReplayPlan
-	a.loadReplayPlan = nil
-	// Reset session-scoped model caches so a load that lands on a session
-	// without a model surface can't reuse the previous session's data.
-	a.availableModels = nil
-	a.retainAvailableCommandsForSessionLocked(sessionID)
-	a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
-	a.modelCatalog = modelCatalogEvidence{}
-	a.resetSessionModeLocked()
-	if initialModels != nil {
-		a.availableModels = initialModels.AvailableModels
-	}
-	if resp.Modes == nil {
-		a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
-	}
-	a.mu.Unlock()
+	var replayPlan *acp.SessionUpdatePlan
+	retiredWatches := a.withNativeGenerationTransition(sessionID, func() {
+		a.sessionSettingsPolicy = providerRestoredPolicy(settingsPolicy)
+		a.configGeneration++
+		clear(a.contextSamples)
+		clear(a.nativeGaugeMaxSize)
+		a.consumeUsageBaselineLocked(sessionID)
+		replayPlan = a.loadReplayPlan
+		a.loadReplayPlan = nil
+		// Reset session-scoped model caches so a load that lands on a session
+		// without a model surface can't reuse the previous session's data.
+		a.availableModels = nil
+		a.retainAvailableCommandsForSessionLocked(sessionID)
+		a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
+		a.modelCatalog = modelCatalogEvidence{}
+		a.resetSessionModeLocked()
+		if initialModels != nil {
+			a.availableModels = initialModels.AvailableModels
+		}
+		if resp.Modes == nil {
+			a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
+		}
+	})
 	if sessionID != priorSessionID {
 		// A same-ID restore keeps the same provider conversation, so its prior
 		// suggestion window must stay ambiguous instead of being discarded.
@@ -227,6 +233,7 @@ func (a *Adapter) finishSessionLoad(span trace.Span, resp acp.LoadSessionRespons
 	a.invalidatePromptTurnOwnership(priorPromptTurn)
 	a.invalidateScheduledTurnOwnership()
 	a.installNativeBindingBarrier(sessionID, true, a.copilotNativeSessionEvents)
+	a.recordProviderSettlementStart(sessionID)
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
 	}
@@ -297,8 +304,11 @@ func (a *Adapter) resetNewSessionWork() {
 
 func (a *Adapter) clearPendingSessionWorkLocked() {
 	a.pendingWakeups = make(map[string]*pendingWakeup)
+	clear(a.retiredToolCalls)
+	clear(a.retiredToolGenerations)
 	a.clearCodexSubagentCorrelationsLocked("")
 	a.clearClaudeSubagentsLocked("")
 	a.clearCursorTaskMetaLocked("")
+	clear(a.cursorTodosBySession)
 	a.clearPromptHandoffToolTrackingLocked()
 }

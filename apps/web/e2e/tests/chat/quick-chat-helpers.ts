@@ -1,3 +1,4 @@
+import { revealTurnRow } from "../../helpers/chat-activity";
 import { type Locator, type Page, type Response } from "@playwright/test";
 import { expect } from "../../fixtures/test-base";
 import type { ApiClient } from "../../helpers/api-client";
@@ -197,9 +198,14 @@ export async function addQuickChatRepository(
     `[data-testid="task-repository-local-option"][data-repository-id="${repositoryId}"]`,
   );
   await expect(option).toBeVisible();
-  if (mobile) await option.tap();
-  else await option.click();
-  await expect(sourceSurface).toBeHidden();
+  // Selecting is idempotent (an already-selected repository is ignored), so retrying a lost tap is safe.
+  await expect(async () => {
+    if (await option.isVisible()) {
+      if (mobile) await option.tap();
+      else await option.click();
+    }
+    await expect(sourceSurface).toBeHidden({ timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
 }
 
 export async function addQuickChatFolder(
@@ -385,6 +391,13 @@ export async function sendQuickChatMessage(dialog: Locator, page: Page, text: st
   await expect(dialog.getByTestId("submit-message-button")).toBeEnabled({ timeout: 15000 });
   await dialog.getByTestId("submit-message-button").click();
   await expect(editor).toHaveText("", { timeout: 15_000 });
+}
+
+export async function expandBulkTurn(dialog: Locator, mobile: boolean) {
+  const row = dialog
+    .locator("[data-completed-turn-row]")
+    .filter({ hasText: "Bulk message 20 of 20" });
+  await revealTurnRow(dialog, row, mobile);
 }
 
 export async function readQuickChatViewportLayout(dialog: Locator) {

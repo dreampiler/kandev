@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	agentkubernetes "github.com/kandev/kandev/internal/agent/kubernetes"
+	agentsettingsmodels "github.com/kandev/kandev/internal/agent/settings/models"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/auth/authn"
 	"github.com/kandev/kandev/internal/authz"
@@ -791,12 +792,21 @@ func (s *Service) CreateWorkflow(ctx context.Context, req *CreateWorkflowRequest
 	}
 
 	var createErr error
+	authorize := s.managedScopeAuthorizer(ctx, req.WorkspaceID, authz.ScopeWorkspaceConfigure)
+	authorized, hasAuthorized := s.workflows.(authorizedWorkflowWriter)
 	if req.ExpectedWorkspaceUpdatedAt != nil {
-		creator, ok := s.workflows.(exactWorkflowCreator)
-		if !ok {
-			return nil, errors.New("workflow creation version fencing is unavailable")
+		if hasAuthorized && authorize != nil {
+			createErr = authorized.CreateWorkflowIfWorkspaceUnchangedAuthorized(
+				ctx, workflow, *req.ExpectedWorkspaceUpdatedAt, authorize)
+		} else {
+			creator, ok := s.workflows.(exactWorkflowCreator)
+			if !ok {
+				return nil, errors.New("workflow creation version fencing is unavailable")
+			}
+			createErr = creator.CreateWorkflowIfWorkspaceUnchanged(ctx, workflow, *req.ExpectedWorkspaceUpdatedAt)
 		}
-		createErr = creator.CreateWorkflowIfWorkspaceUnchanged(ctx, workflow, *req.ExpectedWorkspaceUpdatedAt)
+	} else if hasAuthorized && authorize != nil {
+		createErr = authorized.CreateWorkflowAuthorized(ctx, workflow, authorize)
 	} else {
 		createErr = s.workflows.CreateWorkflow(ctx, workflow)
 	}
@@ -883,17 +893,28 @@ func (s *Service) UpdateWorkflow(ctx context.Context, id string, req *UpdateWork
 	workflow.UpdatedAt = time.Now().UTC()
 
 	var updateErr error
+	authorize := s.managedScopeAuthorizer(ctx, workflow.WorkspaceID, authz.ScopeWorkspaceConfigure)
+	authorized, hasAuthorized := s.workflows.(authorizedWorkflowWriter)
 	if req.ExpectedUpdatedAt != nil {
-		updater, ok := s.workflows.(exactWorkflowVersionUpdater)
-		if !ok {
-			return nil, errors.New("workflow version fencing is unavailable")
+		if hasAuthorized && authorize != nil {
+			updateErr = authorized.UpdateWorkflowIfUnchangedAuthorized(ctx, workflow, *req.ExpectedUpdatedAt, authorize)
+		} else {
+			updater, ok := s.workflows.(exactWorkflowVersionUpdater)
+			if !ok {
+				return nil, errors.New("workflow version fencing is unavailable")
+			}
+			updateErr = updater.UpdateWorkflowIfUnchanged(ctx, workflow, *req.ExpectedUpdatedAt)
 		}
-		updateErr = updater.UpdateWorkflowIfUnchanged(ctx, workflow, *req.ExpectedUpdatedAt)
 	} else {
-		workflow, updateErr = s.workflows.UpdateWorkflowFields(ctx, id, models.WorkflowFieldUpdate{
+		update := models.WorkflowFieldUpdate{
 			Name: req.Name, Description: req.Description, Prompt: req.Prompt,
 			AgentProfileID: normalizedWorkflowProfile(req.AgentProfileID), AutoApproveForkCI: req.AutoApproveForkCI,
-		})
+		}
+		if hasAuthorized && authorize != nil {
+			workflow, updateErr = authorized.UpdateWorkflowFieldsAuthorized(ctx, id, update, authorize)
+		} else {
+			workflow, updateErr = s.workflows.UpdateWorkflowFields(ctx, id, update)
+		}
 	}
 	if updateErr != nil {
 		s.logger.Error("failed to update workflow", zap.String("workflow_id", id), zap.Error(updateErr))
@@ -1053,9 +1074,16 @@ func (s *Service) DeleteWorkflow(ctx context.Context, id string) error {
 		}
 	}
 
-	if err := s.workflows.DeleteWorkflow(ctx, id); err != nil {
-		s.logger.Error("failed to delete workflow", zap.String("workflow_id", id), zap.Error(err))
-		return err
+	var deleteErr error
+	authorize := s.managedScopeAuthorizer(ctx, workflow.WorkspaceID, authz.ScopeWorkspaceConfigure)
+	if authorized, ok := s.workflows.(authorizedWorkflowWriter); ok && authorize != nil {
+		deleteErr = authorized.DeleteWorkflowAuthorized(ctx, id, authorize)
+	} else {
+		deleteErr = s.workflows.DeleteWorkflow(ctx, id)
+	}
+	if deleteErr != nil {
+		s.logger.Error("failed to delete workflow", zap.String("workflow_id", id), zap.Error(deleteErr))
+		return deleteErr
 	}
 
 	s.publishWorkflowEvent(ctx, events.WorkflowDeleted, workflow)
@@ -1098,9 +1126,16 @@ func (s *Service) ReorderWorkflows(ctx context.Context, workspaceID string, work
 	if err := s.authorizeWorkspaceAction(ctx, workspaceID, models.CollaborationControl); err != nil {
 		return err
 	}
-	if err := s.workflows.ReorderWorkflows(ctx, workspaceID, workflowIDs); err != nil {
-		s.logger.Error("failed to reorder workflows", zap.String("workspace_id", workspaceID), zap.Error(err))
-		return err
+	var reorderErr error
+	authorize := s.managedWorkspaceControlAuthorizer(ctx, workspaceID)
+	if authorized, ok := s.workflows.(authorizedWorkflowWriter); ok && authorize != nil {
+		reorderErr = authorized.ReorderWorkflowsAuthorized(ctx, workspaceID, workflowIDs, authorize)
+	} else {
+		reorderErr = s.workflows.ReorderWorkflows(ctx, workspaceID, workflowIDs)
+	}
+	if reorderErr != nil {
+		s.logger.Error("failed to reorder workflows", zap.String("workspace_id", workspaceID), zap.Error(reorderErr))
+		return reorderErr
 	}
 	s.logger.Info("reordered workflows", zap.String("workspace_id", workspaceID), zap.Int("count", len(workflowIDs)))
 	return nil
@@ -1113,6 +1148,16 @@ func (s *Service) ReorderWorkflowsIfUnchanged(
 ) error {
 	if err := s.authorizeWorkspaceAction(ctx, workspaceID, models.CollaborationControl); err != nil {
 		return err
+	}
+	authorize := s.managedWorkspaceControlAuthorizer(ctx, workspaceID)
+	if authorized, ok := s.workflows.(authorizedWorkflowWriter); ok && authorize != nil {
+		if err := authorized.ReorderWorkflowsIfUnchangedAuthorized(
+			ctx, workspaceID, workflowIDs, expectedWorkspace, expectedByID, authorize); err != nil {
+			s.logger.Error("failed to reorder workflows", zap.String("workspace_id", workspaceID), zap.Error(err))
+			return err
+		}
+		s.logger.Info("reordered workflows", zap.String("workspace_id", workspaceID), zap.Int("count", len(workflowIDs)))
+		return nil
 	}
 	reorderer, ok := s.workflows.(exactWorkflowReorderer)
 	if !ok {
@@ -2411,6 +2456,9 @@ func (s *Service) CreateExecutorProfile(ctx context.Context, req *CreateExecutor
 	if err := s.validateOrgExecutorConfigReferences(ctx, req.Config, nil); err != nil {
 		return nil, err
 	}
+	if err := validateSpriteHostSelection(ctx, executor.Type, req.Config, req.EnvVars); err != nil {
+		return nil, err
+	}
 	if executor.Type == models.ExecutorTypePluginRemote {
 		return s.createPluginExecutorProfile(ctx, executor, req)
 	}
@@ -2500,6 +2548,16 @@ func (s *Service) UpdateExecutorProfile(ctx context.Context, id string, req *Upd
 	if err := s.validateOrgExecutorConfigReferences(ctx, req.Config, profile.Config); err != nil {
 		return nil, err
 	}
+	config, env := req.Config, req.EnvVars
+	if config == nil {
+		config = profile.Config
+	}
+	if env == nil {
+		env = profile.EnvVars
+	}
+	if err := validateSpriteHostSelection(ctx, executor.Type, config, env); err != nil {
+		return nil, err
+	}
 	if executor.Type == models.ExecutorTypePluginRemote {
 		return s.updatePluginExecutorProfile(ctx, profile, executor, req)
 	}
@@ -2557,6 +2615,27 @@ func (s *Service) UpdateExecutorProfile(ctx context.Context, id string, req *Upd
 	}
 	s.publishExecutorProfileEvent(ctx, events.ExecutorProfileUpdated, profile)
 	return profile, nil
+}
+
+// ValidateAgentProfileForExecutor exposes the shared agent-profile credential
+// validator for services that validate setup agents with the same rules as a
+// task launch.
+func (s *Service) ValidateAgentProfileForExecutor(
+	ctx context.Context,
+	profile *agentsettingsmodels.AgentProfile,
+	executor *models.Executor,
+	executorProfile *models.ExecutorProfile,
+) error {
+	if s.agentProfileExecutorValidator == nil {
+		return fmt.Errorf("agent profile validation is unavailable")
+	}
+	return s.agentProfileExecutorValidator.ValidateAgentProfileForExecutor(ctx, profile, executor, executorProfile)
+}
+
+// ValidateEnvironmentSetupSecretBinding applies the profile secret reference
+// rules to an environment setup approval binding.
+func (s *Service) ValidateEnvironmentSetupSecretBinding(ctx context.Context, secretID string) error {
+	return s.validateProfileSecretReference(ctx, secretID)
 }
 
 func (s *Service) validateGlobalProfileEnvRefs(ctx context.Context, envVars []models.ProfileEnvVar, previous ...[]models.ProfileEnvVar) error {

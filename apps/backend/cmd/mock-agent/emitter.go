@@ -21,10 +21,12 @@ type sessionUpdater interface {
 type emitter struct {
 	ctx                  context.Context
 	conn                 sessionUpdater
+	rawOut               *serializedACPWriter
 	sid                  acp.SessionId
 	mcpServers           map[string]mcpServerDef
 	registerDetachedWork func(acp.SessionId, context.CancelFunc) func()
 	supportsCompaction   bool
+	openCodeChildUpdates bool
 	// scenarioArgs carries the text after `/e2e:<name>` for scenarios that
 	// accept per-session arguments. Empty for ordinary predefined scenarios.
 	scenarioArgs string
@@ -528,6 +530,19 @@ func (e *emitter) completeSubagentTool(id acp.ToolCallId, resultText string, r s
 // adapter nests it under the parent Task card.
 func subagentChildMeta(parentToolUseID acp.ToolCallId) any {
 	return map[string]any{"claudeCode": map[string]any{"parentToolUseId": string(parentToolUseID)}}
+}
+
+// childText emits one complete text message attributed to a parent subagent.
+func (e *emitter) childText(parent acp.ToolCallId, msg string) {
+	messageID := acp.MessageId(uuid.NewString())
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+			Content:   acp.TextBlock(msg),
+			MessageId: &messageID,
+			Meta:      toMetaMap(subagentChildMeta(parent)),
+		}},
+	})
 }
 
 // startChildTool emits a tool_call attributed to a parent subagent (Task).

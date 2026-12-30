@@ -1,9 +1,16 @@
 "use client";
 
 import { ActivityEntryId, CompactHistory, useActivityDisclosure } from "./activity-disclosure";
-import { useActivityLabel } from "./activity-label";
+import { summaryAction, useActivityLabel } from "./activity-label";
+import { TimelineMembers, useInspectedOwner } from "../timeline-inspection";
 import { memo } from "react";
-import { IconCheck, IconChevronDown, IconChevronRight, IconX } from "@tabler/icons-react";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconQuestionMark,
+  IconX,
+} from "@tabler/icons-react";
 import { GridSpinner } from "@/components/grid-spinner";
 import { cn } from "@/lib/utils";
 import type { Message } from "@/lib/types/http";
@@ -16,6 +23,7 @@ import { useTranslation } from "react-i18next";
 type ToolSubagentMessageProps = {
   comment: Message;
   childMessages: Message[];
+  childrenByParentToolCallId?: Map<string, Message[]>;
   isContainingTurnActive?: boolean;
   worktreePath?: string;
   onOpenFile?: (path: string) => void;
@@ -30,6 +38,7 @@ function arePropsEqual(
   return (
     prevProps.comment === nextProps.comment &&
     prevProps.childMessages === nextProps.childMessages &&
+    prevProps.childrenByParentToolCallId === nextProps.childrenByParentToolCallId &&
     prevProps.isContainingTurnActive === nextProps.isContainingTurnActive &&
     prevProps.worktreePath === nextProps.worktreePath &&
     prevProps.onOpenFile === nextProps.onOpenFile
@@ -66,7 +75,7 @@ function isSubagentPayloadLive(status: string | undefined): boolean {
   return !isSubagentPayloadTerminal(status);
 }
 
-type SubagentTerminalStatus = "complete" | "error" | "cancelled";
+type SubagentTerminalStatus = "complete" | "error" | "cancelled" | "unknown";
 
 function normalizeSubagentTerminalStatus(
   status: string | undefined,
@@ -89,7 +98,7 @@ function resolveSubagentTerminalStatus(
   const metadataTerminal = normalizeSubagentTerminalStatus(metadataStatus);
   if (payloadTerminal && payloadTerminal !== "complete") return payloadTerminal;
   if (metadataTerminal && metadataTerminal !== "complete") return metadataTerminal;
-  return payloadTerminal ?? metadataTerminal ?? "complete";
+  return payloadTerminal ?? metadataTerminal ?? "unknown";
 }
 
 export function isSubagentEffectivelyActive(
@@ -97,9 +106,11 @@ export function isSubagentEffectivelyActive(
   isContainingTurnActive: boolean,
 ): boolean {
   const payloadStatus = metadata?.normalized?.subagent_task?.status;
+  if (payloadStatus === "unknown") return false;
   if (payloadStatus && isSubagentPayloadTerminal(payloadStatus)) return false;
 
   const status = metadata?.status;
+  if (status === "unknown") return false;
   if (status === "running") return true;
 
   const normalized = normalizeToolCallStatus(status);
@@ -112,7 +123,7 @@ export function isSubagentEffectivelyActive(
 }
 
 function deriveSubagentBody(
-  childCount: number,
+  hasChildren: boolean,
   subagentTask: SubagentTaskPayload | undefined,
 ): {
   resultText?: string;
@@ -123,7 +134,7 @@ function deriveSubagentBody(
     return { resultText, prompt: subagentTask.prompt };
   }
   if (resultText) return { resultText };
-  if (childCount > 0) return {};
+  if (hasChildren) return {};
   return { prompt: subagentTask?.prompt };
 }
 
@@ -140,18 +151,18 @@ export function firstResultLine(resultText: string | undefined): string {
 
 function deriveSubagentDisplay(
   metadata: ToolCallMetadata | undefined,
-  childCount: number,
+  hasChildren: boolean,
   isContainingTurnActive: boolean,
 ) {
   const subagentTask = metadata?.normalized?.subagent_task;
   const isActive = isSubagentEffectivelyActive(metadata, isContainingTurnActive);
-  const { resultText, prompt } = deriveSubagentBody(childCount, subagentTask);
+  const { resultText, prompt } = deriveSubagentBody(hasChildren, subagentTask);
   return {
     subagentTask,
     isActive,
     resultText,
     prompt,
-    hasExpandableContent: childCount > 0 || Boolean(resultText) || Boolean(prompt),
+    hasExpandableContent: hasChildren || Boolean(resultText) || Boolean(prompt),
   };
 }
 
@@ -189,9 +200,9 @@ type SubagentHeaderProps = {
   isActive: boolean;
   status?: ToolCallMetadata["status"];
   payloadStatus?: string;
-  childCount: number;
+  toolCount: number;
   hasExpandableContent: boolean;
-  onToggle: () => void;
+  onToggle: (event: React.MouseEvent<HTMLButtonElement>) => void;
 };
 
 function SubagentStatusIcon({
@@ -213,12 +224,28 @@ function SubagentStatusIcon({
       </span>
     );
   }
+  if (status === "unknown" || payloadStatus === "unknown") {
+    const unknownLabel = t("common:unknown");
+    return (
+      <span className="shrink-0" title={unknownLabel} aria-label={unknownLabel}>
+        <IconQuestionMark aria-hidden className="h-3.5 w-3.5 text-muted-foreground" />
+      </span>
+    );
+  }
   const normalized = resolveSubagentTerminalStatus(status, payloadStatus);
   if (normalized === "error" || normalized === "cancelled") {
     const label = normalized === "cancelled" ? t("task:statusCancelled") : t("task:failed");
     return (
       <span className="shrink-0" title={label} aria-label={label}>
         <IconX aria-hidden className="h-3.5 w-3.5 text-red-500" />
+      </span>
+    );
+  }
+  if (normalized === "unknown") {
+    const unknownLabel = t("common:unknown");
+    return (
+      <span className="shrink-0" title={unknownLabel} aria-label={unknownLabel}>
+        <IconQuestionMark aria-hidden className="h-3.5 w-3.5 text-muted-foreground" />
       </span>
     );
   }
@@ -238,7 +265,7 @@ function SubagentHeader({
   isActive,
   status,
   payloadStatus,
-  childCount,
+  toolCount,
   hasExpandableContent,
   onToggle,
 }: SubagentHeaderProps) {
@@ -278,18 +305,18 @@ function SubagentHeader({
         <span
           data-testid="subagent-description"
           title={description}
-          className="font-mono text-xs truncate text-muted-foreground min-w-0"
+          className="font-mono text-xs whitespace-normal break-words text-left text-muted-foreground min-w-0"
         >
           {shownDescription}
         </span>
       )}
       <SubagentStatusIcon isActive={isActive} status={status} payloadStatus={payloadStatus} />
-      {childCount > 0 && (
+      {toolCount > 0 && (
         <span
           data-testid="subagent-child-count"
           className="text-muted-foreground/60 text-xs px-1.5 rounded min-w-[20px] text-center font-mono whitespace-nowrap"
         >
-          {t("task:toolCallCount", { count: childCount })}
+          {t("task:toolCallCount", { count: toolCount })}
         </span>
       )}
     </>
@@ -298,7 +325,7 @@ function SubagentHeader({
     return (
       <div
         data-testid="subagent-header"
-        className="flex items-center gap-2 w-full text-left px-2 py-1.5 -mx-2 rounded"
+        className="flex flex-wrap items-center gap-2 w-full text-left px-2 py-1.5 -mx-2 rounded"
       >
         {content}
       </div>
@@ -310,7 +337,7 @@ function SubagentHeader({
       aria-expanded={isExpanded}
       onClick={onToggle}
       className={cn(
-        "flex min-h-11 items-center gap-2 w-full text-left px-2 py-1.5 -mx-2 rounded md:min-h-7 [@media(pointer:coarse)]:min-h-11",
+        "flex min-h-11 flex-wrap items-center gap-2 w-full text-left px-2 py-1.5 -mx-2 rounded md:min-h-7 [@media(pointer:coarse)]:min-h-11",
         "hover:bg-muted/30 transition-colors cursor-pointer",
       )}
     >
@@ -369,13 +396,13 @@ function SubagentCardFooter({
   isExpanded,
   resultSummary,
   subagentTask,
-  childCount,
+  toolCount,
 }: {
   isActive: boolean;
   isExpanded: boolean;
   resultSummary: string;
   subagentTask: SubagentTaskPayload | undefined;
-  childCount: number;
+  toolCount: number;
 }) {
   const showResultSummary = !isActive && !isExpanded && resultSummary.length > 0;
   const showMetadata = !isActive || (subagentTask?.resume_count ?? 0) > 0;
@@ -390,9 +417,45 @@ function SubagentCardFooter({
           {resultSummary}
         </p>
       )}
-      {showMetadata && <SubagentMetaRow subagentTask={subagentTask} childCount={childCount} />}
+      {showMetadata && <SubagentMetaRow subagentTask={subagentTask} childCount={toolCount} />}
     </>
   );
+}
+
+const isToolMessage = (message: Message) => message.type?.startsWith("tool_") ?? false;
+
+function useChildAction(messages: Message[], latest?: string) {
+  const { t } = useTranslation();
+  const child = messages.findLast(isToolMessage);
+  const action = useActivityLabel(child);
+  if (latest) return summaryAction(t, latest);
+  return child ? action : null;
+}
+
+function ChildHistory({
+  owner,
+  summary,
+  ...props
+}: SubagentContentProps & {
+  owner: string;
+  summary?: import("@/lib/types/session-timeline").ActivitySummary;
+}) {
+  if (!summary || !props.isExpanded) return <SubagentContent {...props} />;
+  return (
+    <TimelineMembers kind="children" owner={owner} summary={summary}>
+      {(members) => <SubagentContent {...props} childMessages={members} />}
+    </TimelineMembers>
+  );
+}
+
+function useChildSummary(id: string, children: Message[]) {
+  const [open, handleToggle] = useActivityDisclosure("agent", id);
+  const summary = useInspectedOwner(id, open, handleToggle);
+  const action = useChildAction(children, summary?.latest_action);
+  const childCount = summary?.count ?? children.length;
+  const toolCount = summary?.tool_count ?? children.filter(isToolMessage).length;
+  const hasChildren = summary !== undefined || childCount > 0;
+  return { open, handleToggle, summary, action, toolCount, hasChildren };
 }
 
 export const ToolSubagentMessage = memo(function ToolSubagentMessage({
@@ -407,29 +470,29 @@ export const ToolSubagentMessage = memo(function ToolSubagentMessage({
 }: ToolSubagentMessageProps) {
   const { t } = useTranslation();
   const metadata = comment.metadata as ToolCallMetadata | undefined;
-  const childCount = childMessages.length;
+  const { open, handleToggle, summary, action, toolCount, hasChildren } = useChildSummary(
+    comment.id,
+    childMessages,
+  );
   const { subagentTask, isActive, resultText, prompt, hasExpandableContent } =
-    deriveSubagentDisplay(metadata, childCount, isContainingTurnActive);
+    deriveSubagentDisplay(metadata, hasChildren, isContainingTurnActive);
   const isCopilotSubagent = subagentTask?.provider === "copilot";
   const resultSummary = firstResultLine(resultText);
   const description = subagentTask?.description || comment.content || t("task:subagent");
   const subagentType = subagentTask?.subagent_type || t("common:task");
 
-  const [open, handleToggle] = useActivityDisclosure("agent", comment.id);
   const isExpanded = hasExpandableContent && open;
-  const child = childMessages.findLast((m) => m.type?.startsWith("tool_"));
-  const action = useActivityLabel(child);
   return (
     <div className="w-full" data-testid="subagent-card">
       <SubagentHeader
         isExpanded={isExpanded}
         subagentType={subagentType}
         name={isCopilotSubagent ? subagentTask?.name : undefined}
-        description={isActive && child ? description + " · " + action : description}
+        description={isActive && action ? description + " · " + action : description}
         isActive={isActive}
         status={metadata?.status}
         payloadStatus={subagentTask?.status}
-        childCount={childCount}
+        toolCount={toolCount}
         hasExpandableContent={hasExpandableContent}
         onToggle={handleToggle}
       />
@@ -438,10 +501,12 @@ export const ToolSubagentMessage = memo(function ToolSubagentMessage({
         isExpanded={isExpanded}
         resultSummary={resultSummary}
         subagentTask={subagentTask}
-        childCount={childCount}
+        toolCount={toolCount}
       />
       <CompactHistory.Provider value={true}>
-        <SubagentContent
+        <ChildHistory
+          owner={comment.id}
+          summary={summary}
           isExpanded={isExpanded}
           childMessages={childMessages}
           prompt={prompt}

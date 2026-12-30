@@ -2,6 +2,7 @@
 
 /* eslint-disable max-lines -- this component composes the complete transcript surface. */
 
+import { visiblePrompt } from "@/lib/utils/system-tags";
 import { findMessageRow } from "./chat/message-list-native-scroll";
 import { SessionlessChatContentContext } from "./sessionless-chat-content";
 import { SelectionActionSlotProvider } from "@/components/shared/selection-action-slot";
@@ -80,6 +81,7 @@ import { routePanelMouseDown } from "./chat/route-panel-mouse-down";
 import { useTranslation } from "react-i18next";
 
 import { loadMessageWindowAround } from "@/hooks/domains/session/load-message-window";
+import { timelineWindowMessages } from "@/lib/state/slices/session/timeline";
 import { LaunchWarning } from "./launch-warning";
 import { useTaskLaunchErrorContext } from "./task-launch-error-context";
 import { useTaskStatusSummary } from "@/hooks/domains/task/use-task-status-summary";
@@ -87,6 +89,7 @@ import { TaskMarkdownFileLinkProvider } from "@/components/shared/task-markdown-
 import { statusSummaryTaskError } from "@/lib/task-status-summary";
 import { LaunchQueueStatus } from "./launch-queue-status";
 import { WipQueueStatus } from "./wip-queue-status";
+import { WorkflowCompletionStatus } from "./workflow-completion-status";
 import { useLateClarificationMessage } from "@/hooks/use-late-clarification-message";
 import { JumpToLatestButton } from "./chat/jump-to-latest-button";
 import { ConversationUsageDisplay } from "./chat/conversation-usage-display";
@@ -105,6 +108,15 @@ type DockedComposerLayout = {
 };
 
 type DockedResponseAlignment = OversizedResponseAlignment | null;
+
+// Keep a full touch target and the panel borders above the keyboard.
+function dockedTranscriptReservation(available: number) {
+  return Math.min(80, Math.max(0, available - 48));
+}
+
+function transcriptReservation(layout: DockedComposerLayout | undefined) {
+  return layout ? dockedTranscriptReservation : 80;
+}
 
 function shouldDockTaskComposer(isMobile: boolean, keyboardOpen: boolean): boolean {
   return isMobile && keyboardOpen;
@@ -476,9 +488,9 @@ function attemptPendingMessageScroll({
     return;
   }
   if (isInitialMessagesLoading) return;
-  const loaded = store
-    .getState()
-    .messages.bySession[sessionId]?.some((message) => message.id === messageId);
+  const loaded = timelineWindowMessages(store.getState().messages, sessionId)?.some(
+    (message) => message.id === messageId,
+  );
   if (
     loaded ||
     refs.requestKeys.current.has(targetKey) ||
@@ -792,7 +804,12 @@ function useUnreadDividerBeforeItemKey(
   groupedItems: RenderItem[],
   isInitialMessagesLoading: boolean,
 ) {
-  const latestMessageId = useMemo(() => newestAcknowledgeableMessageId(messages), [messages]);
+  const latestMessageId = useMemo(() => {
+    const last = groupedItems.at(-1);
+    return last?.type === "turn_group" && last.projected
+      ? last.projected.last_id
+      : newestAcknowledgeableMessageId(messages);
+  }, [messages, groupedItems]);
   const dividerAnchor = useSessionReadTracking(
     sessionId,
     isVisible,
@@ -807,6 +824,10 @@ function useUnreadDividerBeforeItemKey(
       ),
     [messages, groupedItems, dividerAnchor],
   );
+}
+
+function canJumpToStart(enabled: boolean, first: string | null, hidden: boolean, initial?: string) {
+  return enabled && (Boolean(first && hidden) || Boolean(initial && initial !== first));
 }
 
 /** Floating session-search overlay over the transcript: the search bar plus
@@ -887,8 +908,7 @@ function useSessionAgentIdentity(sessionId: string | null | undefined): {
   name: string | null;
 } {
   const profile = useSessionAgentProfile(sessionId);
-  // User-supplied session name wins over the derived profile label,
-  // matching the session tab title precedence (resolveSessionTabTitle).
+  // Chat content identifies a named session independently from navigation titles.
   const sessionName = useAppStore((state) =>
     sessionId ? (state.taskSessions.items[sessionId]?.name ?? null) : null,
   );
@@ -1125,7 +1145,8 @@ function attemptDockviewScrollTarget(options: DockviewTargetAttemptOptions) {
     else if (!refs.requestKeys.current.has(targetKey)) consume();
     return;
   }
-  const sessionMessages = appStore.getState().messages.bySession[target.sessionId] ?? [];
+  const sessionMessages =
+    timelineWindowMessages(appStore.getState().messages, target.sessionId) ?? [];
   if (
     shouldDeferTargetWindowLoad(
       sessionMessages,
@@ -1455,6 +1476,9 @@ function SessionChatPanel({
   // non-Dockview host. Keep read visibility separate from scroll geometry.
   const transcriptIsVisible = panelId === null || isVisible;
   const dockviewTarget = useDockviewStore((state) => state.scrollTarget);
+  const reveals = useAppStore((state) =>
+    resolvedSessionId ? state.messages.timelineBySession?.[resolvedSessionId]?.reveals : undefined,
+  );
   const dockviewTargetMessageId = dockviewTarget?.messageId ?? null;
   const isDockviewJumpLoading = useScrollTargetConsumption({
     resolvedSessionId,
@@ -1465,11 +1489,12 @@ function SessionChatPanel({
     targetRendered: Boolean(
       dockviewTargetMessageId && isMessageRowRendered(groupedItems, dockviewTargetMessageId),
     ),
-    renderedMessageCount: allMessages.length,
+    // A member page that mounts the target changes no top-level count.
+    renderedMessageCount: allMessages.length + (reveals ?? 0),
   });
   const windowMessages = useAppStore((state) =>
     resolvedSessionId
-      ? (state.messages.bySession[resolvedSessionId] ?? EMPTY_WINDOW_MESSAGES)
+      ? (timelineWindowMessages(state.messages, resolvedSessionId) ?? EMPTY_WINDOW_MESSAGES)
       : EMPTY_WINDOW_MESSAGES,
   );
   const hasHostTarget = hasHostScrollTarget({
@@ -1481,6 +1506,7 @@ function SessionChatPanel({
   });
   const [localTarget, setLocalTarget] = useState<PendingMessageScrollTarget | null>(null);
   const localToken = useRef(0);
+  const landing = useRef<{ messageId: string; resolve: () => void } | null>(null);
   const pendingRowId =
     pendingScrollTarget?.messageId ?? pendingScrollToMessageId ?? localTarget?.messageId;
   const targetRowRendered = Boolean(
@@ -1488,7 +1514,7 @@ function SessionChatPanel({
   );
   const readinessKey = `${windowMessages.length}:${isInitialMessagesLoading}:${
     windowMessages[0]?.id ?? ""
-  }:${windowMessages.at(-1)?.id ?? ""}:${targetRowRendered}`;
+  }:${windowMessages.at(-1)?.id ?? ""}:${targetRowRendered}:${reveals ?? 0}`;
   const generation = useAppStore((state) =>
     resolvedSessionId ? (state.messagePrompts.generationBySession?.[resolvedSessionId] ?? 0) : 0,
   );
@@ -1502,6 +1528,9 @@ function SessionChatPanel({
   }, [generation, hasHostTarget, localTarget, resolvedSessionId]);
   const consumeLocalTarget = useCallback((messageId: string) => {
     setLocalTarget((target) => (target?.messageId === messageId ? null : target));
+    if (landing.current?.messageId !== messageId) return;
+    landing.current.resolve();
+    landing.current = null;
   }, []);
   const { isLoading: isPendingJumpLoading, cancel: cancelPendingMessageScroll } =
     usePendingMessageScroll({
@@ -1795,10 +1824,17 @@ function SessionChatPanel({
     resolvedSessionId,
     unloadedLastPrompt,
   ]);
+  const projected = useAppStore(
+    (state) => state.messages.timelineBySession?.[resolvedSessionId ?? ""],
+  );
   const firstMessageId = useMemo(() => getFirstUserMessageId(allMessages), [allMessages]);
   const [isFirstMessageHidden, setIsFirstMessageHidden] = useState(false);
-  const showScrollToStartButton =
-    showScrollToStart && Boolean(firstMessageId) && isFirstMessageHidden;
+  const showScrollToStartButton = canJumpToStart(
+    showScrollToStart,
+    firstMessageId,
+    isFirstMessageHidden,
+    projected?.context.initial_prompt?.id,
+  );
   const { loadMoreRaw, hasMore } = useLazyLoadMessages(resolvedSessionId);
   // A paginated session's `firstMessageId` only reflects the oldest message in
   // the currently loaded page while `hasMore` is true — jumping there directly
@@ -1821,11 +1857,36 @@ function SessionChatPanel({
     requestKey: scrollToStartRequest,
     onComplete: completeScrollToStart,
   });
+  // Resolves once the target has settled, so search can centre and highlight it.
+  const locateHit = useCallback(
+    (id: string, signal?: AbortSignal) => {
+      if (!resolvedSessionId) return Promise.resolve();
+      const token = ++localToken.current;
+      setLocalTarget({
+        sessionId: resolvedSessionId,
+        messageId: id,
+        token,
+        hostPanelId: panelId ?? "pending",
+        generation,
+      });
+      return new Promise<void>((resolve) => {
+        landing.current = { messageId: id, resolve };
+        // A closed or superseded search must not keep steering the transcript.
+        signal?.addEventListener("abort", () => {
+          setLocalTarget((target) => (target?.token === token ? null : target));
+          resolve();
+        });
+      });
+    },
+    [resolvedSessionId, panelId, generation],
+  );
   const scrollToStart = useCallback(() => {
     messageListRef.current?.claimReaderPosition?.();
+    const initial = projected?.context.initial_prompt?.id;
+    if (initial) return void locateHit(initial);
     setScrollToStartRequest((request) => request + 1);
     setPendingScrollToStart(true);
-  }, []);
+  }, [projected, locateHit]);
   const jumpToLatest = useCallback(() => {
     const dockviewState = useDockviewStore.getState();
     cancelOlderTranscriptNavigation({
@@ -1860,7 +1921,12 @@ function SessionChatPanel({
     },
     [messageListRef],
   );
-  const search = useSessionSearch(resolvedSessionId, loadMoreRaw, navigateSearchHit);
+  const search = useSessionSearch(
+    resolvedSessionId,
+    loadMoreRaw,
+    navigateSearchHit,
+    projected && locateHit,
+  );
   const { label: agentLabel, name: agentName } = useSessionAgentIdentity(resolvedSessionId);
   const subscriptionUsage = useSessionSubscriptionUsage(resolvedSessionId);
   usePanelSearch({
@@ -1883,6 +1949,7 @@ function SessionChatPanel({
       messagesLoading={messagesLoading}
       onDeliveryReconciled={retryHistory}
       session={session}
+      sessionId={resolvedSessionId}
       messages={[...allMessages, ...footerActionMessages]}
       taskId={taskId}
       enabled={!isArchived && !launchErrorOwned}
@@ -1898,6 +1965,12 @@ function SessionChatPanel({
           onMouseDown={handlePanelMouseDown}
           className="outline-none"
         >
+          {!hideLaunchQueueStatus && (
+            <WorkflowCompletionStatus
+              taskId={summaryTaskId}
+              summary={launchStatusSummary?.workflow_completion}
+            />
+          )}
           <div ref={launchQueueStatusRef} className="shrink-0">
             {!hideLaunchQueueStatus && (
               <LaunchQueueStatus queue={launchStatusSummary?.launch_queue} />
@@ -1961,6 +2034,7 @@ function SessionChatPanel({
                     onFirstMessageHiddenChange={setIsFirstMessageHidden}
                     anchoredBarHeight={showAnchoredBar && canMountBar ? anchoredBarHeight : 0}
                     isVisible={transcriptIsVisible}
+                    dockviewHosted={panelId !== null}
                     launchErrorOwned={launchErrorOwned}
                     launchErrorStamp={launchErrorOwned ? taskLaunchError?.stamp : undefined}
                     launchErrorOccurredAt={
@@ -1969,7 +2043,7 @@ function SessionChatPanel({
                     stickyPromptBar={
                       showAnchoredBar && canMountBar && lastPromptMessage ? (
                         <AnchoredLastPromptBar
-                          promptText={lastPromptMessage.content}
+                          promptText={visiblePrompt(lastPromptMessage).content}
                           isVisible={anchoredBarVisible}
                           onScrollUp={scrollToLastPrompt}
                           showScrollToLastPrompt={showScrollToLastPrompt}
@@ -2007,7 +2081,7 @@ function SessionChatPanel({
                 allocationRef={panelRef}
                 anchorRef={panelRef}
                 reservedSiblingRefs={clarificationReservations}
-                reservedHeightPx={80}
+                reservedHeightPx={transcriptReservation(dockedComposerLayout)}
               />
             )}
             <div ref={chatFooterRef} className="shrink-0">

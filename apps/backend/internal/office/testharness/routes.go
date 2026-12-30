@@ -23,6 +23,7 @@ import (
 	"go.uber.org/zap"
 
 	settingsstore "github.com/kandev/kandev/internal/agent/settings/store"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/common/subproc"
 	"github.com/kandev/kandev/internal/events"
@@ -61,11 +62,9 @@ func Enabled() bool {
 	return os.Getenv(EnvVar) == "true"
 }
 
-// allowedStates lists the TaskSession states the harness will create.
-// CREATED / STARTING are intentionally excluded — those are transient states
-// the orchestrator owns; tests should seed directly into RUNNING, IDLE, or
-// terminal states.
+// allowedStates lists the TaskSession states the harness can seed.
 var allowedStates = map[string]bool{
+	string(models.TaskSessionStateStarting):        true,
 	string(models.TaskSessionStateRunning):         true,
 	string(models.TaskSessionStateIdle):            true,
 	string(models.TaskSessionStateWaitingForInput): true,
@@ -106,7 +105,7 @@ func RegisterRoutes(
 	g.POST("/messages", seedMessageHandler(repo, taskSvc, eventBus, log))
 	g.PATCH("/messages/:id", updateMessageHandler(repo, eventBus, log))
 	g.DELETE("/messages/:id", deleteMessageHandler(repo, eventBus, log))
-	g.POST("/turns/:id/complete", completeTurnHandler(repo, eventBus, log))
+	g.POST("/turns/:id/complete", completeTurnHandler(repo, taskSvc, eventBus, log))
 	g.POST("/workflows", seedWorkflowHandler(repo, log))
 	g.PUT("/repositories/:id/git-remote", configureGitRemoteHandler(repo, log))
 	g.DELETE("/repositories/:id/git-remote", configureGitRemoteHandler(repo, log))
@@ -503,7 +502,7 @@ func validateSeedTaskSessionRequest(req *seedTaskSessionRequest) error {
 		return errBadField("task_id is required")
 	}
 	if !allowedStates[req.State] {
-		return errBadField("state must be one of RUNNING, IDLE, WAITING_FOR_INPUT, COMPLETED, FAILED, CANCELLED")
+		return errBadField("state must be one of STARTING, RUNNING, IDLE, WAITING_FOR_INPUT, COMPLETED, FAILED, CANCELLED")
 	}
 	if terminalStates[req.State] && (req.CompletedAt == nil || *req.CompletedAt == "") {
 		return errBadField("completed_at is required for terminal states")
@@ -1020,11 +1019,27 @@ func messageEventData(message *models.Message) map[string]interface{} {
 
 func completeTurnHandler(
 	repo *sqliterepo.Repository,
+	taskSvc *taskservice.Service,
 	eventBus bus.EventBus,
 	log *logger.Logger,
 ) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		turnID := c.Param("id")
+		if taskSvc != nil {
+			if err := taskSvc.CompleteTurnWithOutcome(
+				c.Request.Context(), turnID, nil, streams.ReplyDispositionCompleted,
+			); err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "turn not found"})
+				return
+			}
+			turn, err := repo.GetTurn(c.Request.Context(), turnID)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{testTurnIDKey: turn.ID, testCompletedAtKey: turn.CompletedAt})
+			return
+		}
 		receipt, err := repo.CompleteTurnWithConversationReceipt(c.Request.Context(), turnID)
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "turn not found"})

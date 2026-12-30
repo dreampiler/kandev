@@ -11,6 +11,7 @@ import (
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
+	"github.com/kandev/kandev/internal/events/occurrence"
 	notificationservice "github.com/kandev/kandev/internal/notifications/service"
 	notificationstore "github.com/kandev/kandev/internal/notifications/store"
 	"github.com/kandev/kandev/internal/notifications/webpush"
@@ -73,27 +74,33 @@ func subscribeSessionAttentionNotifications(
 	if err != nil {
 		log.Error("Failed to subscribe to session failure notifications", zap.Error(err))
 	}
+	_, err = eventBus.Subscribe(events.TaskSessionTurnFailed, func(ctx context.Context, event *bus.Event) error {
+		var payload struct {
+			TaskID    string `json:"task_id"`
+			SessionID string `json:"session_id"`
+			TurnID    string `json:"turn_id"`
+		}
+		if !decodeEventData(event.Data, &payload) || payload.TaskID == "" || payload.SessionID == "" {
+			return nil
+		}
+		if payload.TurnID == "" {
+			payload.TurnID = event.ID
+		}
+		if payload.TurnID != "" {
+			svc.HandleTurnFailed(ctx, payload.TaskID, payload.SessionID, payload.TurnID)
+		}
+		return nil
+	})
+	if err != nil {
+		log.Error("Failed to subscribe to turn failure notifications", zap.Error(err))
+	}
 }
 
 // permissionNotificationOccurrence extracts a notifiable permission request.
 // A request agentctl already answered (auto-approved) is an audit record, not a
 // prompt for a person, so it never notifies.
 func permissionNotificationOccurrence(data any) (taskID, sessionID, pendingID string, ok bool) {
-	var payload struct {
-		TaskID               string `json:"task_id"`
-		SessionID            string `json:"session_id"`
-		PendingID            string `json:"pending_id"`
-		AutoApprovedOptionID string `json:"auto_approved_option_id"`
-		AutoApprovalPending  bool   `json:"auto_approval_pending"`
-	}
-	if !decodeEventData(data, &payload) {
-		return "", "", "", false
-	}
-	if payload.TaskID == "" || payload.SessionID == "" || payload.PendingID == "" ||
-		payload.AutoApprovedOptionID != "" || payload.AutoApprovalPending {
-		return "", "", "", false
-	}
-	return payload.TaskID, payload.SessionID, payload.PendingID, true
+	return occurrence.PermissionNotification(data)
 }
 
 // failedSessionOccurrence extracts a transition into the failed state. The

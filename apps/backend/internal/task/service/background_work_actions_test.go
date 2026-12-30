@@ -283,3 +283,125 @@ func TestBackgroundWorkInputUncertain(t *testing.T) {
 	require.True(t, receipt.Uncertain)
 	require.Equal(t, "failed", receipt.Status)
 }
+
+type mockWakeupHoldActionDispatcher struct {
+	allowed []string
+	resumed []string
+	err     error
+}
+
+func (m *mockWakeupHoldActionDispatcher) ExecuteBackgroundWorkAction(
+	context.Context,
+	string,
+	streams.BackgroundWorkActionRequest,
+) (streams.BackgroundWorkActionResponse, error) {
+	return streams.BackgroundWorkActionResponse{}, m.err
+}
+
+func (m *mockWakeupHoldActionDispatcher) AllowWakeups(
+	_ context.Context,
+	sessionID, revision string,
+) error {
+	m.allowed = append(m.allowed, sessionID+":"+revision)
+	return m.err
+}
+
+func (m *mockWakeupHoldActionDispatcher) ResumeBlockedWakeup(
+	_ context.Context,
+	sessionID, revision string,
+) error {
+	m.resumed = append(m.resumed, sessionID+":"+revision)
+	return m.err
+}
+
+func TestWakeupHoldActions(t *testing.T) {
+	svc, _, repo := createTestService(t)
+	ctx := t.Context()
+	workspaceID, taskID, sessionID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	require.NoError(t, repo.CreateWorkspace(ctx, &models.Workspace{
+		ID: workspaceID, Name: "Wakeup workspace", OwnerID: "owner",
+	}))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{
+		ID: taskID, WorkspaceID: workspaceID, Title: "Task",
+	}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{
+		ID: sessionID, TaskID: taskID, State: models.TaskSessionStateWaitingForInput,
+		AgentProfileSnapshot: map[string]interface{}{"agent_name": "custom-acp"},
+	}))
+	dispatcher := &mockWakeupHoldActionDispatcher{}
+	svc.SetWakeupHoldActionDispatcher(dispatcher)
+	hold := &models.WakeupHold{Revision: "held-revision", State: models.WakeupHoldStateHeld}
+	require.NoError(t, repo.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeyWakeupHold, hold))
+
+	allowReq := streams.BackgroundWorkActionRequest{
+		Action: streams.SessionActionWakeups, WorkID: sessionID, RunID: hold.Revision, Data: "allow",
+	}
+	_, err := svc.ExecuteBackgroundWorkAction(ctxAs("other"), sessionID, allowReq)
+	require.Error(t, err)
+	owner := ctxAs("owner")
+	allowed, err := svc.ExecuteBackgroundWorkAction(owner, sessionID, allowReq)
+	require.NoError(t, err)
+	require.True(t, allowed.Success)
+	require.Equal(t, []string{sessionID + ":" + hold.Revision}, dispatcher.allowed)
+	require.Empty(t, dispatcher.resumed)
+
+	staleReq := allowReq
+	staleReq.RunID = "stale-revision"
+	_, err = svc.ExecuteBackgroundWorkAction(owner, sessionID, staleReq)
+	require.ErrorContains(t, err, "revision")
+
+	blockedHold := &models.WakeupHold{
+		Revision: "blocked-revision",
+		State:    models.WakeupHoldStateBlocked,
+		Blocked:  &models.BlockedWakeupInfo{Resumable: false},
+	}
+	require.NoError(t, repo.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeyWakeupHold, blockedHold))
+	resumeReq := streams.BackgroundWorkActionRequest{
+		Action: streams.SessionActionWakeups, WorkID: sessionID, RunID: blockedHold.Revision, Data: "resume",
+	}
+	resumed, err := svc.ExecuteBackgroundWorkAction(owner, sessionID, resumeReq)
+	require.NoError(t, err)
+	require.True(t, resumed.Success)
+	require.Equal(t, []string{sessionID + ":" + blockedHold.Revision}, dispatcher.resumed)
+	require.NoError(t, repo.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeyWakeupHold, nil))
+	_, err = svc.ExecuteBackgroundWorkAction(owner, sessionID, resumeReq)
+	require.NoError(t, err)
+	require.Len(t, dispatcher.resumed, 1, "an already-cleared hold must not dispatch a second resume")
+}
+
+func TestWakeupHoldActionUsesGenericSessionRoute(t *testing.T) {
+	svc, _, repo := createTestService(t)
+	ctx := t.Context()
+	workspaceID, taskID, sessionID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	require.NoError(t, repo.CreateWorkspace(ctx, &models.Workspace{
+		ID: workspaceID, Name: "Wakeup hold workspace", OwnerID: "owner",
+	}))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{
+		ID: taskID, WorkspaceID: workspaceID, Title: "Wakeup hold task",
+	}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{
+		ID:                   sessionID,
+		TaskID:               taskID,
+		State:                models.TaskSessionStateWaitingForInput,
+		AgentProfileSnapshot: map[string]interface{}{"agent_name": "custom-acp"},
+		Metadata: map[string]interface{}{
+			models.SessionMetaKeyWakeupHold: &models.WakeupHold{
+				Revision: "hold-revision",
+				State:    models.WakeupHoldStateHeld,
+			},
+		},
+	}))
+
+	dispatcher := &mockWakeupHoldActionDispatcher{}
+	svc.SetWakeupHoldActionDispatcher(dispatcher)
+	response, err := svc.ExecuteBackgroundWorkAction(ctxAs("owner"), sessionID, streams.BackgroundWorkActionRequest{
+		WorkID: sessionID,
+		RunID:  "hold-revision",
+		Action: streams.SessionActionWakeups,
+		Data:   "allow",
+	})
+	require.NoError(t, err)
+	require.True(t, response.Success)
+	require.Equal(t, "hold-revision", response.RunID)
+	require.Equal(t, []string{sessionID + ":hold-revision"}, dispatcher.allowed)
+}

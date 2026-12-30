@@ -201,6 +201,7 @@ type AuthFlow struct {
 	PKCEVerifier                       string           `json:"-" db:"pkce_verifier"`
 	ExpectedWorkspaceSource            ConnectionSource `json:"-" db:"expected_workspace_source"`
 	ExpectedWorkspaceGeneration        int64            `json:"-" db:"expected_workspace_generation"`
+	TargetInstallationID               *int64           `json:"-" db:"target_installation_id"`
 	ExpectedInstallationID             *int64           `json:"-" db:"expected_installation_id"`
 	ExpectedWorkspaceAppRegistrationID string           `json:"-" db:"expected_workspace_app_registration_id"`
 	ExpectedPersonalGeneration         int64            `json:"-" db:"expected_personal_generation"`
@@ -210,6 +211,7 @@ type AuthFlow struct {
 }
 
 type WorkspaceConnectionExpectation struct {
+	AuthFlowStateHash    string
 	Source               ConnectionSource
 	CredentialGeneration int64
 	InstallationID       *int64
@@ -283,45 +285,49 @@ const (
 	TaskCIAutoFixOutcomeBlocked       TaskCIAutoFixOutcome = "blocked"
 )
 
-// PR represents a GitHub Pull Request.
+// PR represents a GitHub Pull Request. Request totals carry completeness and
+// lower-bound metadata separately from their numeric value.
 type PR struct {
 	// The CLI reads base OID separately from policy/mergeability.
 	baseEvidenceUnavailable bool
 	ObservedAt              time.Time `json:"-"`
 	ReviewDecision          *string   `json:"review_decision,omitempty"`
 	ReviewDecisionObserved  bool      `json:"-"`
-	RequestedReviewCount    *int      `json:"-"`
-	AutoMergeObserved       bool      `json:"-"`
-	GitHubHost              string    `json:"github_host,omitempty"`
-	operationFence          *githubOperationFence
-	ID                      int64  `json:"id"`
-	NodeID                  string `json:"node_id"`
-	Number                  int    `json:"number"`
-	Title                   string `json:"title"`
-	URL                     string `json:"url"`
-	HTMLURL                 string `json:"html_url"`
-	State                   string `json:"state"` // open, closed, merged
-	HeadBranch              string `json:"head_branch"`
-	HeadSHA                 string `json:"head_sha"`
-	BaseBranch              string `json:"base_branch"`
-	BaseSHA                 string `json:"base_sha,omitempty"`
-	AuthorLogin             string `json:"author_login"`
-	RepoOwner               string `json:"repo_owner"`
-	RepoName                string `json:"repo_name"`
-	HeadRepoID              int64  `json:"head_repo_id,omitempty"`
-	HeadRepoNodeID          string `json:"head_repo_node_id,omitempty"`
-	HeadRepoOwner           string `json:"head_repo_owner,omitempty"`
-	HeadRepoName            string `json:"head_repo_name,omitempty"`
-	HeadRepoCloneURL        string `json:"head_repo_clone_url,omitempty"`
-	BaseRepoID              int64  `json:"base_repo_id,omitempty"`
-	BaseRepoOwner           string `json:"base_repo_owner,omitempty"`
-	BaseRepoName            string `json:"base_repo_name,omitempty"`
-	BaseDefaultBranch       string `json:"base_default_branch,omitempty"`
-	MaintainerCanModify     bool   `json:"maintainer_can_modify"`
-	Body                    string `json:"body"`
-	Draft                   bool   `json:"draft"`
-	Mergeable               bool   `json:"mergeable"`
-	MergeableState          string `json:"mergeable_state"` // clean, blocked, behind, dirty, has_hooks, unstable, draft, unknown, ""
+	// RequestedReviewCount is the source-provided total; countComplete marks
+	// whether it is exact.
+	RequestedReviewCount *int   `json:"-"`
+	AutoMergeObserved    bool   `json:"-"`
+	GitHubHost           string `json:"github_host,omitempty"`
+	operationFence       *githubOperationFence
+	ID                   int64  `json:"id"`
+	NodeID               string `json:"node_id"`
+	Number               int    `json:"number"`
+	Title                string `json:"title"`
+	URL                  string `json:"url"`
+	HTMLURL              string `json:"html_url"`
+	State                string `json:"state"` // open, closed, merged
+	HeadBranch           string `json:"head_branch"`
+	HeadSHA              string `json:"head_sha"`
+	BaseBranch           string `json:"base_branch"`
+	BaseSHA              string `json:"base_sha,omitempty"`
+	AuthorLogin          string `json:"author_login"`
+	AuthorID             string `json:"-"`
+	RepoOwner            string `json:"repo_owner"`
+	RepoName             string `json:"repo_name"`
+	HeadRepoID           int64  `json:"head_repo_id,omitempty"`
+	HeadRepoNodeID       string `json:"head_repo_node_id,omitempty"`
+	HeadRepoOwner        string `json:"head_repo_owner,omitempty"`
+	HeadRepoName         string `json:"head_repo_name,omitempty"`
+	HeadRepoCloneURL     string `json:"head_repo_clone_url,omitempty"`
+	BaseRepoID           int64  `json:"base_repo_id,omitempty"`
+	BaseRepoOwner        string `json:"base_repo_owner,omitempty"`
+	BaseRepoName         string `json:"base_repo_name,omitempty"`
+	BaseDefaultBranch    string `json:"base_default_branch,omitempty"`
+	MaintainerCanModify  bool   `json:"maintainer_can_modify"`
+	Body                 string `json:"body"`
+	Draft                bool   `json:"draft"`
+	Mergeable            bool   `json:"mergeable"`
+	MergeableState       string `json:"mergeable_state"` // clean, blocked, behind, dirty, has_hooks, unstable, draft, unknown, ""
 	// HasMergeConflicts is the nullable raw value carried by a status snapshot.
 	HasMergeConflicts *bool `json:"-"`
 	// HasMergeConflictsObserved distinguishes an explicit nil observation from no snapshot override.
@@ -373,6 +379,7 @@ type PR struct {
 	// observed empty queue entry/event from a REST payload with no queue data.
 	mergeQueuePopulated         bool `json:"-"`
 	mergeQueueRecoveryPopulated bool `json:"-"`
+	countComplete               bool `json:"-"`
 }
 
 // RequestedReviewer represents a pending reviewer request on a PR.
@@ -383,12 +390,16 @@ type RequestedReviewer struct {
 
 // PRReview represents a review on a PR.
 type PRReview struct {
-	ID           int64     `json:"id"`
-	Author       string    `json:"author"`
-	AuthorAvatar string    `json:"author_avatar"`
-	State        string    `json:"state"` // APPROVED, CHANGES_REQUESTED, COMMENTED, PENDING, DISMISSED
-	Body         string    `json:"body"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID                int64     `json:"id"`
+	AuthorID          string    `json:"-"`
+	Author            string    `json:"author"`
+	AuthorAvatar      string    `json:"author_avatar"`
+	AuthorAssociation string    `json:"-"`
+	State             string    `json:"state"` // APPROVED, CHANGES_REQUESTED, COMMENTED, PENDING, DISMISSED
+	HeadSHA           string    `json:"head_sha,omitempty"`
+	AuthorIsBot       bool      `json:"author_is_bot,omitempty"`
+	Body              string    `json:"body"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // PRComment represents a review comment on specific code.
@@ -410,6 +421,8 @@ type PRComment struct {
 
 // CheckRun represents a CI check result.
 type CheckRun struct {
+	deploymentEnv string
+	creator       statusCreator
 	ID            int64      `json:"id,omitempty"`
 	AppID         int64      `json:"app_id,omitempty"`
 	AppSlug       string     `json:"app_slug,omitempty"`
@@ -422,6 +435,7 @@ type CheckRun struct {
 	HeadRepoOwner string     `json:"head_repo_owner,omitempty"`
 	HeadRepoName  string     `json:"head_repo_name,omitempty"`
 	HeadBranch    string     `json:"head_branch,omitempty"`
+	CommitRef     string     `json:"-"`
 	Name          string     `json:"name"`
 	Source        string     `json:"source"`     // check_run, status_context
 	Status        string     `json:"status"`     // queued, in_progress, completed
@@ -501,10 +515,12 @@ type WorkflowAttention struct {
 // WorkflowRun is the provider-neutral subset of a GitHub Actions run needed
 // to match a run to one pull-request head and classify action_required.
 type WorkflowRun struct {
+	nodeID        string
 	ID            int64                    `json:"id"`
 	CheckSuiteID  int64                    `json:"check_suite_id,omitempty"`
 	RunAttempt    int                      `json:"run_attempt"`
 	WorkflowID    int64                    `json:"workflow_id"`
+	Path          string                   `json:"path"`
 	Name          string                   `json:"name"`
 	Event         string                   `json:"event"`
 	Status        string                   `json:"status"`
@@ -524,6 +540,8 @@ type WorkflowRun struct {
 // WorkflowRunPullRequest is an association included in a workflow-run API
 // response. GitHub can return no associations for a fork pull_request run.
 type WorkflowRunPullRequest struct {
+	baseSHA       string
+	baseRepoID    int64
 	Number        int    `json:"number"`
 	HeadSHA       string `json:"head_sha"`
 	HeadBranch    string `json:"head_branch"`
@@ -537,6 +555,7 @@ type WorkflowRunPullRequest struct {
 // jobless fork approval gate from other action_required conclusions.
 type WorkflowJob struct {
 	ID         int64  `json:"id"`
+	CheckRunID int64  `json:"-"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
@@ -600,11 +619,9 @@ type PRStatus struct {
 	// this flag to avoid clobbering a non-zero value set by the GraphQL
 	// path during a subsequent REST sync.
 	UnresolvedReviewThreadsPopulated bool `json:"unresolved_review_threads_populated,omitempty"`
-	// ReviewCountsPopulated covers ReviewCount + PendingReviewCount. Both
-	// REST and GraphQL paths compute these now, but historically only the
-	// REST path did, so without the guard a GraphQL poll would clobber
-	// the REST value back to 0 (the popover's "Approved (1)" turning
-	// into "Approved (0)" until a new REST call landed).
+	// ReviewCountsPopulated reports whether the sync counted submitted review
+	// history. RequestedReviewCount on PR independently indicates whether the
+	// requested-review total was observed, including an explicit zero.
 	ReviewCountsPopulated bool `json:"review_counts_populated,omitempty"`
 	// OutcomeFieldsPopulated mirrors ChecksPopulated for is_draft,
 	// changed_files, and merged_by_login: set only by sync paths that fetched

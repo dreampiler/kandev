@@ -11,6 +11,7 @@ import {
   configOptionToModelOptions,
   isModelConfigOption,
   ModelConfigSelector,
+  triggerLabelText,
   type ModelSelectorOption,
   type SelectConfigOption,
   usableConfigOptions,
@@ -383,6 +384,70 @@ function resolveModelSelectorInputs({
   return { configOptions, currentModel, availableModels };
 }
 
+/** Read-only model summary shared with the mobile session list. */
+function resolveSessionSummaryModel(
+  session: TaskSession,
+  activeModel: string | null | undefined,
+  sessionModelsData: SessionModelsEntry | undefined,
+): string | null {
+  if (
+    sessionModelsData?.settingsPolicy !== "provider_restored" &&
+    sessionModelsData?.savedModelPreferenceId
+  ) {
+    return sessionModelsData.savedModelPreferenceId;
+  }
+  return resolveCurrentModel(
+    activeModel ?? null,
+    sessionModelsData?.currentModelId || null,
+    resolveSnapshotModel(session.agent_profile_snapshot),
+    null,
+    sessionModelsData?.settingsPolicy,
+  );
+}
+
+function resolveSessionSummaryOptions(
+  modelConfig: SelectConfigOption | undefined,
+  sessionModelsData: SessionModelsEntry | undefined,
+  currentModel: string,
+): ModelSelectorOption[] {
+  if (modelConfig) return configOptionToModelOptions(modelConfig);
+  if (sessionModelsData?.models.length) return sessionModelsToOptions(sessionModelsData.models);
+  return [{ id: currentModel, name: currentModel }];
+}
+
+export function resolveSessionModelSummary(
+  session: TaskSession,
+  activeModel: string | null | undefined,
+  sessionModelsData: SessionModelsEntry | undefined,
+  profiles: ReadonlyArray<{ id: string; agent_id: string; agent_name: string }>,
+): string | null {
+  const configOptions = usableConfigOptions(sessionModelsData?.configOptions);
+  const modelConfig = configOptions.find(isModelConfigOption);
+  const currentModel = resolveSessionSummaryModel(session, activeModel, sessionModelsData);
+  if (!currentModel) {
+    return sessionModelsData?.settingsPolicy === "provider_restored" && sessionModelsData
+      ? t("common:unknown")
+      : null;
+  }
+  const availableModels = resolveSessionSummaryOptions(
+    modelConfig,
+    sessionModelsData,
+    currentModel,
+  );
+  const modelOptions = annotateFallbackOptions(
+    buildModelOptions(availableModels, currentModel),
+    sessionModelsData?.fallbackModel,
+  );
+  const agentName = resolveModelSelectorAgentName(session, profiles);
+  const currentModelSuffix = sessionModelsData?.fallbackModel
+    ? ` ${t("settings:modelFallbackSuffix")}`
+    : undefined;
+  return triggerLabelText(modelOptions, currentModel, configOptions, {
+    agentName,
+    currentModelSuffix,
+  });
+}
+
 /** Resolves available models, config options and current model from store state. */
 function useModelSelectorState(
   sessionId: string | null,
@@ -434,7 +499,6 @@ function useModelSelectorState(
     currentModel,
     modelOptions,
     configOptions,
-    configBaseline: sessionModelsData?.configBaseline,
     fallbackModel: sessionModelsData?.fallbackModel ?? null,
     configHydrated: hasCompleteDynamicConfig(session, sessionModelsData, settingsAgents as Agent[]),
     requiredKeys: requiredConfigKeys(session, settingsAgents as Agent[]),
@@ -474,7 +538,7 @@ function useModelSelectorActionHandlers(
   return { onModelChange, onConfigChange, onConfigurationApply };
 }
 
-function useSessionModelResolver(sessionId: string | null, showAgentIcon: boolean) {
+function useSessionModelResolver(sessionId: string | null) {
   const resolverAgentName = useAppStore((state) =>
     resolveModelSelectorAgentName(
       sessionId ? (state.taskSessions?.items[sessionId] ?? null) : null,
@@ -489,7 +553,7 @@ function useSessionModelResolver(sessionId: string | null, showAgentIcon: boolea
     sessionId: sessionId ?? undefined,
     mode: currentModeId,
   });
-  return { agentName: showAgentIcon ? resolverAgentName : null, resolveConfigurationOptions };
+  return { agentName: resolverAgentName, resolveConfigurationOptions };
 }
 
 export const ModelSelector = memo(function ModelSelector({
@@ -506,7 +570,6 @@ export const ModelSelector = memo(function ModelSelector({
     currentModel,
     modelOptions,
     configOptions,
-    configBaseline,
     fallbackModel,
     configHydrated,
     requiredKeys,
@@ -516,11 +579,8 @@ export const ModelSelector = memo(function ModelSelector({
     handleConfigChange,
     handleConfigurationApply,
   } = useModelSelectorState(sessionId, feedback);
-  const { agentName, resolveConfigurationOptions } = useSessionModelResolver(
-    sessionId,
-    showAgentIcon,
-  );
-  const providerIcon = useModelProviderIcon(agentName);
+  const { agentName, resolveConfigurationOptions } = useSessionModelResolver(sessionId);
+  const providerIcon = useModelProviderIcon(showAgentIcon ? agentName : null);
   const { onModelChange, onConfigChange, onConfigurationApply } = useModelSelectorActionHandlers(
     sessionId,
     {
@@ -588,8 +648,8 @@ export const ModelSelector = memo(function ModelSelector({
       variant="compact"
       popoverSide="top"
       triggerClassName={triggerClassName}
-      triggerSummary="changed"
-      configBaseline={configBaseline}
+      triggerSummary="chat"
+      agentName={agentName}
       currentModelSuffix={currentModelSuffix}
     />
   );

@@ -159,12 +159,9 @@ func (target *ssoUpgradeTarget) restoreSnapshotData(t *testing.T, snapshot *ssoS
 		_, err = raw.Exec(`PRAGMA foreign_keys = OFF`)
 		require.NoError(t, err)
 	}
-	if target.engine == "postgres" {
-		_, err := raw.Exec(`SET session_replication_role = replica`)
-		require.NoError(t, err)
-	}
-	tx, err := raw.Beginx()
+	tx, err := raw.BeginTxx(t.Context(), nil)
 	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
 	var triggers []struct {
 		Name string `db:"name"`
 		SQL  string `db:"sql"`
@@ -176,25 +173,30 @@ func (target *ssoUpgradeTarget) restoreSnapshotData(t *testing.T, snapshot *ssoS
 			require.NoError(t, err)
 		}
 	}
-	for _, table := range tableNames {
-		_, err := tx.Exec(`DELETE FROM ` + quoteSQLIdentifier(table))
+	if target.engine == "postgres" {
+		_, err := tx.Exec(`SET LOCAL session_replication_role = replica`)
 		require.NoError(t, err)
-	}
-	if target.engine == "sqlite" {
-		require.NoError(t, ssoRestoreDatabase(t.Context(), tx, snapshot))
-		for _, trigger := range triggers {
-			_, err := tx.Exec(trigger.SQL)
+		tables := make([]string, len(tableNames))
+		for i, table := range tableNames {
+			tables[i] = quoteSQLIdentifier(table)
+		}
+		// Hold exclusive locks through reinsertion so a finishing startup write cannot race the restore.
+		_, err = tx.Exec(`TRUNCATE TABLE ` + strings.Join(tables, ", "))
+		require.NoError(t, err)
+	} else {
+		for _, table := range tableNames {
+			_, err := tx.Exec(`DELETE FROM ` + quoteSQLIdentifier(table))
 			require.NoError(t, err)
 		}
-	} else {
-		require.NoError(t, ssoRestoreDatabase(t.Context(), tx, snapshot))
+	}
+	require.NoError(t, ssoRestoreDatabase(t.Context(), tx, snapshot))
+	for _, trigger := range triggers {
+		_, err := tx.Exec(trigger.SQL)
+		require.NoError(t, err)
 	}
 	require.NoError(t, tx.Commit())
 	if target.engine == "sqlite" {
 		_, err := raw.Exec(`PRAGMA foreign_keys = ON`)
-		require.NoError(t, err)
-	} else {
-		_, err := raw.Exec(`SET session_replication_role = origin`)
 		require.NoError(t, err)
 	}
 	require.NoError(t, ssoWriteRestoredFiles(target.home, snapshot))
@@ -602,15 +604,19 @@ func ssoTableDigests(snapshot *ssoSnapshot) map[string]string {
 }
 
 func ssoIsSchemaVersionRow(table string, columns []string, row []ssoCellValue) bool {
-	if table != "kandev_meta" {
+	switch table {
+	case "kandev_meta":
+		for index, column := range columns {
+			if column == "key" && row[index].Kind == "string" && row[index].Value == "kandev_version" {
+				return true
+			}
+		}
+		return false
+	case "auth_sso_schema_version", "sso_unit_grant_schema_version":
+		return len(row) == len(columns)
+	default:
 		return false
 	}
-	for index, column := range columns {
-		if column == "key" && row[index].Kind == "string" && row[index].Value == "kandev_version" {
-			return true
-		}
-	}
-	return false
 }
 
 func ssoOverallDigest(values map[string]string) string {

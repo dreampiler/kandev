@@ -9,26 +9,41 @@ import { t } from "@/lib/i18n";
 
 type RenderSessionOrLoadStateInput = {
   isSessionFailed: boolean;
+  sharedAgentctlReady?: boolean;
   sessionId?: string;
   sessionError: string | null | undefined;
   loadState: string;
   isLoadingTree: boolean;
   tree: FileTreeNode | null;
   loadError: string | null;
+  environmentEnded?: boolean;
   onRetry: () => void;
   workspaceRestoration?: WorkspaceRestorationAttempt | null;
   onRestoreWorkspace?: () => void;
   restoreWorkspaceDisabled?: boolean;
 };
 
+function shouldShowEndedEnvironment({
+  environmentEnded,
+  workspaceRestoration,
+  isLoadingTree,
+}: Pick<
+  RenderSessionOrLoadStateInput,
+  "environmentEnded" | "workspaceRestoration" | "isLoadingTree"
+>) {
+  return Boolean(environmentEnded && !workspaceRestoration && !isLoadingTree);
+}
+
 export function renderSessionOrLoadState({
   isSessionFailed,
+  sharedAgentctlReady = false,
   sessionId,
   sessionError,
   loadState,
   isLoadingTree,
   tree,
   loadError,
+  environmentEnded,
   onRetry,
   workspaceRestoration,
   onRestoreWorkspace,
@@ -43,15 +58,25 @@ export function renderSessionOrLoadState({
       />
     );
   }
-  if (isSessionFailed) {
+  if (tree) return null;
+  if (shouldShowEndedEnvironment({ environmentEnded, workspaceRestoration, isLoadingTree })) {
+    return (
+      <div data-testid="file-tree-ended" className="p-4 text-sm text-muted-foreground">
+        {t("task:fileBrowserWorkspaceEnded")}
+      </div>
+    );
+  }
+  if (isSessionFailed && !sharedAgentctlReady) {
     return <WorkspaceUnavailable error={sessionError} failedSessionId={sessionId} />;
   }
-  if (tree) return null;
-  if ((loadState === "loading" || isLoadingTree) && !tree) {
+  if (loadState === "loading" || isLoadingTree) {
     return <PanelLoadingState label={t("task:loadingFiles")} />;
   }
   if (loadState === "waiting") {
     return <PanelLoadingState testId="file-tree-waiting" label={t("task:preparingWorkspace")} />;
+  }
+  if (isSessionFailed) {
+    return <WorkspaceUnavailable error={sessionError} failedSessionId={sessionId} />;
   }
   if (loadState === "manual") {
     return (

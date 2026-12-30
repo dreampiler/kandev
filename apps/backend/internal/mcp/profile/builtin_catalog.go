@@ -52,6 +52,7 @@ var builtinToolPackages = map[string]PackageID{
 	"run_code_review_kandev":                        PackageCore,
 	"set_review_source_kandev":                      PackageCore,
 	"get_code_review_kandev":                        PackageCore,
+	"propose_environment_setup_kandev":              PackageCore,
 	"read_canvas_authoring_skill_kandev":            PackageCore,
 	"remove_task_dependency_kandev":                 PackageCore,
 	"report_change_request_auto_fix_outcome_kandev": PackageCore,
@@ -61,6 +62,7 @@ var builtinToolPackages = map[string]PackageID{
 	"post_message_kandev":                           PackageCore,
 	"spawn_session_kandev":                          PackageCore,
 	"step_complete_kandev":                          PackageCore,
+	"wait_for_event_kandev":                         PackageCore,
 	"stop_task_kandev":                              PackageCore,
 	"transfer_task_kandev":                          PackageCore,
 	"update_repository_base_branch_kandev":          PackageCore,
@@ -105,4 +107,7 @@ var builtinToolPackages = map[string]PackageID{
 	"get_walkthrough_kandev":                        PackageWalkthroughs,
 	"delete_walkthrough_kandev":                     PackageWalkthroughs,
 	"get_diagnostic_bundle_kandev":                  PackageDiagnostics,
+	"subscribe_kandev":                              PackageSubscriptions,
+	"unsubscribe_kandev":                            PackageSubscriptions,
+	"list_subscriptions_kandev":                     PackageSubscriptions,
 }

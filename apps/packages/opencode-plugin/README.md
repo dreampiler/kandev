@@ -25,7 +25,10 @@ configuration.
 `src/behaviors/shell-outcomes.ts` retains `shell.created` facts, joins
 `shell.exited` by native shell ID, and emits a terminal observation only after
 an exact ACP-confirmed claim arrives. Deletion alone and missing exit evidence
-stay unknown.
+stay unknown. Creation facts remain eligible through a foreground timeout,
+subject to the count and byte caps. An exit survives native deletion until the
+short retention window expires. Replayed exits cannot change its outcome or
+renew that window. Conflicting launch identities invalidate the cached fact.
 
 `src/behaviors/scheduled-turns.ts` is compiled for stable OpenCode 2.5.1 and
 later runtimes. It binds to the root session and generation configured after ACP
@@ -75,6 +78,24 @@ shipped artifact through inline `OPENCODE_CONFIG_CONTENT`, preserves a
 file-configured user plugin, waits for native subscription readiness, claims one
 background shell, and asserts the terminal exit code. It uses an isolated HOME,
 XDG roots, workspace, database, and a local model stub.
+
+The managed command wait probe offers ACP 2, records the negotiated version,
+and compares a timed-out foreground launch with an explicit background launch.
+It feeds the shipped plugin claims from structured ACP frames, checks idle
+snapshots and terminal observations, and inspects native notice delivery.
+It also repeats a manual prompt to distinguish historical context from a
+fresh delivery. The probe requires exact root inbox delivery within a serialized
+execution, including two notices during one manual turn.
+The fixture supplies claims directly and cannot validate adapter admission.
+
+The same opt-in command installs 2.5.1 and the managed pin for the automatic
+Stop probes. Set `KANDEV_OPENCODE_MANAGED_CLI` to reuse a local copy of the
+managed CLI. The ACP handshake verifies its version. The probes load the
+shipped plugin with an isolated observation fixture. They verify interruption,
+a normal subsequent wake, optional suppression
+before model transport and tool execution, sibling isolation and process recovery.
+OpenCode still records a native failed execution on a guarded wake. The plugin
+identifies those failures separately from ordinary errors.
 
 Additional OpenCode versions require their own recorded conformance evidence
 before joining the host's supported-version manifest.

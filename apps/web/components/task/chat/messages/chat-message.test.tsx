@@ -537,6 +537,34 @@ describe("ChatMessage sender badge", () => {
 
     expect(container.querySelector(SENDER_BADGE_SELECTOR)).toBeNull();
   });
+});
+
+describe("ChatMessage workflow badge", () => {
+  // @covers AC-TASKS-STEP-AUTHORITY-006.3
+  it.each([
+    ["ci", "Workflow · CI"],
+    ["process", "Workflow · Process"],
+    ["reviewer_reply", "Workflow · Review"],
+    ["verification", "Workflow · Verification"],
+    [undefined, "Workflow"],
+    ["unknown", "Workflow"],
+  ])("identifies a workflow wait (%s)", (kind, label) => {
+    renderWithSender([], {
+      workflow_wait_id: "wait_123",
+      workflow_wait_settlement_id: "settle_wait_123",
+      workflow_wait_kind: kind,
+    });
+    expect(screen.getByTestId("workflow-message-badge").textContent).toBe(label);
+  });
+
+  it("does not attribute a mismatched settlement", () => {
+    renderWithSender([], {
+      workflow_wait_id: "wait_123",
+      workflow_wait_settlement_id: "settle_wait_456",
+      workflow_wait_kind: "ci",
+    });
+    expect(screen.queryByTestId("workflow-message-badge")).toBeNull();
+  });
 
   it("renders the workflow step badge when workflow metadata is present", () => {
     const { container } = renderWithSender([], {
@@ -587,6 +615,26 @@ describe("ChatMessage blocked delivery badge", () => {
       "Delivery is blocked while session recovery is pending.",
     );
     expect(screen.getByText("Inspect the saved work and continue", { exact: true })).not.toBeNull();
+  });
+});
+
+describe("ChatMessage interrupted delivery badge", () => {
+  it("shows that the outcome of the saved user instruction is unknown", () => {
+    const Wrapper = wrapper();
+
+    render(
+      <Wrapper>
+        <ChatMessage
+          comment={userMessage({ content: "Run it", metadata: { delivery_status: "interrupted" } })}
+          label="Message"
+          className=""
+        />
+      </Wrapper>,
+    );
+
+    expect(screen.getByTestId("user-message-delivery-interrupted").textContent).toBe(
+      "Interrupted. Delivery outcome unknown.",
+    );
   });
 });
 
@@ -958,4 +1006,22 @@ describe("ChatMessage favorite toggle", () => {
 
     expect(highlight.className).toMatch(/yellow/);
   });
+});
+
+it("hides only the Voice plugin's trailing request ID and preserves the stored prompt", () => {
+  const marker = "[voice request 30cb5579-0c28-49b4-8b90-f40d08561b05]";
+  const content = `Explain ${marker} to me\n\n${marker}`;
+  const voice = userMessage({ content, metadata: { source: "plugin:kandev-plugin-voice" } });
+  const renderPrompt = (comment: Message) => (
+    <StateProvider>
+      <ChatMessage comment={comment} label="Message" className="" />
+    </StateProvider>
+  );
+  const view = render(renderPrompt(voice));
+  const occurrences = () =>
+    screen.getByTestId("user-message-bubble").textContent?.split(marker).length;
+  expect(occurrences()).toBe(2);
+  expect(voice.content).toBe(content);
+  view.rerender(renderPrompt(userMessage({ content })));
+  expect(occurrences()).toBe(3);
 });

@@ -18,6 +18,7 @@ import { useAppStore } from "@/components/state-provider";
 import { findTaskInSnapshots } from "@/lib/kanban/find-task";
 import { selectSessionRecoveryError } from "@/lib/session-recovery-presentation";
 import type { TaskStatusSummary } from "@/lib/types/task-status-summary";
+import { isSpriteControllerStartupErrorForSession } from "@/lib/sprite-controller-recovery";
 
 const EMPTY_REPOSITORIES: Repository[] = [];
 
@@ -52,17 +53,18 @@ export function shouldReservePageLevelMobileFeedbackOffset(params: {
   hasTaskMoveError: boolean;
   hasEnsureSessionError: boolean;
   hasBootstrapRecoveryError: boolean;
+  hasBootstrapRecoveryCard: boolean;
   hasTaskReadRecovery?: boolean;
   hasComposerRecoveryOwner?: boolean;
-  effectiveSessionId: string | null;
-  isSessionPassthrough: boolean;
   hasResumptionError: boolean;
   hasResumptionNotice: boolean;
+  hasSpriteFeedback?: boolean;
   hasStatusUnavailable: boolean;
 }): boolean {
   const hasPageRecoveryFeedback = params.hasBootstrapRecoveryError
-    ? Boolean(params.effectiveSessionId && params.isSessionPassthrough)
-    : params.hasStatusUnavailable ||
+    ? params.hasBootstrapRecoveryCard
+    : params.hasSpriteFeedback ||
+      params.hasStatusUnavailable ||
       (!params.hasComposerRecoveryOwner &&
         (params.hasResumptionError || params.hasResumptionNotice));
   return (
@@ -71,6 +73,18 @@ export function shouldReservePageLevelMobileFeedbackOffset(params: {
       params.hasEnsureSessionError ||
       Boolean(params.hasTaskReadRecovery) ||
       hasPageRecoveryFeedback)
+  );
+}
+
+export function shouldShowTaskPageBootstrapRecoveryCard(
+  error: TaskStatusSummary["active_error"],
+  sessionId: string | null,
+  isPassthrough: boolean,
+): boolean {
+  return Boolean(
+    error &&
+    sessionId &&
+    (isPassthrough || isSpriteControllerStartupErrorForSession(error, sessionId)),
   );
 }
 
@@ -306,6 +320,7 @@ export function buildTaskFromKanban(kanbanTask: KanbanState["tasks"][number]): T
     runner_ineligible_reason: kanbanTask.runnerIneligibleReason,
     autopilot: kanbanTask.autopilot,
     workflow_agent_overrides: kanbanTask.workflowAgentOverrides,
+    workflow_profile_snapshot: kanbanTask.workflowProfileSnapshot,
     parent_id: kanbanTask.parentTaskId ? toTaskId(kanbanTask.parentTaskId) : undefined,
     created_at: kanbanTask.createdAt ?? "",
     updated_at: kanbanTask.updatedAt ?? "",

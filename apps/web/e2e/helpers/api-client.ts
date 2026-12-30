@@ -39,7 +39,10 @@ import type {
   TaskPR,
 } from "../../lib/types/github";
 import type { TaskStatusSummary } from "../../lib/types/task-status-summary";
-import type { WorkloadCapabilities } from "../../lib/types/background-work";
+import type {
+  TurnProcessGroupListResponse,
+  WorkloadCapabilities,
+} from "../../lib/types/background-work";
 import type { SecretListItem, SecretScope } from "../../lib/types/http-secrets";
 import type {
   MCPDefinitionInput,
@@ -151,6 +154,8 @@ export type MockRepo = {
   owner: string;
   name: string;
   private?: boolean;
+  /** RFC 3339 time of the last push; the recent list orders by it. */
+  pushed_at?: string;
 };
 
 export type MockGitHubRepositoryDetails = {
@@ -240,6 +245,19 @@ export type MockGitLabMRSeed = Pick<MockGitLabMR, "iid" | "title"> &
     blocking_discussions_resolved?: boolean;
   };
 export type MockGitLabIssueSeed = Pick<MockGitLabIssue, "iid" | "title"> & Partial<MockGitLabIssue>;
+
+/** A GitLab project seeded into the mock. Seeds are ordered most recently active first. */
+export type MockGitLabProjectSeed = {
+  id: number;
+  path_with_namespace: string;
+  namespace: string;
+  path: string;
+  name: string;
+  web_url: string;
+  default_branch: string;
+  visibility?: string;
+  last_activity_at?: string;
+};
 
 function setIf(body: Record<string, unknown>, key: string, value: unknown) {
   if (value !== undefined && value !== null) body[key] = value;
@@ -993,6 +1011,7 @@ export class ApiClient {
       enabled: boolean;
       unclassifiedEnabled: boolean;
       consecutiveFailureThreshold: number;
+      transientOnExhausted?: "skip" | "stop";
     }>,
   ): Promise<AgentProfile> {
     const errorPolicy = {
@@ -1011,7 +1030,10 @@ export class ApiClient {
           enabled: candidate.enabled,
           policies: {
             version: 1,
-            transient: errorPolicy,
+            transient: {
+              ...errorPolicy,
+              on_exhausted: candidate.transientOnExhausted ?? "stop",
+            },
             hard: errorPolicy,
             unclassified: {
               enabled: candidate.unclassifiedEnabled,
@@ -2700,6 +2722,7 @@ export class ApiClient {
       body?: string;
       created_at?: string;
     }>;
+    requested_reviewers?: Array<{ login: string; type: string }>;
     comments?: Array<{
       id: number;
       author: string;
@@ -2820,6 +2843,18 @@ export class ApiClient {
     await this.request("PUT", this.gitLabWorkspacePath("/api/v1/gitlab/mock/user", workspaceId), {
       username,
     });
+  }
+
+  /** Seeds projects for the recent list and search. Configure GitLab first: that rebuilds the mock client. */
+  async mockGitLabAddProjects(
+    workspaceId: string,
+    projects: MockGitLabProjectSeed[],
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      this.gitLabWorkspacePath("/api/v1/gitlab/mock/projects", workspaceId),
+      { projects },
+    );
   }
 
   async mockGitLabAddMRs(
@@ -2994,6 +3029,7 @@ export class ApiClient {
     workflow_step_id: string;
     agent_profile_id: string;
     executor_profile_id: string;
+    repository_id?: string;
     projects?: Array<{ path: string }>;
     prompt?: string;
     enabled?: boolean;
@@ -3044,6 +3080,7 @@ export class ApiClient {
 
   /** Reads the authoritative background-work projection for a session. */
   async listBackgroundWorkloads(sessionId: string): Promise<{
+    turn_process_groups?: TurnProcessGroupListResponse;
     workloads: Array<{
       work_id: string;
       title: string;
@@ -3637,11 +3674,30 @@ export class ApiClient {
     auto_run: boolean;
     auto_merge_enabled: boolean;
   }> {
-    return this.wsRequest("message.queue.get", {
+    const payload = {
       task_id: identity.taskId,
       session_id: identity.sessionId,
       session_incarnation_id: identity.sessionIncarnationId,
-    });
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.wsRequest("message.queue.get", payload);
+      } catch (error) {
+        // A workflow step move can briefly hold the queue transfer guard.
+        if (
+          attempt >= 2 ||
+          !(error instanceof Error) ||
+          !error.message.includes("Failed to read queue status")
+        ) {
+          throw error;
+        }
+        await dwell(
+          250,
+          "poll-interval",
+          "waiting for a transient workflow queue transfer to settle before rereading queue status",
+        );
+      }
+    }
   }
 
   async setQueueAutoRun(

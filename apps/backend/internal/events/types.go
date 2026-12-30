@@ -6,12 +6,13 @@ const PromptsChanged = "prompts.changed"
 
 // Event types for tasks
 const (
-	TaskCreated       = "task.created"
-	TaskUpdated       = "task.updated"
-	TaskStateChanged  = "task.state_changed"
-	TaskDeleted       = "task.deleted"
-	TaskMoved         = "task.moved" // Manual step change via MoveTask
-	TaskQueuePromoted = "task.queue_promoted"
+	TaskCreated              = "task.created"
+	TaskUpdated              = "task.updated"
+	TaskStateChanged         = "task.state_changed"
+	TaskDeleted              = "task.deleted"
+	TaskMoved                = "task.moved" // Manual step change via MoveTask
+	TaskQueuePromoted        = "task.queue_promoted"
+	AgentSubscriptionChanged = "agent_subscription.changed"
 	// TaskReordered fires when a within-step band reorder commits
 	// (REQ-TASKS-KANBAN-TASK-REORDERING-001.16). Payload:
 	// {workflow_step_id, band, revision, tasks: [{id, position}]}, the whole
@@ -76,6 +77,14 @@ const (
 	WorkflowCreated = "workflow.created"
 	WorkflowUpdated = "workflow.updated"
 	WorkflowDeleted = "workflow.deleted"
+	// WorkflowCompletionUpdated invalidates the bounded task projection after a
+	// durable provider-backed automatic-exit evaluation changes.
+	WorkflowCompletionUpdated = "workflow.completion_updated"
+	// WorkflowCompletionRetryRequested queues one explicit, authorized recheck.
+	WorkflowCompletionRetryRequested = "workflow.completion_retry_requested"
+	// WorkflowVerificationUpdated invalidates trusted external verification
+	// wait readers after criteria or evidence change.
+	WorkflowVerificationUpdated = "workflow.verification_updated"
 )
 
 // Event types for workflow steps
@@ -107,6 +116,8 @@ const (
 // Event types for task sessions
 const (
 	TaskSessionStateChanged = "task_session.state_changed"
+	// TaskSessionTurnFailed identifies a resumable error after automatic recovery stopped.
+	TaskSessionTurnFailed = "task_session.turn_failed"
 	// SessionPendingActionChanged carries the compact, workspace-scoped
 	// pending-action projection for one session. It contains no transcript
 	// content and lets inactive session selectors stay current.
@@ -233,6 +244,9 @@ const (
 	ExecutorProfileCreated = "executor.profile.created"
 	ExecutorProfileUpdated = "executor.profile.updated"
 	ExecutorProfileDeleted = "executor.profile.deleted"
+	// ExecutorEnvironmentSetupUpdated invalidates the profile's environment
+	// setup read model; clients refetch the profile-scoped snapshot.
+	ExecutorEnvironmentSetupUpdated = "executor.environment_setup.updated"
 )
 
 // Event types for executor preparation

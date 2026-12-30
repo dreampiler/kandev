@@ -4,6 +4,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createShardPlan,
+  selectedShardCount,
+  storageSelection,
   discoverTestCatalog,
   validateShardManifest,
   type CatalogUnit,
@@ -62,10 +64,12 @@ describe("duration-aware shard planning", () => {
         "export default defineConfig({",
         '  testDir: "./tests",',
         "  projects: [",
-        '    { name: "chromium", testIgnore: [/mobile-.*\\.spec\\.ts$/, /tests\\/(docker|ssh)\\//] },',
-        '    { name: "mobile-chrome", testMatch: /mobile-.*\\.spec\\.ts$/ },',
+        '    { name: "chromium", testIgnore: [/mobile-.*\\.spec\\.ts$/, /tests\\/(docker|ssh)\\//, /settings\\/agent-setup-readiness\\.spec\\.ts$/] },',
+        '    { name: "mobile-chrome", testMatch: /mobile-.*\\.spec\\.ts$/, testIgnore: /settings\\/mobile-agent-setup-readiness\\.spec\\.ts$/ },',
         '    { name: "first-profile-capability", testMatch: /first-profile-capability/ },',
         '    { name: "mobile-first-profile-capability", testMatch: /mobile-first-profile-capability/ },',
+        '    { name: "agent-setup-readiness", testMatch: /settings\\/agent-setup-readiness\\.spec\\.ts$/ },',
+        '    { name: "mobile-agent-setup-readiness", testMatch: /settings\\/mobile-agent-setup-readiness\\.spec\\.ts$/ },',
         '    { name: "containers", testMatch: /tests\\/(docker|ssh)\\/.*\\.spec\\.ts$/ },',
         "  ],",
         "});",
@@ -100,12 +104,34 @@ describe("duration-aware shard planning", () => {
       path.join(testDir, "mobile-example.spec.ts"),
       'import { sharedCases } from "./shared-cases"; sharedCases();',
     );
+    const setupTestDir = path.join(webRoot, "e2e", "tests", "settings");
+    fs.mkdirSync(setupTestDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(setupTestDir, "agent-setup-readiness.spec.ts"),
+      'import { test } from "@playwright/test"; test("desktop setup", async () => {});',
+    );
+    fs.writeFileSync(
+      path.join(setupTestDir, "mobile-agent-setup-readiness.spec.ts"),
+      'import { test } from "@playwright/test"; test("phone setup", async () => {});',
+    );
 
     expect(discoverTestCatalog(webRoot, "normal")).toEqual([
+      expect.objectContaining({
+        project: "agent-setup-readiness",
+        file: "tests/settings/agent-setup-readiness.spec.ts",
+        testCount: 1,
+        fileHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      }),
       expect.objectContaining({
         project: "chromium",
         file: "tests/chat/example.spec.ts",
         testCount: 5,
+        fileHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      }),
+      expect.objectContaining({
+        project: "mobile-agent-setup-readiness",
+        file: "tests/settings/mobile-agent-setup-readiness.spec.ts",
+        testCount: 1,
         fileHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       }),
       expect.objectContaining({
@@ -401,4 +427,32 @@ describe("duration-aware shard planning", () => {
 
     expect(plan.summary.staleUnits).toBe(2);
   });
+});
+
+it("selected shard counts respect workload, groups and the full cap", () => {
+  const count = (tests: number) =>
+    selectedShardCount(
+      units.map((u) => ({ ...u, testCount: tests })),
+      "normal",
+    );
+  expect(count(1)).toBe(1);
+  expect(count(16)).toBe(2);
+  expect(count(1000)).toBe(4);
+  expect(selectedShardCount([], "containers")).toBe(0);
+});
+
+it("retains storage consumers across projects", () => {
+  const cases = [
+    { project: "chromium", file: "tests/system/storage.spec.ts" },
+    { project: "mobile-chrome", file: "tests/system/mobile-storage.spec.ts" },
+    { project: "chromium", file: "tests/auth/gating.spec.ts" },
+    { project: "chromium", file: "tests/task/unarchive-storage-recovery.spec.ts" },
+    { project: "containers", file: "tests/docker/storage-maintenance.spec.ts" },
+    { project: "chromium", file: "tests/task/create-task.spec.ts" },
+  ];
+  const smoke = ["tests/task/create-task.spec.ts"];
+  expect(
+    storageSelection([...cases, { project: "chromium", file: "tests/unrelated.spec.ts" }], smoke),
+  ).toEqual(cases);
+  expect(() => storageSelection(cases.slice(2), smoke)).toThrow();
 });

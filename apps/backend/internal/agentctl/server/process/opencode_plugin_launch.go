@@ -402,3 +402,11 @@ func (m *Manager) OpenCodePluginReady() bool {
 	host := m.openCodePlugin()
 	return host != nil && host.Ready()
 }
+
+// expectsAutomaticControl reports whether this runtime may offer control, so
+// that only a completed handshake can say it does not.
+func (m *Manager) expectsAutomaticControl() bool {
+	runtime, _ := m.openCodePluginRuntime()
+	return runtime != nil && m.cfg.AgentBackgroundWorkEnabled &&
+		commonopencodeplugin.SupportsRuntimeVersion(runtime.Version)
+}

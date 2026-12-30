@@ -37,8 +37,6 @@ test.describe.serial("Mobile cancel turn availability", () => {
     if (!sessionId) throw new Error("The active chat panel has no session ID");
 
     await session.sendMessageViaButton("/detached-background 60s");
-    await expect(session.agentStatus()).toBeVisible({ timeout: 20_000 });
-    await expect(session.idleInput()).toBeVisible({ timeout: 20_000 });
     await expect
       .poll(
         async () => {
@@ -50,6 +48,7 @@ test.describe.serial("Mobile cancel turn availability", () => {
         { message: "the session should own active background work", timeout: 30_000 },
       )
       .toBeGreaterThan(0);
+    await expect(session.idleInput()).toBeVisible({ timeout: 20_000 });
     await expect(testPage.getByTestId("background-work-chip")).toBeVisible();
 
     const chat = session.activeChat();
@@ -121,8 +120,9 @@ test.describe.serial("Mobile cancel turn availability", () => {
       "Retry phone cancellation",
     );
     await session.sendMessageViaButton("/slow 30s");
-    await expect(session.agentStatus()).toBeVisible();
     const stop = session.activeChat().getByTestId("cancel-agent-button");
+    await expect(stop).toBeVisible({ timeout: 20_000 });
+    await expect(stop).toBeEnabled({ timeout: 20_000 });
     await stop.tap();
     await expect.poll(() => rejected).toBe(true);
     await expect(stop).toBeEnabled();

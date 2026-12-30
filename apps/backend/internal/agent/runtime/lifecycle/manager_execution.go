@@ -193,6 +193,10 @@ func (m *Manager) GetOrEnsureExecutionForEnvironment(ctx context.Context, taskEn
 		return nil, err
 	}
 
+	if info.ExecutorType == string(agentruntime.RuntimeSprites) {
+		ctx = agentruntime.WithPassiveSandboxAccess(ctx)
+	}
+
 	// Share the sessionID-keyed bucket so we deduplicate against any concurrent
 	// GetOrEnsureExecution(sessionID) / EnsureWorkspaceExecutionForSession for
 	// the same session.
@@ -372,6 +376,9 @@ func (m *Manager) cachedWorkspaceExecutionForEnvironment(ctx context.Context, ta
 	}); err != nil || sessionID == "" {
 		return nil, nil
 	}
+	if candidate.RuntimeName == agentruntime.RuntimeSprites {
+		ctx = agentruntime.WithPassiveSandboxAccess(ctx)
+	}
 	value, err := m.doSerializedExecution(ctx, sessionID, func(sharedCtx context.Context) (interface{}, error) {
 		return m.cachedWorkspaceExecution(sharedCtx, sessionID, taskEnvironmentID)
 	})
@@ -406,7 +413,21 @@ func (m *Manager) cachedWorkspaceExecution(ctx context.Context, sessionID, taskE
 	if err := m.ensureCachedWorkspaceExecutionAdmitted(ctx, execution); err != nil {
 		return nil, err
 	}
+	if err := m.checkPassiveSpriteExecution(ctx, execution); err != nil {
+		return nil, err
+	}
 	return execution, nil
+}
+
+func (m *Manager) checkPassiveSpriteExecution(ctx context.Context, execution *AgentExecution) error {
+	if execution.RuntimeName != agentruntime.RuntimeSprites || !agentruntime.IsPassiveSandboxAccess(ctx) {
+		return nil
+	}
+	status, ok := m.readCurrentSpriteStatus(ctx, m.remoteStatusInstance(ctx, execution))
+	if !ok || status.State != spriteStateRunning || status.ErrorMessage != "" {
+		return ErrSandboxPaused
+	}
+	return nil
 }
 
 // validateWorkspaceExecutionEnvironment rejects missing or mismatched registered runtimes.
@@ -430,11 +451,11 @@ func (m *Manager) workspaceExecutionStatusReusable(execution *AgentExecution) bo
 	if execution == nil {
 		return false
 	}
-	reusable := true
+	reusable := false
 	if err := m.executionStore.WithRLock(execution.ID, func(current *AgentExecution) {
 		switch current.Status {
-		case v1.AgentStatusFailed, v1.AgentStatusStopped, v1.AgentStatusCompleted:
-			reusable = false
+		case v1.AgentStatusPending, v1.AgentStatusStarting, v1.AgentStatusRunning, v1.AgentStatusReady:
+			reusable = true
 		}
 	}); err != nil {
 		return false
@@ -527,6 +548,7 @@ func (m *Manager) startWorkspaceExecution(ctx context.Context, taskID string, in
 	if err != nil {
 		return nil, err
 	}
+	m.carryLaunchEnvironmentRecordToWorkspace(ctx, execution, info.AgentExecutionID)
 
 	// For workspace-only executions (no agent), wait for agentctl to be ready
 	// then connect the workspace stream so process output can be received.
@@ -918,11 +940,26 @@ func (m *Manager) EnsurePassthroughExecution(ctx context.Context, sessionID stri
 				zap.String("execution_id", execution.ID),
 				zap.String("stale_process_id", execution.PassthroughProcessID))
 		}
+		if err := m.requireNoPendingLaunch(sessionID); err != nil {
+			return nil, err
+		}
 		return m.resumeExistingExecution(ctx, sessionID, execution)
+	}
+	if err := m.requireNoPendingLaunch(sessionID); err != nil {
+		return nil, err
 	}
 
 	// No execution exists - need to create one from session info
 	return m.createExecutionFromSessionInfo(ctx, sessionID)
+}
+
+// requireNoPendingLaunch keeps terminal recovery from starting a process that an
+// accepted launch still owns. The launch carries the submitted prompt.
+func (m *Manager) requireNoPendingLaunch(sessionID string) error {
+	if m.launchPendingCheck != nil && m.launchPendingCheck(sessionID) {
+		return fmt.Errorf("%w: session %s launch is in progress", ErrSessionWorkspaceNotReady, sessionID)
+	}
+	return nil
 }
 
 // resumeExistingExecution starts the passthrough process for an existing execution
@@ -1278,6 +1315,7 @@ func (m *Manager) registerAndPublishCreatedExecution(
 		}
 		return nil, fmt.Errorf("failed to register execution: %w", err)
 	}
+	m.ensureWakeupHoldLoaded(execution)
 	createdRuntimeSecrets, err := m.persistLaunchedRuntimeSecrets(ctx, runtimeInstance, execution)
 	if err != nil {
 		execution.remoteInstanceLifecycleMu.Unlock()
@@ -1525,6 +1563,9 @@ func (m *Manager) prepareExecutionCreateRequestForPurpose(
 		},
 		profileInfo: profileInfo,
 	}
+	if err := m.resolveRecoveredSpriteLogin(ctx, info, preparation.request); err != nil {
+		return nil, err
+	}
 	if err := resolveLLMProxyExecutionIntent(preparation.request, executionID); err != nil {
 		return nil, err
 	}
@@ -1725,6 +1766,10 @@ func (m *Manager) reconcileWorkspaceWorktrees(ctx context.Context, taskID string
 	}
 	if info.ProjectWorkspace != nil {
 		info.ProjectWorkspace.RepositoryWorktreePaths = nil
+		if info.NativeWorkspaceSelected {
+			// The primary checkout must not replace the recorded native directory.
+			defer func(recorded string) { info.WorkspacePath = recorded }(info.WorkspacePath)
+		}
 		info.WorkspacePath = ""
 	}
 	for index := range info.WorkspaceRepositories {
@@ -1859,6 +1904,8 @@ func (m *Manager) admitWorkspaceRecovery(ctx context.Context, info *WorkspaceInf
 		for index := range info.WorkspaceRepositories {
 			repository := &info.WorkspaceRepositories[index]
 			if repository.RepositoryID == slot.Worktree.RepositoryID && repository.BranchSlug == slot.Worktree.BranchSlug {
+				// A recorded task root stays selected; a recorded checkout follows its recovered path.
+				followsCheckout := !info.NativeWorkspaceSelected || info.WorkspacePath == repository.WorktreePath
 				repository.WorktreeID = slot.Worktree.ID
 				repository.WorktreePath = slot.Worktree.Path
 				repository.WorktreeBranch = slot.Worktree.Branch
@@ -1867,7 +1914,7 @@ func (m *Manager) admitWorkspaceRecovery(ctx context.Context, info *WorkspaceInf
 				if repository.RepositoryPath == "" {
 					repository.RepositoryPath = slot.Worktree.RepositoryPath
 				}
-				if len(info.WorkspaceRepositories) == 1 {
+				if len(info.WorkspaceRepositories) == 1 && followsCheckout {
 					info.WorkspacePath = slot.Worktree.Path
 				}
 				break

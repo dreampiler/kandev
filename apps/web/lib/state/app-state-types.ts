@@ -24,6 +24,11 @@ import type { SystemHealthResponse } from "@/lib/types/health";
 import type { AgentRuntimeAvailability } from "@/lib/types/agent-runtime";
 import type { AgentProfileRecentUseContext } from "@/lib/types/http-agent-profile-recent-use";
 import type { SSHReachabilityRecord } from "@/lib/types/http-ssh";
+import type {
+  TurnProcessGroupListResponse,
+  WorkloadOutputChunk,
+  WorkloadRunObservation,
+} from "@/lib/types/background-work";
 import type { UISliceActions as UIA } from "./slices/ui/types";
 import type * as SettingsSliceTypes from "./slices/settings/types";
 import type * as UISliceTypes from "./slices/ui/types";
@@ -42,6 +47,7 @@ import {
   defaultLinearState,
   defaultOfficeState,
   defaultFeaturesState,
+  defaultEnvironmentSetupState,
   defaultAuthState,
   defaultAutomationsState,
   defaultCoordinatorsState,
@@ -82,9 +88,11 @@ import type {
   NeedsYouInboxBootSeed,
 } from "./slices";
 import type { TaskOverviewSlice } from "./slices/task-overview-types";
+import type { AgentSubscriptionsSlice } from "./slices/agent-subscriptions/agent-subscriptions-slice";
 import type { AppStateExtraActions } from "./app-state-extra-actions";
 import type { TurnChangeSetSummary } from "@/lib/types/turn-changes";
 import type { AgentProjectsSlice } from "./slices/agent-projects/types";
+import type { EnvironmentSetupSlice } from "./slices/environment-setup/types";
 import type { GitStatusRefreshState } from "./slices/session-runtime/types";
 import type {
   ConfigurationFeedbackActions,
@@ -183,6 +191,7 @@ export type AppState = KanbanSlice & {
   sessionPollMode: (typeof defaultSessionRuntimeState)["sessionPollMode"];
   embeddedVscodeSupport: (typeof defaultSessionRuntimeState)["embeddedVscodeSupport"];
   workspaceRootFiles: (typeof defaultSessionRuntimeState)["workspaceRootFiles"];
+  workspaceIgnoredFiles: (typeof defaultSessionRuntimeState)["workspaceIgnoredFiles"];
   backgroundWork: (typeof defaultSessionRuntimeState)["backgroundWork"];
 
   // GitHub slice
@@ -215,6 +224,9 @@ export type AppState = KanbanSlice & {
 
   // Office slice
   office: (typeof defaultOfficeState)["office"];
+
+  // Environment setup slice
+  environmentSetup: (typeof defaultEnvironmentSetupState)["environmentSetup"];
 
   // Feature flags slice
   features: (typeof defaultFeaturesState)["features"];
@@ -406,6 +418,10 @@ export type AppState = KanbanSlice & {
   clearShellOutput: (sessionId: string) => void;
   appendProcessOutput: (processId: string, data: string) => void;
   setWorkspaceRootFiles: import("./slices/session-runtime/types").SessionRuntimeSliceActions["setWorkspaceRootFiles"];
+  setWorkspaceIgnoredFiles: (
+    environmentId: string,
+    listing: import("@/lib/types/workspace-files").WorkspaceIgnoredListing,
+  ) => void;
   upsertProcessStatus: (status: ProcessStatusEntry) => void;
   clearProcessOutput: (processId: string) => void;
   setActiveProcess: (sessionId: string, processId: string) => void;
@@ -741,18 +757,10 @@ export type AppState = KanbanSlice & {
   ) => void;
   clearLaunchWarning: (sessionId: string) => void;
   beginBackgroundWorkRead: (sessionId: string) => number;
-  setBackgroundWorkloads: (
-    sessionId: string,
-    workloads: import("@/lib/types/background-work").WorkloadRunObservation[],
-  ) => void;
-  updateBackgroundWorkload: (
-    sessionId: string,
-    workload: import("@/lib/types/background-work").WorkloadRunObservation,
-  ) => void;
-  appendBackgroundWorkloadOutput: (
-    sessionId: string,
-    chunk: import("@/lib/types/background-work").WorkloadOutputChunk,
-  ) => void;
+  setBackgroundWorkloads: (sessionId: string, workloads: WorkloadRunObservation[]) => void;
+  setTurnProcessGroups: (sessionId: string, snapshot: TurnProcessGroupListResponse) => void;
+  updateBackgroundWorkload: (sessionId: string, workload: WorkloadRunObservation) => void;
+  appendBackgroundWorkloadOutput: (sessionId: string, chunk: WorkloadOutputChunk) => void;
   setActiveBackgroundWorkload: (sessionId: string, workId: string) => void;
   clearBackgroundWork: (sessionId: string) => void;
   setBackgroundWorkLoading: (sessionId: string, loading: boolean) => void;
@@ -811,9 +819,12 @@ export type AppState = KanbanSlice & {
   dismissAgentError: UIA["dismissAgentError"];
   markEnvironmentApplyPending: UIA["markEnvironmentApplyPending"];
   clearEnvironmentApplyPending: UIA["clearEnvironmentApplyPending"];
+  clearTaskEnvironmentApplyPending: UIA["clearTaskEnvironmentApplyPending"];
   setEnvironmentFreshness: UIA["setEnvironmentFreshness"];
-} & AgentProjectsSlice &
+} & EnvironmentSetupSlice &
+  AgentProjectsSlice &
   TaskOverviewSlice &
+  AgentSubscriptionsSlice &
   AppStateExtraActions &
   ConfigurationFeedbackState &
   ConfigurationFeedbackActions &
@@ -848,4 +859,8 @@ export type HydrationState = Omit<
   // useNeedsYouInboxController's boot-seed effect, the only consumer.
   needsYouInboxBoot?: NeedsYouInboxBootSeed;
   prAttentionBoot?: PRAttentionBootSeed;
+  timelineBoot?: {
+    sessionId: string;
+    window: Omit<import("@/lib/types/session-timeline").TimelineWindow, "turns">;
+  };
 };

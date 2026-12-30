@@ -239,10 +239,18 @@ const (
 	MetadataKeyDockerNetwork            = "docker_network"
 	MetadataKeyDockerNetworkGwPriority  = "docker_network_gw_priority"
 	MetadataKeyDockerAdditionalNetworks = "docker_additional_networks"
+	MetadataKeyDockerMemoryLimit        = "docker_memory_limit"
 	MetadataKeyDockerTmpSize            = "docker_tmp_size"
 	MetadataKeyDockerLogMaxSize         = "docker_log_max_size"
 	MetadataKeyDockerLogMaxFiles        = "docker_log_max_files"
 	MetadataKeyContainerID              = "container_id"
+	MetadataKeySpritesVersion           = "sprites_version"
+	MetadataKeySpritesMaxCPUs           = "sprites_max_cpus"
+	MetadataKeySpritesMaxRAMGb          = "sprites_max_ram_gb"
+	MetadataKeySpritesMaxDiskGb         = "sprites_max_disk_gb"
+	MetadataKeySpritesAutoIdle          = "sprites_auto_idle"
+	MetadataKeySpritesIdleTimeoutMs     = "sprites_idle_timeout_ms"
+	MetadataKeySpriteHostLoginUsed      = "sprite_host_login_used"
 	MetadataKeySpriteName               = "sprite_name"
 	MetadataKeySpriteBackend            = "sprite_backend"
 	MetadataKeySpriteState              = "sprite_state"
@@ -413,11 +421,12 @@ var persistentMetadataKeys = map[string]bool{
 	MetadataKeyLLMProxyIntent:               true,
 	"kandev.builtin_mcp_binding":            true,
 	// Sprites runtime
-	MetadataKeySpriteName:      true,
-	MetadataKeySpriteBackend:   true,
-	MetadataKeySpriteState:     true,
-	MetadataKeySpriteCreatedAt: true,
-	MetadataKeyLocalPort:       true,
+	MetadataKeySpriteHostLoginUsed: true,
+	MetadataKeySpriteName:          true,
+	MetadataKeySpriteBackend:       true,
+	MetadataKeySpriteState:         true,
+	MetadataKeySpriteCreatedAt:     true,
+	MetadataKeyLocalPort:           true,
 
 	// SSH runtime
 	MetadataKeySSHHost:                 true,
@@ -516,6 +525,12 @@ var persistentMetadataKeys = map[string]bool{
 	"remote_auth_secrets":               true,
 	"executor_mcp_policy":               true,
 	"sprites_network_policy_rules":      true,
+	MetadataKeySpritesVersion:           true,
+	MetadataKeySpritesMaxCPUs:           true,
+	MetadataKeySpritesMaxRAMGb:          true,
+	MetadataKeySpritesMaxDiskGb:         true,
+	MetadataKeySpritesAutoIdle:          true,
+	MetadataKeySpritesIdleTimeoutMs:     true,
 	MetadataKeyExecutorProfileID:        true,
 	MetadataKeyPluginExecutor:           true,
 	MetadataKeyImageTagOverride:         true,
@@ -523,6 +538,7 @@ var persistentMetadataKeys = map[string]bool{
 	MetadataKeyDockerNetwork:            true,
 	MetadataKeyDockerNetworkGwPriority:  true,
 	MetadataKeyDockerAdditionalNetworks: true,
+	MetadataKeyDockerMemoryLimit:        true,
 	MetadataKeyDockerTmpSize:            true,
 	MetadataKeyDockerLogMaxSize:         true,
 	MetadataKeyDockerLogMaxFiles:        true,
@@ -556,6 +572,7 @@ var persistentMetadataPrefixes = []string{
 // the second session would try to attach to the first session's agentctl
 // process and end up sharing its ACP session and instance port.
 var sessionScopedMetadataKeys = map[string]bool{
+	MetadataKeySpriteHostLoginUsed:       true,
 	MetadataKeyResourceCircuitIdentity:   true,
 	MetadataKeyLLMProxyIntent:            true,
 	"kandev.builtin_mcp_binding":         true,
@@ -717,6 +734,9 @@ type RemoteStatus struct {
 	LastCheckedAt time.Time              `json:"last_checked_at"`
 	ErrorMessage  string                 `json:"error_message,omitempty"`
 	Details       map[string]interface{} `json:"details,omitempty"`
+	// connectionCurrent reports whether the connection this result was read
+	// through is still held. Nil when the result is not tied to a connection.
+	connectionCurrent func() bool
 }
 
 // RemoteSessionResumer is an optional capability for remote runtimes that need
@@ -792,7 +812,8 @@ type ExecutorCreateRequest struct {
 	RepositoryIDs           []string
 	// WorkspaceReuseRequired means this runtime must attach to the supplied
 	// environment handle and must never fall back to provisioning a replacement.
-	WorkspaceReuseRequired bool
+	WorkspaceReuseRequired      bool
+	generatedSSHBranchCandidate bool
 	// ForceContextContinuation records that the explicit recovery path started
 	// a new native conversation from a bounded Kandev context snapshot.
 	ForceContextContinuation bool
@@ -811,7 +832,9 @@ type ExecutorCreateRequest struct {
 	DurableJournalInitialize *bool
 	// DeliveryStreamID is stable across agentctl replacement within one
 	// harness generation. The incarnation and generation fence stale events.
-	DeliveryStreamID          string
+	DeliveryStreamID string
+	// DeliveryJournalSetAsideID authorizes replacing a damaged delivery journal.
+	DeliveryJournalSetAsideID string
 	DeliveryIncarnationID     string
 	DeliveryHarnessGeneration uint64
 	// CopilotNativeSessionEvents is the manager-resolved opt-in after checking
@@ -896,6 +919,7 @@ type ExecutorCreateRequest struct {
 	McpMode               string   // MCP tool mode: "task" (default), "task-title-pending", "config", "office", or "automation"
 	PromptSuggestions     bool     // Ask a native-suggestion agent to emit next-prompt suggestions
 	McpProviders          []string // Normalized provider capabilities attached to the task
+	RichOutputPublication bool
 	McpProfile            *mcpprofile.Context
 	AuthToken             string // Previously handshaken agentctl token for reconnects
 	BootstrapNonce        string // Stored nonce for re-handshake after container restart
@@ -948,6 +972,11 @@ type ExecutorInstance struct {
 	// already existed instead of allocating it. It is process-local launch
 	// provenance and is never inferred from a container ID alone.
 	ReusedWorkspace bool
+	// ProvisionedEnvironment reports that a reconnect started replacement
+	// compute on a retained workspace, so no value from an earlier launch
+	// remains in its environment. It is never persisted.
+	ProvisionedEnvironment    bool
+	generatedSSHBranchCreated bool
 
 	// Agentctl client for communicating with this instance
 	Client                    *agentctl.Client
@@ -964,6 +993,7 @@ type ExecutorInstance struct {
 	ContainerIP          string // Docker
 	StandaloneInstanceID string // Standalone
 	StandalonePort       int    // Standalone
+	resumeWorkspaceStop  **standaloneResumeStop
 
 	// Common fields
 	WorkspacePath   string
@@ -1205,6 +1235,7 @@ func (ri *ExecutorInstance) ToAgentExecution(req *ExecutorCreateRequest) *AgentE
 		CopilotAppGrantID:                req.CopilotAppGrantID,
 		RuntimeName:                      ri.RuntimeName,
 		attachedExistingCompute:          ri.ReusedWorkspace,
+		provisionedEnvironment:           ri.ProvisionedEnvironment,
 		attemptCreatedAgentctlInstanceID: ri.CreatedAgentctlInstanceID,
 		agentctlControlToken:             ri.ControlAuthToken,
 		Status:                           v1.AgentStatusRunning,

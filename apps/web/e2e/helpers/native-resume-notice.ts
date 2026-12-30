@@ -30,6 +30,8 @@ type NativeResumeOptions = {
   agentProfileId?: string;
   useExistingRecovery?: boolean;
   resumeViaUI?: boolean;
+  checkOnly?: boolean;
+  skipStopAfterBeforeStop?: boolean;
   beforeStop?: (context: NativeResumeContext) => Promise<void>;
   beforeResumeClick?: (context: NativeResumeContext) => Promise<void>;
   afterResumeClick?: (context: NativeResumeContext) => Promise<void>;
@@ -96,6 +98,23 @@ function seedLegacyFence(
       "UPDATE task_sessions SET metadata = ?, state = 'WAITING_FOR_INPUT', error_message = '' WHERE id = ?",
     ).run(JSON.stringify(metadata), sessionId);
   });
+}
+
+// Only the synthetic submission should lack terminal evidence when the owner stops.
+async function waitForSettledSetupPrompt(tmpDir: string, sessionId: string) {
+  await expect
+    .poll(
+      () =>
+        withDatabase(tmpDir, (db) =>
+          db
+            .prepare(
+              "SELECT fully_settled_at IS NOT NULL AS settled FROM agent_delivery_submissions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
+            )
+            .get(sessionId),
+        ),
+      { timeout: 30_000, message: "Waiting for the setup prompt to settle before interruption" },
+    )
+    .toMatchObject({ settled: 1 });
 }
 
 function seedUnprovenCompletion(tmpDir: string, submissionId: string) {
@@ -375,6 +394,12 @@ async function verifyNativeRecoverySettled({
       .toBe("restored");
   await page.reload();
   await session.waitForLoad();
+  await expect
+    .poll(async () => (await api.getTaskSession(sessionId)).session.state, {
+      timeout: 60_000,
+      message: "native Resume should leave the recovered session ready for input",
+    })
+    .toBe("WAITING_FOR_INPUT");
   await expect(page.getByTestId("failed-session-banner")).toHaveCount(0);
   await expect(page.getByTestId("delivery-recovery-result")).toHaveCount(0);
   expect((await api.getTaskSession(sessionId)).session.metadata?.acp).toEqual(native);
@@ -396,6 +421,34 @@ async function verifyNativeRecoverySettled({
   ).toBeVisible({ timeout: 30_000 });
 }
 
+async function prepareRecoveryDraft(
+  session: SessionPage,
+  scenario: NativeResumeScenario,
+  tmpDir: string,
+  sessionId: string,
+) {
+  if (scenario === "readiness" || scenario === "unproven") await session.fillMessage("/slow 1s");
+  if (scenario === "unproven") await waitForSettledSetupPrompt(tmpDir, sessionId);
+}
+
+async function stopSetupSession(page: Page, api: ApiClient, taskId: string, sessionId: string) {
+  // The active task view keeps renewing the durable owner and holds the journal
+  // lock needed by the interruption fixture. Leave it before stopping the owner.
+  await page.goto("/");
+  await api.stopSession({ session_id: sessionId, force: true });
+  await expect
+    .poll(
+      async () =>
+        (
+          await api.wsRequest<{ is_agent_running: boolean }>("task.session.status", {
+            task_id: taskId,
+            session_id: sessionId,
+          })
+        ).is_agent_running,
+    )
+    .toBe(false);
+}
+
 // @covers AC-PLATFORM-DURABLE-RESTART-RECONCILIATION-001.4
 export async function verifyNativeResumeClearsRecoveryNotice(
   page: Page,
@@ -409,6 +462,8 @@ export async function verifyNativeResumeClearsRecoveryNotice(
     agentProfileId,
     useExistingRecovery = false,
     resumeViaUI = false,
+    checkOnly = false,
+    skipStopAfterBeforeStop = false,
     beforeStop,
     beforeResumeClick,
     afterResumeClick,
@@ -437,22 +492,8 @@ export async function verifyNativeResumeClearsRecoveryNotice(
     sessionId: active.id,
     session,
   });
-  if (legacy === "readiness" || unproven) await session.fillMessage("/slow 1s");
-  // The active task view keeps renewing the durable owner and holds the journal
-  // lock needed by the interruption fixture. Leave it before stopping the owner.
-  await page.goto("/");
-  await api.stopSession({ session_id: active.id, force: true });
-  await expect
-    .poll(
-      async () =>
-        (
-          await api.wsRequest<{ is_agent_running: boolean }>("task.session.status", {
-            task_id: task.id,
-            session_id: active.id,
-          })
-        ).is_agent_running,
-    )
-    .toBe(false);
+  await prepareRecoveryDraft(session, legacy, tmpDir, active.id);
+  if (!skipStopAfterBeforeStop) await stopSetupSession(page, api, task.id, active.id);
   const executionId = active.agent_execution_id;
   if (!executionId) throw new Error(`session ${active.id} has no active execution identity`);
   const recoveryFixture = await prepareNativeRecoveryFixture({
@@ -469,8 +510,6 @@ export async function verifyNativeResumeClearsRecoveryNotice(
   const { seeded, recoveryBlockId, absentIds, originalMessages } = recoveryFixture;
   await page.goto(`/t/${task.id}`);
   await session.waitForLoad();
-  await page.reload();
-  await session.waitForLoad();
   if (legacy === "readiness") {
     await expect(session.activeChat().locator(".tiptap.ProseMirror:visible")).toHaveCount(0);
     expect(
@@ -481,7 +520,8 @@ export async function verifyNativeResumeClearsRecoveryNotice(
       originalMessages.filter((item) => item.author_type === "user").map((item) => item.id),
     );
   }
-  await expect(page.getByTestId("failed-session-banner")).toContainText(
+  const failedSessionBanner = page.getByTestId("failed-session-banner");
+  await expect(failedSessionBanner).toContainText(
     "Kandev cannot confirm whether the agent processed your message.",
   );
   await beforeResumeClick({ page, api, taskId: task.id, sessionId: active.id, session });
@@ -492,6 +532,7 @@ export async function verifyNativeResumeClearsRecoveryNotice(
     await expect(page.getByTestId("recovery-retry-connection-button")).toBeVisible();
     await expect(page.getByTestId("recovery-stop-button")).toBeVisible();
   }
+  if (checkOnly) return;
   await triggerNativeResume({
     page,
     api,

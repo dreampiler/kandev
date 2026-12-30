@@ -307,10 +307,16 @@ type lifecycleAdapter struct {
 // failed silently in production: the watchdog's inactivity gate never
 // engaged (WO-38 review), and handleAgentStalled's ActivityEpoch check
 // always bailed out whenever a payload carried a nonzero epoch.
+// SetWakeupHold is pinned because orchestrator.publishWakeupHold also uses a
+// narrow optional interface; without this forwarder, persisted holds never
+// reach the production lifecycle manager.
 var _ interface {
+	EnsureAgentStartedTurnResumed(context.Context, string) error
+	SetWakeupHold(string, *models.WakeupHold)
 	OwnsPromptGeneration(sessionID, executionID string, generation uint64) bool
 	GetPromptGenerationForSession(ctx context.Context, sessionID string) (uint64, error)
 	AcknowledgeRetainedPromptFailure(executionID string, generation uint64) bool
+	BlockBackgroundRequestsBySessionID(ctx context.Context, sessionID string) error
 	GetACPSessionIDForSession(sessionID string) (string, bool)
 	OwnsPromptActivity(sessionID, executionID string, generation, activityEpoch uint64) bool
 	GetPromptActivityForSession(ctx context.Context, sessionID string) (executionID string, generation, activityEpoch uint64, lastActivityAt time.Time, err error)
@@ -366,6 +372,10 @@ func (a *lifecycleAdapter) WorktreePreparationRoot(taskDirName string) (string, 
 		return "", fmt.Errorf("worktree manager is unavailable")
 	}
 	return manager.PreparationRoot(taskDirName)
+}
+
+func (a *lifecycleAdapter) BeginRepositoryPreparation(ctx context.Context, taskID, sessionID string) (context.Context, func(error)) {
+	return a.mgr.BeginRepositoryPreparation(ctx, taskID, sessionID)
 }
 
 func (a *lifecycleAdapter) LaunchAgent(ctx context.Context, req *executor.LaunchAgentRequest) (*executor.LaunchAgentResponse, error) {
@@ -467,6 +477,10 @@ func (a *lifecycleAdapter) LaunchAgent(ctx context.Context, req *executor.Launch
 func buildLifecycleLaunchRequest(
 	req *executor.LaunchAgentRequest, workspacePath, officeProfileID string,
 ) *lifecycle.LaunchRequest {
+	workspaceLayout := req.WorkspaceLayout
+	if req.NativeWorkspacePath != "" {
+		workspaceLayout = req.NativeWorkspaceLayout
+	}
 	launchReq := &lifecycle.LaunchRequest{
 		TaskID:                        req.TaskID,
 		CausingRunID:                  req.CausingRunID,
@@ -483,21 +497,27 @@ func buildLifecycleLaunchRequest(
 		SessionID:                     req.SessionID,
 		TaskEnvironmentID:             req.TaskEnvironmentID,
 		WorkspaceReuseRequired:        req.WorkspaceReuseRequired,
+		TaskEnvironmentProvisioned:    req.TaskEnvironmentProvisioned,
 		AllowBranchReplacement:        req.AllowBranchReplacement,
 		ForceContextContinuation:      req.ForceContextContinuation,
 		ReplaceNativeConversation:     req.ReplaceNativeConversation,
+		DeliveryJournalSetAsideID:     req.DeliveryJournalSetAsideID,
 		RecoveryAction:                req.RecoveryAction,
 		TaskTitle:                     req.TaskTitle,
 		AgentProfileID:                officeProfileID,
 		ExecutionProfileID:            req.AgentProfileID,
 		StartAgent:                    req.StartAgent,
 		SuppressBootStatusMessage:     req.SuppressBootStatusMessage,
+		StartupRoundAttempt:           req.StartupRoundAttempt,
 		TurnID:                        req.TurnID,
 		WorkspacePath:                 workspacePath,
 		OriginalWorkspacePath:         req.OriginalWorkspacePath,
-		WorkspaceLayout:               req.WorkspaceLayout,
+		WorkspaceLayout:               workspaceLayout,
+		NativeWorkspacePath:           req.NativeWorkspacePath,
 		TaskDescription:               req.TaskDescription,
 		Attachments:                   convertToLifecycleAttachments(req.Attachments),
+		ModelSwitchInput:              req.ModelSwitchInput,
+		ModelSwitchAttemptID:          req.ModelSwitchAttemptID,
 		Env:                           req.Env,
 		StateLayout:                   req.StateLayout,
 		StateLayoutKnown:              req.StateLayoutKnown,
@@ -531,6 +551,7 @@ func buildLifecycleLaunchRequest(
 		IsPassthrough:                 req.IsPassthrough,
 		ResumePassthrough:             req.ResumePassthrough,
 		SetupScript:                   req.SetupScript,
+		EnvironmentSetup:              req.EnvironmentSetup,
 		CopyFiles:                     req.CopyFiles,
 		UseWorktree:                   req.UseWorktree,
 		WorktreeID:                    req.WorktreeID,
@@ -686,8 +707,24 @@ func (a *lifecycleAdapter) SetExecutionDescription(ctx context.Context, agentExe
 	return a.mgr.SetExecutionDescription(ctx, agentExecutionID, description)
 }
 
+func (a *lifecycleAdapter) BindInitialPromptInput(
+	ctx context.Context,
+	agentExecutionID, prompt string,
+	attachments []v1.MessageAttachment,
+) error {
+	return a.mgr.BindInitialPromptInput(ctx, agentExecutionID, prompt, convertToLifecycleAttachments(attachments))
+}
+
+func (a *lifecycleAdapter) BindOfficeWake(ctx context.Context, executionID, runID, turnID, prompt string) error {
+	return a.mgr.BindOfficeWake(ctx, executionID, runID, turnID, prompt)
+}
+
 func (a *lifecycleAdapter) SetPromptTurnID(ctx context.Context, agentExecutionID, turnID string) error {
 	return a.mgr.SetPromptTurnID(ctx, agentExecutionID, turnID)
+}
+
+func (a *lifecycleAdapter) SetWorkflowInvocationID(ctx context.Context, agentExecutionID, turnID string) error {
+	return a.mgr.SetWorkflowInvocationID(ctx, agentExecutionID, turnID)
 }
 
 func (a *lifecycleAdapter) SetInitialDeliverySubmissionID(ctx context.Context, agentExecutionID, submissionID string) error {
@@ -873,6 +910,10 @@ func (a *lifecycleAdapter) AcknowledgeRetainedPromptFailure(executionID string, 
 	return a.mgr.AcknowledgeRetainedPromptFailure(executionID, generation)
 }
 
+func (a *lifecycleAdapter) BlockBackgroundRequestsBySessionID(ctx context.Context, sessionID string) error {
+	return a.mgr.BlockBackgroundRequestsBySessionID(ctx, sessionID)
+}
+
 func (a *lifecycleAdapter) OwnsPromptActivity(sessionID, executionID string, generation, activityEpoch uint64) bool {
 	return a.mgr.OwnsPromptActivity(sessionID, executionID, generation, activityEpoch)
 }
@@ -899,6 +940,10 @@ func (a *lifecycleAdapter) CancelAgentForPrompt(ctx context.Context, sessionID, 
 // mockAgentManager (see the compile-time assertion above this type).
 func (a *lifecycleAdapter) GetACPSessionIDForSession(sessionID string) (string, bool) {
 	return a.mgr.GetACPSessionIDForSession(sessionID)
+}
+
+func (a *lifecycleAdapter) SetWakeupHold(sessionID string, hold *models.WakeupHold) {
+	a.mgr.SetWakeupHold(sessionID, hold)
 }
 
 func (a *lifecycleAdapter) GetSessionAuthMethods(sessionID string) []streams.AuthMethodInfo {
@@ -939,6 +984,20 @@ func (a *lifecycleAdapter) RegisterInitialPromptAdmissionCallbacks(
 	return a.mgr.RegisterInitialPromptAdmissionCallbacks(
 		executionID, beforeAdmission, onDispatched, onFailure,
 	)
+}
+
+func (a *lifecycleAdapter) RegisterInitialPromptAdmissionCallbacksForAttempt(
+	executionID, attemptID string,
+	beforeAdmission func(context.Context, string, []v1.MessageAttachment) error,
+	onDispatched, onFailure func(),
+) error {
+	return a.mgr.RegisterInitialPromptAdmissionCallbacksForAttempt(
+		executionID, attemptID, beforeAdmission, onDispatched, onFailure,
+	)
+}
+
+func (a *lifecycleAdapter) RegisterInitialPromptCompletionCallback(executionID string, onCompleted func()) error {
+	return a.mgr.RegisterInitialPromptCompletionCallback(executionID, onCompleted)
 }
 
 func (a *lifecycleAdapter) PromptAgentWithAdmissionCallback(
@@ -1005,7 +1064,13 @@ var _ interface {
 } = (*lifecycleAdapter)(nil)
 
 var _ interface {
+	StopPromptBeforeDispatch(context.Context, string) (bool, error)
+} = (*lifecycleAdapter)(nil)
+
+var _ interface {
 	RegisterInitialPromptAdmissionCallbacks(string, func(context.Context, string, []v1.MessageAttachment) error, func(), func()) error
+	RegisterInitialPromptAdmissionCallbacksForAttempt(string, string, func(context.Context, string, []v1.MessageAttachment) error, func(), func()) error
+	RegisterInitialPromptCompletionCallback(string, func()) error
 	RegisterInitialPromptDispatchCallbacks(string, func(), func()) error
 } = (*lifecycleAdapter)(nil)
 
@@ -1028,6 +1093,15 @@ func (a *lifecycleAdapter) SteerAgentWithDispatchCallback(ctx context.Context, a
 // CancelAgent interrupts the current agent turn without terminating the process.
 func (a *lifecycleAdapter) CancelAgent(ctx context.Context, sessionID string) error {
 	return a.mgr.CancelAgentBySessionID(ctx, sessionID)
+}
+
+// StopPromptBeforeDispatch stops an unsent prompt whose sender still holds the session guard.
+func (a *lifecycleAdapter) StopPromptBeforeDispatch(ctx context.Context, sessionID string) (bool, error) {
+	return a.mgr.StopPromptBeforeDispatch(ctx, sessionID)
+}
+
+func (a *lifecycleAdapter) EnsureAgentStartedTurnResumed(ctx context.Context, sessionID string) error {
+	return a.mgr.EnsureAgentStartedTurnResumed(ctx, sessionID)
 }
 
 // RestartAgentProcess stops the agent subprocess and starts a fresh one with a new ACP session.
@@ -1214,6 +1288,16 @@ func (a *lifecycleAdapter) CleanupStaleExecutionBySessionIDIfCurrent(
 	)
 }
 
+func (a *lifecycleAdapter) CleanupStaleExecutionBySessionIDIfCurrentResult(
+	ctx context.Context,
+	sessionID, expectedExecutionID string,
+	expectedUpdatedAt time.Time,
+) (bool, error) {
+	return a.mgr.CleanupStaleExecutionBySessionIDIfCurrentResult(
+		ctx, sessionID, expectedExecutionID, expectedUpdatedAt,
+	)
+}
+
 func (a *lifecycleAdapter) CleanupLiveExecutionIfCurrent(ctx context.Context, sessionID, executionID string, updatedAt time.Time) (bool, error) {
 	return a.mgr.CleanupLiveExecutionIfCurrent(ctx, sessionID, executionID, updatedAt)
 }
@@ -1330,6 +1414,19 @@ func (a *lifecycleAdapter) HasLiveExecution(sessionID string) bool {
 // still has retryable lifecycle recovery pending.
 func (a *lifecycleAdapter) HasPendingRemoteRecovery(sessionID, executionID string) bool {
 	return a.mgr.HasPendingRemoteRecovery(sessionID, executionID)
+}
+
+func (a *lifecycleAdapter) RemoteRecoveryProgress(
+	sessionID, executionID string,
+) *runtimeapi.RemoteRecoveryProgress {
+	return a.mgr.RemoteRecoveryProgress(sessionID, executionID)
+}
+
+func (a *lifecycleAdapter) RequestForegroundRemoteRecovery(
+	ctx context.Context,
+	sessionID string,
+) (runtimeapi.RemoteRecoveryForegroundResult, error) {
+	return a.mgr.RequestForegroundRemoteRecovery(ctx, sessionID)
 }
 
 // GetGitLog retrieves the git log for a session from baseCommit to HEAD.
@@ -1534,11 +1631,11 @@ func (w *orchestratorWrapper) ResumeTaskSessionAndPromptWithPromptContext(
 	promptReferencesPrepared bool,
 	references []v1.EntityReference,
 	initialTaskBriefDispatchOwner bool,
-	submissionIDs ...string,
+	submissionID, resumeStopID string,
 ) (*orchestrator.PromptResult, error) {
 	return w.svc.ResumeTaskSessionAndPromptWithPromptContext(
 		ctx, taskID, taskSessionID, prompt, model, planMode, attachments,
-		promptReferenceContext, promptReferencesPrepared, references, initialTaskBriefDispatchOwner, submissionIDs...,
+		promptReferenceContext, promptReferencesPrepared, references, initialTaskBriefDispatchOwner, submissionID, resumeStopID,
 	)
 }
 
@@ -1721,6 +1818,21 @@ func wrapGitHubTaskIssueStoreError(err error) error {
 // ProcessOnTurnStart forwards to the orchestrator service.
 func (w *orchestratorWrapper) ProcessOnTurnStart(ctx context.Context, taskID, sessionID string) (orchestrator.ProcessOnTurnStartResult, error) {
 	return w.svc.ProcessOnTurnStart(ctx, taskID, sessionID)
+}
+
+// CaptureUserQueueResume forwards the read of the current Stop effects.
+func (w *orchestratorWrapper) CaptureUserQueueResume(ctx context.Context, sessionID string) orchestrator.UserQueueResume {
+	return w.svc.CaptureUserQueueResume(ctx, sessionID)
+}
+
+// FinishUserQueueAdmission forwards the end of an observed wakeup hold.
+func (w *orchestratorWrapper) FinishUserQueueAdmission(ctx context.Context, sessionID string, resume orchestrator.UserQueueResume) {
+	w.svc.FinishUserQueueAdmission(ctx, sessionID, resume)
+}
+
+// QueueComposerPrompt forwards a composer prompt with its observed Stop effects.
+func (w *orchestratorWrapper) QueueComposerPrompt(ctx context.Context, taskID, sessionID, prompt, model string, planMode bool, attachments []v1.MessageAttachment, metadata map[string]interface{}, userMessageRecorded bool, resume orchestrator.UserQueueResume) error {
+	return w.svc.QueueComposerPrompt(ctx, taskID, sessionID, prompt, model, planMode, attachments, metadata, userMessageRecorded, resume)
 }
 
 // QueueUserPrompt forwards a prompt that must wait for workflow admission.

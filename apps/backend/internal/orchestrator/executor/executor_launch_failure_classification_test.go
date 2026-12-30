@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kandev/kandev/internal/agent/registry"
+	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
 	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
@@ -251,6 +252,38 @@ func TestGenericLaunchFailureAlwaysOffersRetryLaunch(t *testing.T) {
 	errorValue = exec.buildLastAgentError(context.Background(), "task-1", "", errors.New("start failed"))
 	if len(errorValue.RecoveryActions) != 1 || errorValue.RecoveryActions[0] != models.RecoveryActionRetryLaunch {
 		t.Fatalf("failed eligibility lookup exposed recovery actions = %#v", errorValue.RecoveryActions)
+	}
+}
+
+// @covers AC-EXECUTORS-SPRITE-RUNTIME-001.4
+func TestSpriteSetupFailure(t *testing.T) {
+	exec := &Executor{}
+	const detail = "The agent controller checksum did not match after upload."
+	launchErr := &lifecycle.BootstrapFailure{
+		Operation: models.AgentErrorCauseOperationStart,
+		Code:      models.AgentErrorCauseCodeUnknown,
+		Class:     models.AgentErrorCauseReasonSpriteControllerDigestMismatch,
+		Detail:    detail,
+		Cause:     errors.New("provider diagnostic sentinel must not persist"),
+	}
+
+	errorValue := exec.buildLastAgentError(context.Background(), "task-1", "", launchErr)
+	if len(errorValue.Causes) != 1 {
+		t.Fatalf("bootstrap causes = %#v, want one safe cause", errorValue.Causes)
+	}
+	cause := errorValue.Causes[0]
+	if cause.Operation != models.AgentErrorCauseOperationStart ||
+		cause.Code != models.AgentErrorCauseCodeUnknown ||
+		cause.Reason != models.AgentErrorCauseReasonSpriteControllerDigestMismatch ||
+		cause.Detail != detail {
+		t.Fatalf("bootstrap cause = %#v, want safe start transfer cause", cause)
+	}
+	if !strings.Contains(errorValue.Details, detail) {
+		t.Fatalf("launch details = %q, want safe installation reason", errorValue.Details)
+	}
+	if strings.Contains(errorValue.Details, "provider diagnostic sentinel") ||
+		strings.Contains(cause.Detail, "provider diagnostic sentinel") {
+		t.Fatalf("launch error exposed provider detail: %#v", errorValue)
 	}
 }
 
@@ -756,5 +789,16 @@ func TestBootstrapFailureSuccessorFenceAfterFinalOwnershipRead(t *testing.T) {
 				t.Fatalf("successor error = %+v, found=%t; stale failure replaced it", current, found)
 			}
 		})
+	}
+}
+
+func TestBuildLastAgentErrorNamesDamagedDeliveryRecord(t *testing.T) {
+	exec := &Executor{}
+	launchErr := fmt.Errorf("failed to create execution: %w", agentruntime.ErrDeliveryJournalDamaged)
+
+	errorValue := exec.buildLastAgentError(context.Background(), "task-1", "", launchErr)
+
+	if len(errorValue.Causes) != 1 || errorValue.Causes[0].Code != models.AgentErrorCauseCodeDeliveryRecordDamaged {
+		t.Fatalf("launch causes = %+v, want damaged delivery record", errorValue.Causes)
 	}
 }

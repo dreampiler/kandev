@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -14,82 +13,198 @@ import (
 	"github.com/kandev/kandev/internal/db/dialect"
 )
 
-const currentSSOSchemaVersion = 1
+const currentSSOSchemaVersion = 3
 
 const ssoSchemaLockKey int64 = 0x4b616e6465765353
 
-func (s *Store) migrateSSOSchema() error {
-	ctx := context.Background()
-	current, err := existingSSOSchemaIsCurrent(ctx, s.db)
-	if err != nil || current {
-		return err
+// preflightSSOSchema validates persisted profiles before any auth schema writes.
+// Only a host without SSO storage may initialize version one.
+func (s *Store) preflightSSOSchema(ctx context.Context) (int, error) {
+	version, exists, err := readExistingSSOSchemaVersion(ctx, s.db)
+	if err != nil {
+		return 0, err
 	}
-	return s.runSSOSchemaMigration(ctx)
+	if exists {
+		if err := validateSSOSchemaVersion(ctx, s.db, version); err != nil {
+			return 0, err
+		}
+		return version, nil
+	}
+	for _, table := range []string{"sso_unit_grant_schema_version", "sso_unit_grants", "sso_unit_link_authority", "sso_unit_user_grant_generations", "sso_unit_rule_targets"} {
+		exists, err := db.TableExists(s.db, table)
+		if err != nil {
+			return 0, fmt.Errorf("check SSO unit grants before auth initialization: %w", err)
+		}
+		if exists {
+			return 0, errors.New("auth SSO schema marker is missing while SSO unit grant schema exists")
+		}
+	}
+	return 0, rejectPartialSSOSchema(ctx, s.db)
 }
 
-func existingSSOSchemaIsCurrent(ctx context.Context, conn *sqlx.DB) (bool, error) {
+func readExistingSSOSchemaVersion(ctx context.Context, conn *sqlx.DB) (int, bool, error) {
 	versionTableExists, err := db.TableExists(conn, "auth_sso_schema_version")
 	if err != nil {
-		return false, fmt.Errorf("check SSO schema version table: %w", err)
+		return 0, false, fmt.Errorf("check SSO schema version table: %w", err)
 	}
 	if !versionTableExists {
-		return false, nil
+		return 0, false, nil
 	}
 	version, err := readSSOSchemaVersion(ctx, conn)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return 0, false, fmt.Errorf("SSO schema version marker has no id 1 row")
 	}
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
-	if version > currentSSOSchemaVersion {
-		return false, fmt.Errorf("unsupported SSO schema version %d", version)
+	var markerRows int
+	if err := conn.GetContext(ctx, &markerRows, `SELECT COUNT(*) FROM auth_sso_schema_version`); err != nil {
+		return 0, false, fmt.Errorf("count SSO schema version rows: %w", err)
 	}
-	if version != currentSSOSchemaVersion {
-		return false, nil
+	if markerRows != 1 {
+		return 0, false, fmt.Errorf("SSO schema version marker row count is %d, want one", markerRows)
 	}
-	return true, validateSSOSchema(ctx, conn)
+	if version < 1 || version > currentSSOSchemaVersion {
+		return 0, false, fmt.Errorf("unsupported SSO schema version %d", version)
+	}
+	return version, true, nil
 }
 
-func (s *Store) runSSOSchemaMigration(ctx context.Context) error {
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin SSO schema migration: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if dialect.IsPostgres(tx.DriverName()) {
-		if _, err := tx.ExecContext(ctx, tx.Rebind(`SELECT pg_advisory_xact_lock(?)`), ssoSchemaLockKey); err != nil {
-			return fmt.Errorf("lock SSO schema migration: %w", err)
+func rejectPartialSSOSchema(ctx context.Context, conn db.ContextSchemaQuerier) error {
+	for _, table := range []string{
+		"auth_sso_mode", "auth_mutation_guard", "auth_sso_bindings", "auth_sso_binding_revisions",
+		"auth_sso_browser_generations", "auth_sso_attempts", "auth_sso_links", "auth_sso_audit_events",
+		"auth_sso_user_watermarks", "auth_sso_retired_subjects",
+	} {
+		exists, err := db.TableExistsContext(ctx, conn, table)
+		if err != nil {
+			return fmt.Errorf("check partial SSO schema table %s: %w", table, err)
+		}
+		if exists {
+			return fmt.Errorf("SSO schema marker is missing while table %s exists", table)
 		}
 	}
-	if err := createSSOVersionTable(ctx, tx); err != nil {
+	return nil
+}
+
+func (s *Store) initializeSSOSchemaV1(ctx context.Context) error {
+	return s.prepareSSOSchema(ctx, 1)
+}
+
+func (s *Store) prepareLatestSSOSchema() error {
+	return s.prepareSSOSchema(context.Background(), currentSSOSchemaVersion)
+}
+
+func (s *Store) prepareSSOSchema(ctx context.Context, targetVersion int) error {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin SSO schema preparation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := PrepareSSOSchemaInTransaction(ctx, tx, targetVersion); err != nil {
 		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit SSO schema preparation: %w", err)
+	}
+	s.ssoSchemaVersion = targetVersion
+	return nil
+}
+
+// PrepareSSOSchemaInTransaction applies the exact auth SSO expansion to the
+// requested version inside the caller's transaction. Maintenance callers own
+// database exclusion and commit or roll back the entire pair with grants.
+func PrepareSSOSchemaInTransaction(ctx context.Context, tx *sqlx.Tx, targetVersion int) error {
+	if targetVersion < 1 || targetVersion > currentSSOSchemaVersion {
+		return fmt.Errorf("unsupported SSO schema version %d", targetVersion)
+	}
+	if err := LockSSOSchemaPreparationInTransaction(ctx, tx); err != nil {
+		return err
+	}
+	versionTableExists, err := db.TableExists(tx, "auth_sso_schema_version")
+	if err != nil {
+		return fmt.Errorf("check SSO schema version table: %w", err)
+	}
+	markerCreated := !versionTableExists
+	if markerCreated {
+		if err := rejectPartialSSOSchema(ctx, tx); err != nil {
+			return err
+		}
+		if err := createSSOVersionTable(ctx, tx); err != nil {
+			return err
+		}
 	}
 	version, err := readSSOSchemaVersion(ctx, tx)
 	if err != nil {
 		return err
 	}
-	if version > currentSSOSchemaVersion {
+	if version > targetVersion {
 		return fmt.Errorf("unsupported SSO schema version %d", version)
 	}
+	if version > 0 {
+		if err := validateSSOSchemaVersion(ctx, tx, version); err != nil {
+			return err
+		}
+		if version == targetVersion {
+			return nil
+		}
+	}
+	return expandSSOSchema(ctx, tx, version, targetVersion, markerCreated)
+}
+
+func expandSSOSchema(ctx context.Context, tx *sqlx.Tx, version, targetVersion int, markerCreated bool) error {
 	if version == 0 {
+		if !markerCreated {
+			return errors.New("persisted SSO schema version 0 is invalid")
+		}
 		if err := applySSOSchemaV1(ctx, tx); err != nil {
 			return err
 		}
 		if err := expandSSOSessionColumns(ctx, tx); err != nil {
 			return err
 		}
-		if err := writeSSOSchemaVersion(ctx, tx, currentSSOSchemaVersion); err != nil {
+		version = 1
+	}
+	if targetVersion >= 2 && version < 2 {
+		if err := applySSOSchemaV2(ctx, tx); err != nil {
 			return err
 		}
+		version = 2
 	}
-	if err := validateSSOSchema(ctx, tx); err != nil {
+	if targetVersion >= 3 && version < 3 {
+		if err := applySSOSchemaV3(ctx, tx); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version != targetVersion {
+		return fmt.Errorf("unsupported SSO schema version %d", version)
+	}
+	if err := writeSSOSchemaVersion(ctx, tx, targetVersion); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit SSO schema migration: %w", err)
+	return validateSSOSchemaVersion(ctx, tx, targetVersion)
+}
+
+// LockSSOSchemaPreparationInTransaction takes the auth-first SSO preparation
+// lock order before maintenance inspects or locks affected PostgreSQL tables.
+func LockSSOSchemaPreparationInTransaction(ctx context.Context, tx *sqlx.Tx) error {
+	if !dialect.IsPostgres(tx.DriverName()) {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, tx.Rebind(`SELECT pg_advisory_xact_lock(?)`), ssoSchemaLockKey); err != nil {
+		return fmt.Errorf("lock SSO schema preparation: %w", err)
 	}
 	return nil
+}
+
+// ValidateSSOSchemaInTransaction verifies one exact persisted SSO schema
+// version without applying or recording a migration.
+func ValidateSSOSchemaInTransaction(ctx context.Context, conn interface {
+	db.ContextSchemaQuerier
+	GetContext(context.Context, any, string, ...any) error
+}, version int) error {
+	return validateSSOSchemaVersion(ctx, conn, version)
 }
 
 func expandSSOSessionColumns(ctx context.Context, tx *sqlx.Tx) error {
@@ -142,9 +257,12 @@ func readSSOSchemaVersion(ctx context.Context, conn ssoSchemaQuerier) (int, erro
 }
 
 func writeSSOSchemaVersion(ctx context.Context, tx *sqlx.Tx, version int) error {
-	_, err := tx.ExecContext(ctx, tx.Rebind(`UPDATE auth_sso_schema_version SET version = ? WHERE id = 1`), version)
+	result, err := tx.ExecContext(ctx, tx.Rebind(`UPDATE auth_sso_schema_version SET version = ? WHERE id = 1`), version)
 	if err != nil {
 		return fmt.Errorf("record SSO schema version: %w", err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		return fmt.Errorf("record SSO schema version: affected %d rows", affected)
 	}
 	return nil
 }
@@ -290,71 +408,87 @@ func ssoSchemaV1IndexStatements() []string {
 	}
 }
 
-func validateSSOSchema(ctx context.Context, conn ssoSchemaQuerier) error {
-	for table, required := range map[string][]string{
-		"auth_sessions":                {"id", "user_id", "token_sha256", "sso_browser_sha256", "sso_generation", "credential_provenance"},
-		"auth_sso_mode":                {"id", "mode", "revision", "updated_at"},
-		"auth_mutation_guard":          {"id"},
-		"auth_sso_bindings":            {"id", "plugin_id", "provider_id", "issuer", "canonical_origin", "admission_groups_json", "revision", "enabled"},
-		"auth_sso_binding_revisions":   {"binding_id", "revision", "config_sha256", "approved_digest"},
-		"auth_sso_browser_generations": {"browser_id", "generation"},
-		"auth_sso_attempts":            {"id", "binding_id", "state_sha256", "browser_sha256", "intent", "binding_revision", "package_digest", "runtime_generation", "nonce", "expires_at", "browser_generation", "predecessor_session_id", "predecessor_user_id", "credential_revision", "anonymous_marker", "consumed_at", "status"},
-		"auth_sso_links":               {"id", "binding_id", "issuer", "subject", "user_id", "mapped_org_admin", "credential_provenance"},
-		"auth_sso_audit_events":        {"id", "operation_id", "kind", "outcome", "created_at"},
-	} {
-		if err := requireSSOColumns(conn, table, required); err != nil {
-			return err
-		}
-	}
-	for index, expected := range map[string]string{
-		"idx_auth_sso_bindings_provider":      "plugin_id, provider_id",
-		"idx_auth_sso_attempts_state":         "state_sha256",
-		"idx_auth_sso_links_subject":          "binding_id, issuer, subject",
-		"idx_auth_sso_links_user":             "binding_id, user_id",
-		"idx_auth_sso_binding_revisions_pair": "binding_id, revision",
-		"idx_auth_sso_audit_operation":        "operation_id",
-	} {
-		definition, err := db.IndexDefinitionContext(ctx, conn, index)
-		if err != nil {
-			return fmt.Errorf("validate SSO index %s: %w", index, err)
-		}
-		normalized := strings.ToLower(strings.Join(strings.Fields(definition), " "))
-		if !strings.Contains(normalized, "unique") || !ssoIndexColumnsMatch(normalized, expected) {
-			return fmt.Errorf("SSO index %s has incompatible definition", index)
-		}
-	}
-	var modeRows int
-	if err := conn.GetContext(ctx, &modeRows, `SELECT COUNT(1) FROM auth_sso_mode`); err != nil {
-		return fmt.Errorf("validate SSO mode row: %w", err)
-	}
-	if modeRows != 1 {
-		return fmt.Errorf("SSO mode row count is %d, want one", modeRows)
-	}
-	var guardRows int
-	if err := conn.GetContext(ctx, &guardRows, `SELECT COUNT(1) FROM auth_mutation_guard`); err != nil {
-		return fmt.Errorf("validate auth mutation guard: %w", err)
-	}
-	if guardRows != 1 {
-		return fmt.Errorf("auth mutation guard row count is %d, want one", guardRows)
-	}
-	return nil
+type ssoSchemaV2Column struct {
+	table      string
+	name       string
+	definition string
 }
 
-func requireSSOColumns(conn db.SchemaQuerier, table string, required []string) error {
-	columns, err := db.TableColumns(conn, table)
+// ssoSchemaV2Columns is ordered so the physical column order is deterministic
+// across restarts and engines for the upgrade comparator.
+var ssoSchemaV2Columns = []ssoSchemaV2Column{
+	{"auth_mutation_guard", "sequence", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_attempts", "start_sequence", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_links", "link_generation", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_links", "last_sequence", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_audit_events", "binding_revision", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_audit_events", "sequence", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_audit_events", "tenant_id", "TEXT NOT NULL DEFAULT ''"},
+	{"auth_sso_audit_events", "reason_code", "TEXT NOT NULL DEFAULT ''"},
+	{"auth_sso_audit_events", "source_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
+	{"auth_sso_audit_events", "role_changes_json", "TEXT NOT NULL DEFAULT '{}'"},
+	{"auth_sso_bindings", "suspended", "BOOLEAN NOT NULL DEFAULT FALSE"},
+	{"auth_sso_bindings", "pending_write_id", "TEXT NOT NULL DEFAULT ''"},
+	{"auth_sso_bindings", "pending_write_revision", "BIGINT NOT NULL DEFAULT 0"},
+	{"auth_sso_binding_revisions", "slot_revision", "TEXT NOT NULL DEFAULT ''"},
+}
+
+func applySSOSchemaV3(ctx context.Context, tx *sqlx.Tx) error {
+	columns, err := db.TableColumns(tx, "auth_sso_binding_revisions")
 	if err != nil {
-		return fmt.Errorf("read SSO table %s: %w", table, err)
+		return fmt.Errorf("read auth_sso_binding_revisions columns for SSO schema v3: %w", err)
 	}
-	for _, name := range required {
-		if !columns[name] {
-			return fmt.Errorf("SSO table %s is missing column %s", table, name)
+	if !columns["coverage_sha256"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE auth_sso_binding_revisions
+			ADD COLUMN coverage_sha256 TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add SSO schema v3 coverage column: %w", err)
 		}
 	}
 	return nil
 }
 
-func ssoIndexColumnsMatch(definition, columns string) bool {
-	compactDefinition := strings.NewReplacer(" ", "", "`", "", "\"", "").Replace(definition)
-	compactColumns := strings.NewReplacer(" ", "", "`", "", "\"", "").Replace(columns)
-	return strings.Contains(compactDefinition, "("+compactColumns+")")
+func applySSOSchemaV2(ctx context.Context, tx *sqlx.Tx) error {
+	timestampType := "DATETIME"
+	if dialect.IsPostgres(tx.DriverName()) {
+		timestampType = "TIMESTAMPTZ"
+	}
+	existing := map[string]map[string]bool{}
+	for _, column := range ssoSchemaV2Columns {
+		columns, ok := existing[column.table]
+		if !ok {
+			var err error
+			columns, err = db.TableColumns(tx, column.table)
+			if err != nil {
+				return fmt.Errorf("read %s columns for SSO schema v2: %w", column.table, err)
+			}
+			existing[column.table] = columns
+		}
+		if columns[column.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE "+column.table+" ADD COLUMN "+column.name+" "+column.definition); err != nil {
+			return fmt.Errorf("add SSO schema v2 column %s.%s: %w", column.table, column.name, err)
+		}
+	}
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS auth_sso_user_watermarks (
+			user_id TEXT NOT NULL PRIMARY KEY,
+			generation BIGINT NOT NULL DEFAULT 0,
+			last_sequence BIGINT NOT NULL DEFAULT 0
+		)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS auth_sso_retired_subjects (
+			binding_id TEXT NOT NULL REFERENCES auth_sso_bindings(id) ON DELETE CASCADE,
+			issuer TEXT NOT NULL,
+			subject TEXT NOT NULL,
+			retired_at %s NOT NULL,
+			PRIMARY KEY (binding_id, issuer, subject)
+		)`, timestampType),
+		`CREATE INDEX IF NOT EXISTS idx_auth_sso_audit_binding_sequence ON auth_sso_audit_events(binding_id, sequence)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("apply SSO schema version 2: %w", err)
+		}
+	}
+	return nil
 }

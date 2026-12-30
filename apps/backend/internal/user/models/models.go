@@ -6,6 +6,9 @@ import (
 )
 
 const (
+	MarkdownPreviewWidthCompact                = "compact"
+	MarkdownPreviewWidthWide                   = "wide"
+	MarkdownPreviewWidthFull                   = "full"
 	MCPTaskAgentProfileDefaultCurrentTask      = "current_task"
 	MCPTaskAgentProfileDefaultWorkspaceDefault = "workspace_default"
 	LspStatusLocationToolbar                   = "toolbar"
@@ -20,6 +23,16 @@ func NormalizeMCPTaskAgentProfileDefault(value string) string {
 		return value
 	}
 	return MCPTaskAgentProfileDefaultCurrentTask
+}
+
+// NormalizeMarkdownPreviewWidth preserves the original reading width for older or unknown settings.
+func NormalizeMarkdownPreviewWidth(value string) string {
+	switch value {
+	case MarkdownPreviewWidthWide, MarkdownPreviewWidthFull:
+		return value
+	default:
+		return MarkdownPreviewWidthCompact
+	}
 }
 
 // NormalizeLspStatusLocation returns the canonical LSP status location:
@@ -147,6 +160,7 @@ type UserSettings struct {
 	KanbanViewMode                    string                            `json:"kanban_view_mode"`
 	StartupPage                       string                            `json:"startup_page"`
 	WorkflowFilterID                  string                            `json:"workflow_filter_id"`
+	WorkflowFilterIDs                 []string                          `json:"workflow_filter_ids"`
 	RepositoryIDs                     []string                          `json:"repository_ids"`
 	TasksListSort                     string                            `json:"tasks_list_sort"`
 	TasksListGroup                    string                            `json:"tasks_list_group"`
@@ -158,6 +172,8 @@ type UserSettings struct {
 	EscapeCancelsAgent                bool                              `json:"escape_cancels_agent"`
 	ChatSubmitKey                     string                            `json:"chat_submit_key"` // "enter" | "cmd_enter"
 	ReviewAutoMarkOnScroll            bool                              `json:"review_auto_mark_on_scroll"`
+	ChangesPanelShowIgnored           bool                              `json:"changes_panel_show_ignored"`
+	FilesPanelShowIgnored             bool                              `json:"files_panel_show_ignored"`
 	ConfirmTaskArchive                bool                              `json:"confirm_task_archive"`
 	PreventAutoStartAgentOnOpen       bool                              `json:"prevent_auto_start_agent_on_open"`
 	UnreadDivider                     bool                              `json:"unread_divider"`
@@ -180,6 +196,7 @@ type UserSettings struct {
 	LspAutoInstallLanguages           []string                          `json:"lsp_auto_install_languages"`
 	LspServerConfigs                  map[string]map[string]interface{} `json:"lsp_server_configs"`
 	MarkdownPreviewByDefault          bool                              `json:"markdown_preview_by_default"`
+	MarkdownPreviewWidth              string                            `json:"markdown_preview_width"`
 	LspStatusLocation                 string                            `json:"lsp_status_location"`
 	SavedLayouts                      []SavedLayout                     `json:"saved_layouts"`
 	SidebarViewsByWorkspace           map[string]SidebarWorkspaceState  `json:"sidebar_views_by_workspace"`
