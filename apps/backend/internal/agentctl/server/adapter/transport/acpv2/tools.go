@@ -316,6 +316,12 @@ func captureV2ToolFileEvidence(state *projection, id string, mf *streams.ModifyF
 	state.toolFileEvidence[id] = streams.CloneModifyFilePayload(mf)
 }
 
+type mcpCallState struct {
+	generation   uint64
+	submissionID string
+	retired      bool
+}
+
 func (a *Adapter) projectTool(
 	state *projection, session wire.SessionID, patch wire.ToolCallUpdate,
 	chunk *wire.ToolCallContent, event *streams.AgentEvent, live bool,
@@ -324,7 +330,22 @@ func (a *Adapter) projectTool(
 		return false
 	}
 	id := entityID(session, patch.ToolCallID)
+	if call, ok := state.mcpCalls[id]; ok {
+		if call.retired {
+			return false
+		}
+		if call.generation != event.PromptGeneration {
+			if event.PromptGeneration != 0 || call.generation == 0 {
+				return false
+			}
+			event.PromptGeneration = call.generation
+			event.DeliverySubmissionID = call.submissionID
+		}
+	}
 	old, known := state.tools[id]
+	if known && toolRestarts(old, patch) {
+		dropRetainedImages(&old)
+	}
 	conflict, evidenceCleared := applyToolPatch(&old, patch)
 	old.ToolCallID = patch.ToolCallID
 	content, _ := old.Content.Get()
@@ -347,17 +368,29 @@ func (a *Adapter) projectTool(
 	state.tools[id] = old
 	for _, item := range content {
 		if item.SessionID != nil {
-			state.bindChild(*item.SessionID, id, promptIdentityFromEvent(event), true)
+			state.bindChild(*item.SessionID, session, id, promptIdentityFromEvent(event), true)
 		}
 		if item.TerminalID != nil {
 			state.bindTerminal(session, *item.TerminalID, id, promptIdentityFromEvent(event))
 		}
 	}
 	if !live {
-		a.projectToolPayload(old, content, id, state)
+		a.projectToolPayload(old, content, id, state, string(session))
 		return false
 	}
-	a.setToolEvent(event, old, patch, content, id, known, state)
+	a.setToolEvent(event, old, patch, content, id, known, state, string(session))
+	if event.NormalizedPayload != nil && event.NormalizedPayload.IsMCPTool() {
+		if state.mcpCalls == nil {
+			state.mcpCalls = make(map[string]mcpCallState)
+		}
+		retired := isFinalToolStatus(event.ToolStatus)
+		state.mcpCalls[id] = mcpCallState{
+			generation: event.PromptGeneration, submissionID: event.DeliverySubmissionID, retired: retired,
+		}
+		if retired {
+			delete(state.tools, id)
+		}
+	}
 	if a.turn != nil {
 		a.turn.trackToolCall(openToolCall{session: session, id: patch.ToolCallID}, known, event.ToolStatus)
 	}
@@ -375,7 +408,7 @@ type projectedV2ToolPayload struct {
 }
 
 func (a *Adapter) projectToolPayload(
-	tool wire.ToolCallUpdate, content []wire.ToolCallContent, id string, state *projection,
+	tool wire.ToolCallUpdate, content []wire.ToolCallContent, id string, state *projection, session string,
 ) projectedV2ToolPayload {
 	name, _ := tool.Name.Get()
 	title, _ := tool.Title.Get()
@@ -405,7 +438,11 @@ func (a *Adapter) projectToolPayload(
 		args["locations"] = locationArgs
 	}
 	normalizer := legacy.NewNormalizer(a.cfg.AgentID)
-	payload := normalizer.NormalizeToolCall(toolName, args)
+	payload, output := legacy.InterpretMCP(a.cfg.AgentID, name, metadata, input, output, state.trustedMCP[session])
+	if payload != nil {
+		return projectedV2ToolPayload{payload: payload, normalizer: normalizer, output: output, toolName: payload.Generic().Name, title: title, status: status, hasStatus: hasStatus}
+	}
+	payload = normalizer.NormalizeToolCall(toolName, args)
 	payload.SetToolName(toolName)
 	if shell := payload.ShellExec(); shell != nil && state != nil && id != "" {
 		if previous := state.toolPayloads[id]; previous != nil {
@@ -444,9 +481,9 @@ func (a *Adapter) projectToolPayload(
 
 func (a *Adapter) setToolEvent(
 	event *streams.AgentEvent, tool, patch wire.ToolCallUpdate,
-	content []wire.ToolCallContent, id string, known bool, state *projection,
+	content []wire.ToolCallContent, id string, known bool, state *projection, session string,
 ) {
-	projected := a.projectToolPayload(tool, content, id, state)
+	projected := a.projectToolPayload(tool, content, id, state, session)
 	status := toolStatus(projected.status)
 	statusMissing := !projected.hasStatus
 	event.Type = toolEventType(known)
@@ -1010,13 +1047,14 @@ func toolEventType(known bool) string {
 	return streams.EventTypeToolCall
 }
 
-func (p *projection) bindChild(session wire.SessionID, parent string, origin promptIdentity, launchReference bool) {
+func (p *projection) bindChild(session, parent wire.SessionID, toolCallID string, origin promptIdentity, launchReference bool) {
 	if p.children == nil {
 		p.children = make(map[wire.SessionID]childReference)
 	}
 	previous := p.children[session]
-	if !previous.hasLaunchReference && parent != "" {
-		previous.toolCallID = parent
+	if !previous.hasLaunchReference && toolCallID != "" {
+		previous.parent = parent
+		previous.toolCallID = toolCallID
 		previous.hasLaunchReference = launchReference
 	}
 	if !previous.frozen && origin.available() {
@@ -1057,7 +1095,7 @@ func (p *projection) projectSubagent(parent wire.SessionID, update *wire.Subagen
 		if _, listedBeforeEntity := p.backgroundWork[key]; listedBeforeEntity {
 			origin = promptIdentity{}
 		}
-		p.bindChild(update.SessionID, id, origin, false)
+		p.bindChild(update.SessionID, parent, id, origin, false)
 	}
 	if p.subagents == nil {
 		p.subagents = make(map[wire.SessionID]subagentProjection)

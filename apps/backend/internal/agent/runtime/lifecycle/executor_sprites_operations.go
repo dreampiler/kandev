@@ -53,12 +53,26 @@ func spriteProjectSkillDir(metadata map[string]interface{}) string {
 }
 
 // createSprite creates a new sprite via the API (explicit POST, not lazy).
-func (r *SpritesExecutor) createSprite(ctx context.Context, client *sprites.Client, name string) (*sprites.Sprite, error) {
+func (r *SpritesExecutor) createSprite(
+	ctx context.Context,
+	client *sprites.Client,
+	token, name string,
+	metadata map[string]interface{},
+) (*sprites.Sprite, error) {
+	config, configured, err := spriteResourceConfig(metadata)
+	if err != nil {
+		return nil, err
+	}
 	stepCtx, cancel := context.WithTimeout(ctx, spriteStepTimeout)
 	defer cancel()
 
 	r.logger.Debug("creating sprite via API", zap.String("sprite", name))
-	sprite, err := client.CreateSprite(stepCtx, name, nil)
+	var sprite *sprites.Sprite
+	if configured {
+		sprite, err = r.createSpriteWithResources(stepCtx, client, token, name, config)
+	} else {
+		sprite, err = client.CreateSprite(stepCtx, name, nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sprite: %w", safeSpriteProviderError(err))
 	}
@@ -541,11 +555,6 @@ func (r *SpritesExecutor) createAgentInstance(
 	if err := r.prepareSpritePush(ctx, token, sprite, backend, req); err != nil {
 		return nil, err
 	}
-	reqJSON, err := json.Marshal(instanceReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal instance request: %w", err)
-	}
-
 	stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -553,6 +562,12 @@ func (r *SpritesExecutor) createAgentInstance(
 		return r.runSpriteCommandOutput(ctx, token, sprite, backend, "curl", "-sf", fmt.Sprintf("http://localhost:%d/identity", r.agentctlPort))
 	}); err != nil {
 		return nil, err
+	}
+
+	instanceReq.RichOutputPublication = req.RichOutputPublication
+	reqJSON, err := json.Marshal(instanceReq)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal instance request: %w", err)
 	}
 
 	out, err := r.runSpriteCommandInput(stepCtx, token, sprite, backend, "sh", bytes.NewReader(reqJSON), "-c",
@@ -608,6 +623,7 @@ func agentctlInstanceRequest(req *ExecutorCreateRequest, workspacePath string) a
 		ContributionDestinations:   req.ContributionDestinations,
 		ComparisonTargets:          req.ComparisonTargets,
 		DeliveryStreamID:           req.DeliveryStreamID,
+		DeliveryJournalSetAsideID:  req.DeliveryJournalSetAsideID,
 		DeliveryIncarnationID:      req.DeliveryIncarnationID,
 		DeliveryHarnessGeneration:  req.DeliveryHarnessGeneration,
 		Env:                        selectedCheckoutAgentEnv(req.Env, req.Metadata),

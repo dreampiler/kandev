@@ -430,6 +430,9 @@ func (a *Adapter) handleQueuedACPUpdate(
 		if u.Plan != nil {
 			a.loadReplayPlan = u.Plan
 		}
+		if a.agentID == cursorAgentID && u.ToolCall != nil {
+			a.captureReplayCursorTodosLocked(sessionID, u.ToolCall.RawInput)
+		}
 		a.mu.Unlock()
 
 		// Even though we suppress replay notifications from reaching clients,
@@ -918,11 +921,12 @@ func (a *Adapter) convertACPSessionNotification(n acp.SessionNotification) (*Age
 
 	case u.SessionInfoUpdate != nil:
 		return &AgentEvent{
-			Type:             streams.EventTypeSessionInfo,
-			SessionID:        sessionID,
-			SessionTitle:     derefStr(u.SessionInfoUpdate.Title),
-			SessionUpdatedAt: derefStr(u.SessionInfoUpdate.UpdatedAt),
-			SessionMeta:      a.sessionInfoMeta(sessionID, u.SessionInfoUpdate.Meta),
+			Type:               streams.EventTypeSessionInfo,
+			SessionID:          sessionID,
+			SessionTitle:       derefStr(u.SessionInfoUpdate.Title),
+			TaskTitleCandidate: a.taskTitleCandidate(derefStr(u.SessionInfoUpdate.Title)),
+			SessionUpdatedAt:   derefStr(u.SessionInfoUpdate.UpdatedAt),
+			SessionMeta:        a.sessionInfoMeta(sessionID, u.SessionInfoUpdate.Meta),
 		}, true
 
 	case u.UsageUpdate != nil:

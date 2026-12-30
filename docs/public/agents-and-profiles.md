@@ -40,6 +40,52 @@ for the separate credential boundaries.
 3. Create a profile and verify model, mode, permissions, environment, and executor compatibility.
 4. Use the advanced sections only when you need passthrough, MCP, or custom launch behavior.
 
+## Check sign-in on the Kandev host
+
+In **Settings > Agents**, find the installed agent on the Kandev server.
+For Claude Code, choose **Sign in**, finish the terminal steps, then choose
+**Check sign-in**. Use the refresh icon to check an existing login again.
+
+Open-source Kandev includes ChatGPT sign-in by default. For Codex ACP or
+the enabled Codex app server, choose **Sign in with ChatGPT**.
+This connects the operating-system account running Kandev. Other jobs running
+under that account can use the same login.
+
+- In the desktop app, continue in the browser. If the browser does not open,
+  choose **Open ChatGPT**. If the browser cannot return to Codex, choose
+  **Use a device code**.
+- From a phone or web browser, copy the displayed code, choose **Open ChatGPT**
+  and enter the code on the authorization page. If device login is disabled,
+  check your ChatGPT security settings or workspace policy. Use the browser
+  option only on the machine running Kandev. Device codes work over a
+  private network as long as Codex can reach OpenAI. You do not need to
+  expose Kandev or publish a callback URL.
+
+Return to Kandev. After approval, Kandev verifies the connection and closes
+the dialog automatically. If your Codex version lacks the requested method,
+choose **Use terminal** and finish with **Check sign-in**.
+
+**For service operators**
+
+Kandev does not check deployment eligibility.
+[OpenAI excludes commercial and hosted services](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
+from Codex app-server authentication. If you offer such a service, use
+OpenAI's [registered Sign in with ChatGPT integration](https://developers.openai.com/siwc)
+instead. Kandev does not include that integration.
+
+Start Task offers sign-in only when a matching host login is needed. A
+successful check removes the prompt and keeps the draft for you to start.
+This applies when the selected Claude or Codex profile uses
+the default credentials and the selected executor uses the Kandev host. This
+applies to Local and Worktree profiles. Custom providers, profile credential
+overrides, SSH, and container executors use separate credential contexts.
+Use the executor's existing credential setup in those cases. The native
+ChatGPT sign-in on the Kandev host does not copy a login to remote executors.
+
+If a session cannot start because provider sign-in is required, its recovery
+card names the executor recorded for that session. Complete sign-in in that
+executor's environment, then use the available retry action.
+
 ## Agent page options
 
 On **Settings > Agents**, select **Options** beside **Terminal** to open Agent
@@ -54,7 +100,11 @@ Open **Settings > Agents** (`/settings/agents`). Kandev scans the host on which 
 
 ![Settings > Agents showing detected agent CLIs, profiles, configured status, unavailable status, update indicators, and New profile controls.](../screenshots/settings-agents.png)
 
-The production registry currently shows Auggie, Claude, Codex, Copilot, Gemini, OpenCode, Amp, Qwen, iFlow (beta), Droid, Kilocode, Pi, Cursor, Kimi, Kiro, Qoder, Trae, `omp`, Devin, Grok, Hermes, Goose, Muse, Antigravity, MiniMax, FreeHand, and ZCode. An entry is usable only when its executable is supported on the current platform and available to the Kandev process. Development and E2E profiles can add mock agents that are not product integrations.
+The production registry currently shows Auggie, Claude, Codex, Copilot, Gemini, OpenCode, Amp, Qwen, iFlow (beta), Droid, Kilocode, Pi, Cursor, Kimi, Kiro, Qoder, Trae, `omp`, Devin, Grok, Hermes, Goose, Muse, Antigravity, MiniMax, FreeHand, ZCode, and Maki. An entry is usable only when its executable is supported on the current platform and available to the Kandev process. Development and E2E profiles can add mock agents that are not product integrations.
+
+**Browse available agents** puts Claude, Codex, OpenCode, GitHub Copilot, Antigravity and Grok first when available to install. Existing Gemini and Cursor installations and profiles still work. For new setups, choose Antigravity or Grok.
+
+For Claude, select **Install** to run Anthropic’s native Claude Code installer as the user running Kandev. This avoids global npm write permissions. Kandev manages the ACP bridge separately. If setup fails, check that the host can download the installer and write to the user’s home directory, then select **Retry** if the card is still visible. If Kandev already detects Claude, run `claude --version` as the service user. Fix any broken command earlier on the service’s PATH or rerun [Anthropic’s installer](https://code.claude.com/docs/en/setup) as that user, then refresh **Settings > Agents**.
 
 Hermes launches with `hermes acp`. Install the required `hermes` executable from its **Settings > Agents** card, which runs the official Hermes installer. Hermes currently supports task and workspace sessions. Office-assigned skill injection is not yet supported.
 
@@ -62,13 +112,15 @@ Goose launches with `goose acp`. Its **Settings > Agents** card runs only the of
 
 Grok setup is covered in [Use the Grok CLI](#use-the-grok-cli).
 
-For local and worktree executors, Kandev selects a compatible `agy` CLI when it is available. The CLI must support ACP through `agy acp` at version 1.5.0 or later. Its `agy acp --help` output must advertise `--process-per-session`. Kandev adds this flag to each local CLI launch so HTTP MCP support does not depend on profile edits. Google owns CLI installation and updates; use the [Antigravity CLI setup guide](https://antigravity.google/docs/cli). The CLI uses its own Google sign-in. In **Settings > Agents**, choose **Sign in** to run `agy acp --login` on the Kandev host. This sign-in is separate from the standalone server's credentials.
+For Antigravity, select **Install Antigravity CLI** in **Settings > Agents > Browse**. If an existing standalone server hides the card, follow [Google’s CLI installation steps](https://antigravity.google/docs/getting-started/) as the user running Kandev and refresh **Settings > Agents**.
 
-When a compatible CLI is unavailable, Kandev uses the standalone ACP server. The **Settings > Agents > Browse** install action provisions the pinned `agy_acp_server.par` (`agy_acp_server.exe` on Windows) and its `localharness_external` or `localharness` sibling (`localharness_external.exe` or `localharness.exe` on Windows). Both files must be executable and stay in the same directory. The standalone server has its own Google sign-in and credential store. Its consent flow opens a browser on the Kandev host. Remote and container executors use their own standalone runtime and sign-in.
+Kandev runs the vendor installer as the service user and verifies that `agy acp --help` advertises `--process-per-session` (CLI 1.5.0 or later). A failed check can leave the new CLI installed. Before retrying, check for an older `agy` earlier on the service’s PATH. In **Settings > Agents**, select **Sign in** to run `agy acp --login`. Local and worktree sessions launch with `agy acp --process-per-session`.
+
+Existing standalone ACP servers keep their own sign-in and conversation storage. Keep the server and its harness together to resume older conversations. If they go missing, restore the pair from backup. Installing the CLI does not restore them. Kandev can still use an existing standalone installation when no compatible CLI is available. Remote and container executors use their own runtime and sign-in.
 
 ## Use the Grok CLI
 
-Grok is the recommended xAI agent. Cursor stays available and is marked **Legacy** on **Settings > Agents**.
+Grok is the current xAI agent. Cursor stays available and is marked **Legacy** on **Settings > Agents**.
 
 1. Install the unified Grok CLI from its **Settings > Agents** card. Setup runs the official installer on Linux and macOS. It installs into `~/.local/bin`. Setup reports an error if that directory is not on the `PATH` of the Kandev service, or if an older `grok` comes first on it.
 2. Sign in as the same operating-system user with `grok login --device-auth`, or use the **Sign in** action.
@@ -99,16 +151,17 @@ CLI passthrough requires unified Grok on Linux or macOS and a task with its own 
 ## ACP version negotiation
 
 Kandev negotiates ACP v2 automatically for every eligible structured ACP task
-chat launch on local and worktree executors with ordinary local credentials,
-including managed and user-installed binaries. No operator setting is required.
-Kandev offers v2 without changing the selected executable, arguments,
-installation policy, or optional provider features. A candidate that selects v1
-or returns a recognizable legacy initialization response restarts once on a
-fresh v1 connection before any session operation. An ambiguous handshake fails
-the launch instead of guessing the protocol.
+chat launch on local, worktree, SSH and Remote Docker executors with ordinary
+credentials, including managed and user-installed binaries. Antigravity stays on
+ACP v1 on every executor. No operator setting is required. Kandev offers v2
+without changing the selected executable, arguments, installation policy, or
+optional provider features. A candidate that selects v1 or returns a
+recognizable legacy initialization response restarts once on a fresh v1
+connection before any session operation. An ambiguous handshake fails the launch
+instead of guessing the protocol.
 
-Remote, container, gateway, utility, passthrough, and non-ACP launches keep
-their existing protocol behavior. The former `features.acpV2` toggle and
+Local Docker, Kubernetes, Sprites, plugin, gateway, utility, passthrough, and
+non-ACP launches keep their existing protocol behavior. The former `features.acpV2` toggle and
 `KANDEV_FEATURES_ACP_V2` environment variable have no effect. Remove the
 variable from deployment files; Kandev keeps saved overrides inert.
 
@@ -137,7 +190,7 @@ Provider support differs, and Kandev shows only what the connected runtime verif
 
 - **Claude ACP and native Codex** report job lifecycle and, for native Codex, supported job actions. Explicit controls appear only for an advertised capability.
 - **Codex ACP with negotiated ACP v2** reports detached terminals and child sessions from live background snapshots. Kandev retains available terminal output and exit status. This ACP adapter does not expose workload controls.
-- **OpenCode ACP** reports a detached shell launch with its native shell identity. A confirmed launch enters History as **Unknown** immediately because the runtime cannot verify that the shell is still active; it does not count as a running job. On an eligible OpenCode v2 runtime (2.2.0 or later), Kandev supplies its integration plugin and can move that same job to its reported completed, failed, or interrupted outcome when the native shell exits. Without the plugin, or on any other runtime, the job stays inspectable and its later activity remains unknown. Neither path provides live output or process controls, and the original launch banner stays in the tool message. OpenCode ACP also reports background child sessions when the connected runtime reports child-session updates. A confirmed child appears as an expandable card in chat and contributes one Active job while it runs. Expanding it shows its own and nested children's tool activity, including calls that arrive after the parent turn returns. When OpenCode reports its outcome, the card shows that result and the job moves to History as completed, failed, or interrupted without adding a parent reply. If the native session is replaced or the connection is lost before an outcome, active child cards and jobs retire as Unknown without claiming completion.
+- **OpenCode ACP** reports a detached shell launch with its native shell identity. A launch alone enters History as **Unknown**. When the plugin verifies an active shell, the composer counts it as background work. On an eligible OpenCode v2 runtime (2.2.0 or later), Kandev supplies its integration plugin and can move that same job to its reported completed, failed, or interrupted outcome when the native shell exits. Without the plugin, or on any other runtime, the job stays inspectable and its later activity remains unknown. Neither path provides live output or process controls, and the original launch banner stays in the tool message. OpenCode ACP also reports background child sessions when the connected runtime reports child-session updates. A confirmed child appears as an expandable card in chat and contributes one Active job while it runs. Expanding it shows its own and nested children's tool activity, including calls that arrive after the parent turn returns. When OpenCode reports its outcome, the card shows that result and the job moves to History as completed, failed, or interrupted without adding a parent reply. If the native session is replaced or the connection is lost before an outcome, active child cards and jobs retire as Unknown without claiming completion.
 - **Cursor ACP** reports background subagents when the CLI supports child lifecycle notifications. A child appears in Active while it runs and moves to History when Cursor reports its outcome. Cursor can deliver the result in the original chat turn.
 - **Oh My Pi (`omp`)** reports `bash`, `eval`, and `task` calls that it moves to the background. See [Oh My Pi background jobs](#oh-my-pi-background-jobs).
 - **Other ACP agents** keep their existing behavior when they do not report background lifecycle.
@@ -176,16 +229,23 @@ When you stop a running managed agent, Kandev keeps that session idle. Backgroun
 results and scheduled prompts cannot restart it. Jobs may keep running, and
 Kandev continues to record their state and results.
 
-The chat shows **Wakeups paused** with **Allow wakeups**. Send a message to
-continue the agent, or select **Allow wakeups** if you want background results
-to start it again. This control is the same for every managed agent.
+While the chat lists running background jobs, select **Wakeups paused** above
+the message box, then **Allow wakeups** to let background results restart the
+agent. When the last job finishes, the control disappears. Wakeups stay paused
+even when no running jobs are listed. Send a message to continue the agent.
 
 If background work tries to restart a held agent, Kandev stops the agent and
-shows an alert in chat. The alert names the latest finished job when it can be
-identified; otherwise it says the job is unknown. Select **Resume agent** to
-continue the existing conversation with one visible message describing the
-result. If the agent cannot resume its conversation, the alert says that the
-next message starts a new one.
+shows **Agent stopped** above the message box. Open **Details** for the latest
+finished job, any tool that started before the wakeup was blocked, and whether
+the conversation can resume. A job name is context, not proof it caused the wakeup.
+Select **Resume agent** to continue with one visible message describing the result.
+If Details says the conversation cannot resume, your next message starts a new
+agent conversation.
+
+Close the notice to hide it without resuming the agent or stopping background
+jobs. Dismissal survives reload in this browser when browser storage is available.
+The compact **Agent stopped** control still offers details and Resume, even with
+no running jobs. A new stopped incident shows its own notice.
 
 The hold lasts until you send a message or allow wakeups. If the current
 workflow step enables completion on cancellation, Stop can also run its
@@ -201,6 +261,19 @@ offer the control. Process inspection is unavailable on Windows and on systems
 where the process table cannot be read.
 
 #### OpenCode terminal outcomes
+
+On supported OpenCode 2.x runtimes starting with 2.6.7 and using ACP 1,
+the background jobs chip above the composer includes commands verified by
+OpenCode, including commands that outlive their foreground timeout.
+Open it to see each job, its elapsed time or result, and whether OpenCode
+is expected to continue. Select a row to inspect that job, or select
+**View all** to open Background Work.
+
+After the final command exits, Kandev waits for OpenCode to continue.
+If a minute passes without continuation, the list footer explains that
+you can send a message to carry on. If a command is unconfirmed, check it
+before sending another message. Questions and permissions still take
+priority, and turn-finished notifications follow your settings.
 
 Kandev can supply a small integration plugin to eligible OpenCode v2 task
 launches. The plugin observes native shell terminal events through a private
@@ -252,7 +325,7 @@ Requirements and behavior:
 - A terminal result can arrive after the foreground prompt. Intermediate
   activity can still show unknown. Output streaming and process controls remain
   unavailable. OpenCode decides when to send a follow-up.
-- A job with no terminal evidence stays unknown. The plugin does not replay
+- A job with no live or terminal evidence stays unknown. The plugin does not replay
   events lost while OpenCode or the executor was stopped.
 
 Codex questions sent through Kandev's `ask_user_question_kandev` MCP tool or through the native app-server `item/tool/requestUserInput` method use the normal clarification UI. Native options and permitted free-text answers map back to Codex's answer format. Secret questions fail closed because Kandev's clarification flow stores answers in the conversation. If Codex resolves a pending request, Kandev closes the corresponding clarification.
@@ -476,6 +549,59 @@ copied auth file. Containers keep an isolated FreeHand home at
 Kandev does not copy sessions, `config.json`, or the host home. A copied
 ChatGPT sign-in can refresh and invalidate the host copy. Renew it with
 `freehand login` on the host, then reset or reprovision the environment.
+
+### Maki
+
+[Maki](https://maki.sh) runs through its native ACP server at `maki acp`.
+Kandev detects Maki when `maki` is on the backend's `PATH` and
+`maki acp --help` succeeds. The models and the `build` and `plan` modes come
+from Maki.
+
+Maki needs a model provider before Kandev can read its models. Set a provider
+key such as `ANTHROPIC_API_KEY`, or run `maki auth login` on the Kandev host.
+Without a provider, the Maki profile shows a login warning. **Open terminal**
+in that warning runs `maki auth login`. The provider list is long, so scroll
+up for the built-in providers.
+
+On POSIX hosts, the Maki install action runs the official
+`https://maki.sh/install.sh` installer into the first writable directory on
+the backend's `PATH`. The action fails if another `maki` earlier on that `PATH`
+would run instead. On Windows, use Maki's
+[PowerShell installer](https://maki.sh/docs/quick-start/).
+
+By default, Maki edits files inside the task workspace without asking. It asks
+before shell commands, web requests, and MCP tools, including Kandev's own. To
+allow Kandev's task tools without a prompt, add this to
+`~/.config/maki/permissions.toml`:
+
+```toml
+[mcp.kandev]
+default = "allow"
+```
+
+Maki loads a repository's `.maki` configuration only from folders you trust,
+and every task worktree is a new folder. To load it in worktrees, add their
+location to `~/.config/maki/init.lua`. Trusted repositories can run code when
+Maki starts, so do this only when you trust every repository you open:
+
+```lua
+maki.setup({ trust = { paths = { "~/.kandev/tasks/**" } } })
+```
+
+Kandev adds profile CLI flags after `maki acp`, which accepts only `--model`
+and `--yolo`. `--yolo` turns off Maki's permission prompts.
+
+For remote and container executors, select **Copy auth files** to deliver the
+Anthropic, OpenAI, Google, Copilot, xAI, and Z.AI sign-ins saved in
+`~/.local/state/maki/auth`. You can also bind `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY` from a secret.
+Kandev removes an `XDG_STATE_HOME` override from Maki processes, so sign-ins
+and sessions always use that default location. If you set the variable, sign in
+again from Kandev. Containers keep sign-ins and sessions in an isolated
+`/root/.local/state/maki`. Kandev does not copy host sessions or
+`~/.config/maki`. A copied OAuth sign-in can refresh on the executor and
+invalidate the host copy. To recover, run `maki auth login` on the host, then
+reset the environment.
 
 ### Pi command surfaces
 
@@ -811,7 +937,8 @@ catalog completeness or account access to every model.
 
 If you install an agent CLI after Kandev started, **Settings > Agents** can list it
 as available before any profile row exists. Open its card and create the profile
-as usual. Model discovery and dependent option resolution use the complete draft,
+as usual. Supported agents load their models automatically when the new profile opens.
+Model discovery and dependent option resolution use the complete draft,
 so the model list, modes, and dependent options work before the first Save.
 Saving creates the agent and then its first profile. Invalid profile input is
 rejected before the agent row is created; a later storage failure reports an
@@ -978,7 +1105,7 @@ preserve profile validation and save replacement lists atomically. They never
 return environment values or MCP credentials; use references or the existing
 interactive credential flow when a secret is required.
 
-Model and mode choices are probed from the locally installed CLI. Opening a saved concrete profile probes its saved environment, CLI flags, and command prefix. If you edit any of these launch settings, select **Refresh models** before you choose a model. Kandev probes the current draft without saving it or sending a prompt. A secret reference is resolved on the Kandev host and its value is not sent back to the browser. Probe status can report **auth required**, **not installed**, **not configured**, **unsupported**, or **failed**; a saved model name does not prove that the current provider account can use it.
+Model and mode choices are probed from the locally installed CLI. Opening a saved concrete profile checks its saved environment, CLI flags, and command prefix. Saving or duplicating an unchanged profile can reuse a successful check for 30 seconds; **Refresh models** forces a fresh check. If you edit any of these launch settings, select **Refresh models** before you choose a model. Kandev probes the current draft without saving it or sending a prompt. A secret reference is resolved on the Kandev host and its value is not sent back to the browser. Probe status can report **auth required**, **not installed**, **not configured**, **unsupported**, or **failed**; a saved model name does not prove that the current provider account can use it.
 
 When an ACP agent returns a mode config select, **Start mode** shows its choice
 names and saves the exact values. Kandev uses legacy mode IDs only when the agent
@@ -1881,7 +2008,7 @@ Only custom TUI agents can be deleted from the agent list. Built-in definitions 
 ## Troubleshooting
 
 - **Agent unavailable after install:** confirm the executable as Kandev's service user, select **Rescan**, and compare the service `PATH` with your shell.
-- **Login required:** use the agent card's login terminal or sign in under Kandev's operating-system user; signing in as another user does not help the service.
+- **Login required:** for Claude Code or Codex on the Kandev host, select **Sign in** on the agent card and select **Check sign-in** if Kandev cannot verify the result. For other agents, use the offered login terminal or authenticate as the operating-system user that runs the selected executor. A host login does not authenticate a remote executor.
 - **Model, mode, or command probe fails:** authenticate first, refresh discovery, and choose a value advertised by the installed version.
 - **Launch fails after editing flags:** inspect the command preview, remove stale arguments, and correct unmatched quotes or trailing escapes. If a queued automatic launch has an invalid built agent or continue command, Kandev drops that launch instead of retrying it. Correct the profile before starting the task again. Temporary provider or environment failures are not command-validation failures.
 - **Managed npm runtime cannot start:** Retry covers strict `ETARGET` for the exact package or a verified exact dependency, recognized temporary npm errors, an ordinary pre-initialization exit with complete generation-matched evidence of empty stderr, and independently verified missing npm execution manifests. Other permanent or unclassified errors and incomplete evidence do not retry. Kandev confirms cleanup and keeps the selected package and npm trees. A successful repair is reused by later compatible cold launches on the same execution-host storage; a changed user, version, platform, npm configuration, or installer environment falls back to a normal start. If startup still fails, review the card's technical details and verify the service user's npm configuration and registry. Use **Settings > Agents** to prepare another trusted stable version when needed. Do not start with `npm cache clean --force`.

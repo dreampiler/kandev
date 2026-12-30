@@ -87,6 +87,7 @@ const (
 	AgentErrorCauseCodePermissionModeUnconfirmed = "permission_mode_unconfirmed"
 	AgentErrorCauseCodePermissionModeMismatch    = "permission_mode_mismatch"
 	AgentErrorCauseCodeDeliveryStorage           = "delivery_storage"
+	AgentErrorCauseCodeDeliveryRecordDamaged     = "delivery_record_damaged"
 	AgentErrorCauseCodePluginPreparationFailed   = "plugin_preparation_failed"
 	AgentErrorCauseCodeProcessExited             = "process_exited"
 
@@ -558,7 +559,7 @@ func isKnownAgentErrorCauseCode(code string) bool {
 		AgentErrorCauseCodePermissionModeUnconfirmed,
 		AgentErrorCauseCodePermissionModeMismatch,
 		AgentErrorCauseCodeThinkingLevelFailed, AgentErrorCauseCodeThinkingLevelUnavailable, AgentErrorCauseCodeThinkingLevelMismatch, AgentErrorCauseCodeThinkingLevelUnconfirmed,
-		AgentErrorCauseCodeDeliveryStorage,
+		AgentErrorCauseCodeDeliveryStorage, AgentErrorCauseCodeDeliveryRecordDamaged,
 		AgentErrorCauseCodePluginPreparationFailed,
 		AgentErrorCauseCodeProcessExited,
 		LaunchErrorCategoryBaseBranchMissing,

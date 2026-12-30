@@ -518,6 +518,7 @@ func buildAgentStreamEventData(event agentctl.AgentEvent) *AgentStreamEventData 
 		TurnID:                           event.TurnID,
 		Data:                             event.Data,
 		CanonicalProjection:              event.CanonicalProjection,
+		ConversationReceipt:              decodeCanonicalConversationReceipt(event.CanonicalConversationReceipt),
 		ShellOutputHasContent:            event.ShellOutputHasContent,
 		SettledToolUpdate:                event.SettledToolUpdate,
 		ToolOriginResolved:               event.ToolOriginResolved,
@@ -548,6 +549,7 @@ func buildAgentStreamEventData(event agentctl.AgentEvent) *AgentStreamEventData 
 		ConfigBaselineCandidate:          event.ConfigBaselineCandidate,
 		OriginalConfigCandidate:          event.OriginalConfigCandidate,
 		SessionTitle:                     event.SessionTitle,
+		TaskTitleCandidate:               event.TaskTitleCandidate,
 		SessionUpdatedAt:                 event.SessionUpdatedAt,
 		SessionMeta:                      event.SessionMeta,
 		Usage:                            event.Usage,
@@ -813,6 +815,7 @@ func (p *EventPublisher) PublishPermissionRequest(execution *AgentExecution, eve
 		Title:         event.PermissionTitle,
 		Options:       options,
 		HumanInput:    event.PermissionHumanInput,
+		Background:    event.PermissionBackground,
 		ActionType:    event.ActionType,
 		ActionDetails: event.ActionDetails,
 
@@ -997,17 +1000,25 @@ func (p *EventPublisher) PublishProcessStatus(execution *AgentExecution, status 
 
 // PublishContextWindow publishes a native context window update event.
 func (p *EventPublisher) PublishContextWindow(execution *AgentExecution, size, used, remaining int64, efficiency float64) {
-	p.publishContextWindow(execution, size, used, remaining, efficiency, false)
+	p.publishContextWindow(execution, size, used, remaining, efficiency, false, "")
+}
+
+// PublishContextWindowWithState publishes an explicit ACP measurement with its
+// presence state (known, used_unknown or size_unknown).
+func (p *EventPublisher) PublishContextWindowWithState(
+	execution *AgentExecution, size, used, remaining int64, efficiency float64, state string,
+) {
+	p.publishContextWindow(execution, size, used, remaining, efficiency, false, state)
 }
 
 // PublishPluginContextWindow publishes a plugin observation through the same
 // context projection while marking it as ineligible for compaction inference.
 func (p *EventPublisher) PublishPluginContextWindow(execution *AgentExecution, size, used, remaining int64, efficiency float64) {
-	p.publishContextWindow(execution, size, used, remaining, efficiency, true)
+	p.publishContextWindow(execution, size, used, remaining, efficiency, true, "")
 }
 
 func (p *EventPublisher) publishContextWindow(
-	execution *AgentExecution, size, used, remaining int64, efficiency float64, pluginObservation bool,
+	execution *AgentExecution, size, used, remaining int64, efficiency float64, pluginObservation bool, state string,
 ) {
 	if p.eventBus == nil {
 		return
@@ -1023,6 +1034,7 @@ func (p *EventPublisher) publishContextWindow(
 		ContextWindowUsed:           used,
 		ContextWindowRemaining:      remaining,
 		ContextEfficiency:           efficiency,
+		ContextWindowState:          state,
 		CompactionInferenceDisabled: compactionInferenceDisabledForProvider(execution.AgentID),
 		CopilotNativeSessionEvents:  execution.CopilotNativeSessionEvents,
 		PluginObservation:           pluginObservation,
