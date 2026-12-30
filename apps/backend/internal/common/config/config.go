@@ -661,6 +661,10 @@ type FeaturesConfig struct {
 	// every shipped profile; launches otherwise follow only the session ceiling.
 	SessionMemoryGuard bool `mapstructure:"session_memory_guard" json:"sessionMemoryGuard"`
 
+	// ResumeQueueAfterSilentRestore turns Auto-run back on after a successful
+	// silent restart restore that paused it. Off in every shipped profile.
+	ResumeQueueAfterSilentRestore bool `mapstructure:"resume_queue_after_silent_restore" json:"resumeQueueAfterSilentRestore"`
+
 	// UsageHistory enables retained token and cost history: native admission,
 	// preservation, the migration worker, Host reads, and the Token Usage
 	// surface. Erasure and task/session completion remain active when it is off.
