@@ -1211,6 +1211,7 @@ func (s *Service) publishMessageEvent(ctx context.Context, eventType string, mes
 	if pendingProjection != nil {
 		s.publishSessionPendingActionChanged(ctx, message, *pendingProjection)
 	}
+	s.publishSubagentRequestChange(ctx, message)
 	return nil
 }
 

@@ -278,6 +278,9 @@ A grade maximum of zero pauses new admissions for that grade. Ordinary message
 turns use both limits before warm dispatch or a cold resume. Their admitted grade
 is retained through the resume.
 
+The same tab can limit the memory that tasks use. See
+[Task memory limit](executors.md#task-memory-limit).
+
 Profiles and tasks expose an optional `execution_grade` through their existing
 APIs. A nonempty task grade takes precedence over its selected logical profile.
 The grade is fixed when the session is admitted. Under all-execution policy,
@@ -747,6 +750,8 @@ The source checkout's `make dev` activates the embedded development profile, whi
 ## Credentials and product settings
 
 The **Show New divider in transcripts** preference in **Settings > Preferences > Task Behavior > Conversation** controls the Slack-style **New** divider in session transcripts. The **Show unread dot on tasks** preference directly below it controls the unread dot on task rows in the desktop task sidebar and the mobile task switcher. Both default off for each user, persist with user settings, and take effect immediately. While either is on, that user's active transcript view advances the session read cursor. A task row shows the dot when one of its sessions has an agent message you have not seen, including sessions you have never opened; your own messages never count. Reading a session to its end clears its contribution, including messages the transcript hides. The task you have open keeps its dot while another of its sessions is unread. When you open a task that shows the dot, the dot stays for the **Unread dot hide delay**, then clears. The delay appears only while the dot is on, defaults to 2 seconds, accepts 0 to 60 seconds (0 clears it immediately), and changes only how long the dot stays visible: messages are marked read as soon as you view them. Setup output, subagent messages, session start and resume notices, recovery cards, action notices, and permission or clarification requests do not set the dot. Read cursors are shared by every user of a session, so reading a task in one window clears its dot in the others.
+
+The **Show icon for medium priority** preference on the same tab gives medium tasks a priority icon on the board, in the task sidebar, in the mobile task switcher, and in the task list. It defaults off for each user, because medium is the default priority, and takes effect as soon as you save it. Critical, high, and low tasks always show their icon.
 
 Most integrations, executor profiles, agent profiles, MCP servers, repository settings, and UI preferences are persistent database records edited under **Settings**. They are not fields in `config.yaml`. Secret values use an encrypted secret store backed by `<home>/data/master.key`; filesystem permissions, database backups, and key backup are part of the security boundary.
 

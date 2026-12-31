@@ -465,6 +465,9 @@ func (a *mockAgent) LoadSession(ctx context.Context, req acp.LoadSessionRequest)
 	if err := mockContinuationRestoreFailure(req.SessionId); err != nil {
 		return acp.LoadSessionResponse{}, err
 	}
+	if err := unsavedSessionLoadError(req.SessionId); err != nil {
+		return acp.LoadSessionResponse{}, err
+	}
 	if mockMCPStartupReportEnabled() {
 		if err := a.emitMCPStartupReport(ctx, req.SessionId); err != nil {
 			return acp.LoadSessionResponse{}, err
@@ -578,6 +581,7 @@ func (a *mockAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.Prom
 		"prompt":        prompt,
 		"prompt_blocks": string(promptBlocks),
 	})
+	recordPromptedSession(req.SessionId)
 	acceptanceMarker, cancelHoldPrompt := cancelHoldAcceptanceMarker(prompt)
 	var cancelHold chan struct{}
 	if cancelHoldPrompt {
@@ -937,6 +941,8 @@ func (a *mockAgent) CloseSession(_ context.Context, req acp.CloseSessionRequest)
 	clearRetainedCapacityCounters(req.SessionId)
 	_ = os.Remove(transportLostCounterPath(req.SessionId))
 	_ = os.Remove(promptErrorCounterPath(req.SessionId))
+	_ = os.Remove(openCodeStorageCounterPath(req.SessionId))
+	_ = os.Remove(openCodeStorageStatePath(req.SessionId))
 	_ = os.Remove(mockContinuationPath(req.SessionId))
 	if dynamicFallbackCounterID == "" {
 		_ = os.Remove(dynamicUnclassifiedFallbackCounterPath(req.SessionId))

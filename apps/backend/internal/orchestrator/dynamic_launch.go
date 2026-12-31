@@ -1871,9 +1871,13 @@ func (s *Service) relaunchDynamicTaskAfterFailureOutcomeWithBinding(
 			return dynamicRelaunchFailed, err
 		}
 	}
-	return s.launchPreparedDynamicRelaunch(
+	outcome, launchErr = s.launchPreparedDynamicRelaunch(
 		ctx, data, task, session, prompt, executionProfileID, launchMode, origin, seam5Res,
 	)
+	if outcome == dynamicRelaunchSucceeded {
+		s.finishAutomaticHandoff(context.WithoutCancel(ctx), data.TaskID, session, executionProfileID)
+	}
+	return outcome, launchErr
 }
 
 func (s *Service) prepareDynamicRelaunchAfterFailure(
@@ -1921,15 +1925,16 @@ func (s *Service) prepareDynamicRelaunchAfterFailure(
 		return nil, nil, capturedPrompt{}, launchMode, false
 	}
 	s.reconcileCIAutoFixTurnBeforeCompletion(ctx, data.TaskID, data.SessionID, turnID)
+	completionCtx := withCompletionEventTime(ctx, data.EventTime)
 	switch {
 	case s.turnService == nil:
-		s.completeTurnForSession(ctx, data.SessionID)
+		s.completeTurnForSession(completionCtx, data.SessionID)
 	case turnID != "":
 		if !s.markTurnErrorTerminatedOwned(ctx, data.SessionID, turnID) {
 			return nil, nil, capturedPrompt{}, launchMode, false
 		}
 		s.clearAcceptedQueuedDispatch(data.SessionID)
-		if err := s.completeTurnForTaskSessionCheckedOwned(ctx, data.TaskID, data.SessionID, turnID); err != nil {
+		if err := s.completeTurnForTaskSessionCheckedOwned(completionCtx, data.TaskID, data.SessionID, turnID); err != nil {
 			s.logger.Warn("failed to complete dynamic fallback predecessor turn",
 				zap.String("task_id", data.TaskID),
 				zap.String("session_id", data.SessionID),

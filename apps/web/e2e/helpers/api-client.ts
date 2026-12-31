@@ -1597,6 +1597,7 @@ export class ApiClient {
   }
 
   async saveUserSettings(settings: {
+    chat_submit_key?: "enter" | "cmd_enter";
     repository_picker_sort?: "recent" | "frequent" | "alphabetical";
     escape_cancels_agent?: boolean;
     enable_preview_on_click?: boolean;
@@ -1605,6 +1606,7 @@ export class ApiClient {
     auto_focus_new_tasks?: boolean;
     unread_divider?: boolean;
     unread_task_dot?: boolean;
+    show_medium_priority_icon?: boolean;
     unread_task_dot_hide_delay_seconds?: number;
     agent_generated_task_titles?: boolean;
     message_time_display?: "relative" | "absolute_short" | "absolute_long";
@@ -1912,9 +1914,23 @@ export class ApiClient {
     return this.request("POST", "/api/v1/e2e/agent-runtime/kill-child", {});
   }
 
-  async disconnectSessionAgentUpdatesStream(sessionId: string): Promise<{ disconnected: boolean }> {
+  async disconnectSessionAgentUpdatesStream(
+    sessionId: string,
+    opts?: { hold?: boolean },
+  ): Promise<{ disconnected: boolean; held?: boolean }> {
     return this.request("POST", "/api/v1/e2e/agent-runtime/disconnect-session-stream", {
       session_id: sessionId,
+      ...(opts?.hold ? { hold: true } : {}),
+    });
+  }
+
+  async releaseSessionAgentUpdatesStream(
+    sessionId: string,
+    opts?: { waitForCatchUp?: boolean },
+  ): Promise<{ released: boolean }> {
+    return this.request("POST", "/api/v1/e2e/agent-runtime/release-session-stream", {
+      session_id: sessionId,
+      ...(opts?.waitForCatchUp ? { wait_for_catch_up: true } : {}),
     });
   }
 
@@ -3348,6 +3364,7 @@ export class ApiClient {
     primary_executor_type?: string | null;
     state?: string;
     interrupted?: boolean;
+    archived_at?: string | null;
     workflow_step_id?: string;
     workflow_agent_overrides?: WorkflowAgentOverrides;
     wip_admitted?: boolean;

@@ -65,6 +65,15 @@ type AgentExecution struct {
 	successorGenerationOwner     atomic.Pointer[successorGenerationOwner]
 	streamProgress               atomic.Pointer[streamProjectionProgress]
 	streamProjection             atomic.Pointer[streamProjectionTracker]
+	streamRecoveryMu             sync.Mutex
+	streamRecovery               streamRecoveryFailureState
+	streamReattachMu             sync.Mutex
+	streamReattachActive         bool
+	streamReattachPending        *streamReattachRequest
+	// A re-attached socket is connected before its replay has been processed.
+	// Catch-up confirms the replay and records the request count it covered.
+	streamReattachRequests  atomic.Uint64
+	streamReplayConfirmedAt atomic.Uint64
 
 	ID string
 	// CausingRunID is the trusted Office run that initiated this task-owned
@@ -164,8 +173,11 @@ type AgentExecution struct {
 	// acpSessionID is the provider conversation this live execution owns. Launch,
 	// restart, and recovery publish it while concurrent callers look up the
 	// value, so every access goes through the accessors below.
-	acpSessionID              string
-	acpSessionIDMu            sync.RWMutex
+	acpSessionID   string
+	acpSessionIDMu sync.RWMutex
+	// acpSessionUnprompted is true only for a conversation this execution
+	// created and has not sent any prompt to. Guarded by acpSessionIDMu.
+	acpSessionUnprompted      bool
 	DeliveryStreamID          string // Generation-scoped durable agentctl stream
 	DeliveryIncarnationID     string // Kandev session incarnation owning the stream
 	DeliveryHarnessGeneration uint64 // Native harness generation owning the stream
@@ -750,7 +762,38 @@ func (e *AgentExecution) setACPSessionID(id string) {
 	}
 	e.acpSessionIDMu.Lock()
 	e.acpSessionID = id
+	e.acpSessionUnprompted = false
 	e.acpSessionIDMu.Unlock()
+}
+
+// setCreatedACPSessionID publishes a conversation this execution just created.
+// A provider may not be able to load it until it has received a prompt.
+func (e *AgentExecution) setCreatedACPSessionID(id string) {
+	if e == nil {
+		return
+	}
+	e.acpSessionIDMu.Lock()
+	e.acpSessionID = id
+	e.acpSessionUnprompted = true
+	e.acpSessionIDMu.Unlock()
+}
+
+func (e *AgentExecution) markACPSessionPrompted() {
+	if e == nil {
+		return
+	}
+	e.acpSessionIDMu.Lock()
+	e.acpSessionUnprompted = false
+	e.acpSessionIDMu.Unlock()
+}
+
+func (e *AgentExecution) isACPSessionUnprompted() bool {
+	if e == nil {
+		return false
+	}
+	e.acpSessionIDMu.RLock()
+	defer e.acpSessionIDMu.RUnlock()
+	return e.acpSessionUnprompted
 }
 
 // setACPSessionIDIfEmpty fills the ID only while the execution is still

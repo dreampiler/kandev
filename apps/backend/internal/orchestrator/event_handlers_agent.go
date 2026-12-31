@@ -1299,7 +1299,7 @@ func (s *Service) handleAgentReady(ctx context.Context, data watcher.AgentEventD
 		fixedResourceKey := s.fixedResourceForCleanCompletion(completionCtx, data, turnAtEventFire)
 		settleAttempt := s.settleCleanFixedProfileAttempt(data.SessionID, turnAtEventFire, fixedResourceKey)
 		if err := s.completeTurnForTaskSessionCheckedOwned(
-			completionCtx, data.TaskID, data.SessionID, turnAtEventFire,
+			withCompletionEventTime(completionCtx, data.EventTime), data.TaskID, data.SessionID, turnAtEventFire,
 		); err != nil {
 			settleAttempt(false)
 			s.logger.Warn("failed to complete agent.ready turn",
@@ -1313,7 +1313,7 @@ func (s *Service) handleAgentReady(ctx context.Context, data watcher.AgentEventD
 		s.profileExecutionResolver.ResetFixedProfileCircuitFailures(completionCtx, fixedResourceKey)
 		s.clearAcceptedQueuedDispatch(data.SessionID)
 	} else {
-		s.completeTurnForSession(completionCtx, data.SessionID)
+		s.completeTurnForSession(withCompletionEventTime(completionCtx, data.EventTime), data.SessionID)
 	}
 	if data.ScheduledTurnCompletion {
 		s.finishScheduledTurnReady(ctx, data, session, turnAtEventFire, completionCtx, guardLocked)
@@ -2736,6 +2736,12 @@ func (s *Service) finishQueuedMessageExecution(
 		}
 		return
 	}
+	if errors.Is(err, errTaskPRNoPromptableSession) && isAgentSubscriptionQueueMessage(queuedMsg) {
+		if exactReservation {
+			s.discardLifecycleReservationForReplacedSession(ctx, queuedMsg, reservation.identity)
+		}
+		return
+	}
 	if errors.Is(err, errLifecyclePromptInactive) {
 		if exactReservation {
 			s.acknowledgeLifecycleQueueEntryForSession(ctx, reservation.identity, queuedMsg)
@@ -3533,7 +3539,7 @@ func (s *Service) finishAgentCompleted(
 		fixedResourceKey := s.fixedResourceForCleanCompletion(completionCtx, data, data.TurnID)
 		settleAttempt := s.settleCleanFixedProfileAttempt(data.SessionID, data.TurnID, fixedResourceKey)
 		if err := s.completeTurnForTaskSessionCheckedOwned(
-			completionCtx, data.TaskID, data.SessionID, data.TurnID,
+			withCompletionEventTime(completionCtx, data.EventTime), data.TaskID, data.SessionID, data.TurnID,
 		); err != nil {
 			settleAttempt(false)
 			s.logger.Warn("ignoring agent.completed for superseded turn",
@@ -3549,7 +3555,7 @@ func (s *Service) finishAgentCompleted(
 	} else if agentDeliveryEventIdentityPresent(data) {
 		if closingTurnID != "" {
 			if err := s.completeTurnForTaskSessionCheckedOwned(
-				completionCtx, data.TaskID, data.SessionID, closingTurnID,
+				withCompletionEventTime(completionCtx, data.EventTime), data.TaskID, data.SessionID, closingTurnID,
 			); err != nil {
 				s.logger.Warn("ignoring turn-less delivery completion for superseded turn",
 					zap.String("task_id", data.TaskID),
@@ -3561,7 +3567,7 @@ func (s *Service) finishAgentCompleted(
 			}
 		}
 	} else {
-		s.completeTurnForSession(completionCtx, data.SessionID)
+		s.completeTurnForSession(withCompletionEventTime(completionCtx, data.EventTime), data.SessionID)
 	}
 	s.resetFailedRouteAutoRetryChain(ctx, session, completedTurn)
 
@@ -4566,7 +4572,7 @@ func (s *Service) settleRecoverableFailureLocked(ctx context.Context, data watch
 	if !completionFollowUp {
 		s.reconcileCIAutoFixTurnBeforeCompletion(ctx, data.TaskID, data.SessionID, "")
 	}
-	s.completeTurnForSession(ctx, data.SessionID)
+	s.completeTurnForSession(withCompletionEventTime(ctx, data.EventTime), data.SessionID)
 	settled = turnSettled && s.persistRecoverableFailureOutcome(ctx, data, failedTurnID)
 	nextState := s.recoverableFailureNextState(ctx, data.SessionID)
 	stateSettled, _ := s.settleRecoverableFailureSessionState(ctx, data, nextState, completionFollowUp)
@@ -4906,18 +4912,20 @@ func (s *Service) clearRecoveredAgentError(ctx context.Context, taskID string, s
 	s.dismissRecoveredAgentError(ctx, taskID, session, time.Now().UTC())
 }
 
+// dismissRecoveredAgentError reports whether it retired the error held by the
+// caller's session snapshot.
 func (s *Service) dismissRecoveredAgentError(
 	ctx context.Context,
 	taskID string,
 	session *models.TaskSession,
 	dismissedAt time.Time,
-) {
+) bool {
 	if session == nil || session.ID == "" {
-		return
+		return false
 	}
 	lastErr, ok := models.LoadLastAgentError(session.Metadata)
 	if !ok || lastErr.IsDismissed() {
-		return
+		return false
 	}
 	lastErr.DismissedAt = &dismissedAt
 	recoveryRepo := s.taskLaunchRecoveryRepo
@@ -4928,7 +4936,7 @@ func (s *Service) dismissRecoveredAgentError(
 			s.logger.Warn("cannot retire recovered agent error without stamp-CAS repository",
 				zap.String("task_id", taskID),
 				zap.String("session_id", session.ID))
-			return
+			return false
 		}
 	}
 	stored, err := recoveryRepo.SetSessionMetadataKeyIfStamp(
@@ -4943,12 +4951,12 @@ func (s *Service) dismissRecoveredAgentError(
 			zap.String("task_id", taskID),
 			zap.String("session_id", session.ID),
 			zap.Error(err))
-		return
+		return false
 	}
 	if !stored {
 		// A successor failure won the metadata race. Do not overwrite the
 		// caller's snapshot or publish an inactive event for the old stamp.
-		return
+		return false
 	}
 	// Keep the in-memory copy in step: the session-state publish below reads
 	// its `session_metadata` straight off this object.
@@ -4957,7 +4965,7 @@ func (s *Service) dismissRecoveredAgentError(
 	}
 	session.Metadata[models.SessionMetaKeyLastAgentError] = lastErr
 	if s.eventBus == nil {
-		return
+		return true
 	}
 	if err := s.eventBus.Publish(ctx, events.TaskSessionErrorChanged, bus.NewEvent(
 		events.TaskSessionErrorChanged,
@@ -4975,6 +4983,7 @@ func (s *Service) dismissRecoveredAgentError(
 			zap.String("session_id", session.ID),
 			zap.Error(err))
 	}
+	return true
 }
 
 // markRecoveryResolved persists the successful boot timestamp on the session.
@@ -5231,9 +5240,13 @@ func (s *Service) buildRecoveryStatusMessage(ctx context.Context, data watcher.A
 		"is_auth_error":    authErr,
 		"resume_corrupted": resumeCorrupted,
 	}
+	if classified.Code == routingerr.CodeAgentStorageUnavailable {
+		meta["failure_code"] = string(classified.Code)
+	}
 	if restorable, available := recoveryWorkspaceRestorable(ctx, s.repo, data); available {
 		meta["workspace_restorable"] = restorable
 	}
+	s.applyDynamicAttemptMetadata(ctx, meta, data, classified)
 	if causes := models.NormalizeAgentErrorCauses(data.Causes); len(causes) > 0 {
 		meta["causes"] = causes
 	}
@@ -5917,7 +5930,7 @@ func (s *Service) handleAgentStoppedLocked(ctx context.Context, data watcher.Age
 		// stop publisher can be the goroutine that already holds it.
 		s.settleBackgroundWorkWithoutWaiting(context.WithoutCancel(ctx), data.SessionID, data.AgentExecutionID)
 		if !s.executionTeardownPreservesActiveTurn(data.SessionID, data.AgentExecutionID) {
-			s.completeTurnForSession(context.WithoutCancel(ctx), data.SessionID)
+			s.completeTurnForSession(withCompletionEventTime(context.WithoutCancel(ctx), data.EventTime), data.SessionID)
 		}
 		return
 	}
@@ -5971,7 +5984,7 @@ func (s *Service) handleAgentStoppedLocked(ctx context.Context, data watcher.Age
 		if session.State == models.TaskSessionStateCancelled {
 			s.logger.Info("closing turn for explicitly cancelled session",
 				zap.String("session_id", data.SessionID))
-			s.completeTurnForSession(context.WithoutCancel(ctx), data.SessionID)
+			s.completeTurnForSession(withCompletionEventTime(context.WithoutCancel(ctx), data.EventTime), data.SessionID)
 			return
 		}
 		if session.State == models.TaskSessionStateWaitingForInput || session.State == models.TaskSessionStateIdle {
@@ -5985,7 +5998,7 @@ func (s *Service) handleAgentStoppedLocked(ctx context.Context, data watcher.Age
 	// Complete the current turn if there is one. Deliberate stops return above,
 	// so an explicit user cancellation cannot re-arm the auto-fix watcher.
 	s.reconcileCIAutoFixTurnBeforeCompletion(ctx, data.TaskID, data.SessionID, "")
-	s.completeTurnForSession(ctx, data.SessionID)
+	s.completeTurnForSession(withCompletionEventTime(ctx, data.EventTime), data.SessionID)
 
 	// Update session state to cancelled (already done by executor, but ensure consistency)
 	s.updateTaskSessionState(ctx, data.TaskID, data.SessionID, models.TaskSessionStateCancelled, "", false)
