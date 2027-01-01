@@ -32,7 +32,6 @@ import (
 	githubpkg "github.com/kandev/kandev/internal/github"
 	jirapkg "github.com/kandev/kandev/internal/jira"
 	linearpkg "github.com/kandev/kandev/internal/linear"
-	officesqlite "github.com/kandev/kandev/internal/office/repository/sqlite"
 	"github.com/kandev/kandev/internal/orchestrator"
 	executorpkg "github.com/kandev/kandev/internal/orchestrator/executor"
 	"github.com/kandev/kandev/internal/orchestrator/messagequeue"
@@ -103,12 +102,7 @@ func provideOrchestrator(
 	serviceCfg.AutoStartPendingWork = cfg != nil && cfg.Features.AutoStartPendingWork
 	serviceCfg.AutoContinueFromHistory = cfg != nil && cfg.Features.AutoContinueFromHistory
 	serviceCfg.AutoRetryUnsentRequests = cfg != nil && cfg.Features.AutoRetryUnsentRequests
-	serviceCfg.ClaudeBackgroundPromptHandoff =
-		cfg != nil && cfg.Features.ClaudeBackgroundPromptHandoff
-	serviceCfg.ClaudeMidTurnSteering =
-		cfg != nil && cfg.Features.ClaudeMidTurnSteering
 	serviceCfg.CodexAppServerEnabled = cfg != nil && cfg.Features.CodexAppServer
-	serviceCfg.ProviderKeywordContext = cfg != nil && cfg.Features.ProviderKeywordContext
 	sessionCapacityResolution, err := resolveSessionCapacityWithStore(
 		settingsStore, sessionCapacityEnvironment, log,
 	)
@@ -1060,7 +1054,7 @@ func (a *profileLookupAdapter) LookupProfile(ctx context.Context, profileID stri
 // automations bound to a profile without importing the automation package's
 // types into it.
 type automationDepsAdapter struct {
-	store *automationpkg.Store
+	svc *automationpkg.Service
 }
 
 type utilityDepsAdapter struct {
@@ -1106,10 +1100,10 @@ func (a *utilityDepsAdapter) ClearUtilityAgentProfileBindings(ctx context.Contex
 func (a *automationDepsAdapter) ListEnabledAutomationsByAgentProfile(
 	ctx context.Context, profileID string,
 ) ([]agentsettingscontroller.AutomationReference, error) {
-	if a == nil || a.store == nil {
+	if a == nil || a.svc == nil {
 		return nil, nil
 	}
-	bindings, err := a.store.ListEnabledByAgentProfile(ctx, profileID)
+	bindings, err := a.svc.Store().ListEnabledByAgentProfile(ctx, profileID)
 	if err != nil {
 		return nil, err
 	}
@@ -1127,10 +1121,10 @@ func (a *automationDepsAdapter) ListEnabledAutomationsByAgentProfile(
 func (a *automationDepsAdapter) DisableAutomationsByAgentProfile(
 	ctx context.Context, profileID string,
 ) ([]agentsettingscontroller.AutomationReference, error) {
-	if a == nil || a.store == nil {
+	if a == nil || a.svc == nil {
 		return nil, nil
 	}
-	bindings, err := a.store.DisableByAgentProfile(ctx, profileID)
+	bindings, err := a.svc.DisableByAgentProfile(ctx, profileID)
 	if err != nil {
 		return nil, err
 	}
@@ -1213,32 +1207,6 @@ func (a *watcherDepsAdapter) DisableWatchersByAgentProfile(ctx context.Context, 
 		disabled = append(disabled, ref)
 	}
 	return disabled, nil
-}
-
-type routingTierDepsAdapter struct {
-	repo *officesqlite.Repository
-}
-
-func (a *routingTierDepsAdapter) ListRoutingTierReferencesByAgentProfile(
-	ctx context.Context,
-	profileID string,
-) ([]agentsettingscontroller.RoutingTierReference, error) {
-	if a == nil || a.repo == nil || profileID == "" {
-		return nil, nil
-	}
-	refs, err := a.repo.ListRoutingTierReferencesByAgentProfile(ctx, profileID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]agentsettingscontroller.RoutingTierReference, 0, len(refs))
-	for _, ref := range refs {
-		out = append(out, agentsettingscontroller.RoutingTierReference{
-			WorkspaceID: ref.WorkspaceID,
-			ProviderID:  string(ref.ProviderID),
-			Tier:        string(ref.Tier),
-		})
-	}
-	return out, nil
 }
 
 func (a *watcherDepsAdapter) disableByKind(ctx context.Context, kind, watchID, cause string) error {
