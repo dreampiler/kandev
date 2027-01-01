@@ -15,6 +15,9 @@ try:
 except ImportError:
     sys.exit("Install PyYAML (python3-yaml) to read plan frontmatter.")
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import task_artifacts
+
 
 class PlanLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
@@ -111,8 +114,10 @@ def file_digest(path):
 
 def proof_gap(name, hashes):
     path = Path(name).expanduser().absolute()
-    roots = (Path.cwd(), Path.home() / ".cache/kdev-control/runs")
-    if ".." in path.parts or not any(path.is_relative_to(root) for root in roots):
+    roots = (Path.cwd(), *task_artifacts.proof_roots())
+    if ".." in path.parts or not (
+        any(path.is_relative_to(root) for root in roots) or task_artifacts.is_task_output(path)
+    ):
         return f"unsafe proof {name}"
     try:
         if path.resolve() != path or not path.is_file() or not path.stat().st_size:
@@ -811,6 +816,15 @@ def retained_proof(folder, result, proof_hashes):
             yield proof.relative_to(Path.cwd()).as_posix()
 
 
+def retained_evidence(folder, result):
+    """Include referenced, verified Markdown receipts in the package change scope."""
+    for name in result["evidence"]:
+        proof = Path(name).expanduser().absolute()
+        if (proof.is_relative_to(folder / "evidence") and proof.suffix == ".md"
+                and not proof_gap(name, result.get("sha256", {}))):
+            yield proof.relative_to(Path.cwd()).as_posix()
+
+
 def carried_obligations(contracts):
     result = []
     for name, contract in contracts.items():
@@ -976,6 +990,7 @@ def handoff(folder, phase, base=None, report=None, dependencies=None, approved=N
         scenarios[name] = details["scenarios"]
         for history in details["attempts"].values():
             for result in history:
+                declared.update(retained_evidence(folder, result))
                 declared.update(retained_proof(folder, result, proof_hashes))
     if predecessor:
         # The consumer has its own diff. Recheck the predecessor's bound files
