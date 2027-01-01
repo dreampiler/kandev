@@ -47,7 +47,7 @@ set `KANDEV_GO_LINT_TIMEOUT=15m` for one run. Accepted values range from
 `1m` through `30m`. Check for active jobs before retrying. Queue time outside
 the linter can extend elapsed time beyond this setting.
 
-The wrapper defaults to `GOMEMLIMIT=3GiB`, `GOMAXPROCS=2`, two lint CPUs, and two Go build workers. Explicit environment values and `GOFLAGS=-p=N` override those defaults; other Go flags are preserved. The memory setting is a soft target for each Go process, not a limit on the combined process tree.
+The wrapper defaults to `GOMEMLIMIT=3GiB` and sets `GOMAXPROCS`, lint CPUs, and Go build workers to the number of online CPUs, up to eight. Set `GOMAXPROCS=2` on a machine with little memory. Explicit environment values and `GOFLAGS=-p=N` override those defaults; other Go flags are preserved. The memory setting is a soft target for each Go process, not a limit on the combined process tree.
 
 Run lint and race/build suites sequentially. CI retains full-backend lint coverage. `make lint` and `make lint-backend` still select the entire backend; use OS-level resource limits covering subprocesses when running a full local scan. `--new-from-rev` filters reported findings and does not narrow the packages analyzed.
 
@@ -112,12 +112,13 @@ Projects in `apps/web/e2e/playwright.config.ts` are:
 
 | Project | Scope |
 |---|---|
-| `routing` | Office routing cases that restart the backend with distinct provider configuration |
+| `dynamic-routing` | Desktop multi-provider dynamic-routing, rollout, workflow, utility, and Office execution-profile specs that restart the backend with distinct provider configuration |
+| `dynamic-routing-mobile` | Pixel 5 dynamic-routing and Office execution-profile specs |
 | `chromium` | Main desktop-browser journeys |
 | `mobile-chrome` | Pixel 5 responsive browser journeys, not a native mobile app |
 | `containers` | Real Docker executor and Docker-hosted SSH target; selectable directly and skipped without Docker |
 
-The root `make test-e2e` target runs the managed runner once per declared project (`routing`, `auth`, `chromium`, `mobile-chrome`, `containers`), so it covers the same projects Playwright would run unscoped. The managed `pnpm e2e:run` command defaults to `chromium`; select another project explicitly.
+The root `make test-e2e` target runs the managed runner once per declared project (`dynamic-routing`, `dynamic-routing-mobile`, `auth`, `chromium`, `mobile-chrome`, `containers`), so it covers the same projects Playwright would run unscoped. The managed `pnpm e2e:run` command defaults to `chromium`; select another project explicitly.
 
 Run container-backed cases explicitly:
 
