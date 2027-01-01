@@ -37,6 +37,8 @@ Record missing actionlint coverage. Syntax checks alone cannot prove behavior.
 Batch compatible browser specs by project and environment. Follow
 [resource safety](../../e2e/references/resource-safety.md) for checked reuse.
 
+Keep captures outside the package and summarize results per
+[plan artifact limits](../../../../docs/specs/guide/plans-and-work-orders.md#plan-artifacts).
 Before expensive checks or final evidence, [format task-owned inputs](evidence-handoff.md#formatting-before-evidence).
 Include new tests and helpers. After formatting, refresh any affected
 generated or embedded artifacts before capturing proof or hashing inputs.
@@ -60,6 +62,9 @@ Use [bounded waits](evidence-handoff.md#waiting-for-verification) for long check
    why neither applies.
 3. Keep the first failure. Fix authorized issues and repeat failed and
    adjacent checks. Follow [recovery and retry limits](../../qa/references/ui-review.md#select-and-recheck).
+   If the plan is unclear or wrong, or a problem survives two attempts, do not
+   guess. Ask the plan's owner if you are authorized to, otherwise the user.
+   Include the evidence and your recommendation.
    On a blocker, record observed proof and a Resume checkpoint, recompute
    `plan.py next <package> --json` across the authorized scope, and continue
    every safe independent ready order without prompting. Do not reselect
@@ -81,8 +86,13 @@ Use [bounded waits](evidence-handoff.md#waiting-for-verification) for long check
    Pass on explicit user limits separately. An uncommitted candidate or
    unrun hosted CI describes current state only.
 
-Own repairs to blocked builds and QA environments. For other findings,
-combine accepted corrections and recheck affected paths once. If authorized
+Own repairs to blocked builds and QA environments. Independently inspect
+any [reviewer patch](review.md#localized-corrections) against its base and
+exercise the affected behavior on the integrated candidate. Reject stale
+or unsafe edits and report why. Return the patch verdict and proof with
+the tested identity. Combine accepted patches, behavior fixes, quick-check
+failures and external feedback. Refresh affected and invalidated evidence
+once on stable inputs, preserving earlier attempts and valid results. If authorized
 to update the open PR during Review, use normal hooks, push one batch and
 report the verified new head. Never race a reviewer editing the checkout.
 Reproduce review findings first. Add regression coverage when appropriate

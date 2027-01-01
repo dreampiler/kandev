@@ -1,3 +1,7 @@
+import {
+  closePhoneTaskCreationOptions,
+  openPhoneTaskCreationOptions,
+} from "../../helpers/create-task-dialog";
 import { switchMobileTaskView } from "../../helpers/mobile-task-views";
 import { expect, test } from "../../fixtures/test-base";
 import { waitForHttp } from "../../helpers/causal-waits";
@@ -200,7 +204,8 @@ test.describe("Plugin-backed canvases on mobile", () => {
       ].join("\n");
       await dialog.getByTestId("task-title-input").fill(taskTitle);
       await dialog.getByTestId("task-description-input").fill(description);
-      await dialog.getByTestId("task-create-advanced-settings-trigger").tap();
+      const options = await openPhoneTaskCreationOptions(testPage);
+      await closePhoneTaskCreationOptions(options);
 
       const formBody = dialog.getByTestId("task-create-form-body");
       const formGeometry = await testPage.evaluate(() => {
@@ -821,14 +826,14 @@ test.describe("Plugin-backed canvases on mobile", () => {
     const releaseFeature = await enableCanvasFeature(backend, apiClient, seedData.workspaceId);
     try {
       await testPage.goto("/");
-      const { taskId, taskSessionId, canvas, session } = await seedTaskCanvas(
+      const { taskSessionId, canvas, session } = await seedTaskCanvas(
         testPage,
         apiClient,
         seedData,
         "api",
       );
-      await testPage.goto(`/t/${taskId}`);
-      await expect(testPage).toHaveURL(new RegExp(`${canvasHref(canvas.id)}$`));
+      await testPage.goto(canvasHref(canvas.id));
+      await expect(testPage.getByTestId("canvas-host-state")).toHaveText("Ready");
       await waitForSessionAgentctlReady(testPage, taskSessionId);
       await switchMobileTaskView(testPage, "Port Forwarding");
       await expect(session.portForwardDialog).toBeVisible();

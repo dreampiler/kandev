@@ -6,6 +6,7 @@ export type ConfigurableShortcutId =
   | "FILE_SEARCH"
   | "CONTENT_SEARCH"
   | "QUICK_CHAT"
+  | "QUICK_TERMINAL"
   | "BOTTOM_TERMINAL"
   | "TOGGLE_SIDEBAR"
   | "COMMAND_PANEL"
@@ -17,7 +18,8 @@ export type ConfigurableShortcutId =
   | "TASK_SWITCHER_REVERSE"
   | "REVERSE_SEARCH"
   | "OPEN_TASK_PR"
-  | "WORKSPACE_PICKER";
+  | "WORKSPACE_PICKER"
+  | "TASK_MANAGER";
 
 export type StoredShortcutOverrides = Record<
   string,
@@ -50,6 +52,7 @@ export const CONFIGURABLE_SHORTCUTS: Record<
     default: SHORTCUTS.CONTENT_SEARCH,
   },
   QUICK_CHAT: { labelKey: "settings:shortcutQuickChat", default: SHORTCUTS.QUICK_CHAT },
+  QUICK_TERMINAL: { labelKey: "settings:shortcutQuickTerminal", default: UNBOUND_SHORTCUT },
   BOTTOM_TERMINAL: {
     labelKey: "settings:shortcutBottomTerminal",
     default: SHORTCUTS.BOTTOM_TERMINAL,
@@ -86,6 +89,10 @@ export const CONFIGURABLE_SHORTCUTS: Record<
     labelKey: "settings:shortcutOpenWorkspacePicker",
     default: SHORTCUTS.WORKSPACE_PICKER,
   },
+  TASK_MANAGER: {
+    labelKey: "settings:shortcutTaskManager",
+    default: SHORTCUTS.TASK_MANAGER,
+  },
 };
 
 export function validActionShortcut(shortcut: KeyboardShortcut) {
@@ -104,7 +111,7 @@ export function getShortcut(
 ): KeyboardShortcut {
   const override = overrides?.[id];
   if (
-    id === "PALETTE_TASK_ACTIONS" &&
+    (id === "PALETTE_TASK_ACTIONS" || id === "QUICK_TERMINAL") &&
     override &&
     !validActionShortcut(override as KeyboardShortcut)
   )
