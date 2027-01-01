@@ -191,6 +191,8 @@ type EnvPrepareRequest struct {
 	// Empty preserves legacy behavior until a validated environment row supplies
 	// its classification.
 	WorkspaceLayout string
+	// NativeWorkspacePath is the recorded agent directory for this launch only.
+	NativeWorkspacePath string
 
 	// Repositories carries one entry per repository when the request is
 	// multi-repo. When non-empty it is the source of truth; the legacy
@@ -247,6 +249,7 @@ func (r *EnvPrepareRequest) RepoSpecs() []RepoPrepareSpec {
 
 // PrepareStep represents a single step in the preparation process.
 type PrepareStep struct {
+	Transfer       *repoclone.Transfer            `json:"transfer,omitempty"`
 	Name           string                         `json:"name"`
 	Kind           string                         `json:"kind,omitempty"`
 	MCPProvider    string                         `json:"mcp_provider,omitempty"`
@@ -262,6 +265,11 @@ type PrepareStep struct {
 	WarningDetail  string                         `json:"warning_detail,omitempty"`
 	StartedAt      *time.Time                     `json:"started_at,omitempty"`
 	EndedAt        *time.Time                     `json:"ended_at,omitempty"`
+	// EnvironmentSetupKind and EnvironmentSetupRepositoryID identify steps
+	// produced by the remote environment setup stage so checks can inspect
+	// repository script outcomes.
+	EnvironmentSetupKind         string `json:"environment_setup_kind,omitempty"`
+	EnvironmentSetupRepositoryID string `json:"environment_setup_repository_id,omitempty"`
 }
 
 // RepoWorktreeResult is the per-repository outcome of environment preparation.

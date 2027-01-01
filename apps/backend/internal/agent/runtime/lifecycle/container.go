@@ -37,6 +37,7 @@ const (
 	dockerAgentctlInstancePortMax   = 41100
 	boolStringTrue                  = "true"
 	boolStringFalse                 = "false"
+	boolStringOn                    = "on"
 	boolStringOff                   = "off"
 	e2eDockerScopeEnv               = "KANDEV_E2E_DOCKER_SCOPE"
 	e2eDockerScopeLabel             = "kandev.e2e.run"
@@ -45,6 +46,29 @@ const (
 )
 
 // ContainerConfig holds configuration for launching a Docker container
+const (
+	defaultContainerAgentImage = "kandev/multi-agent"
+	defaultContainerAgentTag   = "latest"
+	defaultContainerWorkDir    = "/workspace"
+)
+
+// containerRuntimeConfig returns the agent runtime config for a container
+// launch. Workspace-only setup and clean-check tasks have no agent profile, so
+// they use the base multi-agent image with standard resource limits.
+func containerRuntimeConfig(agentConfig agents.Agent) *agents.RuntimeConfig {
+	if agentConfig != nil {
+		if rt := agentConfig.Runtime(); rt != nil {
+			return rt
+		}
+	}
+	return &agents.RuntimeConfig{
+		Image:          defaultContainerAgentImage,
+		Tag:            defaultContainerAgentTag,
+		WorkingDir:     defaultContainerWorkDir,
+		ResourceLimits: agents.DefaultResourceLimits,
+	}
+}
+
 type ContainerConfig struct {
 	// CopilotNativeSessionEvents is the manager-resolved native-event opt-in.
 	CopilotNativeSessionEvents bool
@@ -128,6 +152,7 @@ type ContainerConfig struct {
 	// on the launch path rather than held on the manager, because one manager
 	// serves every profile that reaches its daemon.
 	Network            containerNetwork
+	DockerMemoryBytes  int64
 	DockerTmpSizeBytes int64
 	DockerLogMaxSize   string
 	DockerLogMaxFiles  string
@@ -232,9 +257,10 @@ type ContainerManager struct {
 	// Empty means "fall back to legacy {home}/.<agent>" — production callers
 	// always pass a non-empty value.
 	kandevHomeDir string
-	// resolveAgentctlBinary returns the host path to a linux/amd64 agentctl
-	// binary. Its context and progress callback are scoped to the active launch.
-	resolveAgentctlBinary func(context.Context, PrepareProgressCallback) (string, error)
+	// resolveAgentctlBinary returns the host path to the Linux agentctl binary
+	// that runs in the named image. Its context and progress callback are scoped
+	// to the active launch.
+	resolveAgentctlBinary func(ctx context.Context, imageName string, onProgress PrepareProgressCallback) (string, error)
 	// resolveMockAgentBinary returns the host path to a linux/amd64 mock-agent
 	// binary. When it returns "" without error, no mock-agent mount is added
 	// (production case). Used by Docker E2E tests.
@@ -273,13 +299,30 @@ func NewContainerManager(dockerClient *docker.Client, kandevHomeDir string, log 
 	}
 	mockResolver := NewMockAgentResolver(log)
 	return &ContainerManager{
-		dockerClient:           dockerClient,
-		commandBuilder:         NewCommandBuilder(),
-		logger:                 log.WithFields(zap.String("component", "container-manager")),
-		kandevHomeDir:          kandevHomeDir,
-		resolveAgentctlBinary:  resolver.ResolveLinuxBinaryContext,
+		dockerClient:   dockerClient,
+		commandBuilder: NewCommandBuilder(),
+		logger:         log.WithFields(zap.String("component", "container-manager")),
+		kandevHomeDir:  kandevHomeDir,
+		resolveAgentctlBinary: func(ctx context.Context, imageName string, onProgress PrepareProgressCallback) (string, error) {
+			arch, err := dockerClient.ImageArchitecture(ctx, imageName)
+			if err != nil {
+				return "", err
+			}
+			return resolver.ResolveRemoteBinaryContext(ctx, containerHelperPlatform(arch), onProgress)
+		},
 		resolveMockAgentBinary: mockResolver.ResolveLinuxBinary,
 	}
+}
+
+// containerHelperPlatform selects the agentctl helper for an image. The image
+// decides, not the daemon, because an arm64 daemon can emulate an amd64 image.
+// Every architecture without a helper of its own keeps the amd64 one.
+func containerHelperPlatform(imageArch string) SSHRemotePlatform {
+	platform := SSHRemotePlatform{GOOS: sshRemoteGOOSLinux, GOARCH: sshRemoteGOARCHAMD64}
+	if imageArch == sshRemoteGOARCHARM64 {
+		platform.GOARCH = sshRemoteGOARCHARM64
+	}
+	return platform
 }
 
 // fallbackHomeDir is the directory used when os.UserHomeDir() fails.
@@ -632,8 +675,7 @@ func (cm *ContainerManager) buildContainerConfig(config ContainerConfig) (docker
 }
 
 func (cm *ContainerManager) buildContainerConfigWithContext(ctx context.Context, config ContainerConfig) (docker.ContainerConfig, error) {
-	ag := config.AgentConfig
-	rt := ag.Runtime()
+	rt := containerRuntimeConfig(config.AgentConfig)
 
 	// Build image name with tag. A profile-level image_tag override (e.g. a
 	// custom Dockerfile built via the executor profile UI) takes precedence
@@ -661,7 +703,7 @@ func (cm *ContainerManager) buildContainerConfigWithContext(ctx context.Context,
 	//     container in an unrelated directory.
 	const containerWorkspacePath = "/workspace"
 
-	mounts, err := cm.buildContainerMounts(ctx, config)
+	mounts, err := cm.buildContainerMounts(ctx, config, imageName)
 	if err != nil {
 		return docker.ContainerConfig{}, err
 	}
@@ -673,6 +715,9 @@ func (cm *ContainerManager) buildContainerConfigWithContext(ctx context.Context,
 
 	// Calculate resource limits
 	memoryBytes := rt.ResourceLimits.MemoryMB * 1024 * 1024
+	if config.DockerMemoryBytes > 0 {
+		memoryBytes = config.DockerMemoryBytes
+	}
 	cpuQuota := int64(rt.ResourceLimits.CPUCores * 100000) // Docker CPU quota
 
 	containerName := fmt.Sprintf("kandev-agent-%s", config.InstanceID[:8])
@@ -806,9 +851,32 @@ exec /usr/local/bin/agentctl`,
 	}
 }
 
-func (cm *ContainerManager) buildContainerMounts(ctx context.Context, config ContainerConfig) ([]docker.MountConfig, error) {
+// buildAgentctlMounts mounts the agentctl helper that runs in the image. It
+// returns no mount when the helper reaches the container another way.
+func (cm *ContainerManager) buildAgentctlMounts(ctx context.Context, config ContainerConfig, imageName string) ([]docker.MountConfig, error) {
+	var source string
+	var err error
+	if cm.containerHostFiles != nil {
+		source, err = cm.containerHostFiles.AgentctlBinary()
+	} else if cm.resolveAgentctlBinary != nil {
+		onProgress := config.OnProgress
+		if onProgress != nil {
+			callback := onProgress
+			onProgress = func(step PrepareStep, index, total int) {
+				callback(step, index+1, total+1)
+			}
+		}
+		source, err = cm.resolveAgentctlBinary(ctx, imageName, onProgress)
+	}
+	if err != nil || source == "" {
+		return nil, err
+	}
+	return []docker.MountConfig{{Source: source, Target: remoteAgentctlExecutablePath, ReadOnly: true}}, nil
+}
+
+func (cm *ContainerManager) buildContainerMounts(ctx context.Context, config ContainerConfig, imageName string) ([]docker.MountConfig, error) {
 	ag := config.AgentConfig
-	rt := ag.Runtime()
+	rt := containerRuntimeConfig(ag)
 	mounts, err := cm.expandMounts(rt.Mounts, config.WorkspacePath, ag, config.InstanceID, config.AgentAuthMode)
 	if err != nil {
 		return nil, err
@@ -864,29 +932,11 @@ func (cm *ContainerManager) buildContainerMounts(ctx context.Context, config Con
 		})
 	}
 
-	var agentctlPath string
-	if cm.containerHostFiles != nil {
-		agentctlPath, err = cm.containerHostFiles.AgentctlBinary()
-	} else if cm.resolveAgentctlBinary != nil {
-		onProgress := config.OnProgress
-		if onProgress != nil {
-			callback := onProgress
-			onProgress = func(step PrepareStep, index, total int) {
-				callback(step, index+1, total+1)
-			}
-		}
-		agentctlPath, err = cm.resolveAgentctlBinary(ctx, onProgress)
-	}
+	agentctlMounts, err := cm.buildAgentctlMounts(ctx, config, imageName)
 	if err != nil {
-		return nil, fmt.Errorf("agentctl linux binary not found: %w", err)
+		return nil, fmt.Errorf("failed to resolve the agentctl helper: %w", err)
 	}
-	if agentctlPath != "" {
-		mounts = append(mounts, docker.MountConfig{
-			Source:   agentctlPath,
-			Target:   remoteAgentctlExecutablePath,
-			ReadOnly: true,
-		})
-	}
+	mounts = append(mounts, agentctlMounts...)
 
 	mockPath, err := cm.hostFiles().MockAgentBinary()
 	if err != nil {
@@ -972,23 +1022,25 @@ func (cm *ContainerManager) expandMounts(templates []agents.MountTemplate, works
 
 	// Add session directory mount from SessionConfig. Executor mode keeps the
 	// image's own login store visible, so the managed session dir must not
-	// shadow it.
-	sessionDirSource, sessionDirTarget, err := cm.hostFiles().SessionDir(ag, instanceID)
-	if err != nil {
-		return nil, err
-	}
-	if agentAuthMode == authmode.Executor {
-		sessionDirSource, sessionDirTarget = "", ""
-	}
-	if sessionDirSource != "" && sessionDirTarget != "" {
-		mounts = append(mounts, docker.MountConfig{
-			Source:   sessionDirSource,
-			Target:   sessionDirTarget,
-			ReadOnly: false,
-		})
-		cm.logger.Debug("added session directory mount",
-			zap.String("source", sessionDirSource),
-			zap.String("target", sessionDirTarget))
+	// shadow it. Workspace-only containers have no agent session to seed.
+	if ag != nil {
+		sessionDirSource, sessionDirTarget, err := cm.hostFiles().SessionDir(ag, instanceID)
+		if err != nil {
+			return nil, err
+		}
+		if agentAuthMode == authmode.Executor {
+			sessionDirSource, sessionDirTarget = "", ""
+		}
+		if sessionDirSource != "" && sessionDirTarget != "" {
+			mounts = append(mounts, docker.MountConfig{
+				Source:   sessionDirSource,
+				Target:   sessionDirTarget,
+				ReadOnly: false,
+			})
+			cm.logger.Debug("added session directory mount",
+				zap.String("source", sessionDirSource),
+				zap.String("target", sessionDirTarget))
+		}
 	}
 
 	return mounts, nil
@@ -1009,8 +1061,7 @@ func (cm *ContainerManager) buildEnvVars(config ContainerConfig) ([]string, erro
 	if err := validateAgentctlStartupConfig(config.AgentctlStartupConfig); err != nil {
 		return nil, fmt.Errorf("invalid agentctl startup configuration: %w", err)
 	}
-	ag := config.AgentConfig
-	rt := ag.Runtime()
+	rt := containerRuntimeConfig(config.AgentConfig)
 	env := make([]string, 0)
 
 	// Add default env from agent config
