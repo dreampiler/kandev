@@ -6555,7 +6555,7 @@ func (s *Service) drainQueuedMessageForPromptableSessionLockedWithWakeupHoldPoli
 	}
 
 	if s.messageQueue == nil || s.isCancelInFlight(sessionID) ||
-		s.isQueuedDispatchInFlight(sessionID) || s.isSteerInFlight(sessionID) {
+		s.isQueuedDispatchInFlight(sessionID) {
 		return queueDrainSkipped
 	}
 	if s.sessionHasLivePendingPermission(ctx, sessionID) {
