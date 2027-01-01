@@ -678,7 +678,7 @@ Debug and the Coordinator level:
 | `features.terminalPrimaryQueueHandoff` | `KANDEV_FEATURES_TERMINAL_PRIMARY_QUEUE_HANDOFF` | off | When a task's primary session fails, is cancelled or completes, moves its queued messages to the session that becomes primary. Restart required. |
 | `features.resumeQueueAfterSilentRestore` | `KANDEV_FEATURES_RESUME_QUEUE_AFTER_SILENT_RESTORE` | off | After a backend restart restores an interrupted session, turns Auto-run back on if the restore paused it. Restart required. |
 | `features.usageHistory` | `KANDEV_FEATURES_USAGE_HISTORY` | on | Experimental. Retained token and cost history: native admission, preservation, background projection, the Token Usage page, and retained Host APIs. On in `prod`, `dev`, and `e2e`; requires a restart. Disabling stops retained collection, import, projection, Stats token usage, and retained plugin access while keeping existing rows, scope erasure, deletion completion, and native conversation accounting. |
-| `features.needsYouInbox`         | `KANDEV_FEATURES_NEEDS_YOU_INBOX`         | on                 | Inbox for clarification questions and failed tasks in the active workspace. The Failed tab shows a bounded list with its own count. |
+| `features.needsYouInbox`         | `KANDEV_FEATURES_NEEDS_YOU_INBOX`         | off                | Opt-in workspace Inbox for questions, permissions, recovery, failed tasks, unanswered questions and pull requests. |
 | `features.agentSurvival`         | `KANDEV_FEATURES_AGENT_SURVIVAL`          | off                | Experimental. Lets the `agentctl` control server and its running agents outlive a backend restart or upgrade, for the `local_pc` and worktree executors only. The restarted backend takes the surviving server over and reconnects to the sessions still running on it. **Unavailable on Windows**, where surviving the backend means giving up the Job Object that guarantees agent processes are cleaned up. |
 | `features.sessionMemoryGuard` | `KANDEV_FEATURES_SESSION_MEMORY_GUARD` | off | Holds new automatic agent session launches while host available memory is below KANDEV_SESSION_MEMORY_MIN_AVAILABLE_MB (default 8192) or commit charge is above KANDEV_SESSION_MEMORY_MAX_COMMIT_PERCENT (default 75), and replays them when pressure clears. Manual starts, resumes, and prompts are never held. Lower the floor on hosts with 16 GiB or less. Restart required. |
 | `features.reviewWriterExclusion` | `KANDEV_FEATURES_REVIEW_WRITER_EXCLUSION` | off | Experimental. A workflow-step code review skips a reviewer whose profile, or agent and model, wrote the changes, and keeps the configured reviewer order otherwise. If the writer cannot be read or every configured reviewer matches it, the review does not start and the task still enters the step. A manual review an agent starts with `run_code_review_kandev` also skips that agent's own model; if its writer cannot be read, the review does not start. Reviews started from the UI are unchanged. Restart required. |
@@ -728,8 +728,9 @@ surviving eligible native usage without a toggle cycle, manual data repair, or p
 reinstall; startup does not wait for that import to finish. Missing source data and erased
 history remain unavailable. See [Token Usage and Retained Costs](usage-history.md).
 
-**Upgrade notice for Inbox.** Inbox is enabled by default in production as well
-as development and E2E. A saved or environment false still disables Inbox routes,
+**Upgrade notice for Inbox.** Inbox is off by default in production and remains
+on in development and E2E. To opt in, open **Settings > System > Feature Toggles**,
+turn on **Inbox**, save, and restart Kandev. A saved or environment true enables Inbox routes,
 boot count, sidebar entry and page after restart while preserving history and
 existing merge metadata; old unanswered-question and duplicate-merge writes are
 suppressed while off.
@@ -785,7 +786,7 @@ The database can contain canvas migrations, but Kandev does not read or change
 canvas data while the flag is off. See [Agent-authored Canvases](canvases.md)
 for the experimental user workflow.
 
-`features.needsYouInbox` is on in the production, development and E2E profiles.
+`features.needsYouInbox` is off in production and on in development and E2E.
 Restart Kandev after changing it because the backend registers the Inbox routes
 at startup. With the flag off, the Inbox routes, boot count, sidebar entry, and
 page are unavailable while conversation history stays readable.

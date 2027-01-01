@@ -210,6 +210,7 @@ func provideOrchestrator(
 	// them the one task kind nothing else ever cleans up; the orchestrator needs
 	// the manager to enforce the per-automation retention window.
 	orchestratorSvc.SetWorktreeManager(lifecycleMgr.WorktreeManager())
+	orchestratorSvc.SetMovedWorktreeReconciler(taskSvc.ReconcileMovedWorktrees)
 	orchestratorSvc.SetTaskLaunchRecoveryService(taskSvc)
 	orchestratorSvc.SetWorkspaceRecoveryErrorReporter(taskSvc)
 	orchestratorSvc.SetWorkspaceRecoveryStatusReader(taskSvc)
@@ -347,10 +348,10 @@ func provideOrchestrator(
 	})
 	// session.launch is a separate transport from message.add and must enforce
 	// the same coordinator attended-only scope upgrade
-	// (copilot.md#attended-only): AuthorizeTaskPromptScope requires
+	// (copilot.md#attended-only): AuthorizeTaskSessionPromptStart requires
 	// workspace.manage, not session.prompt, to start a turn on a coordinator
 	// conversation task.
-	orchestratorSvc.SetTaskPromptChecker(taskSvc.AuthorizeTaskPromptScope)
+	orchestratorSvc.SetTaskPromptChecker(taskSvc.AuthorizeTaskSessionPromptStart)
 	orchestratorSvc.SetExecutorAdmission(taskSvc.PrepareExecutorAdmission)
 	orchestratorSvc.SetAutonomousExecutorContext(taskSvc.PrepareAutonomousExecutor)
 	orchestratorSvc.SetTaskAccessChecker(taskSvc.AuthorizeTaskAccess)

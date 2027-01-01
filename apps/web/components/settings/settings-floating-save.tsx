@@ -39,9 +39,11 @@ type SettingsFloatingSaveProps = {
   placement?: SettingsSavePlacement;
   saveTestId?: string;
   canSave?: boolean;
+  canRevealInvalid?: boolean;
   errorKind?: SettingsSaveErrorKind | null;
   dirtyContributorIds?: string;
   invalidReason?: string;
+  statusMessage?: string;
   navigationIntent: NavigationIntent | null;
   isDiscarding: boolean;
   onSave: () => Promise<boolean>;
@@ -54,7 +56,8 @@ type SaveActionButtonsProps = {
   saveTestId?: string;
   isBusy: boolean;
   isSaved: boolean;
-  isInvalid: boolean;
+  canSave: boolean;
+  canRevealInvalid: boolean;
   accessibleLabel: string;
   labelKey: string;
   status: SettingsSaveStatus;
@@ -66,7 +69,8 @@ function SaveActionButtons({
   saveTestId,
   isBusy,
   isSaved,
-  isInvalid,
+  canSave,
+  canRevealInvalid,
   accessibleLabel,
   labelKey,
   status,
@@ -93,7 +97,7 @@ function SaveActionButtons({
         className={settingsActionClassName(
           "phone-action shrink-0 cursor-pointer bg-success px-3 text-sm max-sm:px-2 text-success-foreground hover:bg-success/85 focus-visible:border-success focus-visible:ring-success/35",
         )}
-        disabled={isBusy || isSaved || isInvalid}
+        disabled={isBusy || isSaved || (!canSave && !canRevealInvalid)}
         aria-label={accessibleLabel}
         onClick={() => void primaryAction()}
       >
@@ -118,9 +122,11 @@ export function SettingsFloatingSave({
   placement = "viewport",
   saveTestId,
   canSave = true,
+  canRevealInvalid = false,
   errorKind,
   dirtyContributorIds,
   invalidReason,
+  statusMessage,
   navigationIntent,
   isDiscarding,
   onSave,
@@ -154,12 +160,18 @@ export function SettingsFloatingSave({
         className="pointer-events-auto flex w-full flex-wrap md:w-fit md:flex-nowrap max-w-full items-center gap-x-1 rounded-lg border border-border/80 bg-card/95 px-1 shadow-md backdrop-blur-sm md:py-1"
         data-testid="settings-floating-save-surface"
       >
-        <SaveMessage status={status} errorKind={errorKind} invalidReason={invalidReason} />
+        <SaveMessage
+          status={status}
+          errorKind={errorKind}
+          invalidReason={invalidReason}
+          statusMessage={statusMessage}
+        />
         <SaveActionButtons
           saveTestId={saveTestId}
           isBusy={isBusy}
           isSaved={isSaved}
-          isInvalid={isInvalid}
+          canSave={canSave}
+          canRevealInvalid={canRevealInvalid}
           accessibleLabel={accessibleLabel}
           labelKey={labelKey}
           status={status}
@@ -292,36 +304,60 @@ function errorMessageKeys(errorKind: SettingsSaveErrorKind | null | undefined): 
   return { labelKey: "settings:couldnTSave", fallbackKey: "settings:couldnTSave2" };
 }
 
+function SaveErrorText({
+  errorKind,
+  statusMessage,
+}: Pick<SettingsFloatingSaveProps, "errorKind" | "statusMessage">) {
+  const { t } = useTranslation();
+  const errorMessage = errorMessageKeys(errorKind);
+  return (
+    <span className="flex items-center gap-1 text-xs text-destructive" role="status">
+      {statusMessage && errorKind !== "reset" ? (
+        <>
+          <IconAlertCircle className="size-4 shrink-0" aria-hidden="true" />
+          <span data-testid="settings-save-status-message">{statusMessage}</span>
+        </>
+      ) : (
+        <Trans i18nKey={errorMessage.labelKey}>
+          <IconAlertCircle className="size-4" />
+          {t(errorMessage.fallbackKey)}
+        </Trans>
+      )}
+    </span>
+  );
+}
+
 function SaveMessage({
   status,
   errorKind,
   invalidReason,
-}: Pick<SettingsFloatingSaveProps, "status" | "errorKind" | "invalidReason">) {
+  statusMessage,
+}: Pick<SettingsFloatingSaveProps, "status" | "errorKind" | "invalidReason" | "statusMessage">) {
   const { t } = useTranslation();
-  const errorMessage = errorMessageKeys(errorKind);
-  const isSaved = status === "saved";
+  const savingMessage = status === "saving" ? statusMessage : undefined;
+  const hasStatusMessage = Boolean(statusMessage) && (status === "saving" || status === "error");
   return (
     <div
       className={cn(
-        "min-w-0 space-y-0.5 px-1 md:max-w-52 md:flex-1",
-        invalidReason || status === "error" ? "max-md:w-full max-md:pt-2" : "flex-auto",
+        "min-w-0 space-y-0.5 px-1 md:flex-1",
+        hasStatusMessage ? "md:max-w-80" : "md:max-w-52",
+        invalidReason || savingMessage || status === "error"
+          ? "max-md:w-full max-md:pt-2"
+          : "flex-auto",
       )}
     >
       {status === "error" ? (
-        <span className="flex items-center gap-1 text-xs text-destructive" role="status">
-          <Trans i18nKey={errorMessage.labelKey}>
-            <IconAlertCircle className="size-4" />
-            {t(errorMessage.fallbackKey)}
-          </Trans>
-        </span>
+        <SaveErrorText errorKind={errorKind} statusMessage={statusMessage} />
       ) : (
         <span
           className={cn(
             "text-sm font-medium text-foreground max-sm:text-xs",
             invalidReason && "max-md:hidden",
           )}
+          role={savingMessage ? "status" : undefined}
+          data-testid={savingMessage ? "settings-save-status-message" : undefined}
         >
-          {isSaved ? t("settings:saved") : t("common:unsavedChanges")}
+          {savingMessage ?? (status === "saved" ? t("settings:saved") : t("common:unsavedChanges"))}
         </span>
       )}
       {invalidReason && (
