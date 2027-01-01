@@ -448,6 +448,7 @@ func (s *Service) CreateStepsFromTemplate(ctx context.Context, workflowID, templ
 			CancelTriggersTurnComplete:  stepDef.CancelTriggersTurnComplete,
 			CompleteTaskOnEnter:         stepDef.CompleteTaskOnEnter,
 			CompletionConditions:        models.CloneCompletionConditions(stepDef.CompletionConditions),
+			EarlyStop:                   models.CloneEarlyStopPolicy(stepDef.EarlyStop),
 			WIPLimit:                    stepDef.WIPLimit,
 			PullFromStepID:              models.RemapStepID(stepDef.PullFromStepID, idMap),
 			StageType:                   stepDef.StageType,
@@ -1151,6 +1152,8 @@ func (s *Service) stepFromPortableWithMatcherOptions(
 		CompleteTaskOnEnter:         sp.CompleteTaskOnEnter,
 		CompletionConditions:        models.CloneCompletionConditions(sp.CompletionConditions),
 		CompletionConditionsSet:     sp.CompletionConditionsIsExplicit(),
+		EarlyStop:                   models.CloneEarlyStopPolicy(sp.EarlyStop),
+		EarlyStopSet:                sp.EarlyStopIsExplicit(),
 		WIPLimit:                    sp.WIPLimit,
 		PullFromStepID:              sp.PullFromStepID(posToID),
 	}
