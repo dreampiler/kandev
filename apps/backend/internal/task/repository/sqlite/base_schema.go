@@ -56,6 +56,7 @@ func (r *Repository) initSchemaContext(ctx context.Context) error {
 		r.initReviewSchema,
 		r.initTaskReviewSchema,
 		r.initClarificationInboxSidecarSchema,
+		r.initInboxItemSidecarSchema,
 		r.initBackgroundWorkSchema,
 		r.migrateExecutorProfiles,
 		r.migrateTaskSessions,
@@ -561,6 +562,7 @@ func (r *Repository) ensureRunnerProjectionTables() error {
 			pull_from_step_id TEXT NOT NULL DEFAULT '',
 			complete_task_on_enter INTEGER NOT NULL DEFAULT 0,
 			completion_conditions TEXT,
+			early_stop TEXT,
 			order_revision INTEGER NOT NULL DEFAULT 0,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1534,6 +1536,9 @@ func (r *Repository) initMessageTurnSchema() error {
 
 	CREATE INDEX IF NOT EXISTS idx_turns_session_id ON task_session_turns(task_session_id);
 	CREATE INDEX IF NOT EXISTS idx_turns_session_started ON task_session_turns(task_session_id, started_at);
+	CREATE INDEX IF NOT EXISTS idx_turns_session_completed
+		ON task_session_turns(task_session_id, completed_at DESC, id DESC)
+		WHERE completed_at IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS idx_turns_task_id ON task_session_turns(task_id);
 
 	CREATE TABLE IF NOT EXISTS task_session_messages (

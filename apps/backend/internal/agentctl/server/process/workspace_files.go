@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/common/fsdiagnostics"
 	"github.com/kandev/kandev/internal/common/readselector"
 	"github.com/kandev/kandev/internal/common/subproc"
 	"github.com/kandev/kandev/internal/common/workspacepath"
@@ -58,6 +59,12 @@ func isRootOwnershipMarkerPath(path string) bool {
 	return filepath.Clean(filepath.FromSlash(path)) == storageworkspaces.OwnershipMarkerFilename
 }
 
+// isPlainWorkspace reports a directory that was never a Git repository. A
+// repository whose metadata was lost or broken is not plain.
+func (wt *WorkspaceTracker) isPlainWorkspace() bool {
+	return wt.gitIndexPath == "" && !workDirHasOwnGitEntry(wt.workDir) && wt.workDirExists()
+}
+
 // updateFiles updates the file listing
 func (wt *WorkspaceTracker) updateFiles(ctx context.Context) {
 	wt.updateFilesClass(ctx, subproc.GitBackground)
@@ -66,6 +73,11 @@ func (wt *WorkspaceTracker) updateFiles(ctx context.Context) {
 func (wt *WorkspaceTracker) updateFilesClass(ctx context.Context, class subproc.GitWorkClass) {
 	files, err := wt.getFileListClass(ctx, class)
 	if err != nil {
+		if wt.isPlainWorkspace() && fsdiagnostics.ErrorClass(err) == "repository_context_unavailable" {
+			wt.logger.Debug("workspace has no Git repository, file inventory skipped",
+				zap.String("workDir", wt.workDir))
+			return
+		}
 		wt.recordFilesystemFailure("workspace.file_monitor", workspaceTrigger(ctx, "poll"), err)
 		return
 	}
@@ -554,6 +566,13 @@ func (wt *WorkspaceTracker) GetFileContent(reqPath string) (string, int64, bool,
 // withReadablePath resolves reqPath and calls read with the file to open. It
 // returns the workspace-relative symlink target, when there is one.
 func (wt *WorkspaceTracker) withReadablePath(reqPath string, read func(path string) error) (string, error) {
+	if _, artifactPath := taskArtifactRelativePath(reqPath); artifactPath {
+		if _, available := wt.taskArtifactsRoot(); available {
+			if _, artifactErr := wt.resolveTaskArtifactPath(reqPath); errors.Is(artifactErr, errPathTraversal) {
+				return "", artifactErr
+			}
+		}
+	}
 	// Try the path exactly as requested first, so a real workspace file whose
 	// name contains a colon (e.g. "notes.txt:2-3") or a literal "~" path
 	// segment still opens. Only if the literal open fails do we treat a
@@ -563,6 +582,13 @@ func (wt *WorkspaceTracker) withReadablePath(reqPath string, read func(path stri
 	resolved, err := wt.readResolvedPath(reqPath, read)
 	if err == nil {
 		return resolved, nil
+	}
+	if errors.Is(err, ErrFileNotFound) {
+		if artifactsPath, artifactErr := wt.resolveTaskArtifactPath(reqPath); artifactErr == nil {
+			return "", read(artifactsPath)
+		} else if !errors.Is(artifactErr, ErrFileNotFound) {
+			return "", artifactErr
+		}
 	}
 	if alt := expandHomePath(stripReadSelector(reqPath)); alt != reqPath {
 		altResolved, altErr := wt.readResolvedPath(alt, read)
@@ -578,6 +604,89 @@ func (wt *WorkspaceTracker) withReadablePath(reqPath string, read func(path stri
 	// Neither the literal path nor the stripped/expanded fallback opened;
 	// surface the original (literal-path) error.
 	return resolved, err
+}
+
+func taskArtifactRelativePath(reqPath string) (string, bool) {
+	normalized := strings.ReplaceAll(reqPath, `\`, "/")
+	for strings.HasPrefix(normalized, "./") {
+		normalized = strings.TrimPrefix(normalized, "./")
+	}
+	if normalized == storageworkspaces.TaskArtifactsDirName {
+		return "", true
+	}
+	prefix := storageworkspaces.TaskArtifactsDirName + "/"
+	if strings.HasPrefix(normalized, prefix) {
+		return strings.TrimLeft(strings.TrimPrefix(normalized, prefix), "/"), true
+	}
+	return "", false
+}
+
+func (wt *WorkspaceTracker) taskArtifactsRoot() (string, bool) {
+	root := storageworkspaces.TaskArtifactsDir(wt.workDir)
+	if root == "" {
+		return "", false
+	}
+	info, err := os.Lstat(root)
+	return root, err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+}
+
+// resolveTaskArtifactPath validates an artifacts-prefixed path against the
+// marked task artifacts directory, including symlink containment.
+func (wt *WorkspaceTracker) resolveTaskArtifactPath(reqPath string) (string, error) {
+	rel, isArtifactPath := taskArtifactRelativePath(reqPath)
+	if !isArtifactPath {
+		return "", ErrFileNotFound
+	}
+	root, available := wt.taskArtifactsRoot()
+	if !available {
+		return "", ErrFileNotFound
+	}
+	if rel == "" || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return "", fmt.Errorf("%w: %s", errPathTraversal, reqPath)
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return "", fmt.Errorf("%w: task artifacts folder unavailable", ErrFileNotFound)
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileNotFound, err)
+	}
+	selected := filepath.Join(realRoot, filepath.FromSlash(rel))
+	realPath, err := filepath.EvalSymlinks(selected)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("%w: %w", ErrFileNotFound, err)
+		}
+		return "", err
+	}
+	contained, err := filepath.Rel(realRoot, realPath)
+	if err != nil || pathEscapesRoot(contained) {
+		return "", fmt.Errorf("%w: %s", errPathTraversal, reqPath)
+	}
+	return realPath, nil
+}
+
+// taskArtifactWriteBlocked reports whether reqPath exists only through the
+// read fallback, where a write would create a new file in the checkout. A path
+// that exists in the workspace itself stays writable.
+func (wt *WorkspaceTracker) taskArtifactWriteBlocked(reqPath string) (bool, error) {
+	if _, artifactPath := taskArtifactRelativePath(reqPath); !artifactPath {
+		return false, nil
+	}
+	_, err := wt.resolveTaskArtifactPath(reqPath)
+	if errors.Is(err, errPathTraversal) {
+		return false, err
+	}
+	if err != nil {
+		return false, nil
+	}
+	workspacePath, err := wt.resolveSafePath(reqPath)
+	if err != nil {
+		return true, nil
+	}
+	_, err = os.Stat(workspacePath)
+	return errors.Is(err, fs.ErrNotExist), nil
 }
 
 // stripReadSelector removes a trailing omp read selector from reqPath (the line
@@ -719,6 +828,13 @@ func (wt *WorkspaceTracker) resolveSymlinkRelPath(reqPath string) string {
 // the file is overwritten with the desired content as a fallback.
 // Returns the new hash and a resolution string ("applied" or "overwritten").
 func (wt *WorkspaceTracker) ApplyFileDiff(ctx context.Context, reqPath, diffPath, unifiedDiff, originalHash string, desiredContent *string) (string, string, error) {
+	readOnly, err := wt.taskArtifactWriteBlocked(reqPath)
+	if err != nil {
+		return "", "", err
+	}
+	if readOnly {
+		return "", "", errors.New("task artifacts are read-only")
+	}
 	safePath, err := wt.resolveSafePath(reqPath)
 	if err != nil {
 		return "", "", err
