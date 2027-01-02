@@ -49,7 +49,7 @@ export function DesktopSessionTable({ sessions }: { sessions: KubernetesSession[
   const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   return (
     <div className="max-w-full overflow-x-auto overscroll-x-contain">
-      <Table className="min-w-[880px]" data-testid="kubernetes-sessions-table">
+      <Table data-testid="kubernetes-sessions-table">
         <TableHeader>
           <TableRow>
             <TableHead>{t("executors:task")}</TableHead>
@@ -67,14 +67,14 @@ export function DesktopSessionTable({ sessions }: { sessions: KubernetesSession[
             return (
               <Fragment key={`${session.task_id}:${session.session_id}`}>
                 <TableRow data-testid="kubernetes-session-row">
-                  <TableCell className="whitespace-nowrap py-2 font-mono text-xs">
+                  <TableCell className="max-w-56 py-2 text-sm whitespace-normal">
                     <AppLink
                       href={taskHref(session.task_id)}
                       aria-label={translateTaskLink(session, t)}
                       data-testid="kubernetes-session-task-link"
-                      className="cursor-pointer underline-offset-2 hover:underline"
+                      className="cursor-pointer [overflow-wrap:anywhere] underline-offset-2 hover:underline"
                     >
-                      {shortId(session.task_id)}
+                      {session.task_title?.trim() || shortId(session.task_id)}
                     </AppLink>
                   </TableCell>
                   <TableCell className="whitespace-nowrap py-2 font-mono text-xs">

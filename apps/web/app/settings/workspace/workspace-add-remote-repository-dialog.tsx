@@ -3,15 +3,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@kandev/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@kandev/ui/dialog";
+import { SettingsDialog } from "@/components/settings/settings-dialog";
 import { Spinner } from "@kandev/ui/spinner";
+import { TaskCreateDialogPopoverContainerProvider } from "@/hooks/use-task-create-dialog-popover-container";
 import { RemoteRepoChip } from "@/components/task-create-dialog-remote-repo-chip";
 import {
   inspectedRemoteRepositoryUpdate,
@@ -24,6 +18,7 @@ import { usePRInfoByURL } from "@/hooks/domains/github/use-pr-info-by-url";
 import { registerRemoteRepositoryAction } from "@/app/actions/workspaces";
 import type { Repository } from "@/lib/types/http";
 import { remoteRepositoryRegistrationPayload } from "./workspace-remote-repository-registration";
+import { repositorySelectionMessageForCode } from "@/lib/repository-selection-errors";
 
 const EMPTY_ROW: TaskRemoteRepoRow = { key: "remote", url: "", branch: "", source: "paste" };
 
@@ -40,7 +35,12 @@ type AddRemoteRepositoryDialogProps = {
  * The form (and every provider request it makes) mounts only while the dialog
  * is open, and the dialog refuses to close while a registration is pending.
  */
-export function AddRemoteRepositoryDialog({
+export function AddRemoteRepositoryDialog(props: AddRemoteRepositoryDialogProps) {
+  if (!props.open) return null;
+  return <OpenAddRemoteRepositoryDialog {...props} />;
+}
+
+function OpenAddRemoteRepositoryDialog({
   open,
   onOpenChange,
   workspaceId,
@@ -48,61 +48,16 @@ export function AddRemoteRepositoryDialog({
 }: AddRemoteRepositoryDialogProps) {
   const { t } = useTranslation();
   const [submitting, setSubmitting] = useState(false);
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen && submitting) return;
-    onOpenChange(nextOpen);
-  };
-  return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{t("workspaces:addRemoteRepository")}</DialogTitle>
-          <DialogDescription>{t("workspaces:addRemoteRepositoryDescription")}</DialogDescription>
-        </DialogHeader>
-        <RemoteRepositoryForm
-          workspaceId={workspaceId}
-          submitting={submitting}
-          setSubmitting={setSubmitting}
-          onRegistered={(repository) => {
-            onRegistered(repository);
-            onOpenChange(false);
-          }}
-          onCancel={() => onOpenChange(false)}
-        />
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-type RemoteRepositoryFormProps = {
-  workspaceId: string;
-  submitting: boolean;
-  setSubmitting: (submitting: boolean) => void;
-  onRegistered: (repository: Repository) => void;
-  onCancel: () => void;
-};
-
-/**
- * The picker, branch, and submit state. It reuses the New Task remote picker,
- * so every provider that lists there (built-in hosts and plugin providers
- * alike) is available here too. A pasted URL is inspected the same way task
- * creation inspects it; a plugin provider's descriptor replaces the bare URL
- * before the row can be submitted.
- */
-function RemoteRepositoryForm({
-  workspaceId,
-  submitting,
-  setSubmitting,
-  onRegistered,
-  onCancel,
-}: RemoteRepositoryFormProps) {
-  const { t } = useTranslation();
+  const [popoverContainer, setPopoverContainer] = useState<HTMLDivElement | null>(null);
   const [row, setRow] = useState<TaskRemoteRepoRow>(EMPTY_ROW);
   const [error, setError] = useState<string | null>(null);
   const accessibleRepos = useRemoteRepositories(workspaceId);
   const { branches, rowBranches, prInfo, resolutionError, resolving, retryResolution } =
     useRemoteRowResolution(workspaceId, row, setRow);
-
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && submitting) return;
+    onOpenChange(nextOpen);
+  };
   const handleURLChange = useCallback<Parameters<typeof RemoteRepoChip>[0]["onURLChange"]>(
     (url, source, metadata) => {
       setError(null);
@@ -110,17 +65,24 @@ function RemoteRepositoryForm({
     },
     [],
   );
-
   const handleConfirm = async () => {
     if (!row.url.trim() || submitting || resolving || resolutionError) return;
     setSubmitting(true);
     setError(null);
     try {
-      const repository = await registerRemoteRepositoryAction(
+      const result = await registerRemoteRepositoryAction(
         workspaceId,
         remoteRepositoryRegistrationPayload(row),
       );
-      onRegistered(repository);
+      if (result.ok) {
+        onRegistered(result.repository);
+        onOpenChange(false);
+      } else {
+        setError(
+          repositorySelectionMessageForCode(result.errorCode) ??
+            (result.message || t("workspaces:couldNotAddRemoteRepository")),
+        );
+      }
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : t("workspaces:couldNotAddRemoteRepository"),
@@ -129,35 +91,53 @@ function RemoteRepositoryForm({
       setSubmitting(false);
     }
   };
-
   const canSave = Boolean(row.url.trim()) && !submitting && !resolving && !resolutionError;
   return (
-    <>
-      <div className="space-y-3">
-        <RemoteRepoChip
-          workspaceId={workspaceId}
-          row={row}
-          branches={rowBranches}
-          branchesLoading={branches.loading(row.url) || resolving}
-          prInfo={prInfo.info(row.url)}
-          resolutionError={resolutionError}
-          onRetry={retryResolution}
-          accessibleRepos={accessibleRepos}
-          onURLChange={handleURLChange}
-          onBranchChange={(branch) => setRow((current) => ({ ...current, branch }))}
-          onRemove={() => setRow(EMPTY_ROW)}
-        />
-        <RegistrationStatus error={error} submitting={submitting} />
+    <SettingsDialog
+      open={open}
+      onOpenChange={handleOpenChange}
+      title={t("workspaces:addRemoteRepository")}
+      description={t("workspaces:addRemoteRepositoryDescription")}
+      contentTestId="add-remote-repository-dialog"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void handleConfirm();
+      }}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={submitting}
+          >
+            {t("common:cancel")}
+          </Button>
+          <Button type="submit" disabled={!canSave}>
+            {t("workspaces:addRepositoryToWorkspace")}
+          </Button>
+        </>
+      }
+    >
+      <div ref={setPopoverContainer} className="space-y-3">
+        <TaskCreateDialogPopoverContainerProvider container={popoverContainer}>
+          <RemoteRepoChip
+            workspaceId={workspaceId}
+            row={row}
+            branches={rowBranches}
+            branchesLoading={branches.loading(row.url) || resolving}
+            prInfo={prInfo.info(row.url)}
+            resolutionError={resolutionError}
+            onRetry={retryResolution}
+            accessibleRepos={accessibleRepos}
+            onURLChange={handleURLChange}
+            onBranchChange={(branch) => setRow((current) => ({ ...current, branch }))}
+            onRemove={() => setRow(EMPTY_ROW)}
+          />
+          <RegistrationStatus error={error} submitting={submitting} />
+        </TaskCreateDialogPopoverContainerProvider>
       </div>
-      <DialogFooter>
-        <Button type="button" variant="outline" onClick={onCancel} disabled={submitting}>
-          {t("common:cancel")}
-        </Button>
-        <Button type="button" onClick={handleConfirm} disabled={!canSave}>
-          {t("workspaces:addRepositoryToWorkspace")}
-        </Button>
-      </DialogFooter>
-    </>
+    </SettingsDialog>
   );
 }
 

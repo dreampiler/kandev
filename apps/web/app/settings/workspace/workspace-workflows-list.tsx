@@ -50,12 +50,14 @@ type WorkflowListProps = {
       description?: string;
       prompt?: string;
       agent_profile_id?: string;
+      auto_approve_fork_ci?: boolean;
+      auto_approve_fork_ci_touched?: boolean;
     },
   ) => void;
   onDelete: (id: string) => void;
   onDuplicate: (workflow: Workflow, steps: WorkflowStep[]) => void;
   onWorkflowSaved: (params: WorkflowSavedParams) => void;
-  onDiscard: (id: string) => void;
+  onDiscard: (id: string, savedWorkflow?: Workflow) => void;
   onReorder: (items: Workflow[]) => void;
 };
 
@@ -201,7 +203,7 @@ export function WorkflowList({
                   }}
                   onDuplicateWorkflow={(steps) => onDuplicate(workflow, steps)}
                   onWorkflowSaved={onWorkflowSaved}
-                  onDiscardWorkflow={() => onDiscard(workflow.id)}
+                  onDiscardWorkflow={(savedWorkflow) => onDiscard(workflow.id, savedWorkflow)}
                 />
               </SortableWorkflowItem>
             ))}

@@ -1,6 +1,7 @@
 import type { SliceCreator } from "@/lib/state/slice-creator";
 import { mapSidebarWorkspaces } from "../ui/sidebar-workspace-state";
 import type { UISliceState } from "../ui/types";
+import { createSpritesActions } from "./sprites-actions";
 
 import { createDefaultUserSettings } from "@/lib/ssr/user-settings";
 import { compareUserSettingsRevisions } from "@/lib/settings/user-settings-revision";
@@ -15,6 +16,10 @@ import {
   mergeAgentProfileRecentUseState,
   type AgentProfileRecentUseState,
 } from "@/lib/agent-profile-recent-use";
+import {
+  mergeRepositoryRecentUseState,
+  type RepositoryRecentUseState,
+} from "@/lib/repository-recent-use";
 
 import {
   acceptAgentOrdersFromSnapshot,
@@ -39,7 +44,15 @@ export const defaultSettingsState: SettingsSliceState = {
   editors: { items: [], loaded: false, loading: false },
   prompts: { items: [], loaded: false, loading: false },
   secrets: { items: [], loaded: false, loading: false },
-  sprites: { status: null, instances: [], loaded: false, loading: false },
+  sprites: {
+    secretId: null,
+    status: null,
+    instances: [],
+    loaded: false,
+    loading: false,
+    loadFailed: false,
+    generation: 0,
+  },
   notificationProviders: {
     items: [],
     events: [],
@@ -51,6 +64,7 @@ export const defaultSettingsState: SettingsSliceState = {
   sleepInhibition: { response: null, loaded: false, loading: false, error: false },
   userSettings: createDefaultUserSettings(),
   agentProfileRecentUse: { records: {}, loaded: false },
+  repositoryRecentUse: { records: {}, loaded: false },
   sshReachability: { byExecutorId: {} },
 };
 
@@ -450,6 +464,32 @@ function createAgentProfileRecentUseActions(
   };
 }
 
+function createRepositoryRecentUseActions(
+  set: ImmerSet,
+): Pick<SettingsSlice, "setRepositoryRecentUse" | "applyRepositoryRecentUse"> {
+  return {
+    setRepositoryRecentUse: (state) =>
+      set((draft) => {
+        draft.repositoryRecentUse = mergeRepositoryRecentUseState(
+          draft.repositoryRecentUse as unknown as RepositoryRecentUseState,
+          state,
+        ) as unknown as typeof draft.repositoryRecentUse;
+      }),
+    applyRepositoryRecentUse: (workspaceId, record) =>
+      set((draft) => {
+        const current = draft.repositoryRecentUse.records[workspaceId];
+        if (!current || record.revision > current.revision) {
+          draft.repositoryRecentUse.records[workspaceId] = {
+            workspaceId,
+            repositoryIds: [...record.repositoryIds],
+            revision: record.revision,
+            updatedAt: record.updatedAt,
+          };
+        }
+      }),
+  };
+}
+
 function createSleepInhibitionActions(
   set: ImmerSet,
 ): Pick<
@@ -485,10 +525,6 @@ function createSecretAndSpriteActions(
   | "addSecret"
   | "updateSecret"
   | "removeSecret"
-  | "setSpritesStatus"
-  | "setSpritesInstances"
-  | "setSpritesLoading"
-  | "removeSpritesInstance"
   | "setNotificationProviders"
   | "setAppriseAvailable"
   | "setNotificationProvidersLoading"
@@ -515,27 +551,6 @@ function createSecretAndSpriteActions(
     removeSecret: (id) =>
       set((draft) => {
         draft.secrets.items = draft.secrets.items.filter((s) => s.id !== id);
-      }),
-    setSpritesStatus: (status) =>
-      set((draft) => {
-        draft.sprites.status = status;
-        draft.sprites.loaded = true;
-      }),
-    setSpritesInstances: (instances) =>
-      set((draft) => {
-        draft.sprites.instances = instances;
-        draft.sprites.loaded = true;
-      }),
-    setSpritesLoading: (loading) =>
-      set((draft) => {
-        draft.sprites.loading = loading;
-      }),
-    removeSpritesInstance: (name) =>
-      set((draft) => {
-        draft.sprites.instances = draft.sprites.instances.filter((i) => i.name !== name);
-        if (draft.sprites.status) {
-          draft.sprites.status.instance_count = draft.sprites.instances.length;
-        }
       }),
     setNotificationProviders: (state) =>
       set((draft) => {
@@ -598,9 +613,11 @@ export const createSettingsSlice: SliceCreator<SettingsSlice> = (set) => ({
   ...createAvailableAgentActions(set),
   ...createCoreActions(set),
   ...createAgentProfileRecentUseActions(set),
+  ...createRepositoryRecentUseActions(set),
   ...createSleepInhibitionActions(set),
   ...createInstallJobActions(set),
   ...createAgentUpdateJobActions(set),
+  ...createSpritesActions(set),
   ...createSecretAndSpriteActions(set),
   ...createSSHReachabilityActions(set),
 });

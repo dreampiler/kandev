@@ -9,6 +9,7 @@
 // dependency with task-create-dialog.tsx explicitly type-only — bundlers
 // and analysis tools won't treat it as a real runtime cycle.
 import type { TaskCreateDialogProps } from "@/components/task-create-dialog";
+import type { TaskHostSetupActionProps } from "@/components/task-create-dialog-host-setup-action";
 import type { useTaskCreateDialogSetup } from "@/components/task-create-dialog-setup";
 import type {
   DialogFormBodyProps,
@@ -23,9 +24,19 @@ import {
   computeRunnerEditable,
   computeRunnerIneligibleReason,
 } from "@/components/task-create-dialog-helpers";
+import { hasUnavailablePickerRemoteProvider } from "@/components/task-create-dialog-remote-provider-readiness";
 
 export function computeHasAllBranches(fs: DialogFormState): boolean {
   if (fs.noRepository) return true;
+  if (fs.repositorySelections) {
+    if (fs.repositorySelections.length === 0) return true;
+    const selected = fs.repositorySelections.filter(hasSelectedSourceValue);
+    return (
+      selected.length > 0 &&
+      selected.every(hasSelectedSourceBranch) &&
+      !hasUnavailablePickerRemoteProvider(selected, fs.remoteProviderReadiness)
+    );
+  }
   if (fs.useRemote) {
     const rows = fs.remoteRepos.filter((r) => r.url.trim() !== "");
     return rows.length > 0 && rows.every((r) => !!r.branch);
@@ -33,6 +44,22 @@ export function computeHasAllBranches(fs: DialogFormState): boolean {
   return (
     fs.repositories.length > 0 && fs.repositories.every((r) => Boolean(r.baseBranch || r.branch))
   );
+}
+
+function hasSelectedSourceValue(
+  selection: NonNullable<DialogFormState["repositorySelections"]>[number],
+): boolean {
+  if (selection.kind === "remote") return selection.url.trim() !== "";
+  if (selection.kind === "folder") return Boolean(selection.localPath.trim());
+  return Boolean(selection.repositoryId || selection.localPath);
+}
+
+function hasSelectedSourceBranch(
+  selection: NonNullable<DialogFormState["repositorySelections"]>[number],
+): boolean {
+  if (selection.kind === "folder") return true;
+  if (selection.kind === "local") return Boolean(selection.branch || selection.baseBranch);
+  return Boolean(selection.branch);
 }
 
 export function localRepositoryCreationEnabled(isCreateMode: boolean, repoLocked: boolean) {
@@ -54,27 +81,33 @@ export function resolveDialogLaunchPreview(
   });
 }
 
+// eslint-disable-next-line max-lines-per-function -- one projection keeps the form contract assembled in one place.
 export function buildDialogFormBodyProps(
   setup: ReturnType<typeof useTaskCreateDialogSetup>,
   props: TaskCreateDialogProps,
+  agentTriggerId?: string,
 ): DialogFormBodyProps {
   const { fs, computed, handlers } = setup;
   const repoLocked = !!props.lockedFields?.repository;
   const effectiveWorkflowId = computed.effectiveWorkflowId ?? null;
   const workflowAgentOverrideState = setup.workflowAgentOverrideValidation;
   return {
+    agentTriggerId,
     isSessionMode: setup.isSessionMode,
     isCreateMode: setup.isCreateMode,
     isEditMode: setup.isEditMode,
     autoTitle: setup.autoTitle,
     isTaskStarted: setup.isTaskStarted,
+    editCanonicalReady: setup.isEditMode ? setup.editCanonicalReady : undefined,
     onTaskNameChange: handlers.handleTaskNameChange,
     onRowRepositoryChange: handlers.handleRowRepositoryChange,
     onRowBranchChange: handlers.handleRowBranchChange,
     onRowPolicyChange: handlers.handleRowPolicyChange,
+    repositoryLocked: repoLocked,
+    branchLocked: !!props.lockedFields?.branch,
     initialDescription: fs.currentDefaults.description,
     workspaceId: props.workspaceId,
-    taskId: props.taskId,
+    taskId: props.taskId ?? props.editingTask?.id,
     parentTaskId: props.parentTaskId,
     defaultStepId: props.defaultStepId,
     onJiraImport: setup.handleJiraImport,
@@ -89,6 +122,7 @@ export function buildDialogFormBodyProps(
     workflows: setup.workflows,
     snapshots: setup.snapshots,
     effectiveWorkflowId,
+    effectiveAgentProfileId: computed.effectiveAgentProfileId,
     launchPreview: resolveDialogLaunchPreview(
       setup.isCreateMode,
       effectiveWorkflowId,
@@ -105,6 +139,10 @@ export function buildDialogFormBodyProps(
     onToggleFreshBranch: handlers.handleToggleFreshBranch,
     onToggleNoRepository: repoLocked ? undefined : handlers.handleToggleNoRepository,
     onWorkspacePathChange: handlers.handleWorkspacePathChange,
+    onFolderSelectionAdded: handlers.onFolderSelectionAdded,
+    onRepositorySelectionAdded: handlers.onRepositorySelectionAdded,
+    onAllWorkspaceSourcesRemoved: handlers.onAllWorkspaceSourcesRemoved,
+    onRepositorySelectionRemoved: handlers.onRepositorySelectionRemoved,
     localRepositoryCreation: localRepositoryCreationEnabled(setup.isCreateMode, repoLocked)
       ? {
           executorSelection: handlers.directLocalExecutorSelection,
@@ -119,10 +157,13 @@ export function buildDialogFormBodyProps(
     lastUsedBranch: setup.taskCreateLastUsed.branch,
     userSettingsLoaded: setup.userSettingsLoaded,
     freshBranchAvailable: setup.freshBranchAvailable,
-    // The same lock disables the source-mode and local-repository controls, and
-    // applying a set writes fs.repositories just as they would.
+    // Applying a set writes into the same ordered draft as the repository picker.
     repositorySets: repoLocked ? undefined : setup.repositorySets,
     isLocalExecutor: computed.isLocalExecutor,
+    executorSourcePolicy: computed.executorSourcePolicy,
+    executorSourceNotice: computed.executorSourceNotice,
+    remoteOriginStates: computed.remoteOriginStates,
+    refreshRemoteOrigins: computed.refreshRemoteOrigins,
     agentCompatState: computed.agentCompatState,
     selectedAgentProfileName: computed.selectedAgentProfileName,
     effectiveWorkflowName: resolveWorkflowName(setup.workflows, computed.effectiveWorkflowId),
@@ -152,6 +193,29 @@ export function buildDialogFormBodyProps(
     mcpInheritedSelections: setup.mcpInheritedSelections,
     mcpSelectionRecovery: setup.mcpSelectionRecovery,
     initialWorkspaceLayoutMode: setup.initialWorkspaceLayoutMode,
+    environmentSetupReadiness: setup.environmentSetupReadiness,
+  };
+}
+
+export function buildDialogHostSetupProps(
+  formBodyProps: Pick<
+    DialogFormBodyProps,
+    "agentProfiles" | "effectiveAgentProfileId" | "fs" | "repositories" | "agentTriggerId"
+  >,
+): Omit<TaskHostSetupActionProps, "executorHint" | "executorSourceNotice" | "className"> {
+  const agentProfileId = formBodyProps.fs.agentProfileId;
+  const effectiveAgentProfileId = formBodyProps.effectiveAgentProfileId;
+  const selectedProfile = formBodyProps.agentProfiles.find(
+    (profile) => profile.id === (effectiveAgentProfileId || agentProfileId),
+  );
+  return {
+    triggerId: formBodyProps.agentTriggerId ?? "",
+    profile: selectedProfile,
+    agentProfileId,
+    effectiveAgentProfileId,
+    executorProfileId: formBodyProps.fs.executorProfileId,
+    selectedRepositories: formBodyProps.fs.noRepository ? [] : formBodyProps.fs.repositories,
+    repositories: formBodyProps.repositories,
   };
 }
 
@@ -187,6 +251,7 @@ export function buildDialogFooterProps(
     workspaceId: props.workspaceId,
     effectiveWorkflowId: computed.effectiveWorkflowId ?? null,
     executorHint: computed.executorHint,
+    executorSourceNotice: computed.executorSourceNotice,
     noCompatibleAgent: computed.noCompatibleAgent,
     agentCompatState: computed.agentCompatState,
     selectedAgentProfileName: computed.selectedAgentProfileName,
@@ -200,7 +265,10 @@ export function buildDialogFooterProps(
       pendingAttachmentUploadReason ??
       setup.savedBaseSubmitBlockedReason ??
       workflowAgentOverridesBlockedReason ??
-      setup.executorOwnershipBlockedReason,
+      setup.executorOwnershipBlockedReason ??
+      (computed.executorSourcePolicy?.incompatible ? computed.sourcePolicyReason : null),
+    startBlockedReason: props.submitBlockedReason ? null : setup.readinessBlockedReason,
     editDependenciesReady: setup.isEditMode ? setup.editDependencies.ready : undefined,
+    editCanonicalReady: setup.isEditMode ? setup.editCanonicalReady : undefined,
   };
 }

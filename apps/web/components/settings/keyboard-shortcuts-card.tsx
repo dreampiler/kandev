@@ -4,7 +4,6 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { IconAlertTriangle, IconRotate, IconX } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
 import { controlSizingClassName } from "@kandev/ui/control-sizing";
-import { CardContent, CardHeader, CardTitle } from "@kandev/ui/card";
 import { Kbd } from "@kandev/ui/kbd";
 import { Input } from "@kandev/ui/input";
 import type { Key, KeyboardShortcut } from "@/lib/keyboard/constants";
@@ -12,6 +11,8 @@ import { formatShortcut } from "@/lib/keyboard/utils";
 import {
   CONFIGURABLE_SHORTCUTS,
   UNBOUND_SHORTCUT,
+  validActionShortcut,
+  validSendNowShortcut,
   isUnboundShortcut,
   resolveAllShortcuts,
   type ConfigurableShortcutId,
@@ -26,8 +27,6 @@ import {
   findShortcutConflicts,
   type ShortcutConflictGroup,
 } from "@/lib/keyboard/shortcut-conflicts";
-import { SettingsCard } from "./settings-card";
-import { GENERAL_SETTINGS_TARGETS } from "@/lib/settings-discovery/catalog/preferences";
 import { useTranslation } from "react-i18next";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import {
@@ -49,26 +48,13 @@ type ShortcutRecorderProps = {
   isDirty?: boolean;
   conflictsWith?: string[];
   touchSized?: boolean;
+  /** The surrounding row already shows the label, so only the controls render. */
+  hideLabel?: boolean;
 };
 
-export function ShortcutRecorder({
-  shortcutId,
-  label,
-  defaultShortcut,
-  current,
-  onChange,
-  onReset,
-  onClear,
-  isDirty = false,
-  conflictsWith,
-  touchSized = false,
-}: ShortcutRecorderProps) {
-  const statusId = useId();
+function useShortcutRecorder(shortcutId: string, onChange: ShortcutRecorderProps["onChange"]) {
+  const [invalid, setInvalid] = useState(false);
   const [recording, setRecording] = useState(false);
-  const isDefault = JSON.stringify(current) === JSON.stringify(defaultShortcut);
-  const isUnbound = isUnboundShortcut(current);
-  const defaultIsUnbound = isUnboundShortcut(defaultShortcut);
-
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
       if (!recording) return;
@@ -98,6 +84,11 @@ export function ShortcutRecorder({
         delete newShortcut.modifiers;
       }
 
+      if (!isValidRecordedShortcut(shortcutId, newShortcut)) {
+        setInvalid(true);
+        setRecording(false);
+        return;
+      }
       onChange(shortcutId, newShortcut);
       setRecording(false);
     },
@@ -117,15 +108,55 @@ export function ShortcutRecorder({
     return () => window.removeEventListener("blur", handleBlur);
   }, [recording]);
 
+  return { recording, setRecording, invalid, setInvalid };
+}
+
+function requiresModifiedActionShortcut(shortcutId: string): boolean {
+  return shortcutId === "PALETTE_TASK_ACTIONS" || shortcutId === "QUICK_TERMINAL";
+}
+
+function isValidRecordedShortcut(shortcutId: string, shortcut: KeyboardShortcut): boolean {
+  if (shortcutId === "SEND_NOW") return validSendNowShortcut(shortcut);
+  if (!requiresModifiedActionShortcut(shortcutId)) return true;
+  return validActionShortcut(shortcut);
+}
+
+export function ShortcutRecorder({
+  shortcutId,
+  label,
+  defaultShortcut,
+  current,
+  onChange,
+  onReset,
+  onClear,
+  isDirty = false,
+  conflictsWith,
+  touchSized = false,
+  hideLabel = false,
+}: ShortcutRecorderProps) {
+  const statusId = useId();
+  const { t } = useTranslation();
+  const { recording, setRecording, invalid, setInvalid } = useShortcutRecorder(
+    shortcutId,
+    onChange,
+  );
+  const isDefault = JSON.stringify(current) === JSON.stringify(defaultShortcut);
+  const isUnbound = isUnboundShortcut(current);
+  const defaultIsUnbound = isUnboundShortcut(defaultShortcut);
+
   return (
-    <div
-      className={
-        touchSized
-          ? "flex flex-col items-stretch gap-2 py-3"
-          : "flex items-center justify-between py-2"
-      }
-    >
-      <ShortcutRecorderLabel label={label} conflictsWith={conflictsWith} />
+    <div className={recorderLayoutClassName(touchSized, hideLabel)}>
+      <div>
+        <ShortcutRecorderLabel
+          label={hideLabel ? undefined : label}
+          conflictsWith={conflictsWith}
+        />
+        {invalid && (
+          <p role="alert" className="text-xs text-destructive">
+            {t("settings:shortcutModifiedKeyInvalid")}
+          </p>
+        )}
+      </div>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <button
           data-testid={`shortcut-recorder-${shortcutId}`}
@@ -133,7 +164,10 @@ export function ShortcutRecorder({
           aria-label={label}
           aria-describedby={statusId}
           data-settings-dirty={isDirty}
-          onClick={() => setRecording(!recording)}
+          onClick={() => {
+            setInvalid(false);
+            setRecording(!recording);
+          }}
           className={`${controlSizingClassName("standard", "min-w-0 px-3 rounded-md border text-sm")}
             ${
               recording
@@ -158,11 +192,17 @@ export function ShortcutRecorder({
   );
 }
 
+function recorderLayoutClassName(touchSized: boolean, hideLabel: boolean) {
+  if (hideLabel) return "flex min-w-0 items-center justify-end gap-2";
+  if (touchSized) return "flex flex-col items-stretch gap-2 py-3";
+  return "flex items-center justify-between py-2";
+}
+
 function ShortcutRecorderLabel({
   label,
   conflictsWith,
 }: {
-  label: string;
+  label?: string;
   conflictsWith?: string[];
 }) {
   const { t } = useTranslation();
@@ -338,50 +378,43 @@ export function KeyboardShortcutsCard({
   );
 
   return (
-    <SettingsCard
-      isDirty={JSON.stringify(overrides) !== JSON.stringify(baselineOverrides)}
-      discoveryTargetId={GENERAL_SETTINGS_TARGETS.keyboardShortcuts}
+    <div
+      className="min-w-0 space-y-3"
+      data-settings-dirty={JSON.stringify(overrides) !== JSON.stringify(baselineOverrides)}
     >
-      <CardHeader>
-        <CardTitle className="text-base">{t("settings:keyboardShortcuts")}</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <ShortcutFilter query={query} onQueryChange={setQuery} />
-        {normalizedQuery && visibleIds.length === 0 && visibleIntegrations.length === 0 && (
-          <p className="text-sm text-muted-foreground">{t("settings:noMatchingShortcuts")}</p>
-        )}
-        <div className="divide-y divide-border">
-          {visibleIds.map((id) => (
-            <ShortcutRecorder
-              key={id}
-              shortcutId={id}
-              label={t(CONFIGURABLE_SHORTCUTS[id].labelKey)}
-              defaultShortcut={CONFIGURABLE_SHORTCUTS[id].default}
-              current={shortcuts[id]}
-              onChange={handleChange}
-              onReset={handleReset}
-              onClear={handleClear}
-              isDirty={JSON.stringify(shortcuts[id]) !== JSON.stringify(baselineShortcuts[id])}
-              conflictsWith={conflictLabels.get(id)}
-            />
-          ))}
-        </div>
-        {(!normalizedQuery || visibleIntegrations.length > 0) && (
-          <IntegrationShortcutRows
-            entries={visibleIntegrations}
-            overrides={overrides}
-            baselineOverrides={baselineOverrides}
-            conflictLabels={conflictLabels}
-            touchSized={isMobile || !isFinePointer}
+      <ShortcutFilter query={query} onQueryChange={setQuery} />
+      {normalizedQuery && visibleIds.length === 0 && visibleIntegrations.length === 0 && (
+        <p className="text-sm text-muted-foreground">{t("settings:noMatchingShortcuts")}</p>
+      )}
+      <div className="divide-y divide-border">
+        {visibleIds.map((id) => (
+          <ShortcutRecorder
+            key={id}
+            shortcutId={id}
+            label={t(CONFIGURABLE_SHORTCUTS[id].labelKey)}
+            defaultShortcut={CONFIGURABLE_SHORTCUTS[id].default}
+            current={shortcuts[id]}
             onChange={handleChange}
             onReset={handleReset}
+            onClear={handleClear}
+            isDirty={JSON.stringify(shortcuts[id]) !== JSON.stringify(baselineShortcuts[id])}
+            conflictsWith={conflictLabels.get(id)}
           />
-        )}
-        <p className="text-xs text-muted-foreground mt-3">
-          {t("settings:clickAShortcutToRecordA")}
-        </p>
-      </CardContent>
-    </SettingsCard>
+        ))}
+      </div>
+      {(!normalizedQuery || visibleIntegrations.length > 0) && (
+        <IntegrationShortcutRows
+          entries={visibleIntegrations}
+          overrides={overrides}
+          baselineOverrides={baselineOverrides}
+          conflictLabels={conflictLabels}
+          touchSized={isMobile || !isFinePointer}
+          onChange={handleChange}
+          onReset={handleReset}
+        />
+      )}
+      <p className="mt-3 text-xs text-muted-foreground">{t("settings:clickAShortcutToRecordA")}</p>
+    </div>
   );
 }
 

@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { test, expect } from "../../fixtures/test-base";
 import { assertNoDocumentHorizontalOverflow } from "../../helpers/layout-assertions";
 import { waitForFiniteAnimations } from "../../helpers/animations";
@@ -31,7 +32,7 @@ test.describe("Mobile sidebar task PR unlink menu", () => {
       .filter({ hasText: SIDEBAR_PR_UNLINK_TITLE });
     const beforeUrl = testPage.url();
 
-    await testPage.getByTestId("mobile-task-picker-trigger").tap();
+    await openPhoneTaskSwitcher(testPage);
     await expect(row).toBeVisible({ timeout: 15_000 });
     await waitForFiniteAnimations(testPage.getByRole("dialog", { name: "Tasks", exact: true }));
     const taskActions = row.locator("button.mobile-task-actions-button");
@@ -40,14 +41,13 @@ test.describe("Mobile sidebar task PR unlink menu", () => {
     expect(taskActionsBounds!.width).toBeGreaterThanOrEqual(44);
     expect(taskActionsBounds!.height).toBeGreaterThanOrEqual(44);
     await taskActions.tap();
-    await testPage.getByRole("menuitem", { name: "Edit", exact: true }).tap();
-    const edit = testPage.getByTestId("task-row-edit-submenu");
-    await edit.tap();
-    await waitForFiniteAnimations(testPage.getByRole("menu").last());
+    const actions = testPage.getByTestId("sidebar-task-action-sheet");
+    await actions.getByTestId("task-row-edit-submenu").tap();
+    await expect(actions.getByRole("heading", { name: "Edit", exact: true })).toBeVisible();
 
-    const unlinkChoice = testPage.getByRole("menuitem", { name: SIDEBAR_PR_UNLINK_LABEL });
+    const unlinkChoice = actions.getByRole("button", { name: SIDEBAR_PR_UNLINK_LABEL });
     await expect(unlinkChoice).toBeVisible();
-    await waitForFiniteAnimations(testPage.getByRole("menu").last());
+    await waitForFiniteAnimations(testPage.getByTestId("sidebar-task-action-sheet"));
     await prCapture.screenshot("mobile-sidebar-task-pr-unlink-menu", {
       caption: "Mobile sidebar task PR unlink menu",
     });
@@ -67,7 +67,7 @@ test.describe("Mobile sidebar task PR unlink menu", () => {
 
     await testPage.reload();
     await session.waitForLoad();
-    await testPage.getByTestId("mobile-task-picker-trigger").tap();
+    await openPhoneTaskSwitcher(testPage);
     await expect(
       testPage
         .getByTestId("mobile-task-switcher-list")

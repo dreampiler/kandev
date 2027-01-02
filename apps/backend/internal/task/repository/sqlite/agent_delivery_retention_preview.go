@@ -58,7 +58,7 @@ func (r *Repository) AnalyzeAgentDeliveryRetention(
 		return preview, err
 	}
 	selectedEvents, selectedPrompts, _, _, _, err := r.selectAgentDeliveryRetentionBatch(
-		ctx, tx, progress, options, cutoff,
+		ctx, tx, progress, options, cutoff, now.Add(-options.ReplayAge),
 	)
 	if err != nil {
 		return preview, err
@@ -75,10 +75,20 @@ func (r *Repository) AnalyzeAgentDeliveryRetention(
 	}
 	preview.Available = true
 	preview.SampleLimitReached = len(events)+len(prompts) >= options.MaxCandidates
+	events, err = r.verifiedPreviewEvents(ctx, tx, events, &preview)
+	if err != nil {
+		return preview, err
+	}
 	eventBytesRead := previewEventPayloads(events, now, options.MaxPayloadBytes, &preview)
-	previewPromptPayloads(prompts, eventBytesRead, options.MaxPayloadBytes, &preview)
+	prompts, _, err = r.filterAgentDeliveryPromptAccountingProof(
+		ctx, tx, prompts, options.MaxPayloadBytes, eventBytesRead,
+	)
+	if err != nil {
+		return preview, err
+	}
+	previewPromptPayloads(prompts, &preview)
 	preview.EventReceiptCandidates, preview.EventReceiptBytes = previewRetirableReceipts(
-		events, now, options.ReplayAge, options.ReplayEvents,
+		events, newAgentDeliveryExpiryWindow(options, now),
 	)
 	var retiredSampleLimited bool
 	preview.RetiredSessionEvidenceRows, preview.RetiredSessionEvidenceBytes, retiredSampleLimited, err = previewRetiredSessionEvidence(
@@ -102,6 +112,30 @@ func (r *Repository) AnalyzeAgentDeliveryRetention(
 	return preview, nil
 }
 
+func (r *Repository) verifiedPreviewEvents(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	events []agentDeliveryRetentionCandidate,
+	preview *AgentDeliveryRetentionPreview,
+) ([]agentDeliveryRetentionCandidate, error) {
+	verified := make([]agentDeliveryRetentionCandidate, 0, len(events))
+	for _, candidate := range events {
+		if !candidate.payloadLoaded {
+			verified = append(verified, candidate)
+			continue
+		}
+		proven, err := r.agentDeliveryPayloadAccountingProven(
+			ctx, tx, candidate.event.EventType, candidate.event.SessionID, candidate.event.Payload,
+		)
+		if err != nil {
+			return nil, err
+		}
+		candidate.accountingProtected = !proven
+		verified = append(verified, candidate)
+	}
+	return verified, nil
+}
+
 func previewEventPayloads(events []agentDeliveryRetentionCandidate, now time.Time, byteLimit int64, preview *AgentDeliveryRetentionPreview) int64 {
 	var eventBytesRead int64
 	for index := range events {
@@ -121,22 +155,18 @@ func previewEventPayloads(events []agentDeliveryRetentionCandidate, now time.Tim
 	return eventBytesRead
 }
 
-func previewPromptPayloads(prompts []agentDeliveryPromptRetentionCandidate, eventBytesRead, byteLimit int64, preview *AgentDeliveryRetentionPreview) {
-	usedBytes := eventBytesRead
+func previewPromptPayloads(prompts []agentDeliveryPromptRetentionCandidate, preview *AgentDeliveryRetentionPreview) {
 	for _, candidate := range prompts {
-		if !candidate.canPrune || candidate.payloadLength <= 0 ||
-			(candidate.payloadBytes != 0 && candidate.payloadBytes != candidate.payloadLength) ||
-			candidate.payloadLength > byteLimit-usedBytes {
+		if !candidate.canPrune || candidate.payloadLength <= 0 {
 			continue
 		}
 		preview.SettledPromptCandidates++
 		preview.SettledPromptBytes += candidate.payloadLength
-		usedBytes += candidate.payloadLength
 	}
 }
 
 func previewEventPayloadHash(candidate *agentDeliveryRetentionCandidate, byteLimit int64) (string, bool) {
-	if candidate.payloadPrunedAt.Valid || !candidate.cursorIdentityValid || !candidate.canPrune ||
+	if candidate.accountingProtected || candidate.payloadPrunedAt.Valid || !candidate.cursorIdentityValid || !candidate.canPrune ||
 		!candidate.payloadLoaded || candidate.payloadLength <= 0 || candidate.payloadLength > byteLimit {
 		return "", false
 	}
@@ -144,28 +174,14 @@ func previewEventPayloadHash(candidate *agentDeliveryRetentionCandidate, byteLim
 	return hash, eligible && err == nil
 }
 
-func previewRetirableReceipts(
-	events []agentDeliveryRetentionCandidate,
-	now time.Time,
-	replayAge time.Duration,
-	replayEvents int,
-) (int, int64) {
+func previewRetirableReceipts(events []agentDeliveryRetentionCandidate, window agentDeliveryExpiryWindow) (int, int64) {
 	count := 0
 	var bytes int64
-	cutoff := now.Add(-replayAge)
 	for _, group := range retentionCandidateStreamGroups(events) {
-		if len(group) == 0 || !group[0].cursorIdentityValid {
-			continue
-		}
-		retired := group[0].retiredSequence
-		for _, candidate := range group {
-			if !agentDeliveryRetentionCandidateReady(candidate, retired+1, group[0].projectedSequence, cutoff, replayEvents) {
-				break
-			}
+		for _, candidate := range planAgentDeliveryStreamExpiry(group, window).removed {
 			count++
 			bytes += int64(160 + len(candidate.event.StreamID) + len(candidate.event.SessionID) +
 				len(candidate.event.IncarnationID) + len(candidate.event.ContentHash) + len(candidate.event.EventType))
-			retired = candidate.event.Sequence
 		}
 	}
 	return count, bytes

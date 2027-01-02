@@ -1,11 +1,8 @@
 import { createRef, type ComponentProps } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  CreateEditSelectors,
-  DialogPromptSection,
-  WorkflowSection,
-} from "./task-create-dialog-form-body";
+import { CreateEditSelectors, DialogPromptSection } from "./task-create-dialog-form-body";
+import { WorkflowSection } from "./task-create-dialog-workflow-section";
 import type { DialogFormState, TaskFormInputsHandle } from "./task-create-dialog-types";
 import type { TaskCreateLaunchPreview } from "./task-create-dialog-launch-preview";
 
@@ -38,6 +35,12 @@ vi.mock("@/components/task-create-dialog-dependencies", () => ({
       {value.length > 0 ? `${value.length} dependencies` : "No dependency"}
     </button>
   ),
+}));
+
+vi.mock("@kandev/ui/tooltip", () => ({
+  Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  TooltipTrigger: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  TooltipContent: () => null,
 }));
 
 // Capture every render of TaskFormInputs so passthrough-related assertions can
@@ -280,6 +283,25 @@ describe("DialogPromptSection launch preview", () => {
   });
 });
 
+describe("DialogPromptSection canonical edit hydration", () => {
+  it("keeps the description read-only until canonical hydration resolves", () => {
+    const view = render(
+      <DialogPromptSection
+        isSessionMode={false}
+        isTaskStarted={false}
+        descriptionDisabled
+        initialDescription="bounded"
+        fs={makeFs()}
+        handleKeyDown={(() => {}) as never}
+      />,
+    );
+    expect((view.getByTestId("task-description-textarea") as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
+    view.unmount();
+  });
+});
+
 describe("DialogPromptSection (CLI-mode parity)", () => {
   it("keeps a started task prompt locked", () => {
     taskFormInputsCalls.length = 0;
@@ -390,6 +412,7 @@ const createEditSelectorsBaseProps: Omit<
   agentProfilesLoading: false,
   agentProfileOptions: [],
   agentProfileId: "",
+  effectiveAgentProfileId: "",
   onAgentProfileChange: () => {},
   isCreatingSession: false,
   executorProfileOptions: [],
@@ -489,6 +512,48 @@ describe("CreateEditSelectors", () => {
     expect(screen.getByRole("link", { name: /configure credentials/i }).getAttribute("href")).toBe(
       "/settings/executors/exec-profile-1",
     );
+  });
+});
+
+describe("CreateEditSelectors recovery estimates", () => {
+  it("shows recovery information only for the selected profile that has an estimate", () => {
+    const profileOptions: NonNullable<
+      ComponentProps<typeof CreateEditSelectors>["executorProfileOptions"]
+    > = [
+      {
+        value: "sprites-profile",
+        label: "Sprites",
+        recoveryEstimate: {
+          workspace_lifetime: "resource",
+          output_recovery: "journaled",
+          offline_cancellation: "supported",
+        },
+      },
+      { value: "local-profile", label: "Local" },
+    ];
+    const { rerender } = render(
+      <CreateEditSelectors
+        {...createEditSelectorsBaseProps}
+        agentCompatState="compatible"
+        executorProfileOptions={profileOptions}
+        executorProfileId="sprites-profile"
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "View recovery estimates" })).toBeTruthy();
+    expect(screen.queryByTestId("executor-recovery-estimate")).toBeNull();
+
+    rerender(
+      <CreateEditSelectors
+        {...createEditSelectorsBaseProps}
+        agentCompatState="compatible"
+        executorProfileOptions={profileOptions}
+        executorProfileId="local-profile"
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "View recovery estimates" })).toBeNull();
+    expect(screen.queryByTestId("executor-recovery-estimate")).toBeNull();
   });
 });
 

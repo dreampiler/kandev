@@ -52,6 +52,7 @@ Without a trustworthy clock, represent the idle anchor as unknown and start a fu
 Use the existing orchestrator maintenance owner with a scan cadence at most 30 seconds.
 Inspect durable runtime inventory independently of coarse state, then evaluate each row's workspace policy and session eligibility.
 Reject active turns, dispatch claims, pending clarification/permission, and known active background work.
+The in-memory active-work guard clears from provider completion evidence: the existing background-complete event path, or a terminal workload observation that matches one registered workload with the same non-empty reporting execution ID. Terminal observation clearing never treats unknown liveness as completion, never retires an unrelated sibling, and keeps the completion identity so a delayed launch completion cannot restore finished work.
 A failed read of a Kandev-owned guard skips that candidate. Missing provider internals do not constitute a failed guard.
 Existing task-owned LSP leases must transfer or detach according to their owner contract before instance teardown.
 Active terminal operations and workspace mutations block teardown while they use the instance; passive subscriptions do not.
@@ -85,7 +86,7 @@ Send focus only on explicit selection/open or browser visibility/window focus re
 Debounce duplicate events and check durable idle-suspension provenance on the backend.
 For an already-live settled session, persist the explicit-focus observation in existing session metadata, bound to the current execution. Reconstruct that floor during idle-candidate selection so a restart cannot discard a recent focus interval. Validate its identity and observation time independently of passive session metadata timestamps.
 Hidden mounted tabs, generic session reads, and list subscriptions cannot wake processes.
-Focus recovery honors prevent-auto-start-on-open. The web client gates both open-time and window-focus recovery: with the preference enabled it sends no focus resume for an idle-suspended session, records the resume-skipped marker, and leaves recovery to an accepted message. Visible restart priority for a session with a recovery block applies the same gate when the stored session state can be idle-suspended. A completed idle-suspended session keeps its terminal recovery actions instead of the composer hint. The backend focus path is unchanged because the preference is a web-client gate.
+Focus recovery honors prevent-auto-start-on-open. The web client gates both open-time and window-focus recovery: with the preference enabled it sends no focus resume for an idle-suspended session, records the resume-skipped marker, and leaves recovery to an accepted message. Visible restart priority for a session with a recovery block applies the same gate when the stored session state can be idle-suspended. A completed idle-suspended session keeps its terminal recovery actions instead of the composer hint. The preference is a web-client gate. Independently, the backend preserves idle-suspended Agent Sandbox sessions during passive opening or focus under [the Sandbox activation boundary](kubernetes-agent-sandbox.md).
 Workflow ownership, archive checks, and authorization still apply. Focus must not wake every sibling session.
 
 Resume through the existing provider resume/load path using the saved token. Focus sends no prompt.
@@ -109,7 +110,25 @@ Provider process-internal work beyond ACP visibility is a limitation of the opt-
 ## Always-on idle reclaim
 
 The orchestrator's idle reclaim is separate from the workspace policy. The periodic reaper and the synchronous settle points share one primitive.
-`classifyIdleReclaim` releases a runtime only for a settled session with no live agent and no active turn.
+`classifyIdleReclaim` permits reclaim for a settled session with no live agent and no active turn.
+For a failed or cancelled session with a live agent, reclaim also requires a current execution
+identity, identity-checked cleanup and row repair, and no known or unreadable queued messages,
+clarifications, permissions, background work, or active turn. Live resumable sessions remain excluded.
+The failed/cancelled cleanup requires a tracked standalone instance and a
+confirmed lifecycle stop. It keeps the exact inventory row and its resume token.
+An unavailable or changed owner, open recovery block, or durable dispatch leaves
+the row intact. Startup retains the inventory and its recovery guards and defers
+this standalone cleanup to the existing reaper.
+Deleting that instance also stops the workspace processes it hosts, so a
+non-terminal process on the instance, an unavailable agentctl client, or an
+unreadable process list blocks the stop until a later reconcile. Process start
+from the backend HTTP route holds the same session lifecycle fence from runtime
+preparation through the start request.
+The control server rechecks workspace process admission under its instance stop
+lock before reclaiming. User input to the default shell, active terminals,
+code-server and workspace previews prevent reclaim. A passive workspace output
+subscription does not indicate that the default shell is in use. Older peers
+without this operation leave the runtime available for a later retry.
 When agentctl status fails, lifecycle may consult an optional runtime capability for positive agentctl process-absence evidence. SSH uses only the remote PID and existing connection of the tracked execution instance. A completed remote probe must confirm absence, and the instance and answering transport must remain current after the probe. Missing PID, missing instance/client, a live process, permission/probe errors, cancellation, transport loss, and unsupported runtimes retain the original status error and skip reclaim. This path never redials SSH and never treats UI remote-status values as process-absence evidence. Existing lifecycle cleanup, execution-identity checks, active-turn guards, and resume-record preservation still apply.
 For `WAITING_FOR_INPUT` and `IDLE` it also requires a stored resume token or row status `running`.
 

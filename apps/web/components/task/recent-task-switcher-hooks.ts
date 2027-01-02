@@ -1,5 +1,6 @@
 "use client";
 
+import { useShortcutTargets } from "@/lib/keyboard/shortcut-targets";
 import {
   useCallback,
   useEffect,
@@ -10,6 +11,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { useShallow } from "zustand/react/shallow";
 import { searchKeywords } from "@/lib/commands/search-keywords";
 import { useRouter } from "@/lib/routing/client-router";
 import { useAppStore } from "@/components/state-provider";
@@ -21,6 +23,8 @@ import { formatShortcut } from "@/lib/keyboard/utils";
 import { linkToTask } from "@/lib/links";
 import {
   getRecentTasks,
+  getRecentTaskRepositoriesStorageKey,
+  LOCAL_RECENT_TASK_SCOPE,
   RECENT_TASKS_CHANGED_EVENT,
   RECENT_TASKS_STORAGE_KEY,
   upsertRecentTask,
@@ -40,7 +44,9 @@ import {
   hasHoldModifier,
   isCommitReleaseEvent,
   isCycleShortcutEvent,
+  snapshotHeldShortcut,
 } from "./recent-task-switcher-keys";
+import { useRecentTaskStatuses } from "./recent-task-switcher-status";
 
 /** Direction the switcher cycles through recent tasks. */
 type CycleDirection = "forward" | "backward";
@@ -76,75 +82,59 @@ type SwitcherActions = {
   setOpen: (open: boolean) => void;
   setSelectedIndex: (index: number) => void;
   selectItem: (item: RecentTaskDisplayItem | undefined) => void;
-  openSwitcher: (commitOnRelease: boolean, direction?: CycleDirection) => void;
-  cycleSwitcher: (commitOnRelease: boolean, direction?: CycleDirection) => void;
+  openSwitcher: (heldShortcut: KeyboardShortcut | null, direction?: CycleDirection) => void;
+  cycleSwitcher: (heldShortcut: KeyboardShortcut, direction: CycleDirection) => void;
   cancelSwitcher: () => void;
   selectCurrentItem: () => void;
 };
 
-function useRecentTaskEntries() {
-  const [entries, setEntries] = useState<RecentTaskEntry[]>(() => getRecentTasks());
+function useRecentTaskStorageScope() {
+  return useAppStore((state) => {
+    if (state.auth.mode === "disabled") return LOCAL_RECENT_TASK_SCOPE;
+    return state.auth.user?.id ? `user:${state.auth.user.id}` : "anonymous";
+  });
+}
+
+function useRecentTaskEntries(scope: string) {
+  const [snapshot, setSnapshot] = useState(() => ({ scope, entries: getRecentTasks(scope) }));
+  const entries = snapshot.scope === scope ? snapshot.entries : getRecentTasks(scope);
 
   useEffect(() => {
-    const handleChanged = (event: Event) => {
-      const customEvent = event as CustomEvent<{ entries?: RecentTaskEntry[] }>;
-      setEntries(customEvent.detail?.entries ?? getRecentTasks());
-    };
+    const refresh = () => setSnapshot({ scope, entries: getRecentTasks(scope) });
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === RECENT_TASKS_STORAGE_KEY) setEntries(getRecentTasks());
+      if (
+        event.key === RECENT_TASKS_STORAGE_KEY ||
+        event.key === getRecentTaskRepositoriesStorageKey(scope)
+      ) {
+        refresh();
+      }
     };
 
-    window.addEventListener(RECENT_TASKS_CHANGED_EVENT, handleChanged);
+    refresh();
+    window.addEventListener(RECENT_TASKS_CHANGED_EVENT, refresh);
     window.addEventListener("storage", handleStorage);
     return () => {
-      window.removeEventListener(RECENT_TASKS_CHANGED_EVENT, handleChanged);
+      window.removeEventListener(RECENT_TASKS_CHANGED_EVENT, refresh);
       window.removeEventListener("storage", handleStorage);
     };
-  }, []);
+  }, [scope]);
 
   return entries;
 }
 
 function useRecentTaskBuildContext(): RecentTaskBuildContext {
-  const activeTaskId = useAppStore((state) => state.tasks.activeTaskId);
-  const activeWorkspaceId = useAppStore((state) => state.workspaces.activeId);
-  const kanbanWorkflowId = useAppStore((state) => state.kanban.workflowId);
-  const kanbanTasks = useAppStore((state) => state.kanban.tasks);
-  const kanbanSteps = useAppStore((state) => state.kanban.steps);
-  const snapshots = useAppStore((state) => state.kanbanMulti.snapshots);
-  const workflows = useAppStore((state) => state.workflows.items);
-  const repositoriesByWorkspace = useAppStore((state) => state.repositories.itemsByWorkspaceId);
-  const sessionsByTaskId = useAppStore((state) => state.taskSessionsByTask.itemsByTaskId);
-  const gitStatusByEnvId = useAppStore((state) => state.gitStatus.byEnvironmentId);
-  const environmentIdBySessionId = useAppStore((state) => state.environmentIdBySessionId);
-
-  return useMemo(
-    () => ({
-      activeTaskId,
-      activeWorkspaceId,
-      kanbanWorkflowId,
-      kanbanTasks,
-      kanbanSteps,
-      snapshots,
-      workflows,
-      repositoriesByWorkspace,
-      sessionsByTaskId,
-      gitStatusByEnvId,
-      environmentIdBySessionId,
-    }),
-    [
-      activeTaskId,
-      activeWorkspaceId,
-      kanbanWorkflowId,
-      kanbanTasks,
-      kanbanSteps,
-      snapshots,
-      workflows,
-      repositoriesByWorkspace,
-      sessionsByTaskId,
-      gitStatusByEnvId,
-      environmentIdBySessionId,
-    ],
+  return useAppStore(
+    useShallow((state) => ({
+      activeTaskId: state.tasks.activeTaskId,
+      activeWorkspaceId: state.workspaces.activeId,
+      kanbanWorkflowId: state.kanban.workflowId,
+      kanbanTasks: state.kanban.tasks,
+      kanbanSteps: state.kanban.steps,
+      taskOverviewById: state.taskOverview.byId,
+      snapshots: state.kanbanMulti.snapshots,
+      workflows: state.workflows.items,
+      repositoriesByWorkspace: state.repositories.itemsByWorkspaceId,
+    })),
   );
 }
 
@@ -152,17 +142,19 @@ function getEntrySignature(entry: RecentTaskEntry): string {
   return JSON.stringify({ ...entry, visitedAt: "" });
 }
 
-function useRecordActiveTask(context: RecentTaskBuildContext) {
+function useRecordActiveTask(context: RecentTaskBuildContext, storageScope: string) {
   const lastTaskIdRef = useRef<string | null>(null);
+  const lastScopeRef = useRef(storageScope);
   const lastSignatureRef = useRef<string | null>(null);
   const lastEntryRef = useRef<RecentTaskEntry | undefined>(undefined);
 
   useEffect(() => {
     if (!context.activeTaskId) return;
 
-    const isNewVisit = lastTaskIdRef.current !== context.activeTaskId;
+    const isNewVisit =
+      lastScopeRef.current !== storageScope || lastTaskIdRef.current !== context.activeTaskId;
     const previous = isNewVisit
-      ? getRecentTasks().find((entry) => entry.taskId === context.activeTaskId)
+      ? getRecentTasks(storageScope).find((entry) => entry.taskId === context.activeTaskId)
       : lastEntryRef.current;
     const visitedAt = isNewVisit ? new Date().toISOString() : undefined;
     const entry = buildRecentTaskEntry(context.activeTaskId, context, previous, visitedAt);
@@ -170,11 +162,12 @@ function useRecordActiveTask(context: RecentTaskBuildContext) {
 
     if (!isNewVisit && lastSignatureRef.current === signature) return;
 
+    lastScopeRef.current = storageScope;
     lastTaskIdRef.current = context.activeTaskId;
     lastSignatureRef.current = signature;
     lastEntryRef.current = entry;
-    upsertRecentTask(entry);
-  }, [context]);
+    upsertRecentTask(entry, storageScope);
+  }, [context, storageScope]);
 }
 
 function getResolvedSelectionIndex(
@@ -272,23 +265,15 @@ function useSwitcherCycleActions({
     commitOnReleaseRef,
     itemsRef,
     openRef,
-    reverseShortcutRef,
     selectedIndexRef,
-    shortcutRef,
   } = refs;
 
-  const commitShortcutForDirection = useCallback(
-    (direction: CycleDirection) =>
-      direction === "backward" ? reverseShortcutRef.current : shortcutRef.current,
-    [reverseShortcutRef, shortcutRef],
-  );
-
   const openSwitcher = useCallback(
-    (commitOnRelease: boolean, direction: CycleDirection = "forward") => {
+    (heldShortcut: KeyboardShortcut | null, direction: CycleDirection = "forward") => {
       setCommandPanelOpen(false);
       cancelledRef.current = false;
-      commitOnReleaseRef.current = commitOnRelease;
-      activeCommitShortcutRef.current = commitShortcutForDirection(direction);
+      commitOnReleaseRef.current = heldShortcut !== null && hasHoldModifier(heldShortcut);
+      activeCommitShortcutRef.current = heldShortcut;
       openRef.current = true;
       const initialIndex =
         direction === "backward"
@@ -302,7 +287,6 @@ function useSwitcherCycleActions({
       activeTaskIdRef,
       cancelledRef,
       commitOnReleaseRef,
-      commitShortcutForDirection,
       itemsRef,
       openRef,
       setCommandPanelOpen,
@@ -312,13 +296,13 @@ function useSwitcherCycleActions({
   );
 
   const cycleSwitcher = useCallback(
-    (commitOnRelease: boolean, direction: CycleDirection = "forward") => {
+    (heldShortcut: KeyboardShortcut, direction: CycleDirection) => {
       if (!openRef.current) {
-        openSwitcher(commitOnRelease, direction);
+        openSwitcher(heldShortcut, direction);
         return;
       }
-      if (commitOnRelease) commitOnReleaseRef.current = true;
-      activeCommitShortcutRef.current = commitShortcutForDirection(direction);
+      commitOnReleaseRef.current = hasHoldModifier(heldShortcut);
+      activeCommitShortcutRef.current = heldShortcut;
       const count = itemsRef.current.length;
       const nextIndex =
         direction === "backward"
@@ -329,7 +313,6 @@ function useSwitcherCycleActions({
     [
       activeCommitShortcutRef,
       commitOnReleaseRef,
-      commitShortcutForDirection,
       itemsRef,
       openRef,
       openSwitcher,
@@ -448,9 +431,11 @@ function useSwitcherGlobalKeyboard(refs: SwitcherRefs, actions: SwitcherActions)
     shortcutRef,
   } = refs;
   const { cancelSwitcher, cycleSwitcher, selectCurrentItem } = actions;
+  const shortcutTargets = useShortcutTargets();
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape" && openRef.current) {
         event.preventDefault();
         event.stopPropagation();
@@ -465,7 +450,7 @@ function useSwitcherGlobalKeyboard(refs: SwitcherRefs, actions: SwitcherActions)
       if (isCycleShortcutEvent(event, reverseShortcut)) {
         event.preventDefault();
         event.stopPropagation();
-        cycleSwitcher(hasHoldModifier(reverseShortcut), "backward");
+        cycleSwitcher(snapshotHeldShortcut(event, reverseShortcut), "backward");
         return;
       }
 
@@ -474,7 +459,7 @@ function useSwitcherGlobalKeyboard(refs: SwitcherRefs, actions: SwitcherActions)
 
       event.preventDefault();
       event.stopPropagation();
-      cycleSwitcher(hasHoldModifier(currentShortcut), "forward");
+      cycleSwitcher(snapshotHeldShortcut(event, currentShortcut), "forward");
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
@@ -503,19 +488,20 @@ function useSwitcherGlobalKeyboard(refs: SwitcherRefs, actions: SwitcherActions)
       if (document.visibilityState === "hidden" && openRef.current) cancelSwitcher();
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("keyup", handleKeyUp);
-    window.addEventListener("blur", handleBlur);
+    const stopKeyDown = shortcutTargets.listen("keydown", handleKeyDown);
+    const stopKeyUp = shortcutTargets.listen("keyup", handleKeyUp);
+    const stopBlur = shortcutTargets.listenForBlur(handleBlur);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("keyup", handleKeyUp);
-      window.removeEventListener("blur", handleBlur);
+      stopKeyDown();
+      stopKeyUp();
+      stopBlur();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [
     activeCommitShortcutRef,
+    shortcutTargets,
     cancelSwitcher,
     cancelledRef,
     commitOnReleaseRef,
@@ -566,7 +552,8 @@ function useDialogKeyDown({
 
 export function useRecentTaskSwitcherController(): RecentTaskSwitcherController {
   const router = useRouter();
-  const entries = useRecentTaskEntries();
+  const storageScope = useRecentTaskStorageScope();
+  const entries = useRecentTaskEntries(storageScope);
   const [open, setOpenState] = useState(false);
   const [rawSelectedIndex, setRawSelectedIndex] = useState(-1);
   const { setOpen: setCommandPanelOpen } = useCommandPanelOpen();
@@ -574,9 +561,13 @@ export function useRecentTaskSwitcherController(): RecentTaskSwitcherController 
   const shortcut = getShortcut("TASK_SWITCHER", keyboardShortcuts);
   const reverseShortcut = getShortcut("TASK_SWITCHER_REVERSE", keyboardShortcuts);
   const context = useRecentTaskBuildContext();
-  useRecordActiveTask(context);
+  useRecordActiveTask(context, storageScope);
 
-  const items = useMemo(() => buildRecentTaskDisplayItems(entries, context), [entries, context]);
+  const statusByTaskId = useRecentTaskStatuses(entries, open);
+  const items = useMemo(
+    () => buildRecentTaskDisplayItems(entries, { ...context, statusByTaskId }),
+    [entries, context, statusByTaskId],
+  );
   const selectedIndex = getResolvedSelectionIndex(rawSelectedIndex, items, context.activeTaskId);
   const refs = useSwitcherRefs({
     open,
@@ -596,7 +587,7 @@ export function useRecentTaskSwitcherController(): RecentTaskSwitcherController 
     setSelectedIndex,
   });
   const { openSwitcher } = actions;
-  const openFromCommand = useCallback(() => openSwitcher(false), [openSwitcher]);
+  const openFromCommand = useCallback(() => openSwitcher(null), [openSwitcher]);
   useRecentTaskSwitcherCommand(shortcut, openFromCommand);
   useSwitcherGlobalKeyboard(refs, actions);
   const handleKeyDown = useDialogKeyDown({ actions, items, refs, selectedIndex });

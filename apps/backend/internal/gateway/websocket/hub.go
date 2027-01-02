@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/plugins"
+	"github.com/kandev/kandev/internal/system/metrics"
 	"github.com/kandev/kandev/internal/task/models"
 	ws "github.com/kandev/kandev/pkg/websocket"
 	"go.uber.org/zap"
@@ -88,6 +89,8 @@ type Hub struct {
 	// effective mode (paused/slow/fast) transitions. See hub_session_mode.go.
 	sessionMode            *sessionModeTracker
 	metricsInterestTracker SystemMetricsInterestTracker
+	resourceTracker        ResourceInterestTracker
+	resourceLister         metrics.ResourceSessionLister
 
 	// dispatchCtx is the hub's lifetime context, set by Run. Dispatched
 	// message handlers use it instead of the per-connection context so that
@@ -202,6 +205,7 @@ func (h *Hub) closeAllClients() {
 		delete(h.clients, client)
 	}
 	tracker := h.metricsInterestTracker
+	resources := h.resourceTracker
 	listener := h.clientDisconnectListener
 	h.taskSubscribers = make(map[string]map[*Client]bool)
 	h.sessionSubscribers = make(map[string]map[*Client]bool)
@@ -210,6 +214,12 @@ func (h *Hub) closeAllClients() {
 	h.systemMetricsSubscribers = make(map[*Client]bool)
 	h.sessionMode.focusByClient = make(map[string]map[*Client]bool)
 	h.mu.Unlock()
+
+	if resources != nil {
+		for _, clientID := range disconnectedIDs {
+			resources.Release(clientID)
+		}
+	}
 
 	for _, clientID := range metricClientIDs {
 		if tracker != nil {
@@ -270,8 +280,16 @@ func (h *Hub) removeClient(client *Client) {
 		tracker = h.metricsInterestTracker
 	}
 	listener := h.clientDisconnectListener
+	resources := h.resourceTracker
+	client.resourceSessions = nil
 	h.mu.Unlock()
 
+	if resources != nil {
+		// A demand request still in flight must not take a lease after this.
+		client.resourceMu.Lock()
+		resources.Release(client.ID)
+		client.resourceMu.Unlock()
+	}
 	if tracker != nil && metricClientID != "" {
 		tracker.MetricsUnsubscribe(metricClientID)
 	}
@@ -391,7 +409,7 @@ func (h *Hub) BroadcastToWorkspace(workspaceID string, msg *ws.Message) {
 	if readers := h.authPolicy.WorkspaceReaders; readers != nil && workspaceID != "" {
 		recipients, err := readers(h.DispatchContext(), workspaceID)
 		if err == nil {
-			h.broadcastToUsers(recipients, msg)
+			h.broadcastToUsers(recipients, msg, workspaceDeliveryScope{workspaceID: workspaceID})
 			return
 		}
 	}
@@ -405,7 +423,7 @@ func (h *Hub) BroadcastToWorkspace(workspaceID string, msg *ws.Message) {
 		h.Broadcast(msg)
 		return
 	}
-	h.broadcastToOwner(owner, msg)
+	h.broadcastToOwner(owner, workspaceID, msg)
 }
 
 // BroadcastToWorkspaceExcludingWorkspaceReaders delivers a source-only
@@ -433,13 +451,17 @@ func (h *Hub) BroadcastToWorkspaceExcludingWorkspaceReaders(sourceWorkspaceID, d
 			sourceOnly = append(sourceOnly, userID)
 		}
 	}
-	h.broadcastToUsers(sourceOnly, msg)
+	h.broadcastToUsers(sourceOnly, msg, workspaceDeliveryScope{
+		workspaceID:         sourceWorkspaceID,
+		excludedWorkspaceID: destinationWorkspaceID,
+	})
 }
 
 // broadcastToUsers delivers to exactly the given user IDs. An empty set
 // delivers to nobody: "no one may read this workspace" is a real answer, and
-// falling back to a global broadcast would invert it.
-func (h *Hub) broadcastToUsers(userIDs []string, msg *ws.Message) {
+// falling back to a global broadcast would invert it. The frame carries the
+// workspace scope so the actual send rechecks current workspace rights.
+func (h *Hub) broadcastToUsers(userIDs []string, msg *ws.Message, scope workspaceDeliveryScope) {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		h.logger.Error("Failed to marshal workspace broadcast", zap.Error(err))
@@ -457,7 +479,7 @@ func (h *Hub) broadcastToUsers(userIDs []string, msg *ws.Message) {
 		}
 	}
 	h.mu.RUnlock()
-	h.sendToClients(data, recipients, msg.Action)
+	h.sendFrameToClients(newOutboundNotification(data, msg.Action).withWorkspaceScope(scope), recipients)
 }
 
 // BroadcastToWorkspaceOrDrop is the fail-closed sibling of
@@ -479,7 +501,7 @@ func (h *Hub) BroadcastToWorkspaceOrDrop(workspaceID string, msg *ws.Message) {
 	if readers := h.authPolicy.WorkspaceReaders; readers != nil {
 		recipients, err := readers(h.DispatchContext(), workspaceID)
 		if err == nil {
-			h.broadcastToUsers(recipients, msg)
+			h.broadcastToUsers(recipients, msg, workspaceDeliveryScope{workspaceID: workspaceID})
 		}
 		return
 	}
@@ -491,12 +513,12 @@ func (h *Hub) BroadcastToWorkspaceOrDrop(workspaceID string, msg *ws.Message) {
 	if err != nil || owner == "" {
 		return // fail closed: unresolvable workspace must not go global
 	}
-	h.broadcastToOwner(owner, msg)
+	h.broadcastToOwner(owner, workspaceID, msg)
 }
 
 // broadcastToOwner fans a message out to the clients allowed to see the
 // workspace owner. Shared by the workspace-scoped broadcast paths.
-func (h *Hub) broadcastToOwner(owner string, msg *ws.Message) {
+func (h *Hub) broadcastToOwner(owner, workspaceID string, msg *ws.Message) {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		h.logger.Error("Failed to marshal workspace broadcast", zap.Error(err))
@@ -510,7 +532,8 @@ func (h *Hub) broadcastToOwner(owner string, msg *ws.Message) {
 		}
 	}
 	h.mu.RUnlock()
-	h.sendToClients(data, recipients, msg.Action)
+	h.sendFrameToClients(newOutboundNotification(data, msg.Action).withWorkspaceScope(
+		workspaceDeliveryScope{workspaceID: workspaceID, ownerOnly: true}), recipients)
 }
 
 // workspaceScopeEnforced reports whether per-user auth is currently on.
@@ -533,18 +556,29 @@ func (h *Hub) getSubscribersLocked(m map[string]map[*Client]bool, id string) []*
 
 // sendToClients delivers a pre-marshalled message to a list of clients.
 func (h *Hub) sendToClients(data []byte, clients []*Client, action string) int {
-	frame := newOutboundNotification(data, action)
+	return h.sendToClientsAuthorized(data, clients, action, nil)
+}
+
+func (h *Hub) sendToClientsAuthorized(
+	data []byte, clients []*Client, action string, authorize func(context.Context) error,
+) int {
+	return h.sendFrameToClients(newOutboundNotification(data, action).withAuthorizer(authorize), clients)
+}
+
+func (h *Hub) sendFrameToClients(frame outboundNotification, clients []*Client) int {
 	queued := 0
 	for _, client := range clients {
 		if client.sendNotificationFrame(frame) {
 			queued++
 			h.logger.Debug("Sent message to client",
 				zap.String("client_id", client.ID),
-				zap.String("action", action))
+				zap.String("action", frame.action))
 		} else {
-			h.logger.Warn("Client send buffer full, dropping message",
+			// The scheduler owns drop and close warnings; this path also covers
+			// closed clients that have not been unregistered yet.
+			h.logger.Debug("Notification not queued for client",
 				zap.String("client_id", client.ID),
-				zap.String("action", action))
+				zap.String("action", frame.action))
 		}
 	}
 	return queued
@@ -562,7 +596,7 @@ func (h *Hub) BroadcastToTask(taskID string, msg *ws.Message) {
 		zap.String("task_id", taskID),
 		zap.String("action", msg.Action),
 		zap.Int("subscriber_count", len(clients)))
-	h.sendToClients(data, clients, msg.Action)
+	h.sendToClientsAuthorized(data, clients, msg.Action, h.taskAuthorizer(taskID))
 }
 
 // getSessionRecipientsLocked returns the deduped set of clients that should
@@ -610,7 +644,7 @@ func (h *Hub) BroadcastToSession(sessionID string, msg *ws.Message) {
 		zap.String("session_id", sessionID),
 		zap.String("action", msg.Action),
 		zap.Int("recipient_count", len(clients)))
-	h.sendToClients(data, clients, msg.Action)
+	h.sendToClientsAuthorized(data, clients, msg.Action, h.sessionAuthorizer(sessionID))
 }
 
 func (h *Hub) authorizedTaskRecipients(taskID string) []*Client {
@@ -646,6 +680,21 @@ func (h *Hub) authorizedSessionRecipients(sessionID string) []*Client {
 	return allowed
 }
 
+func (h *Hub) authorizedRunRecipients(runID string) []*Client {
+	clients := h.getSubscribersLocked(h.runSubscribers, runID)
+	allowed, denied := h.partitionAuthorized(clients, runID, h.authPolicy.Subscriptions.Run)
+	if len(denied) == 0 {
+		return allowed
+	}
+	h.mu.Lock()
+	for _, client := range denied {
+		removeClientFromSubscriberMap(h.runSubscribers, runID, client)
+		delete(client.runSubscriptions, runID)
+	}
+	h.mu.Unlock()
+	return allowed
+}
+
 func (h *Hub) partitionAuthorized(
 	clients []*Client,
 	topicID string,
@@ -665,6 +714,115 @@ func (h *Hub) partitionAuthorized(
 	return allowed, denied
 }
 
+// RevalidateUser rechecks every live connection owned by userID after an
+// authority change or delayed revocation notification. Connections whose
+// refreshed authority remains current stay open; lost topic subscriptions are
+// removed so queued and future frames cannot outlive managed authority.
+func (h *Hub) RevalidateUser(userID string) {
+	if userID == "" || h.authPolicy.Revalidate == nil {
+		return
+	}
+	h.mu.RLock()
+	clients := make([]*Client, 0)
+	for client := range h.clients {
+		if client.identitySnapshot().UserID == userID {
+			clients = append(clients, client)
+		}
+	}
+	h.mu.RUnlock()
+	for _, client := range clients {
+		if !client.revalidateIdentity() {
+			client.closeSend()
+			continue
+		}
+		h.pruneUnauthorizedSubscriptions(client)
+	}
+}
+
+func (h *Hub) pruneUnauthorizedSubscriptions(client *Client) {
+	if client == nil {
+		return
+	}
+	identity := client.identitySnapshot()
+	ctx := client.dispatchContextFor(identity)
+	h.mu.RLock()
+	tasks := mapKeys(client.subscriptions)
+	sessions := mapKeys(client.sessionSubscriptions)
+	for sessionID := range client.sessionFocus {
+		if !client.sessionSubscriptions[sessionID] {
+			sessions = append(sessions, sessionID)
+		}
+	}
+	runs := mapKeys(client.runSubscriptions)
+	resourceSessions := append([]string(nil), client.resourceSessions...)
+	h.mu.RUnlock()
+
+	if len(deniedSubscriptionKeys(ctx, resourceSessions, h.authPolicy.Subscriptions.Session)) > 0 {
+		h.releaseResources(client)
+	}
+
+	deniedTasks := deniedSubscriptionKeys(ctx, tasks, h.authPolicy.Subscriptions.Task)
+	deniedSessions := deniedSubscriptionKeys(ctx, sessions, h.authPolicy.Subscriptions.Session)
+	deniedRuns := deniedSubscriptionKeys(ctx, runs, h.authPolicy.Subscriptions.Run)
+	if len(deniedTasks)+len(deniedSessions)+len(deniedRuns) == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.removeDeniedSubscriptionsLocked(client, deniedTasks, deniedSessions, deniedRuns)
+	h.mu.Unlock()
+	for _, sessionID := range deniedSessions {
+		h.recomputeSessionMode(sessionID)
+	}
+}
+
+func deniedSubscriptionKeys(
+	ctx context.Context, keys []string, check func(context.Context, string) error,
+) []string {
+	if check == nil {
+		return nil
+	}
+	var denied []string
+	for _, key := range keys {
+		if check(ctx, key) != nil {
+			denied = append(denied, key)
+		}
+	}
+	return denied
+}
+
+func (h *Hub) removeDeniedSubscriptionsLocked(
+	client *Client, deniedTasks, deniedSessions, deniedRuns []string,
+) {
+	for _, taskID := range deniedTasks {
+		if client.subscriptions[taskID] {
+			removeClientFromSubscriberMap(h.taskSubscribers, taskID, client)
+			delete(client.subscriptions, taskID)
+		}
+	}
+	for _, sessionID := range deniedSessions {
+		if client.sessionSubscriptions[sessionID] || client.sessionFocus[sessionID] {
+			removeClientFromSubscriberMap(h.sessionSubscribers, sessionID, client)
+			removeClientFromSubscriberMap(h.sessionMode.focusByClient, sessionID, client)
+			delete(client.sessionSubscriptions, sessionID)
+			delete(client.sessionFocus, sessionID)
+		}
+	}
+	for _, runID := range deniedRuns {
+		if client.runSubscriptions[runID] {
+			removeClientFromSubscriberMap(h.runSubscribers, runID, client)
+			delete(client.runSubscriptions, runID)
+		}
+	}
+}
+
+func mapKeys(values map[string]bool) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
 // BroadcastToUser sends a notification to clients subscribed to a specific user
 func (h *Hub) BroadcastToUser(userID string, msg *ws.Message) bool {
 	data, err := json.Marshal(msg)
@@ -677,7 +835,7 @@ func (h *Hub) BroadcastToUser(userID string, msg *ws.Message) bool {
 		zap.String("user_id", userID),
 		zap.String("action", msg.Action),
 		zap.Int("subscriber_count", len(clients)))
-	return h.sendToClients(data, clients, msg.Action) > 0
+	return h.sendToClientsAuthorized(data, clients, msg.Action, h.identityAuthorizer(userID)) > 0
 }
 
 // SendToIdentity sends a notification to every connected client belonging to
@@ -694,7 +852,7 @@ func (h *Hub) SendToIdentity(userID string, msg *ws.Message) int {
 	h.mu.RLock()
 	clients := make([]*Client, 0)
 	for client := range h.clients {
-		if client.identity.UserID == userID {
+		if client.identitySnapshot().UserID == userID {
 			clients = append(clients, client)
 		}
 	}
@@ -703,7 +861,7 @@ func (h *Hub) SendToIdentity(userID string, msg *ws.Message) int {
 		zap.String("user_id", userID),
 		zap.String("action", msg.Action),
 		zap.Int("recipient_count", len(clients)))
-	return h.sendToClients(data, clients, msg.Action)
+	return h.sendToClientsAuthorized(data, clients, msg.Action, h.identityAuthorizer(userID))
 }
 
 // SubscribeToTask subscribes a client to task notifications
@@ -813,12 +971,12 @@ func (h *Hub) BroadcastToRun(runID string, msg *ws.Message) {
 		h.logger.Error("Failed to marshal message", zap.Error(err))
 		return
 	}
-	clients := h.getSubscribersLocked(h.runSubscribers, runID)
+	clients := h.authorizedRunRecipients(runID)
 	h.logger.Debug("BroadcastToRun",
 		zap.String("run_id", runID),
 		zap.String("action", msg.Action),
 		zap.Int("subscriber_count", len(clients)))
-	h.sendToClients(data, clients, msg.Action)
+	h.sendToClientsAuthorized(data, clients, msg.Action, h.runAuthorizer(runID))
 }
 
 func (h *Hub) BroadcastToSystemMetrics(msg *ws.Message) {
@@ -866,15 +1024,15 @@ func (h *Hub) UnsubscribeFromRun(client *Client, runID string) {
 	}
 }
 
-func (h *Hub) SubscribeToSystemMetrics(client *Client) {
+func (h *Hub) SubscribeToSystemMetrics(client *Client) bool {
 	h.mu.Lock()
 	if _, ok := h.clients[client]; !ok {
 		h.mu.Unlock()
-		return
+		return false
 	}
 	if client.systemMetricsSubscribed {
 		h.mu.Unlock()
-		return
+		return false
 	}
 	h.systemMetricsSubscribers[client] = true
 	client.systemMetricsSubscribed = true
@@ -884,6 +1042,7 @@ func (h *Hub) SubscribeToSystemMetrics(client *Client) {
 	if tracker != nil {
 		tracker.MetricsSubscribe(client.ID)
 	}
+	return true
 }
 
 func (h *Hub) UnsubscribeFromSystemMetrics(client *Client) {

@@ -374,7 +374,7 @@ func (s *Service) GetPRFeedbackForWorkspace(
 		return nil, err
 	}
 	ctx = withGitHubOperationFence(ctx, s, workspaceID, resolved)
-	return s.getPRFeedback(withGitHubOperationFence(ctx, s, workspaceID, resolved), resolved.Client, resolved.CacheScope, workspaceID, owner, repo, number)
+	return s.getPRFeedback(ctx, resolved.Client, resolved.CacheScope, workspaceID, owner, repo, number)
 }
 
 func (s *Service) getPRFeedback(
@@ -398,24 +398,28 @@ func (s *Service) getPRFeedback(
 		)
 	})
 	key := scopedCacheKey(cacheScope, prStatusCacheKey(owner, repo, number))
+	// fetched is set only for the caller that performed the provider read.
+	var fetched *PRFeedback
 	v, err := s.prFeedbackCache.doOrFetch(key, func() (any, error) {
 		feedback, fetchErr := client.GetPRFeedback(fetchCtx, owner, repo, number)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
-		// Persist inside the fetch closure, not around doOrFetch: this runs
-		// once per real upstream call (TTL miss, singleflight leader) rather
-		// than on every panel render served from cache, and it inherits
-		// fetchCtx so a client disconnecting mid-flight can't abort the write
-		// that its own fetch just earned.
 		if err := requireGitHubOperationCurrent(fetchCtx); err != nil {
 			return nil, err
 		}
-		s.persistPRFeedbackState(fetchCtx, workspaceID, feedback)
-		return feedback, nil
+		fetched = feedback
+		return s.resolvePRFeedbackAttention(fetchCtx, workspaceID, feedback), nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Persist after the shared read returns: task PR sync publishes events and
+	// takes the workspace lock, and callers waiting on this read may hold that
+	// lock or be those subscribers. Persisting once per provider read, on
+	// fetchCtx, keeps cache hits write-free and survives a client disconnect.
+	if fetched != nil {
+		s.persistPRFeedbackState(fetchCtx, workspaceID, fetched)
 	}
 	return v.(*PRFeedback), nil
 }
@@ -442,7 +446,7 @@ func (s *Service) GetPRStatusForWorkspace(
 		return nil, err
 	}
 	ctx = withGitHubOperationFence(ctx, s, workspaceID, resolved)
-	return s.getPRStatus(withGitHubOperationFence(ctx, s, workspaceID, resolved), resolved.Client, resolved.CacheScope, owner, repo, number)
+	return s.getPRStatus(ctx, resolved.Client, resolved.CacheScope, owner, repo, number)
 }
 
 func (s *Service) getPRStatus(

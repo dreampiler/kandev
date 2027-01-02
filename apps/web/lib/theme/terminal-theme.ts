@@ -3,6 +3,32 @@ import type { ResolvedTheme } from "@/components/theme/app-theme";
 
 export const TERMINAL_MINIMUM_CONTRAST_RATIO = 4.5;
 
+const hexColorPattern = /^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i;
+
+function colorByteToHex(value: number): string {
+  return value.toString(16).padStart(2, "0");
+}
+
+function toHexColor(value: string): string {
+  if (!value || hexColorPattern.test(value)) return value;
+
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext("2d");
+    if (!context) return value;
+
+    context.fillStyle = value;
+    context.fillRect(0, 0, 1, 1);
+    const [red, green, blue, alpha] = context.getImageData(0, 0, 1, 1).data;
+    const opacity = alpha === 255 ? "" : colorByteToHex(alpha);
+    return `#${colorByteToHex(red)}${colorByteToHex(green)}${colorByteToHex(blue)}${opacity}`;
+  } catch {
+    return value;
+  }
+}
+
 /**
  * ANSI terminal colors — standard palette, not derived from the app theme.
  * These are used for syntax highlighting, command output, etc.
@@ -59,7 +85,7 @@ export function getTerminalTheme(container: HTMLElement, resolvedTheme: Resolved
   const v = (name: string) => s.getPropertyValue(name).trim();
   const ansiColors = resolvedTheme === "light" ? lightAnsiColors : darkAnsiColors;
 
-  return {
+  const theme: ITheme = {
     background: v("--background"),
     foreground: v("--foreground"),
     cursor: v("--foreground"),
@@ -67,6 +93,20 @@ export function getTerminalTheme(container: HTMLElement, resolvedTheme: Resolved
     selectionBackground: v("--muted"),
     ...ansiColors,
   };
+  for (const key of Object.keys(theme) as Exclude<keyof ITheme, "extendedAnsi">[]) {
+    const color = theme[key];
+    if (typeof color === "string") theme[key] = toHexColor(color);
+    const role =
+      (
+        { selectionBackground: "selection", cursorAccent: "cursor-accent" } as Record<
+          string,
+          string
+        >
+      )[key] ?? key;
+    const override = v(`--theme-terminal-${role}`);
+    if (override) theme[key] = toHexColor(override);
+  }
+  return theme;
 }
 
 /** Build the dark palette used by terminals that are independent of the app theme. */

@@ -1,5 +1,8 @@
 "use client";
 
+import { OrgSecretMetadata } from "../secret-options-status";
+import { orgSecretLabel } from "@/lib/secrets-metadata";
+
 import { useCallback, useId, useState } from "react";
 import { IconPlus, IconTrash } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
@@ -17,31 +20,68 @@ import {
 import { useTranslation } from "react-i18next";
 import type { SecretListItem } from "@/lib/types/http-secrets";
 
+const VALUE_LABEL_KEY = "executors:value";
+const SECRET_LABEL_KEY = "executors:secret";
+
 export type EnvVarRow = {
   key: string;
-  mode: "value" | "secret";
+  mode: "value" | "secret" | "workspace";
+  workspaceSlotId?: string;
+  workspaceSlotKey?: string;
   value: string;
   secretId: string;
 };
+
+function envVarMode(value: ProfileEnvVar): EnvVarRow["mode"] {
+  if (value.workspace_provided || value.workspace_secret_slot_id) return "workspace";
+  return value.secret_id ? "secret" : "value";
+}
 
 export function envVarsToRows(envVars?: ProfileEnvVar[]): EnvVarRow[] {
   if (!envVars || envVars.length === 0) return [];
   return envVars.map((ev) => ({
     key: ev.key,
-    mode: ev.secret_id ? "secret" : "value",
+    mode: envVarMode(ev),
+    workspaceSlotId: ev.workspace_secret_slot_id,
+    workspaceSlotKey: ev.workspace_secret_slot_id ? ev.key : undefined,
     value: ev.value ?? "",
     secretId: ev.secret_id ?? "",
   }));
+}
+
+// Saved source metadata may change while row values are still being edited.
+export function reconcileEnvRowSources(rows: EnvVarRow[], saved?: ProfileEnvVar[]): EnvVarRow[] {
+  if (!saved) return rows;
+  return rows.map((row) => {
+    const source =
+      saved.find((value) => value.key === row.key.trim()) ??
+      saved.find((value) => value.key === row.workspaceSlotKey);
+    return {
+      ...row,
+      workspaceSlotId: source?.workspace_secret_slot_id,
+      workspaceSlotKey: source?.workspace_secret_slot_id ? source.key : undefined,
+    };
+  });
 }
 
 export function rowsToEnvVars(rows: EnvVarRow[]): ProfileEnvVar[] {
   return rows
     .filter((r) => r.key.trim())
     .map((r) => {
-      if (r.mode === "secret" && r.secretId) {
-        return { key: r.key.trim(), secret_id: r.secretId };
+      if (r.mode === "workspace") {
+        return {
+          key: r.key.trim(),
+          workspace_provided: true,
+          ...(r.workspaceSlotId && r.key.trim() === r.workspaceSlotKey
+            ? { workspace_secret_slot_id: r.workspaceSlotId }
+            : {}),
+        };
       }
-      return { key: r.key.trim(), value: r.value };
+      const conversion = r.workspaceSlotId ? { workspace_provided: false } : {};
+      if (r.mode === "secret" && r.secretId) {
+        return { key: r.key.trim(), secret_id: r.secretId, ...conversion };
+      }
+      return { key: r.key.trim(), value: r.value, ...conversion };
     });
 }
 
@@ -61,36 +101,52 @@ function ValueOrSecretInput({
   const { t } = useTranslation();
   const hasMissingSecret =
     Boolean(row.secretId) && !secrets.some((secret) => secret.id === row.secretId);
+  if (row.mode === "workspace")
+    return (
+      <p className="col-span-2 min-w-0 text-xs text-muted-foreground md:flex-[3]">
+        {t("workspaces:profileSlotHelp")}
+      </p>
+    );
   if (row.mode === "value") {
     return (
       <Input
+        aria-label={t(VALUE_LABEL_KEY)}
         value={row.value}
         onChange={(e) => onUpdate(index, "value", e.target.value)}
         placeholder="value"
-        className="flex-[3] font-mono text-xs"
+        className="col-span-2 min-w-0 font-mono text-xs md:flex-[3]"
         data-settings-dirty={!baselineRow || row.value !== baselineRow.value}
       />
     );
   }
   return (
-    <Select value={row.secretId} onValueChange={(v) => onUpdate(index, "secretId", v)}>
-      <SelectTrigger
-        className={settingsControlClassName("flex-[3]")}
-        data-settings-dirty={!baselineRow || row.secretId !== baselineRow.secretId}
-      >
-        <SelectValue placeholder={t("executors:selectSecret")} />
-      </SelectTrigger>
-      <SelectContent>
-        {hasMissingSecret && (
-          <SelectItem value={row.secretId}>{t("executors:missingSecretReference")}</SelectItem>
-        )}
-        {secrets.map((s) => (
-          <SelectItem key={s.id} value={s.id}>
-            {s.name}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <div className="col-span-2 min-w-0 space-y-1 md:flex-[3]">
+      <Select value={row.secretId} onValueChange={(v) => onUpdate(index, "secretId", v)}>
+        <SelectTrigger
+          className={settingsControlClassName("min-w-0 w-full")}
+          aria-label={t(SECRET_LABEL_KEY)}
+          data-testid={`env-var-secret-select-${index}`}
+          data-settings-dirty={!baselineRow || row.secretId !== baselineRow.secretId}
+        >
+          <SelectValue placeholder={t("executors:selectSecret")} />
+        </SelectTrigger>
+        <SelectContent>
+          {hasMissingSecret && (
+            <SelectItem value={row.secretId}>{t("executors:missingSecretReference")}</SelectItem>
+          )}
+          {secrets.map((s) => (
+            <SelectItem
+              key={s.id}
+              value={s.id}
+              description={s.owner_kind === "org" ? orgSecretLabel(t, s) : undefined}
+            >
+              {s.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <OrgSecretMetadata secret={secrets.find((secret) => secret.id === row.secretId)} />
+    </div>
   );
 }
 
@@ -101,6 +157,7 @@ function EnvVarRowComponent({
   onUpdate,
   onRemove,
   baselineRow,
+  invalidName = false,
 }: {
   row: EnvVarRow;
   index: number;
@@ -108,32 +165,41 @@ function EnvVarRowComponent({
   onUpdate: (index: number, field: keyof EnvVarRow, val: string) => void;
   onRemove: (index: number) => void;
   baselineRow?: EnvVarRow;
+  invalidName?: boolean;
 }) {
   const { t } = useTranslation();
   return (
     <li
-      className="flex items-center gap-2"
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-2 md:flex"
       data-testid={`env-var-row-${index}`}
       data-settings-dirty={!baselineRow || JSON.stringify(row) !== JSON.stringify(baselineRow)}
       data-settings-dirty-level="container"
     >
       <Input
+        id={`env-var-key-${index}`}
         value={row.key}
         onChange={(e) => onUpdate(index, "key", e.target.value)}
         placeholder="KEY"
-        className="flex-[2] font-mono text-xs"
+        className={`col-start-1 row-start-1 min-w-0 font-mono text-xs md:flex-[2] ${invalidName ? "border-destructive" : ""}`}
+        aria-label={t("executors:key")}
         data-settings-dirty={!baselineRow || row.key !== baselineRow.key}
+        aria-invalid={invalidName}
+        data-env-var-name-invalid={invalidName ? "true" : undefined}
       />
       <Select value={row.mode} onValueChange={(v) => onUpdate(index, "mode", v)}>
         <SelectTrigger
-          className={settingsControlClassName("w-[100px]")}
+          className={settingsControlClassName("col-span-2 w-full md:w-[160px]")}
+          aria-label={t("executors:mode")}
           data-settings-dirty={!baselineRow || row.mode !== baselineRow.mode}
         >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="value">{t("executors:value")}</SelectItem>
-          <SelectItem value="secret">{t("executors:secret")}</SelectItem>
+          <SelectItem value="value">{t(VALUE_LABEL_KEY)}</SelectItem>
+          <SelectItem value="secret">{t(SECRET_LABEL_KEY)}</SelectItem>
+          <SelectItem value="workspace" disabled={row.key === "KANDEV_COPILOT_APP_GRANT"}>
+            {t("workspaces:profileSlotSource")}
+          </SelectItem>
         </SelectContent>
       </Select>
       <ValueOrSecretInput
@@ -148,7 +214,7 @@ function EnvVarRowComponent({
         variant="ghost"
         size="icon"
         onClick={() => onRemove(index)}
-        className="shrink-0 cursor-pointer"
+        className="col-start-2 row-start-1 shrink-0 cursor-pointer"
         data-testid={`env-var-remove-${index}`}
         aria-label={
           row.key ? t("executors:removeEnvVarNamed", { key: row.key }) : t("executors:removeEnvVar")
@@ -158,6 +224,10 @@ function EnvVarRowComponent({
       </Button>
     </li>
   );
+}
+
+function baselineRowFor(row: EnvVarRow, index: number, baselineRows?: EnvVarRow[]) {
+  return baselineRows?.find((baseline) => baseline.key === row.key.trim()) ?? baselineRows?.[index];
 }
 
 function DraftValueInput({
@@ -174,6 +244,8 @@ function DraftValueInput({
   setDraft: React.Dispatch<React.SetStateAction<EnvVarRow>>;
 }) {
   const { t } = useTranslation();
+  if (draft.mode === "workspace")
+    return <p className="text-xs text-muted-foreground">{t("workspaces:profileSlotHelp")}</p>;
   if (draft.mode === "value") {
     return (
       <Input
@@ -188,34 +260,48 @@ function DraftValueInput({
     );
   }
   return (
-    <Select value={draft.secretId} onValueChange={(v) => setDraft((d) => ({ ...d, secretId: v }))}>
-      <SelectTrigger
-        id={valueId}
-        className={settingsControlClassName()}
-        data-testid="env-var-new-secret-select"
+    <div className="min-w-0 flex-[3] space-y-1">
+      <Select
+        value={draft.secretId}
+        onValueChange={(v) => setDraft((d) => ({ ...d, secretId: v }))}
       >
-        <SelectValue placeholder={t("executors:selectSecret")} />
-      </SelectTrigger>
-      <SelectContent>
-        {draft.secretId && !secrets.some((secret) => secret.id === draft.secretId) && (
-          <SelectItem value={draft.secretId}>{t("executors:missingSecretReference")}</SelectItem>
-        )}
-        {secrets.map((s) => (
-          <SelectItem key={s.id} value={s.id}>
-            {s.name}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+        <SelectTrigger
+          id={valueId}
+          className={settingsControlClassName()}
+          data-testid="env-var-new-secret-select"
+        >
+          <SelectValue placeholder={t("executors:selectSecret")} />
+        </SelectTrigger>
+        <SelectContent>
+          {draft.secretId && !secrets.some((secret) => secret.id === draft.secretId) && (
+            <SelectItem value={draft.secretId}>{t("executors:missingSecretReference")}</SelectItem>
+          )}
+          {secrets.map((s) => (
+            <SelectItem
+              key={s.id}
+              value={s.id}
+              description={s.owner_kind === "org" ? orgSecretLabel(t, s) : undefined}
+            >
+              {s.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <OrgSecretMetadata secret={secrets.find((secret) => secret.id === draft.secretId)} />
+    </div>
   );
 }
 
-function EnvVarAddForm({
+export function EnvVarAddForm({
   onAdd,
   secrets,
+  onCancel,
+  autoFocus = false,
 }: {
   onAdd: (row: EnvVarRow) => void;
   secrets: SecretListItem[];
+  onCancel?: () => void;
+  autoFocus?: boolean;
 }) {
   const { t } = useTranslation();
   const uid = useId();
@@ -255,6 +341,7 @@ function EnvVarAddForm({
           onChange={(e) => setDraft((d) => ({ ...d, key: e.target.value }))}
           placeholder="KEY"
           className="font-mono text-xs"
+          autoFocus={autoFocus}
           data-testid="env-var-new-key-input"
           onKeyDown={onEnter}
         />
@@ -264,21 +351,24 @@ function EnvVarAddForm({
         <Select
           value={draft.mode}
           onValueChange={(v) =>
-            setDraft((d) => ({ ...d, mode: v as "value" | "secret", value: "", secretId: "" }))
+            setDraft((d) => ({ ...d, mode: v as EnvVarRow["mode"], value: "", secretId: "" }))
           }
         >
-          <SelectTrigger id={modeId} className={settingsControlClassName("w-[100px]")}>
+          <SelectTrigger id={modeId} className={settingsControlClassName("w-full md:w-[160px]")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="value">{t("executors:value")}</SelectItem>
-            <SelectItem value="secret">{t("executors:secret")}</SelectItem>
+            <SelectItem value="value">{t(VALUE_LABEL_KEY)}</SelectItem>
+            <SelectItem value="secret">{t(SECRET_LABEL_KEY)}</SelectItem>
+            <SelectItem value="workspace" disabled={draft.key === "KANDEV_COPILOT_APP_GRANT"}>
+              {t("workspaces:profileSlotSource")}
+            </SelectItem>
           </SelectContent>
         </Select>
       </div>
       <div className="flex-[3] space-y-1">
         <SettingsFieldLabel htmlFor={valueId}>
-          {draft.mode === "value" ? t("executors:value") : t("executors:secret")}
+          {draft.mode === "value" ? t(VALUE_LABEL_KEY) : t(SECRET_LABEL_KEY)}
         </SettingsFieldLabel>
         <DraftValueInput
           draft={draft}
@@ -288,23 +378,51 @@ function EnvVarAddForm({
           setDraft={setDraft}
         />
       </div>
+      <EnvVarAddActions disabled={isAddDisabled} onAdd={commit} onCancel={onCancel} />
+    </div>
+  );
+}
+
+function EnvVarAddActions({
+  disabled,
+  onAdd,
+  onCancel,
+}: {
+  disabled: boolean;
+  onAdd: () => void;
+  onCancel?: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
       <Button
         type="button"
         variant="outline"
         size="sm"
-        onClick={commit}
-        disabled={isAddDisabled}
+        onClick={onAdd}
+        disabled={disabled}
         className={settingsActionClassName("cursor-pointer")}
         data-testid="env-var-add-button"
       >
         <IconPlus className="h-3.5 w-3.5 mr-1" />
         {t("executors:add")}
       </Button>
-    </div>
+      {onCancel && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={onCancel}
+          className={settingsActionClassName("cursor-pointer")}
+        >
+          {t("common:cancel")}
+        </Button>
+      )}
+    </>
   );
 }
 
-type EnvVarsFieldProps = {
+export type EnvVarsFieldProps = {
   rows: EnvVarRow[];
   baselineRows?: EnvVarRow[];
   secrets: SecretListItem[];
@@ -312,16 +430,42 @@ type EnvVarsFieldProps = {
   onUpdate: (index: number, field: keyof EnvVarRow, val: string) => void;
   onRemove: (index: number) => void;
   discoveryTargetId?: string;
+  invalidRowIndex?: number;
+  rowIndexes?: number[];
 };
 
-function EnvVarsFieldBody({
+export function EnvVarRowList({
   rows,
   baselineRows,
   secrets,
-  onAdd,
   onUpdate,
   onRemove,
-}: EnvVarsFieldProps) {
+  invalidRowIndex,
+  rowIndexes,
+}: Omit<EnvVarsFieldProps, "onAdd" | "discoveryTargetId">) {
+  return (
+    <ul className="space-y-2" data-testid="env-vars-list">
+      {rows.map((row, idx) => {
+        const sourceIndex = rowIndexes?.[idx] ?? idx;
+        return (
+          <EnvVarRowComponent
+            key={sourceIndex}
+            row={row}
+            baselineRow={baselineRowFor(row, idx, baselineRows)}
+            invalidName={invalidRowIndex === sourceIndex}
+            index={sourceIndex}
+            secrets={secrets}
+            onUpdate={onUpdate}
+            onRemove={onRemove}
+          />
+        );
+      })}
+    </ul>
+  );
+}
+
+function EnvVarsFieldBody(props: EnvVarsFieldProps) {
+  const { rows, secrets, onAdd } = props;
   const { t } = useTranslation();
   return (
     <div className="space-y-3" data-testid="env-vars-field">
@@ -330,19 +474,7 @@ function EnvVarsFieldBody({
           {t("executors:noEnvironmentVariablesConfiguredAddOne")}
         </p>
       ) : (
-        <ul className="space-y-2" data-testid="env-vars-list">
-          {rows.map((row, idx) => (
-            <EnvVarRowComponent
-              key={idx}
-              row={row}
-              baselineRow={baselineRows?.[idx]}
-              index={idx}
-              secrets={secrets}
-              onUpdate={onUpdate}
-              onRemove={onRemove}
-            />
-          ))}
-        </ul>
+        <EnvVarRowList {...props} />
       )}
       <EnvVarAddForm onAdd={onAdd} secrets={secrets} />
     </div>
@@ -350,7 +482,8 @@ function EnvVarsFieldBody({
 }
 
 export function useEnvVarRows(initialEnvVars?: ProfileEnvVar[]) {
-  const [envVarRows, setEnvVarRows] = useState<EnvVarRow[]>(() => envVarsToRows(initialEnvVars));
+  const [draftRows, setEnvVarRows] = useState<EnvVarRow[]>(() => envVarsToRows(initialEnvVars));
+  const envVarRows = reconcileEnvRowSources(draftRows, initialEnvVars);
 
   const resetEnvVars = useCallback((envVars?: ProfileEnvVar[]) => {
     setEnvVarRows(envVarsToRows(envVars));
@@ -375,7 +508,7 @@ export function EnvVarsCard(props: EnvVarsFieldProps) {
   const { t } = useTranslation();
   const isDirty =
     props.baselineRows !== undefined &&
-    JSON.stringify(rowsToEnvVars(props.rows)) !== JSON.stringify(rowsToEnvVars(props.baselineRows));
+    !sameEnvVars(rowsToEnvVars(props.rows), rowsToEnvVars(props.baselineRows));
   return (
     <SettingsCard
       isDirty={isDirty}
@@ -398,4 +531,9 @@ export function EnvVarsCard(props: EnvVarsFieldProps) {
       </CardContent>
     </SettingsCard>
   );
+}
+
+export function sameEnvVars(left: ProfileEnvVar[], right: ProfileEnvVar[]): boolean {
+  const normalize = (rows: ProfileEnvVar[]) => [...rows].sort((a, b) => a.key.localeCompare(b.key));
+  return JSON.stringify(normalize(left)) === JSON.stringify(normalize(right));
 }

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 	"github.com/kandev/kandev/internal/steptelemetry"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/replyoutcome"
 	taskrepo "github.com/kandev/kandev/internal/task/repository"
 	"github.com/kandev/kandev/internal/worktree"
 )
@@ -35,10 +37,22 @@ const (
 	turnEventMetadataKey = "metadata"
 )
 
+var ErrSessionRuntimeConfigRouteChanged = errors.New("session route changed while applying runtime configuration")
+
+type sessionRuntimeConfigRouteWriter interface {
+	UpdateTaskSessionRuntimeConfigIfCurrentRoute(
+		context.Context,
+		string,
+		models.SessionRuntimeConfigOwner,
+		func(map[string]interface{}),
+	) (bool, error)
+}
+
 // StartTurn creates a new turn for a session and publishes the turn.started event.
-// Returns the created turn.
+// Returns the created turn. A turn opened by agent output carries its stream
+// position in the context.
 func (s *Service) StartTurn(ctx context.Context, sessionID string) (*models.Turn, error) {
-	return s.createTurn(ctx, sessionID, true, nil)
+	return s.createTurn(ctx, sessionID, true, nil, models.TurnDeliveryOriginFromContext(ctx))
 }
 
 // ReserveTurn durably creates a turn before an external prompt dispatch, but
@@ -51,7 +65,7 @@ func (s *Service) ReserveTurn(
 	if recovery == nil {
 		recovery = &models.PromptDispatchRecovery{}
 	}
-	return s.createTurn(ctx, sessionID, false, recovery)
+	return s.createTurn(ctx, sessionID, false, recovery, models.TurnDeliveryOrigin{})
 }
 
 func (s *Service) createTurn(
@@ -59,6 +73,7 @@ func (s *Service) createTurn(
 	sessionID string,
 	publishStarted bool,
 	recovery *models.PromptDispatchRecovery,
+	origin models.TurnDeliveryOrigin,
 ) (*models.Turn, error) {
 	session, err := s.sessions.GetTaskSession(ctx, sessionID)
 	if err != nil {
@@ -84,16 +99,27 @@ func (s *Service) createTurn(
 		metadata[models.TurnMetaKeyPromptDispatchClarificationTurnID] = recovery.TurnID
 		metadata[models.TurnMetaKeyPromptDispatchClarificationMessageIDs] = recovery.MessageIDs
 	}
+	if origin.Valid() {
+		metadata[models.TurnMetaKeyDeliveryStreamIDAtStart] = origin.StreamID
+		metadata[models.TurnMetaKeyDeliverySequenceAtStart] = strconv.FormatUint(origin.Sequence, 10)
+	}
+	now := time.Now().UTC()
+	startedAt := origin.EventTime
+	if startedAt.IsZero() || startedAt.After(now) {
+		startedAt = now
+	} else {
+		startedAt = startedAt.UTC()
+	}
 	turn := &models.Turn{
 		ID:                 uuid.New().String(),
 		TaskSessionID:      sessionID,
 		TaskID:             session.TaskID,
 		ExecutionProfileID: session.ExecutionProfileID,
 		RouteGeneration:    session.RouteGeneration,
-		StartedAt:          time.Now().UTC(),
+		StartedAt:          startedAt,
 		Metadata:           metadata,
-		CreatedAt:          time.Now().UTC(),
-		UpdatedAt:          time.Now().UTC(),
+		CreatedAt:          startedAt,
+		UpdatedAt:          now,
 	}
 	if identity, reserved := models.ReservedLaunchIdentityFromContext(ctx); reserved {
 		if identity.TaskID != session.TaskID || identity.SessionID != sessionID {
@@ -308,6 +334,46 @@ func (s *Service) RollbackReservedTurn(
 	return true, nil
 }
 
+// ReleaseProvisionalTurn releases the turn that a refused message opened. It
+// keeps a turn that another prompt can own.
+func (s *Service) ReleaseProvisionalTurn(
+	ctx context.Context,
+	sessionID, turnID string,
+) (models.ProvisionalTurnRelease, error) {
+	turn, err := s.turns.GetTurn(ctx, turnID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Nothing is left to release.
+		return models.ProvisionalTurnKept, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	outcome, err := s.turns.ReleaseProvisionalTurn(ctx, sessionID, turnID)
+	if err != nil {
+		return "", err
+	}
+	switch outcome {
+	case models.ProvisionalTurnRemoved:
+		return outcome, s.publishTurnEvent(events.TurnRemoved, turn, nil)
+	case models.ProvisionalTurnClosed:
+		s.finishAbandonedTurn(ctx, turnID)
+	}
+	return outcome, nil
+}
+
+// Only a newly created lifecycle turn without message references is removable.
+func (s *Service) rollbackRejectedLifecycleTurn(ctx context.Context, message *models.Message, req *CreateMessageRequest) {
+	if !req.CompletedTurn || req.TurnID != "" || message.TurnID == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := s.RollbackReservedTurn(cleanupCtx, message.TaskSessionID, message.TurnID); err != nil {
+		s.logger.Warn("failed to roll back rejected lifecycle turn",
+			zap.String("turn_id", message.TurnID), zap.Error(err))
+	}
+}
+
 // createCompletedTurn persists a synthetic turn that is never observable as
 // active. It is used for lifecycle messages that must belong to a turn without
 // making an idle task appear to have an active agent turn.
@@ -316,6 +382,10 @@ func (s *Service) createCompletedTurn(ctx context.Context, session *models.TaskS
 		return nil, errors.New("cannot create completed turn without a session")
 	}
 	now := time.Now().UTC()
+	producedAt := now
+	if eventTime := models.DeliveryEventTimeFromContext(ctx); !eventTime.IsZero() && eventTime.Before(now) {
+		producedAt = eventTime
+	}
 	metadata := turnStartRuntimeMetadata(session)
 	metadata[models.TurnMetaKeyLifecycleOnly] = true
 	turn := &models.Turn{
@@ -324,10 +394,10 @@ func (s *Service) createCompletedTurn(ctx context.Context, session *models.TaskS
 		TaskID:             session.TaskID,
 		ExecutionProfileID: session.ExecutionProfileID,
 		RouteGeneration:    session.RouteGeneration,
-		StartedAt:          now,
-		CompletedAt:        &now,
+		StartedAt:          producedAt,
+		CompletedAt:        &producedAt,
 		Metadata:           metadata,
-		CreatedAt:          now,
+		CreatedAt:          producedAt,
 		UpdatedAt:          now,
 	}
 	stamped, err := s.turns.CreateTurnWithStepStamp(ctx, turn)
@@ -359,10 +429,22 @@ func runtimeConfigSnapshotMetadata(session *models.TaskSession) map[string]inter
 		return nil
 	}
 	snapshot := buildTurnRuntimeConfigSnapshot(session)
-	if snapshot.Model == "" && snapshot.Mode == "" && len(snapshot.ConfigOptions) == 0 {
+	if snapshot.Model == "" && snapshot.Provider == "" && snapshot.Mode == "" && len(snapshot.ConfigOptions) == 0 {
 		return nil
 	}
 	return map[string]interface{}{models.TurnMetaKeyRuntimeConfigSnapshot: snapshot}
+}
+
+func turnProviderLabel(session *models.TaskSession) string {
+	if session == nil || session.AgentProfileSnapshot == nil {
+		return ""
+	}
+	for _, key := range []string{"provider_name", "provider", "agent_name"} {
+		if value := strings.TrimSpace(models.StringFromAny(session.AgentProfileSnapshot[key])); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func buildTurnRuntimeConfigSnapshot(session *models.TaskSession) models.TurnRuntimeConfigSnapshot {
@@ -370,6 +452,7 @@ func buildTurnRuntimeConfigSnapshot(session *models.TaskSession) models.TurnRunt
 	baseline, _ := models.LoadSessionACPConfigBaseline(session.Metadata)
 	result := models.TurnRuntimeConfigSnapshot{
 		Model:          effective.Model,
+		Provider:       turnProviderLabel(session),
 		Mode:           effective.Mode,
 		ConfigBaseline: maps.Clone(baseline),
 	}
@@ -465,9 +548,44 @@ func (s *Service) ListTurnsBySession(ctx context.Context, sessionID string) ([]*
 	return s.turns.ListTurnsBySession(ctx, sessionID)
 }
 
+// ListSessionTurnTimings returns retained agent turn timing for one explicit
+// workspace and one task or session selector.
+func (s *Service) ListSessionTurnTimings(
+	ctx context.Context,
+	filter models.SessionTurnTimingFilter,
+) (models.SessionTurnTimingResult, error) {
+	if filter.WorkspaceID == "" {
+		return models.SessionTurnTimingResult{}, taskrepo.ErrWorkspaceNotFound
+	}
+	if err := s.authorizeWorkspaceID(ctx, filter.WorkspaceID); err != nil {
+		return models.SessionTurnTimingResult{}, err
+	}
+	return s.turns.ListSessionTurnTimings(ctx, filter)
+}
+
 // CompleteTurn marks a turn as completed and publishes the turn.completed event.
 func (s *Service) CompleteTurn(ctx context.Context, turnID string) error {
-	return s.completeTurn(ctx, turnID, nil)
+	return s.completeTurn(ctx, turnID, nil, "")
+}
+
+// MarkTurnLifecycleOnlyAndComplete closes a prompt held before provider
+// admission so it cannot own workflow completion or workflow waits.
+func (s *Service) MarkTurnLifecycleOnlyAndComplete(ctx context.Context, sessionID, turnID, reason string) error {
+	closer, ok := s.turns.(interface {
+		MarkTurnLifecycleOnlyAndComplete(context.Context, string, string, string) (bool, error)
+	})
+	if !ok {
+		return fmt.Errorf("turn repository cannot close held workflow turns")
+	}
+	updated, err := closer.MarkTurnLifecycleOnlyAndComplete(ctx, sessionID, turnID, reason)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return fmt.Errorf("held workflow turn %q was not found in session %q", turnID, sessionID)
+	}
+	s.finishAbandonedTurn(ctx, turnID)
+	return nil
 }
 
 // CompleteTurnWithConfigurationResult publishes an ephemeral command receipt
@@ -477,19 +595,35 @@ func (s *Service) CompleteTurnWithConfigurationResult(
 	turnID string,
 	result *streams.ConfigurationCommandResult,
 ) error {
-	return s.completeTurn(ctx, turnID, result)
+	return s.completeTurn(ctx, turnID, result, "")
+}
+
+// CompleteTurnWithOutcome completes a turn with normalized transport evidence.
+// The reply outcome is persisted atomically with completion so task chat can
+// restore it after reconnect or reload.
+func (s *Service) CompleteTurnWithOutcome(
+	ctx context.Context,
+	turnID string,
+	result *streams.ConfigurationCommandResult,
+	disposition streams.ReplyDisposition,
+) error {
+	return s.completeTurn(ctx, turnID, result, disposition)
 }
 
 func (s *Service) completeTurn(
 	ctx context.Context,
 	turnID string,
 	configurationResult *streams.ConfigurationCommandResult,
+	disposition streams.ReplyDisposition,
 ) error {
 	if turnID == "" {
 		return nil // No active turn to complete
 	}
 
-	receipt, err := s.completeTurnMutation(ctx, turnID)
+	receipt, committed, err := s.completeTurnMutation(ctx, turnID, models.TurnCompletionRequest{
+		ReplyDisposition:    disposition,
+		ConfigurationResult: configurationResult,
+	})
 	if err != nil {
 		s.logger.Error("failed to complete turn", zap.String("turn_id", turnID), zap.Error(err))
 		return err
@@ -503,9 +637,16 @@ func (s *Service) completeTurn(
 		return nil
 	}
 
-	hadOutput, userMessage := s.turnCompletionFacts(ctx, turn, configurationResult != nil)
-	if configurationResult != nil && !isConfigurationCommandMessage(userMessage, configurationResult) {
-		configurationResult = nil
+	var hadOutput bool
+	if committed != nil {
+		hadOutput = committed.HadOutput
+		configurationResult = committed.ConfigurationResult
+	} else {
+		userMessage := (*models.Message)(nil)
+		hadOutput, userMessage = s.turnCompletionFacts(ctx, turn, configurationResult != nil)
+		if configurationResult != nil && !replyoutcome.IsConfigurationCommandMessage(userMessage, configurationResult) {
+			configurationResult = nil
+		}
 	}
 	_ = s.publishTurnEventWithConfigurationResult(
 		events.TurnCompleted, turn, &hadOutput, configurationResult, receipt,
@@ -515,13 +656,53 @@ func (s *Service) completeTurn(
 		zap.String("turn_id", turnID),
 		zap.String("session_id", turn.TaskSessionID),
 		zap.String("task_id", turn.TaskID))
+	if s.projectTurnCompletedObserver != nil {
+		s.projectTurnCompletedObserver(ctx, turn.TaskSessionID, turn.ID)
+	}
 
 	return nil
 }
 
-func (s *Service) completeTurnMutation(ctx context.Context, turnID string) (*models.ConversationMutationReceipt, error) {
+func (s *Service) completeTurnMutation(
+	ctx context.Context,
+	turnID string,
+	request models.TurnCompletionRequest,
+) (*models.ConversationMutationReceipt, *models.TurnCompletionResult, error) {
+	if request.ReplyDisposition != "" && request.ReplyDisposition.Valid() {
+		return s.completeTurnWithOutcome(ctx, turnID, request)
+	}
+	return s.completeTurnLegacyMutation(ctx, turnID)
+}
+
+func (s *Service) completeTurnWithOutcome(
+	ctx context.Context,
+	turnID string,
+	request models.TurnCompletionRequest,
+) (*models.ConversationMutationReceipt, *models.TurnCompletionResult, error) {
+	if writer, ok := s.turns.(taskrepo.ConversationTurnOutcomeWriter); ok {
+		receipt, err := writer.CompleteTurnWithConversationReceiptAndOutcome(ctx, turnID, request)
+		if err != nil {
+			return nil, nil, err
+		}
+		return receipt, turnCompletionResultFromReceipt(receipt, turnID), nil
+	}
+	if writer, ok := s.turns.(taskrepo.TurnOutcomeWriter); ok {
+		result, err := writer.CompleteTurnWithOutcome(ctx, turnID, request)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, &result, nil
+	}
+	return s.completeTurnLegacyMutation(ctx, turnID)
+}
+
+func (s *Service) completeTurnLegacyMutation(
+	ctx context.Context,
+	turnID string,
+) (*models.ConversationMutationReceipt, *models.TurnCompletionResult, error) {
 	if writer, ok := s.turns.(taskrepo.ConversationMutationWriter); ok {
-		return writer.CompleteTurnWithConversationReceipt(ctx, turnID)
+		receipt, err := writer.CompleteTurnWithConversationReceipt(ctx, turnID)
+		return receipt, nil, err
 	}
 	if affected, err := s.turns.CompletePendingToolCallsForTurn(ctx, turnID); err != nil {
 		s.logger.Warn("failed to complete pending tool calls for turn", zap.String("turn_id", turnID), zap.Error(err))
@@ -530,7 +711,36 @@ func (s *Service) completeTurnMutation(ctx context.Context, turnID string) (*mod
 			zap.String("turn_id", turnID),
 			zap.Int64("affected", affected))
 	}
-	return nil, s.turns.CompleteTurn(ctx, turnID)
+	return nil, nil, s.turns.CompleteTurn(ctx, turnID)
+}
+
+// turnCompletionResultFromReceipt reads the committed outcome facts from the
+// receipt the repository populated in the same transaction. The service does
+// not re-derive them from a later read.
+func turnCompletionResultFromReceipt(
+	receipt *models.ConversationMutationReceipt,
+	turnID string,
+) *models.TurnCompletionResult {
+	if receipt == nil {
+		return nil
+	}
+	for _, operation := range receipt.Operations {
+		if operation.Entity != models.ConversationEntityTurn || operation.ID != turnID {
+			continue
+		}
+		result := &models.TurnCompletionResult{
+			HadOutput:           true,
+			ConfigurationResult: operation.ConfigurationCommandResult,
+		}
+		if operation.HadOutput != nil {
+			result.HadOutput = *operation.HadOutput
+		}
+		if operation.Turn != nil {
+			result.ReplyOutcome = replyoutcome.Read(operation.Turn.Metadata)
+		}
+		return result
+	}
+	return nil
 }
 
 // GetActiveTurn returns the currently active (non-completed) turn for a session.
@@ -595,32 +805,7 @@ func (s *Service) AbandonOpenTurns(ctx context.Context, sessionID string) error 
 				zap.Error(err))
 			return err
 		}
-		// Same safety net as CompleteTurn: any tool calls left in a non-terminal
-		// state belong to a turn that is no longer running, so flip them to
-		// "complete" instead of leaving them to spin forever in the UI.
-		if affected, err := s.turns.CompletePendingToolCallsForTurn(ctx, turn.ID); err != nil {
-			s.logger.Warn("failed to complete pending tool calls for abandoned turn",
-				zap.String("turn_id", turn.ID),
-				zap.Error(err))
-		} else if affected > 0 {
-			s.logger.Info("completed pending tool calls on abandoned turn",
-				zap.String("turn_id", turn.ID),
-				zap.Int64("affected", affected))
-		}
-		// Re-fetch so the published event carries the persisted completed_at
-		// (= started_at) rather than a synthesized one.
-		refreshed, err := s.turns.GetTurn(ctx, turn.ID)
-		if err != nil {
-			s.logger.Debug("failed to refetch abandoned turn",
-				zap.String("turn_id", turn.ID),
-				zap.Error(err))
-		} else {
-			// Abandoned turns are orphans swept on resume, not live completions.
-			// Report had_output=true so the frontend never shows an "empty turn"
-			// notice for them — only genuine live completions should trigger it.
-			hadOutput := true
-			_ = s.publishTurnEvent(events.TurnCompleted, refreshed, &hadOutput)
-		}
+		s.finishAbandonedTurn(ctx, turn.ID)
 		s.logger.Info("abandoned orphan turn on session resume",
 			zap.String("turn_id", turn.ID),
 			zap.String("session_id", sessionID))
@@ -638,9 +823,41 @@ func (s *Service) AbandonOpenTurns(ctx context.Context, sessionID string) error 
 	return nil
 }
 
+// finishAbandonedTurn settles the tool calls of a turn that was closed without a
+// live completion, then publishes the persisted turn.
+func (s *Service) finishAbandonedTurn(ctx context.Context, turnID string) {
+	// Same safety net as CompleteTurn: any tool calls left in a non-terminal
+	// state belong to a turn that is no longer running, so flip them to
+	// "complete" instead of leaving them to spin forever in the UI.
+	if affected, err := s.turns.CompletePendingToolCallsForTurn(ctx, turnID); err != nil {
+		s.logger.Warn("failed to complete pending tool calls for abandoned turn",
+			zap.String("turn_id", turnID),
+			zap.Error(err))
+	} else if affected > 0 {
+		s.logger.Info("completed pending tool calls on abandoned turn",
+			zap.String("turn_id", turnID),
+			zap.Int64("affected", affected))
+	}
+	// Re-fetch so the published event carries the persisted completed_at
+	// (= started_at) rather than a synthesized one.
+	refreshed, err := s.turns.GetTurn(ctx, turnID)
+	if err != nil {
+		s.logger.Debug("failed to refetch abandoned turn",
+			zap.String("turn_id", turnID),
+			zap.Error(err))
+	} else {
+		// Abandoned turns never ran a live prompt to completion.
+		// Report had_output=true so the frontend never shows an "empty turn"
+		// notice for them — only genuine live completions should trigger it.
+		hadOutput := true
+		_ = s.publishTurnEvent(events.TurnCompleted, refreshed, &hadOutput)
+	}
+}
+
 // getOrStartTurn returns the active turn for a session, or starts a new one if none exists.
-// This is used to ensure messages always have a valid turn ID.
-func (s *Service) getOrStartTurn(ctx context.Context, sessionID string) (*models.Turn, error) {
+// This is used to ensure messages always have a valid turn ID. A request-origin
+// message that creates a turn records its causal stream position on that turn.
+func (s *Service) getOrStartTurn(ctx context.Context, sessionID string, origin models.TurnDeliveryOrigin) (*models.Turn, error) {
 	// Route through GetActiveTurn so the ErrNoRows → (nil, nil) normalization
 	// applies consistently. A real DB read failure is logged before falling
 	// through to StartTurn — same observability contract as the orchestrator's
@@ -655,7 +872,7 @@ func (s *Service) getOrStartTurn(ctx context.Context, sessionID string) (*models
 	}
 
 	// No active turn (or read failed), start a new one
-	return s.StartTurn(ctx, sessionID)
+	return s.createTurn(ctx, sessionID, true, nil, origin)
 }
 
 // PublishTurnStarted is publishTurnEvent(events.TurnStarted, ...)'s exported
@@ -784,36 +1001,16 @@ func (s *Service) turnCompletionFacts(
 	}
 	var userMessage *models.Message
 	if checkUserMessage {
-		userMessage = turnUserMessage(msgs, turn.ID)
+		userMessage = replyoutcome.UserMessage(msgs, turn.ID)
 	}
-	return errorTerminated || turnHadAgentOutput(msgs, turn.ID), userMessage
-}
-
-func turnUserMessage(msgs []*models.Message, turnID string) *models.Message {
-	for _, message := range msgs {
-		if message != nil && message.TurnID == turnID && message.AuthorType == models.MessageAuthorUser {
-			return message
-		}
-	}
-	return nil
+	return errorTerminated || replyoutcome.HadAgentOutput(msgs, turn.ID), userMessage
 }
 
 func isConfigurationCommandMessage(
 	message *models.Message,
 	result *streams.ConfigurationCommandResult,
 ) bool {
-	if message == nil || result == nil || message.AuthorType != models.MessageAuthorUser ||
-		strings.TrimSpace(result.ConfigID) == "" || strings.TrimSpace(result.Requested) == "" {
-		return false
-	}
-	parts := strings.Fields(strings.TrimSpace(message.Content))
-	if len(parts) == 0 || len(parts[0]) < 2 || !strings.HasPrefix(parts[0], "/") {
-		return false
-	}
-	if strings.EqualFold(strings.TrimPrefix(parts[0], "/"), "model") {
-		return strings.TrimSpace(result.ConfigID) != ""
-	}
-	return true
+	return replyoutcome.IsConfigurationCommandMessage(message, result)
 }
 
 // turnHadAgentOutput returns true when any message belonging to turnID is
@@ -825,23 +1022,7 @@ func isConfigurationCommandMessage(
 // turn that only emits those (or nothing at all) is still treated as empty.
 // User messages never count.
 func turnHadAgentOutput(msgs []*models.Message, turnID string) bool {
-	for _, m := range msgs {
-		if m == nil || m.TurnID != turnID || m.AuthorType != models.MessageAuthorAgent {
-			continue
-		}
-		switch m.Type {
-		case models.MessageTypeToolCall, models.MessageTypeToolEdit, models.MessageTypeToolRead,
-			models.MessageTypeToolSearch,
-			models.MessageTypeToolExecute, models.MessageTypeAgentPlan, models.MessageTypeTodo,
-			models.MessageTypePermissionRequest, models.MessageTypeClarificationRequest:
-			return true
-		case models.MessageTypeMessage, models.MessageTypeContent, "":
-			if strings.TrimSpace(m.Content) != "" {
-				return true
-			}
-		}
-	}
-	return false
+	return replyoutcome.HadAgentOutput(msgs, turnID)
 }
 
 // GetGitSnapshots retrieves git snapshots for a session
@@ -918,6 +1099,11 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 	if taskID == "" {
 		taskID = session.TaskID
 	}
+	task, taskErr := s.tasks.GetTask(ctx, taskID)
+	if taskErr != nil {
+		return nil, fmt.Errorf("load task for workspace recovery: %w", taskErr)
+	}
+	isAgentProject := task != nil && task.AgentProjectID != ""
 
 	// Get a provisional workspace path from the session's worktree(s). A
 	// classified durable task environment replaces this value because explicit
@@ -927,7 +1113,11 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 	// generic environment path before task-root metadata was persisted.
 	var workspacePath string
 	if len(session.Worktrees) > 1 {
-		workspacePath = filepath.Dir(session.Worktrees[0].WorktreePath)
+		if isAgentProject {
+			workspacePath = session.Worktrees[0].WorktreePath
+		} else {
+			workspacePath = filepath.Dir(session.Worktrees[0].WorktreePath)
+		}
 	} else if len(session.Worktrees) == 1 {
 		workspacePath = session.Worktrees[0].WorktreePath
 	}
@@ -953,7 +1143,10 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 	// Get ACP session ID and persisted session runtime settings from metadata.
 	var acpSessionID, sessionMode string
 	var runtimeConfig models.SessionRuntimeConfig
-	runtimeConfigOptionsSet := false
+	var explicitRuntimeConfigOptions map[string]string
+	var startingModel string
+	var startingConfigOptions map[string]string
+	var startingConfigOptionsSet, runtimeConfigOptionsSet bool
 	if session.Metadata != nil {
 		if id, ok := session.Metadata["acp_session_id"].(string); ok {
 			acpSessionID = id
@@ -968,6 +1161,7 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 			}
 		}
 		if overrides, ok := models.LoadSessionRuntimeConfigOverrides(session.Metadata); ok {
+			explicitRuntimeConfigOptions = maps.Clone(overrides.ConfigOptions)
 			if overrides.Model != "" {
 				runtimeConfig.Model = overrides.Model
 			}
@@ -984,24 +1178,43 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 			}
 		}
 		runtimeConfigOptionsSet = runtimeConfig.ConfigOptions != nil
+		if models.SessionStartingConfigCapturePending(session.Metadata) {
+			if seed, ok := models.LoadStartingConfigSeed(session.Metadata); ok {
+				startingModel = seed.Model
+				startingConfigOptions = maps.Clone(seed.ConfigOptions)
+				startingConfigOptionsSet = seed.ConfigOptions != nil
+			}
+		}
 	}
 
 	info := &lifecycle.WorkspaceInfo{
-		TaskID:                  taskID,
-		OwnerUserID:             s.workspaceOwnerUserIDForTask(ctx, taskID),
-		SessionID:               sessionID,
-		TaskEnvironmentID:       session.TaskEnvironmentID,
-		WorkspacePath:           workspacePath,
-		AgentProfileID:          session.AgentProfileID,
-		ExecutionProfileID:      session.ExecutionProfileID,
-		ExecutorProfileID:       session.ExecutorProfileID,
-		AgentID:                 agentID,
-		ACPSessionID:            acpSessionID,
-		SessionMode:             sessionMode,
-		RuntimeModel:            runtimeConfig.Model,
-		RuntimeConfigOptions:    runtimeConfig.ConfigOptions,
-		RuntimeConfigOptionsSet: runtimeConfigOptionsSet,
+		TaskID:                       taskID,
+		OwnerUserID:                  s.workspaceOwnerUserIDForTask(ctx, taskID),
+		SessionID:                    sessionID,
+		TaskEnvironmentID:            session.TaskEnvironmentID,
+		WorkspacePath:                workspacePath,
+		AgentProfileID:               session.AgentProfileID,
+		ExecutionProfileID:           session.ExecutionProfileID,
+		ExecutorProfileID:            session.ExecutorProfileID,
+		AgentID:                      agentID,
+		ACPSessionID:                 acpSessionID,
+		SessionMode:                  sessionMode,
+		RuntimeModel:                 runtimeConfig.Model,
+		RuntimeConfigOptions:         runtimeConfig.ConfigOptions,
+		RuntimeConfigOptionsSet:      runtimeConfigOptionsSet,
+		ExplicitRuntimeConfigOptions: explicitRuntimeConfigOptions,
+		StartingModel:                startingModel,
+		StartingConfigOptions:        startingConfigOptions,
+		StartingConfigOptionsSet:     startingConfigOptionsSet,
 	}
+	if task != nil {
+		info.AgentProjectID = task.AgentProjectID
+	}
+	projectWorkspace, err := s.resolveAgentProjectWorkspace(ctx, task)
+	if err != nil {
+		return nil, err
+	}
+	info.ProjectWorkspace = projectWorkspace
 	incarnationID, generation, err := s.workspaceDeliveryIdentity(ctx, session)
 	if err != nil {
 		return nil, err
@@ -1077,6 +1290,11 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 	if err != nil {
 		return nil, err
 	}
+	if info.ProjectWorkspace != nil {
+		if err := populateProjectWorkspacePaths(info, workspaceInventory); err != nil {
+			return nil, err
+		}
+	}
 
 	// Populate executor info for correct runtime selection and remote reconnection
 	running, err := s.executors.GetExecutorRunningBySessionID(ctx, sessionID)
@@ -1115,29 +1333,136 @@ func (s *Service) GetWorkspaceInfoForSession(ctx context.Context, taskID, sessio
 		}
 	}
 	if executorID != "" {
-		if err := s.applyWorkspaceExecutorRecord(ctx, sessionID, executorID, recordedKubernetes, info); err != nil {
+		if err := s.applyWorkspaceExecutorRecord(ctx, sessionID, executorID, recordedKubernetes, running != nil && running.Runtime == agentruntime.RuntimeSSH, info); err != nil {
 			return nil, err
 		}
 	}
-
 	mcpMode, err := s.resolveWorkspaceInfoMcpMode(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
 	info.McpMode = mcpMode
+	if err := s.projectDetachedLocalTaskWorkspace(ctx, session, taskEnv, info, running != nil); err != nil {
+		return nil, err
+	}
+	if err := s.projectInheritedLocalTaskWorkspace(ctx, session, taskEnv, info); err != nil {
+		return nil, err
+	}
+
+	if !isAgentProject && info.ExecutorType == string(models.ExecutorTypeWorktree) {
+		if path, layout, ok := models.ResolveNativeWorkspace(session, taskEnv); ok {
+			info.WorkspacePath, info.WorkspaceLayout = path, layout
+			info.NativeWorkspaceSelected = true
+		}
+	}
 
 	return info, nil
 }
 
-// resolveWorkspaceInfoMcpMode derives WorkspaceInfo.McpMode from taskID alone
-// (BUILD DECISION F14 / docs/specs/coordinator/system-design/copilot.md#fail-closed):
-// mcpmode.Coordinator for a coordinator-origin task, empty otherwise. A read
-// error other than "not found" fails the call; a missing task (ErrTaskNotFound
-// or a nil task) leaves the mode empty without error — such an instance starts
-// no agent, and the agent-starting call goes through the executor's own
-// fail-closed resolvers instead. Deliberately independent of
-// populateWorkspaceRepositorySpecs's own gated task lookup, which must keep
-// failing on ErrTaskNotFound.
+func (s *Service) resolveAgentProjectWorkspace(
+	ctx context.Context,
+	task *models.Task,
+) (*lifecycle.ProjectWorkspaceAccess, error) {
+	if task == nil || task.AgentProjectID == "" {
+		return nil, nil
+	}
+	if s.agentProjectContextPathResolver == nil {
+		return nil, errors.New("project context path resolver is unavailable")
+	}
+	contextPath, err := s.agentProjectContextPathResolver(task.AgentProjectID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve project context path: %w", err)
+	}
+	primaryRepositoryID, err := s.resolveAgentProjectPrimaryRepositoryID(ctx, task)
+	if err != nil {
+		return nil, err
+	}
+	return &lifecycle.ProjectWorkspaceAccess{
+		ContextPath: contextPath, PrimaryRepositoryID: primaryRepositoryID,
+	}, nil
+}
+
+func (s *Service) resolveAgentProjectPrimaryRepositoryID(ctx context.Context, task *models.Task) (string, error) {
+	if s.agentProjectPrimaryRepositoryIDResolver == nil {
+		return "", nil
+	}
+	primaryRepositoryID, err := s.agentProjectPrimaryRepositoryIDResolver(ctx, task.WorkspaceID, task.AgentProjectID)
+	if err != nil {
+		return "", fmt.Errorf("resolve project primary repository: %w", err)
+	}
+	if task.AgentProjectTier == models.AgentProjectTierCoordinator {
+		return primaryRepositoryID, nil
+	}
+	// Workers can be assigned a subset that excludes the project primary.
+	repositories, err := s.taskRepos.ListTaskRepositories(ctx, task.ID)
+	if err != nil {
+		return "", fmt.Errorf("list worker repositories: %w", err)
+	}
+	for _, repository := range repositories {
+		if repository.RepositoryID == primaryRepositoryID {
+			return primaryRepositoryID, nil
+		}
+	}
+	if len(repositories) > 0 {
+		return repositories[0].RepositoryID, nil
+	}
+	return primaryRepositoryID, nil
+}
+
+func populateProjectWorkspacePaths(info *lifecycle.WorkspaceInfo, inventory []*models.TaskEnvironmentRepo) error {
+	info.WorkspacePath = ""
+	populatePathsFromProjectRepositories(info)
+	if len(info.ProjectWorkspace.RepositoryWorktreePaths) == 0 {
+		populatePathsFromInventory(info, inventory)
+	}
+	if info.ProjectWorkspace.PrimaryRepositoryID != "" && info.WorkspacePath == "" {
+		return fmt.Errorf("primary project repository %q has no workspace worktree", info.ProjectWorkspace.PrimaryRepositoryID)
+	}
+	return nil
+}
+
+func populatePathsFromProjectRepositories(info *lifecycle.WorkspaceInfo) {
+	for _, repository := range info.WorkspaceRepositories {
+		if repository.WorktreePath != "" {
+			info.ProjectWorkspace.RepositoryWorktreePaths = append(
+				info.ProjectWorkspace.RepositoryWorktreePaths,
+				repository.WorktreePath,
+			)
+		}
+		info.WorkspacePath = chooseProjectWorkspacePath(
+			info.WorkspacePath, repository.WorktreePath, repository.RepositoryID, info.ProjectWorkspace.PrimaryRepositoryID,
+		)
+	}
+}
+
+func populatePathsFromInventory(info *lifecycle.WorkspaceInfo, inventory []*models.TaskEnvironmentRepo) {
+	for _, worktree := range inventory {
+		if worktree == nil || worktree.WorktreePath == "" {
+			continue
+		}
+		info.ProjectWorkspace.RepositoryWorktreePaths = append(
+			info.ProjectWorkspace.RepositoryWorktreePaths,
+			worktree.WorktreePath,
+		)
+		info.WorkspacePath = chooseProjectWorkspacePath(
+			info.WorkspacePath, worktree.WorktreePath, worktree.RepositoryID, info.ProjectWorkspace.PrimaryRepositoryID,
+		)
+	}
+}
+
+func chooseProjectWorkspacePath(current, candidate, repositoryID, primaryRepositoryID string) string {
+	if candidate == "" {
+		return current
+	}
+	if repositoryID == primaryRepositoryID && primaryRepositoryID != "" {
+		return candidate
+	}
+	if current == "" && primaryRepositoryID == "" {
+		return candidate
+	}
+	return current
+}
+
 func (s *Service) resolveWorkspaceInfoMcpMode(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
 		return "", nil
@@ -1149,10 +1474,7 @@ func (s *Service) resolveWorkspaceInfoMcpMode(ctx context.Context, taskID string
 		}
 		return "", fmt.Errorf("get workspace task for mcp mode: %w", err)
 	}
-	if task == nil {
-		return "", nil
-	}
-	if task.Origin == models.TaskOriginCoordinator {
+	if task != nil && task.Origin == models.TaskOriginCoordinator {
 		return mcpmode.Coordinator, nil
 	}
 	return "", nil
@@ -1161,7 +1483,7 @@ func (s *Service) resolveWorkspaceInfoMcpMode(ctx context.Context, taskID string
 func (s *Service) applyWorkspaceExecutorRecord(
 	ctx context.Context,
 	sessionID, executorID string,
-	recordedKubernetes bool,
+	recordedKubernetes, retainedSSH bool,
 	info *lifecycle.WorkspaceInfo,
 ) error {
 	exec, err := s.executors.GetExecutor(ctx, executorID)
@@ -1185,10 +1507,7 @@ func (s *Service) applyWorkspaceExecutorRecord(
 		return fmt.Errorf("restore Kubernetes workspace executor %q: executor is no longer Kubernetes", executorID)
 	}
 	info.ExecutorType = string(exec.Type)
-	// Only stable SSH connection/profile keys fill missing metadata. A retained
-	// Kubernetes row instead keeps resource inventory while current connection
-	// config authoritatively replaces every connection key.
-	if exec.Type == models.ExecutorTypeSSH {
+	if exec.Type == models.ExecutorTypeSSH && !retainedSSH {
 		mergeExecutorConfigMetadata(info, exec.Config)
 	}
 	if exec.Type == models.ExecutorTypeKubernetes {
@@ -1473,71 +1792,149 @@ func taskRepositoryPRNumber(metadata map[string]interface{}) int {
 	return 0
 }
 
-// PersistSessionRuntimeModel records the session's selected ACP model.
-func (s *Service) PersistSessionRuntimeModel(ctx context.Context, sessionID, modelID string) error {
+// PersistSessionRuntimeModel records the selected ACP model for its route owner.
+func (s *Service) PersistSessionRuntimeModel(
+	ctx context.Context,
+	sessionID, modelID string,
+	owner models.SessionRuntimeConfigOwner,
+) error {
 	if modelID == "" {
 		return nil
 	}
-	if err := s.updateSessionRuntimeConfigOverrides(ctx, sessionID, func(cfg *models.SessionRuntimeConfig) {
+	if err := s.updateSessionRuntimeConfigOverrides(ctx, sessionID, owner, func(_ map[string]interface{}, cfg, prefs *models.SessionRuntimeConfig) {
 		cfg.Model = modelID
+		delete(cfg.ConfigOptions, runtimeModelConfigID)
+		prefs.Model = modelID
+		delete(prefs.ConfigOptions, runtimeModelConfigID)
 	}); err != nil {
 		return err
 	}
 	return s.resetContextWindow(ctx, sessionID)
 }
 
-// PersistSessionRuntimeMode records the session's selected ACP permission mode.
-func (s *Service) PersistSessionRuntimeMode(ctx context.Context, sessionID, modeID string) error {
+// PersistSessionRuntimeMode records the selected ACP permission mode for its route owner.
+func (s *Service) PersistSessionRuntimeMode(
+	ctx context.Context,
+	sessionID, modeID string,
+	owner models.SessionRuntimeConfigOwner,
+) error {
 	if modeID == "" {
 		return nil
 	}
-	if err := s.sessions.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeySessionMode, modeID); err != nil {
-		return err
-	}
-	return s.updateSessionRuntimeConfigOverrides(ctx, sessionID, func(cfg *models.SessionRuntimeConfig) {
+	return s.updateSessionRuntimeConfigOverrides(ctx, sessionID, owner, func(metadata map[string]interface{}, cfg, _ *models.SessionRuntimeConfig) {
 		cfg.Mode = modeID
+		metadata[models.SessionMetaKeySessionMode] = modeID
 	})
 }
 
-// PersistSessionRuntimeConfigOption records a selected dynamic ACP config option.
-func (s *Service) PersistSessionRuntimeConfigOption(ctx context.Context, sessionID, configID, value string) error {
-	if configID == "" {
+// PersistSessionRuntimeConfigOption records an ACP option for its route owner.
+func (s *Service) PersistSessionRuntimeConfigOption(
+	ctx context.Context,
+	sessionID, configID, value string,
+	owner models.SessionRuntimeConfigOwner,
+) error {
+	return s.PersistSessionRuntimeConfigOptionWithCategory(ctx, sessionID, configID, "", value, owner)
+}
+
+// PersistSessionRuntimeConfigOptionWithCategory persists a config option while
+// treating any selector in the model category as the manual model preference,
+// even when the provider exposes the model option under an alias ID.
+func (s *Service) PersistSessionRuntimeConfigOptionWithCategory(
+	ctx context.Context,
+	sessionID, configID, category, value string,
+	owner models.SessionRuntimeConfigOwner,
+) error {
+	if configID == "" || configID == "mode" {
 		return nil
 	}
-	if err := s.updateSessionRuntimeConfigOverrides(ctx, sessionID, func(cfg *models.SessionRuntimeConfig) {
+	isModel := configID == runtimeModelConfigID || strings.EqualFold(strings.TrimSpace(category), runtimeModelConfigID)
+	if isModel && value == "" {
+		return nil
+	}
+	if err := s.updateSessionRuntimeConfigOverrides(ctx, sessionID, owner, func(_ map[string]interface{}, cfg, prefs *models.SessionRuntimeConfig) {
+		if isModel {
+			cfg.Model = value
+			delete(cfg.ConfigOptions, configID)
+			delete(cfg.ConfigOptions, runtimeModelConfigID)
+			prefs.Model = value
+			delete(prefs.ConfigOptions, configID)
+			delete(prefs.ConfigOptions, runtimeModelConfigID)
+			return
+		}
 		if cfg.ConfigOptions == nil {
 			cfg.ConfigOptions = make(map[string]string)
 		}
 		cfg.ConfigOptions[configID] = value
-		if configID == runtimeModelConfigID {
-			cfg.Model = value
+		if value != "" {
+			if prefs.ConfigOptions == nil {
+				prefs.ConfigOptions = make(map[string]string)
+			}
+			prefs.ConfigOptions[configID] = value
 		}
 	}); err != nil {
 		return err
 	}
-	if configID == runtimeModelConfigID {
+	if isModel {
 		return s.resetContextWindow(ctx, sessionID)
 	}
 	return nil
 }
 
-func (s *Service) updateSessionRuntimeConfigOverrides(ctx context.Context, sessionID string, mutate func(*models.SessionRuntimeConfig)) error {
+func (s *Service) updateSessionRuntimeConfigOverrides(
+	ctx context.Context,
+	sessionID string,
+	owner models.SessionRuntimeConfigOwner,
+	mutate func(map[string]interface{}, *models.SessionRuntimeConfig, *models.SessionRuntimeConfig),
+) error {
+	writer, ok := s.sessions.(sessionRuntimeConfigRouteWriter)
+	if !ok {
+		return errors.New("session repository does not support route-guarded runtime configuration updates")
+	}
 	s.runtimeOverridesMu.Lock()
 	defer s.runtimeOverridesMu.Unlock()
 
-	session, err := s.sessions.GetTaskSession(ctx, sessionID)
+	changed, err := writer.UpdateTaskSessionRuntimeConfigIfCurrentRoute(ctx, sessionID, owner, func(metadata map[string]interface{}) {
+		cfg, _ := models.LoadSessionRuntimeConfigOverrides(metadata)
+		prefs, _ := models.LoadUserSessionSettings(metadata)
+		mutate(metadata, &cfg, &prefs)
+		normalizeUserSessionSettings(&prefs)
+		storeSessionRuntimeConfig(metadata, models.SessionMetaKeyRuntimeConfigOverrides, cfg)
+		storeSessionRuntimeConfig(metadata, models.SessionMetaKeyUserSessionSettings, prefs)
+	})
 	if err != nil {
 		return err
 	}
-	if session == nil {
-		return fmt.Errorf("agent session not found: %s", sessionID)
+	if !changed {
+		return ErrSessionRuntimeConfigRouteChanged
 	}
-	cfg, _ := models.LoadSessionRuntimeConfigOverrides(session.Metadata)
-	mutate(&cfg)
+	return nil
+}
+
+func normalizeUserSessionSettings(settings *models.SessionRuntimeConfig) {
+	if settings == nil {
+		return
+	}
+	settings.Mode = ""
+	if len(settings.ConfigOptions) == 0 {
+		settings.ConfigOptions = nil
+		return
+	}
+	if value := strings.TrimSpace(settings.ConfigOptions[runtimeModelConfigID]); value != "" && settings.Model == "" {
+		settings.Model = value
+	}
+	delete(settings.ConfigOptions, runtimeModelConfigID)
+	delete(settings.ConfigOptions, "mode")
+	if len(settings.ConfigOptions) == 0 {
+		settings.ConfigOptions = nil
+	}
+}
+
+func storeSessionRuntimeConfig(metadata map[string]interface{}, key string, cfg models.SessionRuntimeConfig) {
 	if cfg.IsZero() {
-		return nil
+		delete(metadata, key)
+		return
 	}
-	return s.sessions.SetSessionMetadataKey(ctx, sessionID, models.SessionMetaKeyRuntimeConfigOverrides, cfg)
+	metadata[key] = cfg
 }
 
 func applyTaskEnvironmentToWorkspaceInfo(info *lifecycle.WorkspaceInfo, env *models.TaskEnvironment) {
@@ -1594,19 +1991,8 @@ func ensureWorkspaceMetadata(info *lifecycle.WorkspaceInfo) map[string]interface
 	return info.Metadata
 }
 
-// mergeExecutorConfigMetadata projects an SSH executor record's stable
-// connection/profile config keys (e.g. ssh_host, ssh_host_alias,
-// ssh_host_fingerprint, ssh_user) into the workspace metadata WITHOUT
-// overwriting values already present — a live ExecutorRunning record carries
-// authoritative per-session values (remote dirs/ports) and must win. This is
-// the fallback that lets terminal-state SSH sessions open a terminal / restore
-// the workspace when no running record exists.
-//
-// It filters through lifecycle.FilterSSHWorkspaceFallbackConfig rather than the
-// general persistent-metadata allowlist so that (a) alias-only executors
-// (ssh_host_alias, no ssh_host) are preserved, and (b) session-scoped runtime
-// keys (remote agentctl port/PID/session dir) can never be projected — those
-// would make a restore reattach to a stale/dead remote instance.
+// mergeExecutorConfigMetadata restores the shared selector and shell
+// settings for a workspace with no retained SSH execution.
 func mergeExecutorConfigMetadata(info *lifecycle.WorkspaceInfo, config map[string]string) {
 	filtered := lifecycle.FilterSSHWorkspaceFallbackConfig(config)
 	if filtered == nil {
@@ -1629,6 +2015,7 @@ func mergeKubernetesExecutorConfigMetadata(info *lifecycle.WorkspaceInfo, config
 		lifecycle.MetadataKeyKubernetesKubeContext,
 		lifecycle.MetadataKeyKubernetesConfigNamespace,
 		lifecycle.MetadataKeyKubernetesRequestTimeoutSeconds,
+		lifecycle.MetadataKeyKubernetesTransport,
 	} {
 		dst[key] = config[key]
 	}

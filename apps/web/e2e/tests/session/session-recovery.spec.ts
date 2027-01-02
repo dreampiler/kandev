@@ -1,8 +1,10 @@
+import { verifyQueuedHandoffRecovery } from "../../helpers/queued-handoff-recovery";
+import { revealTurnRow } from "../../helpers/chat-activity";
 import { type Page } from "@playwright/test";
 import { test, expect } from "../../fixtures/test-base";
 import type { SeedData } from "../../fixtures/test-base";
 import type { ApiClient } from "../../helpers/api-client";
-import { waitForSessionState } from "../../helpers/session";
+import { waitForLatestSessionDone, waitForSessionState } from "../../helpers/session";
 import { SessionPage } from "../../pages/session-page";
 import {
   cleanupDelayedResumeFixture,
@@ -56,6 +58,14 @@ async function seedTaskWithSession(
   });
 
   if (!task.session_id) throw new Error("createTaskWithAgent did not return a session_id");
+
+  await waitForLatestSessionDone(
+    apiClient,
+    task.id,
+    1,
+    `wait for ${title} initial turn to finish`,
+    60_000,
+  );
 
   await testPage.goto(`/t/${task.id}`);
 
@@ -119,6 +129,12 @@ test.describe("Session recovery", () => {
         // the delayed mock agent. This is the browser path that used to leave a
         // resume continuation alive after cancellation.
         await expect(fixture.session.cancelAgentButton()).toBeVisible({ timeout: 15_000 });
+        await expect(
+          fixture.session.activeChat().getByText(/delaying resume for session .* by 15s/),
+        ).toBeVisible({ timeout: 15_000 });
+        // The running subprocess already captured its delayed-load environment.
+        // Remove the delay before cancellation so the retry uses the normal path.
+        await apiClient.updateAgentProfile(fixture.delayedProfileId, { env_vars: [] });
         await fixture.session.cancelAgentButton().click();
         await waitForSessionState(apiClient, {
           taskId: fixture.task.id,
@@ -137,8 +153,6 @@ test.describe("Session recovery", () => {
           fixture.identity.sessionId,
           90_000,
         );
-        // Delay only the cancelled process; the new process uses the normal resume path.
-        await apiClient.updateAgentProfile(fixture.delayedProfileId, { env_vars: [] });
         await fixture.session.composerReady();
         await fixture.session.sendMessage("/e2e:simple-message");
         await fixture.session.expectChatResponseVisible("simple mock response", 1, {
@@ -305,7 +319,6 @@ test.describe("Session recovery", () => {
       // @covers AC-TASKS-RESUME-PROMPT-QUEUE-001.8
       await testPage.reload();
       await fixture.session.waitForLoad();
-      await waitForQueuedCount(apiClient, fixture.identity, 1);
 
       await waitForSessionReady(testPage, apiClient, fixture.task.id, fixture.identity.sessionId);
 
@@ -332,8 +345,8 @@ test.describe("Session recovery", () => {
     const contextIndicators = testPage.getByRole("button", { name: /^Context window:/ });
     await expect(contextRing).toBeVisible();
 
-    // Click reset context button — confirmation dialog should appear
-    await session.resetContextButton().click();
+    const resetContext = await session.showResetContextButton();
+    await resetContext.click();
     await expect(session.resetContextConfirm()).toBeVisible();
 
     // Confirm the reset
@@ -344,7 +357,7 @@ test.describe("Session recovery", () => {
 
     // Agent should restart and become idle again
     await expect(session.idleInput()).toBeVisible({ timeout: 30_000 });
-    await expect(session.resetContextButton()).toBeVisible();
+    await session.showResetContextButton();
     await expect(contextIndicators).toHaveCount(0, { timeout: 30_000 });
 
     // The ring should return only after the agent reports fresh usage.
@@ -369,13 +382,13 @@ test.describe("Session recovery", () => {
     await session.sendMessage("/crash");
 
     // Recovery buttons should appear
-    await expect(session.recoveryFreshButton()).toBeVisible({
+    await expect(await session.recoveryAction("recovery-fresh-button")).toBeVisible({
       timeout: CRASH_RECOVERY_TIMEOUT,
     });
     await expect(session.recoveryResumeButton()).toBeVisible();
 
     // Click "Start fresh session"
-    await session.recoveryFreshButton().click();
+    await (await session.recoveryAction("recovery-fresh-button")).click();
 
     // Native session resume can move directly from recovery into an editable
     // replacement session, so assert stable readiness instead of a transient
@@ -426,7 +439,7 @@ test.describe("Session recovery", () => {
     // before the fix it came back until the next message flipped the session to
     // RUNNING, without the user ever typing anything.
     await expect(session.recoveryResumeButton()).toHaveCount(0);
-    await expect(session.recoveryFreshButton()).toHaveCount(0);
+    await session.expectRecoveryActionAbsent("recovery-fresh-button");
 
     // Reload: the card is persisted, so a fix that only remembered the click in
     // component state would resurrect it here (this is also what the user hits
@@ -439,11 +452,10 @@ test.describe("Session recovery", () => {
     // for it removes the race where a fast hydration outruns the WS history.
     // (session.waitForChatIdle is unusable here — it clicks a visible Resume
     // button, which would hide the very regression this asserts.)
-    await expect(testPage.getByText(/Resumed agent|Started agent/i).first()).toBeVisible({
-      timeout: 30_000,
-    });
+    const chat = session.activeChat();
+    await revealTurnRow(chat, chat.getByText(/Resumed agent|Started agent/i).first(), false);
     await expect(session.recoveryResumeButton()).toHaveCount(0);
-    await expect(session.recoveryFreshButton()).toHaveCount(0);
+    await session.expectRecoveryActionAbsent("recovery-fresh-button");
 
     // Verify the resumed agent works after recovery.
     await session.sendMessage("/e2e:simple-message");
@@ -496,4 +508,14 @@ test.describe("Session recovery", () => {
       await apiClient.deleteAgentProfile(profile.id, true).catch(() => undefined);
     }
   });
+});
+
+test("uncertain queued delivery requires explicit resume", async ({
+  testPage,
+  apiClient,
+  seedData,
+  backend,
+}) => {
+  test.setTimeout(150000);
+  await verifyQueuedHandoffRecovery(testPage, apiClient, seedData, backend, false);
 });

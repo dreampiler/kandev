@@ -12,6 +12,7 @@ import type { SeedData } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 import type { ApiClient } from "../../helpers/api-client";
 import { waitForFiniteAnimations } from "../../helpers/animations";
+import { PrAssetCapture } from "../../helpers/pr-asset-capture";
 import { makePRCheckRun, makePRWorkflowRun } from "../../helpers/pr-checks";
 import type { Locator, Page } from "@playwright/test";
 
@@ -78,6 +79,8 @@ type SeedTaskArgs = {
   seedData: SeedData;
   title: string;
   description?: string;
+  repoName?: string;
+  prNumber?: number;
   prOverrides?: Partial<Parameters<ApiClient["mockGitHubAssociateTaskPR"]>[0]>;
 };
 
@@ -86,6 +89,8 @@ async function seedTaskWithPR({
   seedData,
   title,
   description = "/e2e:simple-message",
+  repoName = REPO,
+  prNumber = PR_NUMBER,
   prOverrides = {},
 }: SeedTaskArgs): Promise<string> {
   await apiClient.mockGitHubReset();
@@ -105,9 +110,9 @@ async function seedTaskWithPR({
     workspace_id: seedData.workspaceId,
     task_id: task.id,
     owner: OWNER,
-    repo: REPO,
-    pr_number: PR_NUMBER,
-    pr_url: PR_URL,
+    repo: repoName,
+    pr_number: prNumber,
+    pr_url: `https://github.com/${OWNER}/${repoName}/pull/${prNumber}`,
     pr_title: "Add mobile CI drawer",
     head_branch: "feat/mobile-drawer",
     base_branch: "main",
@@ -166,6 +171,63 @@ async function openTask(testPage: import("@playwright/test").Page, taskId: strin
   return session;
 }
 
+async function expectLongMobilePRTab(tab: Locator, repo: string, number: number) {
+  await expect(tab).toHaveAttribute("title", `${OWNER}/${repo} #${number}`);
+  await expect(tab.getByText(repo)).toHaveCount(0);
+  const numberLabel = tab.getByText(`#${number}`, { exact: true });
+  await expect(numberLabel).toBeVisible();
+  expect(
+    await numberLabel.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        bounds.x + bounds.width / 2,
+        bounds.y + bounds.height / 2,
+      );
+      return hit?.closest('[role="tab"]') === element.closest('[role="tab"]');
+    }),
+  ).toBe(true);
+}
+
+async function expectPhoneHeaderTarget(page: Page, drawer: Locator, target: Locator) {
+  const [targetBox, wrapperBox] = await Promise.all([
+    target.boundingBox(),
+    drawer.locator("[data-vaul-no-drag]").boundingBox(),
+  ]);
+  expect(targetBox).not.toBeNull();
+  expect(wrapperBox).not.toBeNull();
+  expect(targetBox!.width).toBeGreaterThanOrEqual(44);
+  expect(targetBox!.height).toBeGreaterThanOrEqual(44);
+  expect(targetBox!.x).toBeGreaterThanOrEqual(wrapperBox!.x);
+  expect(targetBox!.x + targetBox!.width).toBeLessThanOrEqual(wrapperBox!.x + wrapperBox!.width);
+  expect(targetBox!.y).toBeGreaterThanOrEqual(wrapperBox!.y);
+  expect(targetBox!.y + targetBox!.height).toBeLessThanOrEqual(wrapperBox!.y + wrapperBox!.height);
+  expect(
+    await target.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      return (
+        document
+          .elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+          ?.closest("button") === element
+      );
+    }),
+  ).toBe(true);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+    ),
+  ).toBe(true);
+}
+
+function waitForTaskPRDeleteResponse(page: Page) {
+  return page.waitForResponse((response) => {
+    const request = response.request();
+    return (
+      request.method() === "DELETE" &&
+      new URL(response.url()).pathname.startsWith("/api/v1/github/task-prs/")
+    );
+  });
+}
+
 test.describe("mobile PR CI chip drawer", () => {
   // @covers AC-INTEGRATIONS-GITHUB-PR-DISCLOSURE-001.2/.3/.4/.6
   test("keeps the mobile PR action fixed through loading and scrolling", async ({
@@ -213,6 +275,26 @@ test.describe("mobile PR CI chip drawer", () => {
         });
       await expect(drawer.getByTestId("pr-popover-updating")).toHaveText("A atualizar…");
       expect(await footerFits()).toBe(true);
+
+      // The details region must shrink inside a short cold drawer instead of
+      // pushing the footer past the drawer or the viewport.
+      await testPage.setViewportSize({ width: 320, height: 240 });
+      await waitForFiniteAnimations(drawer);
+      const shortWrapper = await drawer.locator("[data-vaul-no-drag]").boundingBox();
+      const shortFooter = await footer.boundingBox();
+      expect(shortWrapper).not.toBeNull();
+      expect(shortFooter).not.toBeNull();
+      expect(shortFooter!.height).toBeGreaterThan(0);
+      expect(shortFooter!.y + shortFooter!.height).toBeLessThanOrEqual(
+        shortWrapper!.y + shortWrapper!.height + 1,
+      );
+      expect(shortFooter!.y + shortFooter!.height).toBeLessThanOrEqual(240);
+      expect(
+        (await drawer.getByTestId("pr-popover-scroll-body").boundingBox())!.height,
+      ).toBeGreaterThan(0);
+      await testPage.setViewportSize({ width: 320, height: 844 });
+      await waitForFiniteAnimations(drawer);
+
       const link = drawer.getByTestId("pr-popover-pr-link");
       await expect(link).toBeVisible();
       const before = await link.boundingBox();
@@ -346,12 +428,17 @@ test.describe("mobile PR CI chip drawer", () => {
 
     await session.tapPRStatusChip();
     const drawer = session.prStatusChipDrawer();
+    await drawer.getByTestId("pr-ci-automation-trigger").tap();
     await expect(
       drawer.getByRole("switch", { name: "Auto-fix CI and address comments" }),
     ).toBeVisible();
     await expect(
       drawer.getByRole("switch", { name: "Auto-merge or requeue when ready" }),
     ).toBeVisible();
+    const reviewFollowUp = drawer.getByTestId("ci-review-follow-up-trigger");
+    if ((await reviewFollowUp.getAttribute("aria-expanded")) !== "true") {
+      await reviewFollowUp.tap();
+    }
     await expect(drawer.getByRole("switch", { name: "Your review is requested" })).toBeVisible();
     await expect(drawer.getByRole("switch", { name: "PR merged" })).toBeVisible();
     await expect(drawer.getByRole("switch", { name: "PR closed without merging" })).toBeVisible();
@@ -398,6 +485,18 @@ test.describe("mobile PR CI chip drawer", () => {
         review_state: "approved",
         review_count: 1,
       },
+    });
+    await apiClient.mockGitHubSeedPRFeedback({
+      owner: OWNER,
+      repo: REPO,
+      pr_number: PR_NUMBER,
+      reviews: [{ id: 1, author: "reviewer", state: "APPROVED" }],
+      checks: ["Lint", "Build", "Unit tests", "Browser tests"].map((name) => ({
+        name,
+        status: "completed",
+        conclusion: "success",
+        html_url: "",
+      })),
     });
     const session = await openTask(testPage, taskId);
 
@@ -544,7 +643,7 @@ test.describe("mobile PR CI chip drawer", () => {
     await expect(session.prStatusChipDrawer()).toHaveCount(0, { timeout: 5_000 });
   });
 
-  test("unlink control works inside the multi-PR drawer with a touch-sized target", async ({
+  test("actions menu unlinks from the multi-PR drawer with a touch-sized target", async ({
     testPage,
     apiClient,
     seedData,
@@ -571,8 +670,8 @@ test.describe("mobile PR CI chip drawer", () => {
       timeout: 15_000,
     });
     await session.tapPRStatusChip();
-    const removeFirst = session.prMultiPopoverRemove(OWNER, REPO, PR_NUMBER);
-    await expect(removeFirst).toBeVisible();
+    const actions = session.prPopoverActions();
+    await expect(actions).toBeVisible();
     await waitForFiniteAnimations(session.prStatusChipDrawer());
     const tabs = session.prStatusChipDrawer().getByTestId("pr-multi-popover-tabs");
     expect(await tabs.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
@@ -592,26 +691,11 @@ test.describe("mobile PR CI chip drawer", () => {
     await expect(longTab).toHaveAttribute("aria-selected", "true");
     await tabs.getByRole("tab").filter({ hasText: "#99" }).tap();
     await prCapture.screenshot("mobile-pr-unlink-drawer", {
-      caption: "Mobile multi-PR drawer with visible unlink controls inside the tabs",
+      caption: "Mobile multi-PR drawer with number-only tabs and the PR actions menu",
     });
-    const { button, tab } = await removeFirst.evaluate((element) => {
-      const getBounds = (node: Element) => {
-        const { x, y, width, height } = node.getBoundingClientRect();
-        return { x, y, width, height };
-      };
-      return {
-        button: getBounds(element),
-        tab: element.parentElement ? getBounds(element.parentElement) : null,
-      };
-    });
-    expect(tab).not.toBeNull();
-    expect(button.height).toBeGreaterThanOrEqual(44);
-    expect(button.width).toBeGreaterThanOrEqual(44);
-    expect(button.x).toBeGreaterThanOrEqual(tab!.x);
-    expect(button.y).toBeGreaterThanOrEqual(tab!.y);
-    expect(button.x + button.width).toBeLessThanOrEqual(tab!.x + tab!.width);
-    expect(button.y + button.height).toBeLessThanOrEqual(tab!.y + tab!.height);
-    await removeFirst.tap();
+    await expectPhoneHeaderTarget(testPage, session.prStatusChipDrawer(), actions);
+    await actions.tap();
+    await session.prMultiPopoverRemove(OWNER, REPO, PR_NUMBER).tap();
 
     await expect(session.prStatusChip()).toHaveAttribute("data-pr-number", "100");
     await expect(session.prStatusChip()).toBeFocused();
@@ -629,7 +713,7 @@ test.describe("mobile PR CI chip drawer", () => {
     await expect(reloaded.prStatusChip()).toHaveAttribute("data-pr-number", "100");
   });
 
-  test("keeps a terminal sibling unlinkable on touch", async ({
+  test("unlinks a terminal PR from the actions menu on touch", async ({
     testPage,
     apiClient,
     seedData,
@@ -649,7 +733,11 @@ test.describe("mobile PR CI chip drawer", () => {
       timeout: 15_000,
     });
     await session.tapPRStatusChip();
+    const mergedTab = session.prMultiPopoverTab(OWNER, REPO, PR_NUMBER);
+    await mergedTab.tap();
+    await expect(mergedTab).toHaveAttribute("aria-selected", "true");
 
+    await session.prPopoverActions().tap();
     const removeMerged = session.prMultiPopoverRemove(OWNER, REPO, PR_NUMBER);
     await expect(removeMerged).toBeVisible();
     await removeMerged.tap();
@@ -805,26 +893,115 @@ test.describe("mobile PR CI chip drawer", () => {
     await session.prStatusChipDrawerClose().tap();
     await expect(session.prStatusChipDrawer()).toHaveCount(0);
   });
-  test("many PR tabs keep the action reachable on a short phone", async ({
+  test("pins an appearing merge action above the phone drawer footer", async ({
     testPage,
     apiClient,
     seedData,
   }) => {
     test.setTimeout(120_000);
-    await testPage.setViewportSize({ width: 320, height: 480 });
+    await testPage.setViewportSize({ width: 320, height: 640 });
+    const taskId = await seedTaskWithPR({
+      apiClient,
+      seedData,
+      title: "Pinned mobile merge action",
+      prOverrides: {
+        checks_state: "failure",
+        checks_total: 66,
+        checks_passing: 0,
+        mergeable_state: "clean",
+        review_state: "",
+        review_count: 0,
+        pending_review_count: 0,
+      },
+    });
+    await apiClient.mockGitHubSetRepositoryDetails(OWNER, REPO, true);
+    await apiClient.mockGitHubSeedPRFeedback({
+      owner: OWNER,
+      repo: REPO,
+      pr_number: PR_NUMBER,
+      checks: Array.from({ length: 24 }, (_, index) => ({
+        name: `Workflow ${index + 1} / test`,
+        status: "in_progress",
+        html_url: "",
+      })),
+    });
+    const session = await openTask(testPage, taskId);
+    await session.tapPRStatusChip();
+    const drawer = session.prStatusChipDrawer();
+    await waitForFiniteAnimations(drawer);
+    const body = drawer.getByTestId("pr-popover-scroll-body");
+    const link = drawer.getByTestId("pr-popover-pr-link");
+    const footer = drawer.getByTestId("pr-popover-footer");
+    await expect(drawer.getByTestId("pr-merge-button")).toHaveCount(0);
+    const linkBefore = await link.boundingBox();
+    const bodyBefore = await body.boundingBox();
+    expect(linkBefore).not.toBeNull();
+    expect(bodyBefore).not.toBeNull();
+
+    // A later task-PR update makes the merge action available while the drawer
+    // stays open. The fixed row must appear above the footer, not in the body.
+    await apiClient.mockGitHubAssociateTaskPR({
+      workspace_id: seedData.workspaceId,
+      task_id: taskId,
+      owner: OWNER,
+      repo: REPO,
+      pr_number: PR_NUMBER,
+      pr_url: PR_URL,
+      pr_title: "Add mobile CI drawer",
+      head_branch: "feat/mobile-drawer",
+      base_branch: "main",
+      author_login: "test-user",
+      state: "open",
+      checks_state: "success",
+      checks_total: 66,
+      checks_passing: 66,
+      mergeable_state: "clean",
+      review_state: "",
+      review_count: 0,
+      pending_review_count: 0,
+    });
+    const merge = drawer.getByTestId("pr-merge-button");
+    await expect(merge).toBeVisible();
+    await waitForFiniteAnimations(drawer);
+    const mergeBox = await merge.boundingBox();
+    const bodyAfter = await body.boundingBox();
+    const footerAfter = await footer.boundingBox();
+    expect(mergeBox).not.toBeNull();
+    expect(bodyAfter).not.toBeNull();
+    expect(footerAfter).not.toBeNull();
+    expect(mergeBox!.height).toBeGreaterThanOrEqual(44);
+    expect(mergeBox!.y).toBeGreaterThanOrEqual(bodyAfter!.y + bodyAfter!.height - 1);
+    expect(mergeBox!.y + mergeBox!.height).toBeLessThanOrEqual(footerAfter!.y + 1);
+    expect(Math.abs((await link.boundingBox())!.y - linkBefore!.y)).toBeLessThanOrEqual(1);
+    expect(bodyAfter!.height).toBeLessThanOrEqual(bodyBefore!.height + 1);
+    expect(await body.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(
+      true,
+    );
+  });
+
+  test("many PR tabs keep the fixed action reachable on Pixel 5 and short viewports", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const capture = new PrAssetCapture(testPage, testInfo.file, { captureKey: "long-tabs" });
+    const longRepo = "platform-gst-apps-codebusters-web-dashboard";
     const taskId = await seedTaskWithPR({
       apiClient,
       seedData,
       title: "Short phone with many PRs",
+      repoName: longRepo,
+      prOverrides: { checks_state: "failure", checks_total: 2, checks_passing: 0 },
     });
     const associate = async (number: number) => {
       await apiClient.mockGitHubAssociateTaskPR({
         workspace_id: seedData.workspaceId,
         task_id: taskId,
         owner: OWNER,
-        repo: REPO,
+        repo: longRepo,
         pr_number: number,
-        pr_url: `https://github.com/${OWNER}/${REPO}/pull/${number}`,
+        pr_url: `https://github.com/${OWNER}/${longRepo}/pull/${number}`,
         pr_title: `Additional PR ${number}`,
         head_branch: `feature/${number}`,
         base_branch: "main",
@@ -837,7 +1014,7 @@ test.describe("mobile PR CI chip drawer", () => {
     };
     await apiClient.mockGitHubSeedPRFeedback({
       owner: OWNER,
-      repo: REPO,
+      repo: longRepo,
       pr_number: 110,
       checks: [{ name: "Build", status: "completed", conclusion: "success", html_url: "" }],
     });
@@ -849,9 +1026,13 @@ test.describe("mobile PR CI chip drawer", () => {
     const link = drawer.getByTestId("pr-popover-pr-link");
     await expect(link).toBeInViewport();
     const before = await link.boundingBox();
+    const actionsBefore = await drawer.getByTestId("pr-popover-menu").boundingBox();
     for (let number = 101; number <= 110; number++) await associate(number);
     const tabs = drawer.getByTestId("pr-multi-popover-tabs");
     await expect(tabs.getByRole("tab")).toHaveCount(12);
+    for (const tab of await tabs.getByRole("tab").all()) {
+      await expect(tab.locator("svg").first()).toBeVisible();
+    }
     const after = await link.boundingBox();
     expect(Math.abs(after!.x - before!.x)).toBeLessThanOrEqual(1);
     expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);
@@ -865,7 +1046,78 @@ test.describe("mobile PR CI chip drawer", () => {
     await last.scrollIntoViewIfNeeded();
     await last.tap();
     await expect(last).toHaveAttribute("aria-selected", "true");
-    await expect(link).toHaveAttribute("href", `https://github.com/${OWNER}/${REPO}/pull/110`);
+    await expect(link).toHaveAttribute("href", `https://github.com/${OWNER}/${longRepo}/pull/110`);
+    await expectLongMobilePRTab(last, longRepo, 110);
+    const actions = session.prPopoverActions();
+    const actionsBox = await actions.boundingBox();
+    expect(actionsBox).not.toBeNull();
+    await expectPhoneHeaderTarget(testPage, drawer, actions);
+    expect(actionsBefore).not.toBeNull();
+    expect(Math.abs(actionsBox!.y - actionsBefore!.y)).toBeLessThanOrEqual(1);
+    await capture.screenshot("mobile-long-repo-tabs-twelve", {
+      caption:
+        "Pixel 5 drawer with twelve long repository PR tabs, a pinned header, and the selected PR actions menu",
+    });
+
+    await testPage.setViewportSize({ width: 767, height: 600 });
+    await waitForFiniteAnimations(drawer);
+    const responsiveStyle = await tabs.evaluate((element) => {
+      const style = getComputedStyle(element);
+      const bounds = element.getBoundingClientRect();
+      return {
+        height: Number.parseFloat(style.height),
+        maxHeight: style.maxHeight,
+        right: bounds.right,
+        scrollWidth: element.scrollWidth,
+        clientWidth: element.clientWidth,
+      };
+    });
+    expect(responsiveStyle.maxHeight).toBe("none");
+    expect(responsiveStyle.height).toBeLessThanOrEqual(120);
+    expect(responsiveStyle.right).toBeLessThanOrEqual(767);
+    expect(responsiveStyle.scrollWidth - responsiveStyle.clientWidth).toBe(0);
+    await expect(link).toBeInViewport();
+    await expectPhoneHeaderTarget(testPage, drawer, actions);
+    await capture.screenshot("mobile-multi-pr-tabs-767px", {
+      caption:
+        "767px touch drawer with twelve PR tabs, no horizontal overflow, and the selected PR actions menu visible",
+    });
+
+    await testPage.setViewportSize({ width: 320, height: 480 });
+    await waitForFiniteAnimations(drawer);
+    await last.scrollIntoViewIfNeeded();
+    await expect(link).toBeInViewport();
+    await expect(actions).toBeInViewport();
+    await expectLongMobilePRTab(last, longRepo, 110);
+    await expectPhoneHeaderTarget(testPage, drawer, actions);
+    expect(await tabs.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
+    expect(await tabs.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(
+      true,
+    );
+    const [shortOpenPRBox, shortActionsBox] = await Promise.all([
+      link.boundingBox(),
+      actions.boundingBox(),
+    ]);
+    expect(shortOpenPRBox).not.toBeNull();
+    expect(shortActionsBox).not.toBeNull();
+    expect(shortOpenPRBox!.y + shortOpenPRBox!.height).toBeLessThanOrEqual(480);
+    expect(shortActionsBox!.y + shortActionsBox!.height).toBeLessThanOrEqual(480);
+    await capture.screenshot("mobile-short-phone-320x480", {
+      caption:
+        "320x480 phone drawer with twelve long repository PR tabs and both selected PR actions visible",
+    });
+
+    const unlinkResponse = waitForTaskPRDeleteResponse(testPage);
+    await actions.tap();
+    await session.prMultiPopoverRemove(OWNER, longRepo, 110).tap();
+    expect((await unlinkResponse).ok()).toBe(true);
+    await expect(tabs.getByRole("tab")).toHaveCount(11);
+    await expect(link).toHaveAttribute("href", `https://github.com/${OWNER}/${longRepo}/pull/109`);
+    await expect(tabs.getByTestId(`pr-popover-tab-${OWNER}-${longRepo}-109`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(session.prMultiPopoverRemove(OWNER, longRepo, 110)).toHaveCount(0);
     expect(
       await link.evaluate((element) => {
         const rect = element.getBoundingClientRect();
@@ -878,5 +1130,54 @@ test.describe("mobile PR CI chip drawer", () => {
     ).toBe(true);
     await expectCompactAction(testPage, drawer);
     await session.prStatusChipDrawerClose().tap();
+    capture.flush();
+  });
+
+  // @covers AC-INTEGRATIONS-GITHUB-MULTI-PR-STATUS-002.2 and AC-INTEGRATIONS-GITHUB-MULTI-PR-STATUS-002.3
+  test("mobile actions menu unlink collapses two PRs and restores focus to the status chip", async ({
+    testPage,
+    apiClient,
+    seedData,
+    prCapture,
+  }) => {
+    test.setTimeout(120_000);
+    const taskId = await seedTaskWithTwoPRs({
+      apiClient,
+      seedData,
+      title: "Mobile multi-PR header unlink",
+    });
+    const session = await openTask(testPage, taskId);
+    const chip = session.prStatusChip();
+    await session.tapPRStatusChip();
+    const drawer = session.prStatusChipDrawer();
+    const apiTab = session.prMultiPopoverTab(OWNER, "api", 100);
+    await apiTab.tap();
+    await expect(apiTab).toHaveAttribute("aria-selected", "true");
+    const actions = session.prPopoverActions();
+    const openPR = session.prStatusChipDrawerPRLink();
+    await expect(openPR).toHaveAttribute("href", "https://github.com/acme/api/pull/100");
+    await expect(
+      drawer.getByTestId("pr-multi-popover-tabs").getByTestId(/^pr-popover-remove-/),
+    ).toHaveCount(0);
+    const [actionsBox, openBox] = await Promise.all([actions.boundingBox(), openPR.boundingBox()]);
+    expect(actionsBox).not.toBeNull();
+    expect(openBox).not.toBeNull();
+    expect(actionsBox!.x).toBeGreaterThanOrEqual(openBox!.x + openBox!.width - 1);
+    await expectPhoneHeaderTarget(testPage, drawer, actions);
+    await prCapture.screenshot("mobile-two-pr-header-unlink", {
+      caption: "The phone drawer keeps the PR actions menu beside Open PR at a touch-sized target",
+    });
+
+    const unlinkResponse = waitForTaskPRDeleteResponse(testPage);
+    await actions.tap();
+    await session.prMultiPopoverRemove(OWNER, "api", 100).tap();
+    expect((await unlinkResponse).ok()).toBe(true);
+    await expect(chip).toHaveAttribute("data-pr-number", "99");
+    await expect(chip).toBeFocused();
+    await expect(drawer).toBeHidden();
+    await testPage.reload();
+    const reloaded = new SessionPage(testPage);
+    await reloaded.waitForLoad();
+    await expect(reloaded.prStatusChip()).toHaveAttribute("data-pr-number", "99");
   });
 });

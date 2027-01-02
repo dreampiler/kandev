@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	defaultGitFetchTimeout = 90 * time.Second
-	defaultGitPullTimeout  = 60 * time.Second
+	defaultGitFetchTimeout     = 90 * time.Second
+	defaultGitPullTimeout      = 60 * time.Second
+	defaultGitSubmoduleTimeout = 90 * time.Second
 	// defaultGitInspectTimeout bounds cheap local git ref-inspection
 	// commands (rev-parse --verify, rev-parse --abbrev-ref HEAD).
 	// Normally <100ms, but on CrowdStrike-instrumented macOS every
@@ -59,8 +60,9 @@ type Manager struct {
 	scriptEnvProvider ScriptEnvironmentProvider
 
 	// Timeouts for best-effort remote sync before creating a worktree.
-	fetchTimeout time.Duration
-	pullTimeout  time.Duration
+	fetchTimeout     time.Duration
+	pullTimeout      time.Duration
+	submoduleTimeout time.Duration
 	// Bound for cheap git ref-inspection commands (branchExists, currentBranch).
 	inspectTimeout time.Duration
 }
@@ -121,6 +123,12 @@ type Store interface {
 	// session stops counting once its task is archived, its state is
 	// terminal, and no runtime row remains.
 	CountActiveWorktreeReferences(ctx context.Context, worktreeID string, excludeSessionIDs []string) (int, error)
+}
+
+// BranchHistoryStore exposes worktree rows retained after branch cleanup.
+// Ordinary worktree inventory queries intentionally omit these tombstones.
+type BranchHistoryStore interface {
+	ListBranchHistoryByTaskID(ctx context.Context, taskID string) ([]*Worktree, error)
 }
 
 // RecoverySelectionSnapshotReader reads the complete selected environment
@@ -202,14 +210,15 @@ func NewManager(cfg Config, store Store, log *logger.Logger) (*Manager, error) {
 	}
 
 	return &Manager{
-		config:         cfg,
-		logger:         log.WithFields(zap.String("component", "worktree-manager")),
-		store:          store,
-		worktrees:      make(map[string]*Worktree),
-		repoLocks:      make(map[string]*repoLockEntry),
-		fetchTimeout:   fetchTimeout,
-		pullTimeout:    pullTimeout,
-		inspectTimeout: defaultGitInspectTimeout,
+		config:           cfg,
+		logger:           log.WithFields(zap.String("component", "worktree-manager")),
+		store:            store,
+		worktrees:        make(map[string]*Worktree),
+		repoLocks:        make(map[string]*repoLockEntry),
+		fetchTimeout:     fetchTimeout,
+		pullTimeout:      pullTimeout,
+		submoduleTimeout: defaultGitSubmoduleTimeout,
+		inspectTimeout:   defaultGitInspectTimeout,
 	}, nil
 }
 

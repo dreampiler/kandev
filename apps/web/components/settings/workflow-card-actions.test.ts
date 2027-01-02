@@ -381,6 +381,7 @@ describe("persistWorkflowDraft", () => {
 describe("persistWorkflowDraft cancellation policy", () => {
   it("forwards step session policy and cancellation policy when creating a missing step", async () => {
     const draftWorkflow = { ...workflow, id: CLIENT_WORKFLOW_ID } as Workflow;
+    const persistedWorkflow = { ...workflow, id: "wf-created" } as Workflow;
     const drafts = [
       {
         ...step(CLIENT_STEP_ONE, "Todo", 0, true),
@@ -390,14 +391,8 @@ describe("persistWorkflowDraft cancellation policy", () => {
         profile_session_end_policy: "park",
       },
     ] as WorkflowStep[];
-    vi.mocked(createWorkflowAction).mockResolvedValue({
-      ...workflow,
-      id: "wf-created",
-    } as Workflow);
-    vi.mocked(updateWorkflowAction).mockResolvedValue({
-      ...workflow,
-      id: "wf-created",
-    } as Workflow);
+    vi.mocked(createWorkflowAction).mockResolvedValue(persistedWorkflow);
+    vi.mocked(updateWorkflowAction).mockResolvedValue(persistedWorkflow);
     vi.mocked(createWorkflowStepAction).mockResolvedValueOnce(
       step(SERVER_STEP_ONE, "Todo", 0, true),
     );
@@ -415,6 +410,40 @@ describe("persistWorkflowDraft cancellation policy", () => {
         profile_session_start_policy: "new",
         profile_session_end_policy: "park",
       }),
+    );
+  });
+
+  it("creates a missing early-stop step without its policy, then saves the full step", async () => {
+    const draftWorkflow = { ...workflow, id: CLIENT_WORKFLOW_ID } as Workflow;
+    const persistedWorkflow = { ...workflow, id: "wf-created" } as Workflow;
+    const policy = { max_continues: 3, then: "user" as const };
+    const events = { on_turn_complete: [{ type: "move_to_next" as const }] };
+    const draft = {
+      ...step(CLIENT_STEP_ONE, "Working", 0, true),
+      workflow_id: draftWorkflow.id,
+      auto_advance_requires_signal: true,
+      early_stop: policy,
+      events,
+    } as WorkflowStep;
+    vi.mocked(createWorkflowAction).mockResolvedValue(persistedWorkflow);
+    vi.mocked(updateWorkflowAction).mockResolvedValue(persistedWorkflow);
+    vi.mocked(createWorkflowStepAction).mockResolvedValueOnce(
+      step(SERVER_STEP_ONE, "Working", 0, true),
+    );
+
+    await persistWorkflowDraft({
+      workflow: draftWorkflow,
+      draftSteps: [draft],
+      savedSteps: [],
+      progress: createWorkflowDraftSaveProgress(),
+    });
+
+    const createPayload = vi.mocked(createWorkflowStepAction).mock.calls[0]?.[0];
+    expect(createPayload).toBeDefined();
+    expect(createPayload).not.toHaveProperty("early_stop");
+    expect(updateWorkflowStepAction).toHaveBeenCalledWith(
+      SERVER_STEP_ONE,
+      expect.objectContaining({ early_stop: policy, events }),
     );
   });
 });
@@ -575,5 +604,40 @@ describe("useStepDeleteHandlers retry safety", () => {
 
     expect(deleteWorkflowStepAction).toHaveBeenCalledOnce();
     expect(refreshWorkflowSteps).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("persistWorkflowDraft fork CI policy", () => {
+  beforeEach(() => {
+    vi.mocked(updateWorkflowAction).mockResolvedValue(workflow as Workflow);
+  });
+
+  it("omits a stale policy on an unrelated edit and submits an explicit change", async () => {
+    const saved = { ...workflow, auto_approve_fork_ci: true } as Workflow;
+    await persistWorkflowDraft({
+      workflow: { ...saved, name: "Renamed only", auto_approve_fork_ci: false },
+      draftSteps: [],
+      savedSteps: [],
+      progress: createWorkflowDraftSaveProgress(),
+    });
+    expect(updateWorkflowAction).toHaveBeenLastCalledWith(
+      saved.id,
+      expect.not.objectContaining({ auto_approve_fork_ci: expect.anything() }),
+    );
+
+    await persistWorkflowDraft({
+      workflow: {
+        ...saved,
+        auto_approve_fork_ci: false,
+        auto_approve_fork_ci_touched: true,
+      },
+      draftSteps: [],
+      savedSteps: [],
+      progress: createWorkflowDraftSaveProgress(),
+    });
+    expect(updateWorkflowAction).toHaveBeenLastCalledWith(
+      saved.id,
+      expect.objectContaining({ auto_approve_fork_ci: false }),
+    );
   });
 });

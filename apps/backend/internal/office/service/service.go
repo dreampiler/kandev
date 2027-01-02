@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	runsmodels "github.com/kandev/kandev/internal/runs/models"
 
-	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/office/configloader"
@@ -91,11 +91,11 @@ type RunSessionLaunch struct {
 }
 
 // RunSessionLauncher starts a run-owned execution without creating a task or
-// task session. A route is optional; when present it is the concrete provider
-// selection chosen by the routing dispatcher.
+// task session. The shared execution resolver selects the concrete profile
+// behind the Office identity's execution binding.
 type RunSessionLauncher interface {
 	StartRunSession(ctx context.Context, run *runsmodels.Run, agent *models.AgentInstance,
-		launch LaunchContext, route *RouteOverride) (RunSessionLaunch, error)
+		launch LaunchContext) (RunSessionLaunch, error)
 }
 
 type RunSessionReconciler interface {
@@ -143,20 +143,19 @@ type RunClaimSessionProbe interface {
 	ProbeAgentRunningForSession(ctx context.Context, sessionID string) (bool, error)
 }
 
-// LaunchContext mirrors scheduler.LaunchContext so the office.service
-// package can carry the Office-built launch context (prompt, env,
-// workflow step, attachments, plan-mode, profile) into the routing
-// dispatcher without importing the scheduler package directly.
-//
-// The scheduler.RoutingDispatcher implementation translates this to
-// the scheduler-side LaunchContext when calling StartTaskWithRoute.
+// LaunchContext carries the Office-built launch context (prompt, env,
+// workflow step, attachments, plan-mode, profile) into the task starter.
 type LaunchContext struct {
 	ExecutorID        string
 	ExecutorProfileID string
 	Priority          string
 	// CausingRunID is the immutable Office run that initiated this task-owned
 	// execution. It is carried through lifecycle events for transition records.
-	CausingRunID         string
+	CausingRunID string
+	// SessionPrepared binds the Office run to the prepared task session before
+	// the orchestrator can send its first prompt. It is optional for legacy
+	// launchers that do not expose a prepared-session boundary.
+	SessionPrepared      func(context.Context, string) error
 	Prompt               string
 	WorkflowStepID       string
 	PlanMode             bool
@@ -164,42 +163,12 @@ type LaunchContext struct {
 	Env                  map[string]string
 	ProfileID            string
 	AdditionalSkillSlugs []string
-}
-
-// RouteOverride carries the provider-specific execution selection into either
-// the task starter or the run-session launcher.
-type RouteOverride struct {
-	ExecutionProfileID string
-	ProviderID         string
-	Model              string
-	Tier               string
-	Mode               string
-	Flags              []string
-	Env                map[string]string
-}
-
-// RoutingDispatcher is the seam the office scheduler integration uses to
-// hand a run off to the provider-routing dispatcher. Implemented by the
-// scheduler.SchedulerService when routing is wired. A nil dispatcher
-// keeps the legacy concrete-profile path identical to today.
-type RoutingDispatcher interface {
-	// DispatchWithRouting attempts the configured providers in order.
-	// Returns launched=true when a real launch succeeded; launched=false
-	// with err=nil means routing is disabled (caller falls through to
-	// the legacy launch path) OR the run was parked (caller treats as
-	// handled — no failure escalation).
-	DispatchWithRouting(ctx context.Context, run *runsmodels.Run,
-		agent *models.AgentInstance, launch LaunchContext) (launched bool, parked bool, err error)
-	// HandlePostStartFailure classifies a streaming/tool failure for a
-	// run that was launched via routing. Returns handled=true when the
-	// routing path requeued the run (caller should NOT escalate).
-	HandlePostStartFailure(ctx context.Context, run *runsmodels.Run,
-		agent *models.AgentInstance, errorMessage string,
-		providerError *streams.ProviderError) (handled bool, err error)
-	// MarkRunSuccessHealth flips a successful run's resolved provider /
-	// model / tier scopes back to healthy.
-	MarkRunSuccessHealth(ctx context.Context, run *runsmodels.Run,
-		agent *models.AgentInstance)
+	// TargetSessionID pins this wake to the exact session the sender admitted.
+	// Empty keeps the normal task/agent session selection.
+	TargetSessionID string
+	// ExcludedProviders are provider IDs this run must not launch on, such as
+	// an Office review author's provider.
+	ExcludedProviders []string
 }
 
 // AgentTokenMinter creates per-run agent API tokens for Office runtime calls.
@@ -444,7 +413,6 @@ type Service struct {
 	runStopper              RunExecutionStopper
 	runPermissions          RunPermissionResolver
 	permissionRetryDelays   []time.Duration
-	routingDispatcher       RoutingDispatcher
 	taskCanceller           TaskCanceller
 	taskWorkspace           TaskWorkspaceService
 	taskTreeDeleter         TaskTreeDeleter
@@ -501,6 +469,17 @@ type Service struct {
 	// recovery sweep) can be gated to steps that actually auto-start an
 	// agent. Optional — nil fails open (see shared.IsAssignmentWakeEligible).
 	workflowStepGetter shared.AssignmentStepGetter
+
+	// agentErrorVerdict defers a task run's terminal failure until the
+	// failed session's verdict is recorded. See agent_error_session_verdict.go.
+	agentErrorVerdict agentErrorVerdictState
+
+	usageRetryMu     sync.Mutex
+	usageRetryTimer  *time.Timer
+	usageRetryWG     sync.WaitGroup
+	usageDeliveryMu  sync.Mutex
+	usageRetryClosed bool
+	usageRetryDelay  time.Duration
 }
 
 // RoutineRunSyncer is the surface the office service needs from the
@@ -611,20 +590,6 @@ func (s *Service) SetRunClaimSessionProbe(probe RunClaimSessionProbe) {
 // the provider-routing scheduler can use the same implementation.
 func (s *Service) RunSessionLauncherHandle() RunSessionLauncher {
 	return s.runSessionLauncher
-}
-
-// SetRoutingDispatcher wires the provider-routing dispatcher (the office
-// scheduler.SchedulerService). When nil, the legacy concrete-profile
-// launch path runs unchanged.
-func (s *Service) SetRoutingDispatcher(rd RoutingDispatcher) {
-	s.routingDispatcher = rd
-}
-
-// RoutingDispatcherHandle returns the wired routing dispatcher, if any.
-// Exposed so the AgentFailed / AgentCompleted subscribers can call
-// post-start hooks without a separate handle.
-func (s *Service) RoutingDispatcherHandle() RoutingDispatcher {
-	return s.routingDispatcher
 }
 
 // SetRunsService wires the new internal/runs/service so office.QueueRun
@@ -833,6 +798,10 @@ func (s *Service) CreateOfficeSubtaskAsAgent(
 
 // GetTaskWorkspaceID returns the workspace that owns a task for runtime scope validation.
 func (s *Service) GetTaskWorkspaceID(ctx context.Context, taskID string) (string, error) {
+	recipient, err := s.repo.AgentChatRecipient(ctx, taskID)
+	if err != nil || recipient != "" {
+		return "", err
+	}
 	return s.repo.GetTaskWorkspaceID(ctx, taskID)
 }
 

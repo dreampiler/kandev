@@ -1,9 +1,11 @@
+import type { StoreApi } from "zustand";
 import type { AppState } from "@/lib/state/store";
 import { isNewerStatusSummary, pickFreshestStatusSummary } from "@/lib/task-status-summary";
 import {
   bumpSidebarTaskQueryRevision,
   type KanbanTask,
 } from "@/lib/ws/handlers/task-archive-cache";
+import { findTaskInState } from "./task-lookup";
 import type { WsHandlers } from "@/lib/ws/handlers/types";
 import type { TaskStatusSummary } from "@/lib/types/task-status-summary";
 
@@ -65,7 +67,7 @@ export function updateTaskStatusSummaryInBothKanbans(
     pickFreshestStatusSummary(nextSummary, previousSummary) ?? nextSummary,
   );
   return isNewerStatusSummary(nextSummary, previousSummary) &&
-    sidebarQuerySummaryChanged(previousSummary, nextSummary)
+    sidebarQuerySummaryChanged(state, taskId, previousSummary, nextSummary)
     ? bumpSidebarTaskQueryRevision(next, message.payload.workspace_id)
     : next;
 }
@@ -125,18 +127,29 @@ function updateSidebarStatusSummary(
   };
 }
 
-function sidebarQuerySummaryChanged(
-  current: TaskStatusSummary | null | undefined,
-  next: TaskStatusSummary,
-): boolean {
-  return sidebarQuerySummaryKey(current) !== sidebarQuerySummaryKey(next);
+function hasPrompt(summary: TaskStatusSummary | null): boolean {
+  return summary?.pending_action === "clarification" || summary?.pending_action === "permission";
 }
 
-function sidebarQuerySummaryKey(summary: TaskStatusSummary | null | undefined): string {
+function sidebarQuerySummaryChanged(
+  state: AppState,
+  taskId: string,
+  current: TaskStatusSummary | null,
+  next: TaskStatusSummary,
+): boolean {
+  if (sidebarQuerySummaryKey(current) !== sidebarQuerySummaryKey(next)) return true;
+  if (hasPrompt(current) === hasPrompt(next)) return false;
+  // Off-page rows can lose their parked flag while the summary is still cached.
+  const task = state.taskOverview?.byId[taskId] ?? findTaskInState(state, taskId);
+  return !task || !!task.parkedOnBackgroundWork || !!next.foreground_activity;
+}
+
+function sidebarQuerySummaryKey(summary: TaskStatusSummary | null): string {
   return JSON.stringify([
     summary?.last_activity_at ?? null,
     summary?.primary_session?.state ?? null,
     summary?.has_running_session ?? null,
+    summary?.foreground_activity ?? null,
     hasDiff(summary),
     hasPullRequest(summary),
   ]);
@@ -177,6 +190,44 @@ function updateTaskStatusSummaryInArchivedCache(
       itemsByWorkspaceId: nextItems,
     },
   };
+}
+
+const runningFlagObservations = new WeakMap<object, Map<string, TaskStatusSummary>>();
+
+/**
+ * Tracks the running evidence independently of task cache hydration. A
+ * hydrated snapshot can carry the newest revision before its WS event arrives,
+ * so cache freshness cannot decide whether the count reader needs a refresh.
+ */
+export function taskRunningFlagChanged(
+  store: StoreApi<AppState>,
+  message: TaskStatusSummaryUpdatedMessage,
+): boolean {
+  const taskId = message.payload.task_id;
+  const nextSummary = message.payload.status_summary;
+  let observations = runningFlagObservations.get(store);
+  if (!observations) {
+    observations = new Map();
+    runningFlagObservations.set(store, observations);
+  }
+  const previous = observations.get(taskId);
+  if (!isNewerStatusSummary(nextSummary, previous)) return false;
+  observations.set(taskId, nextSummary);
+  return summaryRunningFlagChanged(previous, nextSummary);
+}
+
+/** Drops a retired task's observation so the tracker stays bounded. */
+export function forgetTaskRunningFlag(store: StoreApi<AppState>, taskId: string): void {
+  runningFlagObservations.get(store)?.delete(taskId);
+}
+
+export function summaryRunningFlagChanged(
+  previous: TaskStatusSummary | null | undefined,
+  next: TaskStatusSummary,
+): boolean {
+  // A first observation cannot prove the running evidence stayed the same.
+  if (previous?.has_running_session === undefined) return true;
+  return previous.has_running_session !== next.has_running_session;
 }
 
 export function removeArchivedTaskFromCache(state: AppState, taskId: string): AppState {

@@ -129,7 +129,7 @@ func (s *Service) deriveCeilingEntryBinding(
 	payload map[string]interface{},
 	sessionID string,
 ) (models.CeilingWorkflowEntryBinding, bool, error) {
-	if task == nil {
+	if task == nil || boolField(payload, "ad_hoc") {
 		return models.CeilingWorkflowEntryBinding{}, false, nil
 	}
 	if binding, present, err := models.ReadCeilingWorkflowEntryBinding(payload); err != nil {
@@ -541,7 +541,7 @@ func (s *Service) enrichCeilingLaunchPayload(
 // enrichCeilingDeferralBinding performs a conditional payload-only update for
 // legacy records. Queue timestamp and all other record identity remain exactly
 // as stored. A concurrent successor wins the CAS and is returned to the caller
-// for fresh validation.
+// for fresh validation. A record another dispatcher has claimed is not written.
 //
 //nolint:cyclop,nestif,gocognit // Binding enrichment keeps compare-and-set ownership adjacent to the legacy fallback.
 func (s *Service) enrichCeilingDeferralBinding(
@@ -615,6 +615,9 @@ func (s *Service) enrichCeilingDeferralBinding(
 		if !equivalent {
 			return deferral, fmt.Errorf("%w: deferred workflow entry changed while binding", ErrCeilingLaunchSuperseded)
 		}
+		if s.ceilingDeferralClaimed(record) && !ceilingClaimOwnedByContext(ctx, task.ID, record) {
+			return deferral, ErrCeilingLaunchClaimed
+		}
 		updated := cloneCeilingRecord(record)
 		updatedPayload := cloneCeilingPayload(current.Payload)
 		updatedPayload[models.CeilingLaunchEntryBindingKey] = ceilingEntryBindingValue(binding)
@@ -643,6 +646,13 @@ func ceilingDeferralsEquivalentForAdmission(a, b models.CeilingDeferral) (bool, 
 	right := cloneCeilingPayload(b.Payload)
 	normalizeCeilingAutomationRun(left)
 	normalizeCeilingAutomationRun(right)
+	// prompt_ensure replay always dispatches with dispatch_only=true regardless
+	// of the stored boolean, so re-refusal during replay must reconcile with an
+	// existing dispatch_only=false record instead of raising a conflict.
+	if a.Kind == models.CeilingLaunchPromptEnsure && b.Kind == models.CeilingLaunchPromptEnsure {
+		delete(left, "dispatch_only")
+		delete(right, "dispatch_only")
+	}
 	_, leftBound := left[models.CeilingLaunchEntryBindingKey]
 	_, rightBound := right[models.CeilingLaunchEntryBindingKey]
 	if leftBound != rightBound {
@@ -699,7 +709,7 @@ func (s *Service) validateCeilingEntryWithDestinationState(
 	payloadStepID := stringField(deferral.Payload, metaKeyWorkflowStepID)
 	workflowEntryID := int64Field(deferral.Payload, "workflow_entry_id")
 	workflowOrigin := present || payloadStepID != "" || workflowEntryID > 0
-	if !present && routePresent && (deferral.Kind == models.CeilingLaunchStart ||
+	if !present && !boolField(deferral.Payload, "ad_hoc") && routePresent && (deferral.Kind == models.CeilingLaunchStart ||
 		(deferral.Kind == models.CeilingLaunchStartCreated && sessionIDFromCeilingPayload(deferral) != "")) {
 		workflowOrigin = true
 	}
@@ -924,8 +934,9 @@ func (s *Service) validateUnroutedWorkflowEntry(
 	if step == nil {
 		return ceilingEntrySuperseded, "workflow destination step no longer exists", nil
 	}
-	if step.SessionTarget != nil {
-		return ceilingEntryPermanentlyUnavailable, "workflow entry route is unavailable", nil
+	if disposition, detail, handled := unroutedInitialTargetDisposition(task, deferral, binding, step); handled &&
+		disposition != ceilingEntryValid {
+		return disposition, detail, nil
 	}
 	if task.WorkflowID != "" && task.WorkflowID != binding.WorkflowID {
 		return ceilingEntrySuperseded, ceilingEntryDetailWorkflowChanged, nil
@@ -954,6 +965,32 @@ func (s *Service) validateUnroutedWorkflowEntry(
 		return ceilingEntrySuperseded, "workflow entry operation changed", nil
 	}
 	return s.validateCeilingDestination(ctx, task, deferral, binding, checkDestinationState), "", nil
+}
+
+func unroutedInitialTargetDisposition(
+	task *models.Task,
+	deferral models.CeilingDeferral,
+	binding models.CeilingWorkflowEntryBinding,
+	step *wfmodels.WorkflowStep,
+) (ceilingEntryDisposition, string, bool) {
+	if step.SessionTarget == nil {
+		return ceilingEntryValid, "", false
+	}
+	if step.SessionTarget.Kind != wfmodels.WorkflowSessionTargetInitial {
+		return ceilingEntryPermanentlyUnavailable, "workflow entry route is unavailable", true
+	}
+	snapshot, available := models.LoadWorkflowInitialSessionSnapshot(task.Metadata)
+	if !available || snapshot.SessionID == "" {
+		return ceilingEntryPermanentlyUnavailable, "workflow entry route is unavailable", true
+	}
+	destinationID := binding.DestinationSessionID
+	if destinationID == "" {
+		destinationID = sessionIDFromCeilingPayload(deferral)
+	}
+	if destinationID != "" && destinationID != snapshot.SessionID {
+		return ceilingEntrySuperseded, "workflow destination session changed", true
+	}
+	return ceilingEntryValid, "", true
 }
 
 func (s *Service) validateCeilingDestination(
@@ -1020,16 +1057,19 @@ func (s *Service) validateClaimedCeilingBinding(
 	if task == nil {
 		return ErrCeilingLaunchSuperseded
 	}
+	_, routePresent := models.LoadWorkflowSessionRoute(task.Metadata)
+	if !routePresent {
+		if _, metadataRoutePresent := task.Metadata[models.MetaKeyWorkflowSessionRoute]; metadataRoutePresent {
+			return fmt.Errorf("deferred workflow entry ownership is unavailable")
+		}
+	}
 	kind := ceilingEntryKindFromContext(ctx)
 	if kind == "" {
 		// A normal on_enter callback can carry an in-memory binding before the
 		// route commit has been materialized. It is safe only when the task still
 		// names the same workflow step and latest entry; durable replay callers
 		// always set kind and take the strict committed-route path below.
-		if _, routePresent := models.LoadWorkflowSessionRoute(task.Metadata); !routePresent {
-			if _, metadataRoutePresent := task.Metadata[models.MetaKeyWorkflowSessionRoute]; metadataRoutePresent {
-				return fmt.Errorf("deferred workflow entry ownership is unavailable")
-			}
+		if !routePresent {
 			if task.WorkflowID != "" && task.WorkflowID != binding.WorkflowID {
 				return fmt.Errorf("%w: %s", ErrCeilingLaunchSuperseded, ceilingEntryDetailWorkflowChanged)
 			}

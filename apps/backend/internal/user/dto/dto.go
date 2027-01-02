@@ -17,11 +17,13 @@ type UserDTO struct {
 type UserSettingsDTO struct {
 	SidebarViewsByWorkspace           map[string]models.SidebarWorkspaceState `json:"sidebar_views_by_workspace"`
 	SidebarLayoutsByWorkspace         map[string]models.SidebarLayout         `json:"sidebar_layouts_by_workspace,omitempty"`
+	OfficeTaskFiltersByWorkspace      map[string]models.OfficeTaskFilters     `json:"office_task_filters_by_workspace"`
 	UserID                            string                                  `json:"user_id"`
 	WorkspaceID                       string                                  `json:"workspace_id"`
 	KanbanViewMode                    string                                  `json:"kanban_view_mode"`
 	StartupPage                       string                                  `json:"startup_page"`
 	WorkflowFilterID                  string                                  `json:"workflow_filter_id"`
+	WorkflowFilterIDs                 []string                                `json:"workflow_filter_ids"`
 	RepositoryIDs                     []string                                `json:"repository_ids"`
 	TasksListSort                     string                                  `json:"tasks_list_sort"`
 	TasksListGroup                    string                                  `json:"tasks_list_group"`
@@ -33,11 +35,14 @@ type UserSettingsDTO struct {
 	EscapeCancelsAgent                bool                                    `json:"escape_cancels_agent"`
 	ChatSubmitKey                     string                                  `json:"chat_submit_key"`
 	ReviewAutoMarkOnScroll            bool                                    `json:"review_auto_mark_on_scroll"`
+	ChangesPanelShowIgnored           bool                                    `json:"changes_panel_show_ignored"`
+	FilesPanelShowIgnored             bool                                    `json:"files_panel_show_ignored"`
 	ConfirmTaskArchive                bool                                    `json:"confirm_task_archive"`
 	PreventAutoStartAgentOnOpen       bool                                    `json:"prevent_auto_start_agent_on_open"`
 	UnreadDivider                     bool                                    `json:"unread_divider"`
 	UnreadTaskDot                     bool                                    `json:"unread_task_dot"`
 	UnreadTaskDotHideDelaySeconds     int                                     `json:"unread_task_dot_hide_delay_seconds"`
+	ShowMediumPriorityIcon            bool                                    `json:"show_medium_priority_icon"`
 	AgentGeneratedTaskTitles          bool                                    `json:"agent_generated_task_titles"`
 	PromptSuggestions                 bool                                    `json:"prompt_suggestions"`
 	AutoFocusNewTasks                 bool                                    `json:"auto_focus_new_tasks"`
@@ -55,6 +60,7 @@ type UserSettingsDTO struct {
 	LspAutoInstallLanguages           []string                                `json:"lsp_auto_install_languages"`
 	LspServerConfigs                  map[string]map[string]interface{}       `json:"lsp_server_configs,omitempty"`
 	MarkdownPreviewByDefault          bool                                    `json:"markdown_preview_by_default"`
+	MarkdownPreviewWidth              string                                  `json:"markdown_preview_width"`
 	LspStatusLocation                 string                                  `json:"lsp_status_location"`
 	SavedLayouts                      []models.SavedLayout                    `json:"saved_layouts"`
 	SidebarViews                      []models.SidebarView                    `json:"sidebar_views"`
@@ -67,6 +73,7 @@ type UserSettingsDTO struct {
 	SidebarTaskColorAutomation        models.SidebarTaskColorAutomation       `json:"sidebar_task_color_automation"`
 	SidebarTaskColors                 map[string]*string                      `json:"sidebar_task_colors"`
 	TaskCreateLastUsed                models.TaskCreateLastUsed               `json:"task_create_last_used"`
+	QuickChatLastUsedByWorkspace      map[string]models.QuickChatLastUsed     `json:"quick_chat_last_used_by_workspace"`
 	JiraSavedViews                    json.RawMessage                         `json:"jira_saved_views,omitempty"`
 	JiraDefaultViewID                 string                                  `json:"jira_default_view_id"`
 	JiraTaskPresets                   json.RawMessage                         `json:"jira_task_presets,omitempty"`
@@ -95,6 +102,7 @@ type UserSettingsDTO struct {
 	QuickChatTabOrderByWorkspace      map[string][]string                     `json:"quick_chat_tab_order_by_workspace"`
 	KanbanHiddenStepIDs               map[string][]string                     `json:"kanban_hidden_step_ids"`
 	WorkflowIDsWithAutoHideEmptySteps []string                                `json:"workflow_ids_with_auto_hide_empty_steps"`
+	RepositoryPickerSort              string                                  `json:"repository_picker_sort"`
 	KanbanSort                        string                                  `json:"kanban_sort"`
 	KanbanPriorityFilterTokens        []string                                `json:"kanban_priority_filter_tokens"`
 	Revision                          int64                                   `json:"revision"`
@@ -132,6 +140,25 @@ func FromAgentProfileRecentUse(record *models.AgentProfileRecentUse) AgentProfil
 	}
 }
 
+type RepositoryRecentUseDTO struct {
+	WorkspaceID   string   `json:"workspace_id"`
+	RepositoryIDs []string `json:"repository_ids"`
+	Revision      int64    `json:"revision"`
+	UpdatedAt     string   `json:"updated_at"`
+}
+
+func FromRepositoryRecentUse(record *models.RepositoryRecentUse) RepositoryRecentUseDTO {
+	if record == nil {
+		return RepositoryRecentUseDTO{}
+	}
+	return RepositoryRecentUseDTO{
+		WorkspaceID:   record.WorkspaceID,
+		RepositoryIDs: append([]string{}, record.RepositoryIDs...),
+		Revision:      record.Revision,
+		UpdatedAt:     record.UpdatedAt.Format(time.RFC3339),
+	}
+}
+
 type RecordAgentProfileRecentUseRequest struct {
 	AgentProfileID string `json:"agent_profile_id"`
 }
@@ -144,10 +171,12 @@ type ShellOption struct {
 type UpdateUserSettingsRequest struct {
 	SidebarViewState                  *models.SidebarWorkspacePatch      `json:"sidebar_view_state,omitempty"`
 	SidebarLayoutState                *models.SidebarLayoutPatch         `json:"sidebar_layout_state,omitempty"`
+	OfficeTaskFilters                 *models.OfficeTaskFiltersPatch     `json:"office_task_filters,omitempty"`
 	WorkspaceID                       *string                            `json:"workspace_id,omitempty"`
 	KanbanViewMode                    *string                            `json:"kanban_view_mode,omitempty"`
 	StartupPage                       *string                            `json:"startup_page,omitempty"`
 	WorkflowFilterID                  *string                            `json:"workflow_filter_id,omitempty"`
+	WorkflowFilterIDs                 *[]string                          `json:"workflow_filter_ids,omitempty"`
 	RepositoryIDs                     *[]string                          `json:"repository_ids,omitempty"`
 	TasksListSort                     *string                            `json:"tasks_list_sort,omitempty"`
 	TasksListGroup                    *string                            `json:"tasks_list_group,omitempty"`
@@ -159,11 +188,14 @@ type UpdateUserSettingsRequest struct {
 	EscapeCancelsAgent                *bool                              `json:"escape_cancels_agent,omitempty"`
 	ChatSubmitKey                     *string                            `json:"chat_submit_key,omitempty"`
 	ReviewAutoMarkOnScroll            *bool                              `json:"review_auto_mark_on_scroll,omitempty"`
+	ChangesPanelShowIgnored           *bool                              `json:"changes_panel_show_ignored,omitempty"`
+	FilesPanelShowIgnored             *bool                              `json:"files_panel_show_ignored,omitempty"`
 	ConfirmTaskArchive                *bool                              `json:"confirm_task_archive,omitempty"`
 	PreventAutoStartAgentOnOpen       *bool                              `json:"prevent_auto_start_agent_on_open,omitempty"`
 	UnreadDivider                     *bool                              `json:"unread_divider,omitempty"`
 	UnreadTaskDot                     *bool                              `json:"unread_task_dot,omitempty"`
 	UnreadTaskDotHideDelaySeconds     *int                               `json:"unread_task_dot_hide_delay_seconds,omitempty"`
+	ShowMediumPriorityIcon            *bool                              `json:"show_medium_priority_icon,omitempty"`
 	AgentGeneratedTaskTitles          *bool                              `json:"agent_generated_task_titles,omitempty"`
 	PromptSuggestions                 *bool                              `json:"prompt_suggestions,omitempty"`
 	AutoFocusNewTasks                 *bool                              `json:"auto_focus_new_tasks,omitempty"`
@@ -181,6 +213,7 @@ type UpdateUserSettingsRequest struct {
 	LspAutoInstallLanguages           *[]string                          `json:"lsp_auto_install_languages,omitempty"`
 	LspServerConfigs                  *map[string]map[string]interface{} `json:"lsp_server_configs,omitempty"`
 	MarkdownPreviewByDefault          *bool                              `json:"markdown_preview_by_default,omitempty"`
+	MarkdownPreviewWidth              *string                            `json:"markdown_preview_width,omitempty"`
 	LspStatusLocation                 *string                            `json:"lsp_status_location,omitempty"`
 	SavedLayouts                      *[]models.SavedLayout              `json:"saved_layouts,omitempty"`
 	SidebarViews                      *[]models.SidebarView              `json:"sidebar_views,omitempty"`
@@ -221,13 +254,22 @@ type UpdateUserSettingsRequest struct {
 	QuickChatTabOrderByWorkspace      *map[string][]string               `json:"quick_chat_tab_order_by_workspace,omitempty"`
 	KanbanHiddenStepIDs               *map[string][]string               `json:"kanban_hidden_step_ids,omitempty"`
 	WorkflowIDsWithAutoHideEmptySteps *[]string                          `json:"workflow_ids_with_auto_hide_empty_steps,omitempty"`
+	RepositoryPickerSort              *string                            `json:"repository_picker_sort,omitempty"`
 	KanbanSort                        *string                            `json:"kanban_sort,omitempty"`
 	KanbanPriorityFilterTokens        *[]string                          `json:"kanban_priority_filter_tokens,omitempty"`
 }
 
 type SystemMetricsDisplaySettingsPatch struct {
-	ShowInTopbar *bool `json:"show_in_topbar,omitempty"`
-	Simplified   *bool `json:"simplified,omitempty"`
+	ShowInTopbar          *bool   `json:"show_in_topbar,omitempty"`
+	Simplified            *bool   `json:"simplified,omitempty"`
+	SessionVisibility     *string `json:"session_visibility,omitempty"`
+	Indicator             *string `json:"indicator,omitempty"`
+	Rings                 *bool   `json:"rings,omitempty"`
+	Values                *bool   `json:"values,omitempty"`
+	SessionDetailsTrigger *string `json:"session_details_trigger,omitempty"`
+	CollectAllSessions    *bool   `json:"collect_all_sessions,omitempty"`
+
+	Labels *models.SystemMetricsLabels `json:"labels,omitempty"`
 }
 
 // NullableSidebarDraft preserves the JSON PATCH distinction between an omitted
@@ -350,13 +392,19 @@ func FromUserSettings(settings *models.UserSettings) UserSettingsDTO {
 	if automaticColors.Rules == nil {
 		automaticColors.Rules = []models.SidebarTaskColorRule{}
 	}
+	quickChatLastUsed := settings.QuickChatLastUsedByWorkspace
+	if quickChatLastUsed == nil {
+		quickChatLastUsed = map[string]models.QuickChatLastUsed{}
+	}
 	return UserSettingsDTO{
 		UserID:                            settings.UserID,
 		SidebarLayoutsByWorkspace:         settings.SidebarLayoutsByWorkspace,
+		OfficeTaskFiltersByWorkspace:      settings.OfficeTaskFiltersByWorkspace,
 		WorkspaceID:                       settings.WorkspaceID,
 		KanbanViewMode:                    settings.KanbanViewMode,
 		StartupPage:                       models.NormalizeStartupPage(settings.StartupPage),
 		WorkflowFilterID:                  settings.WorkflowFilterID,
+		WorkflowFilterIDs:                 nonNilStrings(settings.WorkflowFilterIDs),
 		RepositoryIDs:                     settings.RepositoryIDs,
 		TasksListSort:                     settings.TasksListSort,
 		TasksListGroup:                    settings.TasksListGroup,
@@ -368,11 +416,14 @@ func FromUserSettings(settings *models.UserSettings) UserSettingsDTO {
 		EscapeCancelsAgent:                settings.EscapeCancelsAgent,
 		ChatSubmitKey:                     settings.ChatSubmitKey,
 		ReviewAutoMarkOnScroll:            settings.ReviewAutoMarkOnScroll,
+		ChangesPanelShowIgnored:           settings.ChangesPanelShowIgnored,
+		FilesPanelShowIgnored:             settings.FilesPanelShowIgnored,
 		ConfirmTaskArchive:                settings.ConfirmTaskArchive,
 		PreventAutoStartAgentOnOpen:       settings.PreventAutoStartAgentOnOpen,
 		UnreadDivider:                     settings.UnreadDivider,
 		UnreadTaskDot:                     settings.UnreadTaskDot,
 		UnreadTaskDotHideDelaySeconds:     settings.UnreadTaskDotHideDelaySeconds,
+		ShowMediumPriorityIcon:            settings.ShowMediumPriorityIcon,
 		AgentGeneratedTaskTitles:          settings.AgentGeneratedTaskTitles,
 		PromptSuggestions:                 settings.PromptSuggestions,
 		AutoFocusNewTasks:                 settings.AutoFocusNewTasks,
@@ -390,6 +441,7 @@ func FromUserSettings(settings *models.UserSettings) UserSettingsDTO {
 		LspAutoInstallLanguages:           settings.LspAutoInstallLanguages,
 		LspServerConfigs:                  settings.LspServerConfigs,
 		MarkdownPreviewByDefault:          settings.MarkdownPreviewByDefault,
+		MarkdownPreviewWidth:              models.NormalizeMarkdownPreviewWidth(settings.MarkdownPreviewWidth),
 		LspStatusLocation:                 models.NormalizeLspStatusLocation(settings.LspStatusLocation),
 		SavedLayouts:                      settings.SavedLayouts,
 		SidebarViews:                      settings.SidebarViews,
@@ -403,6 +455,7 @@ func FromUserSettings(settings *models.UserSettings) UserSettingsDTO {
 		SidebarTaskColorAutomation:        automaticColors,
 		SidebarTaskColors:                 models.CloneSidebarTaskColors(settings.SidebarTaskColors),
 		TaskCreateLastUsed:                settings.TaskCreateLastUsed,
+		QuickChatLastUsedByWorkspace:      quickChatLastUsed,
 		JiraSavedViews:                    settings.JiraSavedViews,
 		JiraDefaultViewID:                 settings.JiraDefaultViewID,
 		JiraTaskPresets:                   settings.JiraTaskPresets,
@@ -431,9 +484,17 @@ func FromUserSettings(settings *models.UserSettings) UserSettingsDTO {
 		QuickChatTabOrderByWorkspace:      settings.QuickChatTabOrderByWorkspace,
 		KanbanHiddenStepIDs:               settings.KanbanHiddenStepIDs,
 		WorkflowIDsWithAutoHideEmptySteps: append([]string{}, settings.WorkflowIDsWithAutoHideEmptySteps...),
+		RepositoryPickerSort:              settings.RepositoryPickerSort,
 		KanbanSort:                        settings.KanbanSort,
 		KanbanPriorityFilterTokens:        append([]string{}, settings.KanbanPriorityFilterTokens...),
 		Revision:                          settings.Revision,
 		UpdatedAt:                         settings.UpdatedAt.Format(time.RFC3339),
 	}
+}
+
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
 }

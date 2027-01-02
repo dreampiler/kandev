@@ -15,11 +15,25 @@ export async function startFakeBridge(options = {}) {
   const behaviorConfigs = options.behaviorConfigs ?? { "shell-outcomes": { claims } };
   const state = {
     hellos: [],
+    activations: 0,
+    activateQueries: [],
     configPolls: [],
+    configRequests: [],
+    configErrors: [],
     events: [],
+    eventRequests: [],
+    eventBodies: [],
+    releases: [],
     revision: options.revision ?? 1,
     rejectEvents: options.rejectEvents ?? false,
   };
+  const readyResponse = () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    leaseId: options.leaseId ?? "lease-test",
+    ready: true,
+    lastSequence: options.lastSequence ?? 0,
+    behaviors: Object.entries(behaviorVersions).map(([id, version]) => ({ id, version })),
+  });
   const server = createServer(async (request, response) => {
     if (
       request.headers.authorization !== `Bearer ${options.credential ?? "test-credential-0001"}`
@@ -29,18 +43,59 @@ export async function startFakeBridge(options = {}) {
     }
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     if (request.method === "POST" && url.pathname === "/v1/hello") {
-      state.hellos.push(await readJSON(request));
+      const body = await readJSON(request);
+      state.hellos.push(body);
+      if (options.holdHello) await options.holdHello;
+      if (options.dropHello?.(state.hellos.length - 1)) {
+        request.socket.destroy();
+        return;
+      }
+      const override = options.helloResponse
+        ? await options.helloResponse(state.hellos.length - 1, body)
+        : undefined;
+      if (override?.error) {
+        sendJSON(response, 409, { error: override.error });
+        return;
+      }
       sendJSON(response, 200, {
-        protocolVersion: PROTOCOL_VERSION,
-        leaseId: options.leaseId ?? "lease-test",
-        ready: true,
-        behaviors: Object.entries(behaviorVersions).map(([id, version]) => ({ id, version })),
+        ...readyResponse(),
+        ...(override?.lastSequence === undefined ? {} : { lastSequence: override.lastSequence }),
       });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/activate") {
+      state.activations += 1;
+      state.activateQueries.push({
+        lease: url.searchParams.get("lease"),
+        instanceId: url.searchParams.get("instanceId"),
+      });
+      if (options.dropActivate?.(state.activations - 1)) {
+        request.socket.destroy();
+        return;
+      }
+      if (options.failActivate) {
+        sendJSON(response, 503, { error: "activation_failed" });
+        return;
+      }
+      sendJSON(response, 200, readyResponse());
       return;
     }
     if (request.method === "GET" && url.pathname === "/v1/config") {
       const revision = Number(url.searchParams.get("revision") ?? "0");
       state.configPolls.push(revision);
+      state.configRequests.push({
+        lease: url.searchParams.get("lease"),
+        revision,
+        instanceId: url.searchParams.get("instanceId"),
+      });
+      const override = options.configResponse
+        ? await options.configResponse(state.configPolls.length - 1, revision)
+        : undefined;
+      if (override?.error) {
+        state.configErrors.push(override.error);
+        sendJSON(response, 409, { error: override.error });
+        return;
+      }
       sendJSON(response, 200, {
         protocolVersion: PROTOCOL_VERSION,
         leaseId: options.leaseId ?? "lease-test",
@@ -56,15 +111,35 @@ export async function startFakeBridge(options = {}) {
     }
     if (request.method === "POST" && url.pathname === "/v1/events") {
       const body = await readJSON(request);
-      state.events.push(...(body.events ?? []));
+      state.eventBodies.push(body);
+      const events = body.events ?? [];
+      state.events.push(...events);
+      state.eventRequests.push(events);
       if (state.rejectEvents) {
         response.writeHead(503).end();
         return;
       }
-      sendJSON(response, 200, {
-        accepted: (body.events ?? []).map((event) => event.eventId),
-        rejected: [],
-      });
+      const eventError = options.eventError
+        ? await options.eventError(body, state.eventRequests.length - 1)
+        : undefined;
+      if (eventError) {
+        sendJSON(response, 409, { error: eventError });
+        return;
+      }
+      const result = options.eventResponse
+        ? await options.eventResponse(events)
+        : { accepted: events.map((event) => event.eventId), rejected: [] };
+      sendJSON(response, 200, result);
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/release") {
+      const body = await readJSON(request);
+      state.releases.push(body);
+      if (options.releaseError) {
+        sendJSON(response, 503, { error: options.releaseError });
+        return;
+      }
+      sendJSON(response, 200, { released: true });
       return;
     }
     response.writeHead(404).end();
@@ -82,7 +157,9 @@ export async function startFakeBridge(options = {}) {
     credential: options.credential ?? "test-credential-0001",
     leaseId: options.leaseId ?? "lease-test",
     artifactHash: "test-artifact",
-    behaviors: Object.entries(behaviorVersions).map(([id, version]) => ({ id, version })),
+    behaviors:
+      options.bootstrapBehaviors ??
+      Object.entries(behaviorVersions).map(([id, version]) => ({ id, version })),
   };
   await writeFile(bootstrapFile, JSON.stringify(bootstrap), { mode: 0o600 });
 
@@ -97,9 +174,15 @@ export async function startFakeBridge(options = {}) {
   };
 }
 
-export function makeContext({ bootstrapFile, version = "2.2.0", eventSource }) {
+export function makeContext({
+  bootstrapFile,
+  version = "2.2.0",
+  eventSource,
+  directory = "/workspace/test",
+}) {
   return {
     app: { version },
+    location: { directory },
     options: { bootstrapFile },
     event: {
       subscribe({ signal }) {
@@ -146,6 +229,40 @@ export function makeEventSource() {
               return new Promise((resolve) => {
                 resolveNext = resolve;
               });
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+export function makeDeferredEventSource() {
+  let resolveFirst;
+  let rejectFirst;
+  const first = new Promise((resolve, reject) => {
+    resolveFirst = resolve;
+    rejectFirst = reject;
+  });
+  let calls = 0;
+  return {
+    push(event) {
+      resolveFirst({ value: event, done: false });
+    },
+    close() {
+      resolveFirst({ value: undefined, done: true });
+    },
+    reject(error) {
+      rejectFirst(error);
+    },
+    stream() {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              calls += 1;
+              if (calls === 1) return first;
+              return new Promise(() => {});
             },
           };
         },

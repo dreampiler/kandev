@@ -25,7 +25,9 @@ import (
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
+	"github.com/kandev/kandev/internal/github"
 	"github.com/kandev/kandev/internal/secrets"
+	systemtaskmemory "github.com/kandev/kandev/internal/system/taskmemory"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -52,7 +54,9 @@ func provideLifecycleManager(
 	passthroughSessionProvider lifecycle.PassthroughSessionProvider,
 	runningWriter lifecycle.ExecutorRunningWriter,
 	startupRecoveryGuard *lifecycle.RecoveryGuard,
+	managedSSH lifecycle.ManagedSSHConnections,
 	authSvc *auth.Service,
+	taskMemory *systemtaskmemory.Service,
 ) (*lifecycle.Manager, error) {
 	log.Info("Initializing Agent Manager...")
 	secretStores := newLifecycleSecretStores(rawSecretStore)
@@ -75,6 +79,9 @@ func provideLifecycleManager(
 
 	// Create InteractiveRunner for passthrough mode (no WorkspaceTracker, uses callbacks)
 	interactiveRunner := process.NewInteractiveRunner(nil, log, 2*1024*1024) // 2MB buffer
+	if taskMemory != nil {
+		interactiveRunner.SetProcessStartHook(taskMemory.AttachProcess)
+	}
 	standaloneExec.SetInteractiveRunner(interactiveRunner)
 
 	executorRegistry.Register(standaloneExec)
@@ -99,11 +106,19 @@ func provideLifecycleManager(
 
 	// Register Sprites runtime (remote sandboxes via Sprites.dev)
 	spritesExec := lifecycle.NewSpritesExecutor(secretStores.credentials, agentRegistry, agentctlResolver, 8765, log)
+	if os.Getenv(lifecycle.E2EMockEnvVar) == lifecycle.E2EMockEnabledValue {
+		if continuityDir := strings.TrimSpace(os.Getenv(lifecycle.E2EContinuityProviderDirEnv)); continuityDir != "" {
+			if err := spritesExec.SetE2EContinuityProvider(continuityDir); err != nil {
+				return nil, fmt.Errorf("configure E2E Sprite continuity provider: %w", err)
+			}
+		}
+	}
 	executorRegistry.Register(spritesExec)
 	log.Info("Sprites runtime registered")
 
 	// Register SSH runtime (run an agent on any Linux box reachable over SSH).
 	sshExec := lifecycle.NewSSHExecutor(secretStores.credentials, agentRegistry, agentctlResolver, log)
+	sshExec.SetManagedConnections(managedSSH)
 	executorRegistry.Register(sshExec)
 	log.Info("SSH runtime registered")
 	registerKubernetesBackend(executorRegistry, agentctlResolver, log)
@@ -180,12 +195,25 @@ func provideLifecycleManager(
 	preparerRegistry.Register(models.ExecutorTypeMockRemote, localPreparer)
 	preparerRegistry.Register(models.ExecutorTypeLocalDocker, lifecycle.NewDockerPreparer(log))
 	preparerRegistry.Register(models.ExecutorTypeSprites, lifecycle.NewSpritesPreparer(log))
-	preparerRegistry.Register(models.ExecutorTypeSSH, lifecycle.NewSSHPreparer(log))
+	sshPreparer := lifecycle.NewSSHPreparer(log)
+	if validator, ok := managedSSH.(interface {
+		ValidateSession(context.Context, string) error
+	}); ok {
+		sshPreparer.SetManagedValidation(validator.ValidateSession)
+	}
+	preparerRegistry.Register(models.ExecutorTypeSSH, sshPreparer)
 	registerKubernetesPreparer(preparerRegistry, log)
 	lifecycleMgr.SetPreparerRegistry(preparerRegistry)
 	lifecycleMgr.SetSecretStore(secretStores.runtime)
-	if err := lifecycleMgr.SetAgentctlStartupConfig(cfg.ManagedAgentctlStartupConfig()); err != nil {
+	startupConfig := cfg.ManagedAgentctlStartupConfig()
+	if taskMemory != nil {
+		startupConfig.TaskMemory = taskMemory.StartupLocalConfig()
+	}
+	if err := lifecycleMgr.SetAgentctlStartupConfig(startupConfig); err != nil {
 		return nil, fmt.Errorf("configure managed agentctl startup: %w", err)
+	}
+	if taskMemory != nil {
+		lifecycleMgr.SetTaskMemoryRemote(taskMemory.StartupRemoteEnabled())
 	}
 	// Record the standalone agentctl control-server PID (populated by
 	// provideAgentctlLauncher, which runs before this) so local/standalone
@@ -198,6 +226,7 @@ func provideLifecycleManager(
 	lifecycleMgr.SetAgentProfileReader(agentSettingsRepo)
 	lifecycleMgr.SetManagedRuntimeSelectionStore(managedRuntimeSelections)
 	lifecycleMgr.SetManagedRuntimeSingleUserOwner(singleUserManagedRuntimeOwner(authSvc))
+	lifecycleMgr.SetSpriteGitHubLoginResolver(github.ResolveVerifiedGitHubLogin)
 
 	// MCP handler is set later in main.go after MCP handlers are registered
 	// via lifecycleMgr.SetMCPHandler(gateway.Dispatcher)
@@ -241,7 +270,6 @@ func provideLifecycleManager(
 	// StopAgentWithReason needs the capability state to decide survivable
 	// detach versus terminating stop on backend shutdown.
 	lifecycleMgr.SetAgentSurvivalEnabled(cfg.Features.AgentSurvival)
-	lifecycleMgr.SetACPV2Enabled(cfg.Features.ACPV2)
 	log.Info("Agent Manager configured",
 		zap.Int("runtimes", len(executorRegistry.List())),
 		zap.Int("agent_types", len(agentRegistry.List())))
@@ -540,18 +568,9 @@ func configureMCPResolver(
 	}
 	mcpResolver.SetLegacyProvider(mcpService, importStates)
 	if secretStore != nil {
-		mcpResolver.SetSecretResolver(mcpSecretResolver(secretStore))
+		mcpResolver.SetSecretResolver(lifecycleMgr.ResolveMCPSecret)
 	}
 	lifecycleMgr.SetMCPResolver(mcpResolver)
-}
-
-func mcpSecretResolver(store secrets.SecretStore) mcpconfig.MCPSecretResolver {
-	return func(ctx context.Context, secretID, workspaceID string) (string, error) {
-		if scoped, ok := store.(secrets.ScopedSecretStore); ok {
-			return scoped.RevealForWorkspace(ctx, secretID, workspaceID)
-		}
-		return store.Reveal(ctx, secretID)
-	}
 }
 
 func credentialFilePath(cfg *config.Config) string {
@@ -559,4 +578,46 @@ func credentialFilePath(cfg *config.Config) string {
 		return strings.TrimSpace(cfg.Credentials.File)
 	}
 	return strings.TrimSpace(os.Getenv("KANDEV_CREDENTIALS_FILE"))
+}
+
+// copilotAppGrantResolverAdapter exposes the GitHub service resolver to the
+// lifecycle launch boundary.
+type copilotAppGrantResolverAdapter struct {
+	github *github.Service
+}
+
+func (a copilotAppGrantResolverAdapter) ResolveCopilotAppGrant(
+	ctx context.Context,
+	req lifecycle.CopilotAppGrantRequest,
+) (lifecycle.CopilotAppGrantToken, error) {
+	access, err := a.github.ResolveCopilotAppGrant(ctx, github.CopilotAppGrantResolveRequest{
+		ActorUserID:      req.ActorUserID,
+		WorkspaceID:      req.WorkspaceID,
+		GrantID:          req.GrantID,
+		Purpose:          "copilot",
+		TaskID:           req.TaskID,
+		SessionID:        req.SessionID,
+		ExecutionID:      req.ExecutionID,
+		RejectedRevision: req.RejectedRevision,
+	})
+	if err != nil {
+		return lifecycle.CopilotAppGrantToken{}, err
+	}
+	return lifecycle.CopilotAppGrantToken{AccessToken: access.AccessToken, Revision: access.Revision}, nil
+}
+
+func (a copilotAppGrantResolverAdapter) RejectCopilotAppGrant(
+	ctx context.Context,
+	req lifecycle.CopilotAppGrantRequest,
+) error {
+	return a.github.RejectCopilotAppGrant(ctx, github.CopilotAppGrantResolveRequest{
+		ActorUserID:      req.ActorUserID,
+		WorkspaceID:      req.WorkspaceID,
+		GrantID:          req.GrantID,
+		Purpose:          "copilot",
+		TaskID:           req.TaskID,
+		SessionID:        req.SessionID,
+		ExecutionID:      req.ExecutionID,
+		RejectedRevision: req.RejectedRevision,
+	})
 }

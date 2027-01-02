@@ -1,12 +1,14 @@
 import { expect } from "@playwright/test";
 import { test } from "../../fixtures/test-base";
+import { agentsPageMenuTrigger, openRuntimeUpdates } from "../../helpers/agents-settings-menus";
 import {
+  checkBulkPreviewGroupRecovery,
   checkBulkPreviewRecovery,
   expectBulkManager,
   installBulkRuntimeFixture,
 } from "./agent-runtime-bulk-update-helpers";
 
-// @covers AC-AGENTS-RUNTIME-MANAGER-001.6, AC-AGENTS-RUNTIME-MANAGER-002.4
+// @covers AC-AGENTS-RUNTIME-MANAGER-001.6, AC-AGENTS-RUNTIME-MANAGER-002.4, AC-AGENTS-CODEX-SETTINGS-001.3
 test("phone failed checks explain the cause and retry without installing updates", async ({
   testPage,
   prCapture,
@@ -18,15 +20,27 @@ test("phone failed checks explain the cause and retry without installing updates
   );
 });
 
+// @covers AC-AGENTS-RUNTIME-MANAGER-001.6, AC-AGENTS-RUNTIME-MANAGER-002.4, AC-AGENTS-CODEX-SETTINGS-001.3
+test("phone multiple failed checks share one touch-sized group retry", async ({
+  testPage,
+  prCapture,
+}) => {
+  await checkBulkPreviewGroupRecovery(testPage, true, () =>
+    prCapture.screenshot("runtime-update-manager-group-failures-mobile", {
+      caption: "Phone runtime manager with two preview failures and one group retry",
+    }),
+  );
+});
+
 // @covers AC-AGENTS-RUNTIME-MANAGER-001.6, AC-AGENTS-RUNTIME-MANAGER-003.2
 test("phone bulk review keeps one scrolling drawer and touch-sized approval", async ({
   testPage,
 }) => {
   const runtime = await installBulkRuntimeFixture(testPage);
   await testPage.goto("/settings/agents");
-  const entry = testPage.getByTestId("runtime-updates-button");
-  expect((await entry.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-  await entry.tap();
+  const trigger = agentsPageMenuTrigger(testPage);
+  expect((await trigger.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await openRuntimeUpdates(testPage, { touch: true });
   const surface = await expectBulkManager(testPage, true);
   await expect(surface).toBeInViewport();
   const approve = testPage.getByTestId("runtime-bulk-approve");
@@ -50,14 +64,14 @@ test("phone bulk review keeps one scrolling drawer and touch-sized approval", as
 test("phone failed-only retry preserves successful rows after dismissal", async ({ testPage }) => {
   const runtime = await installBulkRuntimeFixture(testPage);
   await testPage.goto("/settings/agents");
-  await testPage.getByTestId("runtime-updates-button").tap();
+  await openRuntimeUpdates(testPage, { touch: true });
   await expectBulkManager(testPage, true);
   await testPage.getByTestId("runtime-bulk-approve").tap();
   await expect(testPage.getByTestId("runtime-batch-row-codex-app-server")).toBeVisible();
 
   await testPage.getByTestId("runtime-manager-close").tap();
   await expect(testPage.getByTestId("runtime-manager-drawer")).toHaveCount(0);
-  await testPage.getByTestId("runtime-updates-button").tap();
+  await openRuntimeUpdates(testPage, { touch: true });
   await expect(testPage.getByTestId("runtime-batch-row-codex-app-server")).toBeVisible();
 
   await runtime.finishClaude();

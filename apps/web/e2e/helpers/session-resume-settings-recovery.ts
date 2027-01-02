@@ -1,5 +1,6 @@
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
-import { closeModelConfigSheetIfOpen } from "./model-config-sheet";
+import { closeModelConfigSheetIfOpen, waitForModelConfigSheetSettled } from "./model-config-sheet";
+import { expectTouchControl } from "./control-sizing";
 import fs from "node:fs";
 import path from "node:path";
 import type { BackendContext } from "../fixtures/backend";
@@ -18,7 +19,7 @@ import { waitForSessionState } from "./session";
 import { SessionPage } from "../pages/session-page";
 import { readSessionRuntimeIdentity } from "./session-resume-prompt-queue";
 
-const EMPTY_TURN_NO_OUTPUT_NOTICE = "The agent finished without producing any output.";
+const UNEXPECTED_REPLY_NOTICE = /finished without a reply|content filter blocked the response/i;
 const EMPTY_TURN_COMMAND_HINT = /without the leading slash/i;
 
 type ACPTraceEvent = {
@@ -96,65 +97,29 @@ function capturedRestoreWorkspaceResponse(
     );
 }
 
-function pageOpenRecoverySettled(
+function pageOpenRequests(
   frames: Array<{ direction: "sent" | "received"; payload: string }>,
   sessionId: string,
   frameOffset: number,
-): boolean {
+) {
   const requests = frames
     .slice(frameOffset)
     .filter((frame) => frame.direction === "sent")
     .map((frame) => parseRecoveryWireFrame(frame.payload))
     .filter(
-      (frame): frame is RecoveryWireFrame & { id: string; payload: Record<string, unknown> } =>
+      (frame) =>
         frame?.type === "request" &&
-        frame.action === "session.launch" &&
-        typeof frame.id === "string" &&
-        typeof frame.payload === "object" &&
-        frame.payload !== null &&
-        !Array.isArray(frame.payload) &&
-        frame.payload.session_id === sessionId,
+        (frame.payload as { session_id?: unknown } | undefined)?.session_id === sessionId,
     );
-  const responseFor = (requestId: string) =>
-    frames
-      .slice(frameOffset)
-      .filter((frame) => frame.direction === "received")
-      .map((frame) => parseRecoveryWireFrame(frame.payload))
-      .find(
-        (frame) => frame?.id === requestId && (frame.type === "response" || frame.type === "error"),
-      );
-  const openResume = requests.find(
-    (request) =>
-      request.payload.intent === "resume" && request.payload.activation_source === "session_open",
-  );
-  if (!openResume) return false;
-  const resumeResponse = responseFor(openResume.id);
-  if (!resumeResponse) return false;
-  const resumeFailed =
-    resumeResponse.type === "error" ||
-    (typeof resumeResponse.payload === "object" &&
-      resumeResponse.payload !== null &&
-      "success" in resumeResponse.payload &&
-      resumeResponse.payload.success === false);
-  if (!resumeFailed) return true;
-
-  const automaticRestore = requests.find(
-    (request) => request.payload.intent === "restore_workspace",
-  );
-  return automaticRestore ? Boolean(responseFor(automaticRestore.id)) : false;
-}
-
-async function waitForPageOpenRecoveryToSettle(
-  frames: Array<{ direction: "sent" | "received"; payload: string }>,
-  sessionId: string,
-  frameOffset: number,
-) {
-  await expect
-    .poll(() => pageOpenRecoverySettled(frames, sessionId, frameOffset), {
-      timeout: 60_000,
-      message: "page-open recovery should settle before manual recovery",
-    })
-    .toBe(true);
+  const status = requests.find((frame) => frame?.action === "task.session.status");
+  const checked =
+    status?.id &&
+    frames.slice(frameOffset).some((frame) => {
+      if (frame.direction !== "received") return false;
+      const response = parseRecoveryWireFrame(frame.payload);
+      return response?.type === "response" && response.id === status.id;
+    });
+  return { checked, launches: requests.filter((frame) => frame?.action === "session.launch") };
 }
 
 async function attachRecoveryDiagnostics({
@@ -505,6 +470,12 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
       message: "The unadvertised saved model and mode must fail ordinary strict resume",
       timeout: 60_000,
     });
+    const firstRecoveryMetadata = readTaskSessionMetadata(backend.tmpDir, sessionId);
+    expect(firstRecoveryMetadata.last_agent_error).toEqual(
+      expect.objectContaining({ phase: "bootstrap", stamp: expect.any(String) }),
+    );
+    const firstRecoveryStamp = (firstRecoveryMetadata.last_agent_error as Record<string, unknown>)
+      .stamp as string;
 
     const startupRecoveryCard = session.activeChat().getByTestId("session-recovery-card");
     await expect(
@@ -515,16 +486,18 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     await expect(
       startupRecoveryCard.getByTestId("session-recovery-fresh-start-warning"),
     ).toContainText("uses your saved selections");
-    await expect(session.activeChat()).not.toContainText(EMPTY_TURN_NO_OUTPUT_NOTICE);
+    await expect(session.activeChat()).not.toContainText(UNEXPECTED_REPLY_NOTICE);
     const reloadFrameOffset = wireFrames.length;
     await page.reload();
     await session.waitForLoad();
     await expect(
       session.activeChat().getByRole("heading", { name: "Saved model unavailable" }),
     ).toBeVisible();
-    await expect(session.activeChat()).not.toContainText(EMPTY_TURN_NO_OUTPUT_NOTICE);
+    await expect(session.activeChat()).not.toContainText(UNEXPECTED_REPLY_NOTICE);
     await expect(session.recoveryResumeButton()).toBeVisible({ timeout: 30_000 });
-    await waitForPageOpenRecoveryToSettle(wireFrames, sessionId, reloadFrameOffset);
+    // A persisted bootstrap failure needs an explicit recovery choice after reload.
+    const pageOpen = () => pageOpenRequests(wireFrames, sessionId, reloadFrameOffset);
+    await expect.poll(() => pageOpen().checked, { timeout: 60_000 }).toBe(true);
     const disclosure = startupRecoveryCard.getByTestId("provider-restored-resume-disclosure");
     await expect(disclosure).toBeVisible();
     await expect(disclosure).toContainText("mode/model");
@@ -538,7 +511,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
       });
     }
 
-    const restoreWorkspace = session.recoveryRestoreWorkspaceButton();
+    const restoreWorkspace = await session.recoveryAction("recovery-restore-workspace-button");
     await expect(restoreWorkspace).toBeVisible();
     const restoreResponsesBefore = wireFrames.filter(
       (frame) =>
@@ -547,6 +520,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
         (parseRecoveryWireFrame(frame.payload)?.payload as { intent?: unknown } | undefined)
           ?.intent === "restore_workspace",
     ).length;
+    expect(pageOpen().launches).toHaveLength(0);
     await activate(restoreWorkspace, mobile);
     const recoveryCard = session.activeChat().getByTestId("session-recovery-card");
     await expect
@@ -592,7 +566,6 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
 
     if (mobile) {
       await expect(session.recoveryResumeButton()).toBeVisible();
-      await expect(restoreWorkspace).toBeVisible();
       await expect
         .poll(() =>
           session
@@ -600,9 +573,10 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
             .evaluate((element) => element.getBoundingClientRect().height),
         )
         .toBeGreaterThanOrEqual(44);
-      await expect
-        .poll(() => restoreWorkspace.evaluate((element) => element.getBoundingClientRect().height))
-        .toBeGreaterThanOrEqual(44);
+      await session.checkRecoveryAction("recovery-restore-workspace-button", async (action) => {
+        await expect(action).toBeVisible();
+        expect((await action.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+      });
     }
 
     await apiClient.updateAgentProfile(profile.id, {
@@ -637,9 +611,10 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
       message: "the rejected provider load should settle before Resume is retried",
       timeout: 60_000,
     });
-    await expect(recoveryCard.getByRole("heading")).toHaveText(
-      /^(Saved model unavailable|The agent could not start)$/,
-    );
+    await expect(
+      recoveryCard.getByRole("heading", { name: "Couldn't resume the session" }),
+    ).toBeVisible();
+    await expect(recoveryCard.getByTestId("session-recovery-error")).toBeVisible();
     await expect(session.recoveryResumeButton()).toBeVisible();
     await expect(session.activeChat().getByTestId("provider-restored-resume-success")).toHaveCount(
       0,
@@ -688,6 +663,9 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     await expect(session.idleInput()).toBeVisible();
     await expect(recoveryCard).toHaveCount(0);
 
+    expect(readTaskSessionMetadata(backend.tmpDir, sessionId).recovery_resolutions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ error_stamp: firstRecoveryStamp })]),
+    );
     const persistedOverrides = readTaskSessionMetadata(backend.tmpDir, sessionId)
       .runtime_config_overrides as typeof savedOverrides;
     expect(persistedOverrides).toEqual(savedOverrides);
@@ -702,6 +680,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
       expect((await modelSelector.boundingBox())?.height).toBeGreaterThanOrEqual(44);
     }
     await activate(modelSelector, mobile);
+    if (mobile) await waitForModelConfigSheetSettled(page);
     const modelOption = page.getByRole("option", { name: /Mock Smart/ });
     await expect(modelOption).toBeVisible();
     if (mobile) {
@@ -711,21 +690,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     await expect(modelSelector).toContainText("Mock Smart", { timeout: 15_000 });
     await closeModelConfigSheetIfOpen(page);
 
-    const modeSelector = page.getByTestId("session-mode-selector");
-    await expect(modeSelector).toBeVisible();
-    if (mobile) {
-      expect((await modeSelector.boundingBox())?.height).toBeGreaterThanOrEqual(44);
-    }
-    await activate(modeSelector, mobile);
-    const planMode = mobile
-      ? page.getByTestId("session-mode-option-plan-mock")
-      : page.getByRole("menuitem", { name: /Plan Mock/ });
-    await expect(planMode).toBeVisible();
-    if (mobile) {
-      expect((await planMode.boundingBox())?.height).toBeGreaterThanOrEqual(44);
-    }
-    await activate(planMode, mobile);
-    await expect(modeSelector).toContainText("Plan Mock", { timeout: 15_000 });
+    await selectRecoveredPlanMode(page, modelSelector, mobile);
     await expect(firstSuccessNotice.locator("p")).toHaveText(firstSuccessNoticeText);
 
     await expect
@@ -780,18 +745,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     expect(trace[nextPromptIndex].session_id).toBe(originalIdentity.acpSessionId);
 
     if (options.prCapture?.capturing) {
-      const successNotice = session.activeChat().getByTestId("provider-restored-resume-success");
-      await successNotice.scrollIntoViewIfNeeded();
-      await expect(successNotice).toBeVisible();
-      await expect(successNotice).toBeInViewport();
-      await expect(modelSelector).toBeInViewport();
-      await expect(modeSelector).toBeInViewport();
-      await waitForFiniteAnimations(session.activeChat());
-      await options.prCapture.screenshot("provider-restored-success", {
-        caption:
-          "The session continues on the same ACP conversation with working model and mode selectors",
-        fullPage: true,
-      });
+      await captureRecoveredPicker(page, session, modelSelector, mobile, options.prCapture);
     }
 
     await page.reload();
@@ -846,6 +800,19 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     await expect(
       session.activeChat().getByTestId("session-recovery-resolved").first(),
     ).toBeVisible();
+    const laterRecoveryMetadata = readTaskSessionMetadata(backend.tmpDir, sessionId);
+    expect(laterRecoveryMetadata.last_agent_error).toEqual(
+      expect.objectContaining({ phase: "bootstrap", stamp: expect.any(String) }),
+    );
+    const laterRecoveryStamp = (laterRecoveryMetadata.last_agent_error as Record<string, unknown>)
+      .stamp as string;
+    expect(laterRecoveryStamp).not.toBe(firstRecoveryStamp);
+    expect(laterRecoveryMetadata.recovery_resolutions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ error_stamp: firstRecoveryStamp })]),
+    );
+    expect(laterRecoveryMetadata.recovery_resolutions).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ error_stamp: laterRecoveryStamp })]),
+    );
     await expectProviderRestoredResumeNotice(page, backend.tmpDir, sessionId, 1);
     expect(readTaskSessionMetadata(backend.tmpDir, sessionId).runtime_config_overrides).toEqual(
       savedOverrides,
@@ -874,7 +841,7 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
 
     await sendRecoveryPrompt(session, mobile, "/e2e:empty-turn");
     await expect(session.activeChat()).toContainText(EMPTY_TURN_COMMAND_HINT, { timeout: 30_000 });
-    await expect(session.activeChat()).not.toContainText(EMPTY_TURN_NO_OUTPUT_NOTICE);
+    await expect(session.activeChat()).not.toContainText(UNEXPECTED_REPLY_NOTICE);
     await assertNoDocumentHorizontalOverflow(page, "reloaded provider-restored recovery notice");
   } catch (error) {
     await attachRecoveryDiagnostics({
@@ -888,4 +855,53 @@ export async function runSessionResumeSettingsRecoveryE2E(options: {
     }).catch(() => undefined);
     throw error;
   }
+}
+
+async function selectRecoveredPlanMode(page: Page, modelSelector: Locator, mobile: boolean) {
+  if (mobile) {
+    await modelSelector.tap();
+    await waitForModelConfigSheetSettled(page);
+  }
+  const modeSelector = page.getByTestId("session-mode-selector");
+  await expect(modeSelector).toBeVisible();
+  if (mobile) {
+    await expectTouchControl(modeSelector, "recovered plan mode selector");
+  }
+  await activate(modeSelector, mobile);
+  const planMode = mobile
+    ? page.getByTestId("session-mode-option-plan-mock")
+    : page.getByRole("menuitem", { name: /Plan Mock/ });
+  await expect(planMode).toBeVisible();
+  if (mobile) {
+    await expectTouchControl(planMode, "recovered plan mode option");
+  }
+  await activate(planMode, mobile);
+  if (mobile) {
+    await expect(modeSelector).toBeHidden();
+    await modelSelector.tap();
+  }
+  await expect(modeSelector).toContainText("Plan Mock", { timeout: 15_000 });
+  if (mobile) await closeModelConfigSheetIfOpen(page);
+}
+
+async function captureRecoveredPicker(
+  page: Page,
+  session: SessionPage,
+  modelSelector: Locator,
+  mobile: boolean,
+  capture: PrAssetCapture,
+) {
+  const successNotice = session.activeChat().getByTestId("provider-restored-resume-success");
+  await successNotice.scrollIntoViewIfNeeded();
+  await expect(successNotice).toBeVisible();
+  await expect(successNotice).toBeInViewport();
+  await expect(modelSelector).toBeInViewport();
+  if (mobile) await modelSelector.tap();
+  await expect(page.getByTestId("session-mode-selector")).toBeInViewport();
+  await waitForFiniteAnimations(mobile ? page.getByRole("dialog") : session.activeChat());
+  await capture.screenshot("provider-restored-success", {
+    caption:
+      "The session continues on the same ACP conversation with working model and mode selectors",
+    fullPage: true,
+  });
 }

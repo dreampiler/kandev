@@ -21,6 +21,7 @@ import { searchWorkspaceFiles } from "@/lib/ws/workspace-files";
 import { storeReadScopeIdentity } from "@/lib/state/shared-resource-reads";
 import { loadTaskMentionItems } from "./task-mention-items";
 import { useChatHistory } from "./tiptap-message-history";
+import { usePromptHistoryPages } from "./use-prompt-history-pages";
 import { useDrainOlderMessages } from "./use-drain-older-messages";
 import {
   createMentionSuggestion,
@@ -56,7 +57,9 @@ export type { TipTapInputHandle } from "./use-tiptap-editor";
 type TipTapInputProps = {
   value: string;
   onChange: (value: string) => void;
+  onComposerMounted?: () => void;
   onSubmit?: () => void;
+  onSendNow?: () => void;
   onEscape?: (event: React.KeyboardEvent<HTMLElement>) => void;
   shouldHandleEscape?: (event: KeyboardEvent) => boolean;
   placeholder?: string;
@@ -102,7 +105,7 @@ async function fetchFileResults(
   if (!client) return [];
   const cached = owner.completed;
   if (cached?.sessionId === sessionId && cached.query === query) return cached.results;
-  const response = await searchWorkspaceFiles(client, sessionId, query || "", 20, signal);
+  const response = await searchWorkspaceFiles(client, sessionId, query || "", 20, { signal });
   if (!isCurrent()) return [];
   owner.completed = { sessionId, query, results: response.files || [] };
   return owner.completed.results;
@@ -426,7 +429,17 @@ function useChatComposerInputSurface(
     editorRef,
   );
   const { history, getHistory } = useChatHistory(sessionId);
-  const { isDraining } = useDrainOlderMessages(sessionId, overlay.isReverseSearchOpen, RAW_DRAIN);
+  const projected = useAppStore(
+    (state) => !!sessionId && !!state.messages.timelineBySession?.[sessionId],
+  );
+  const requested = overlay.isReverseSearchOpen;
+  const promptLoading = usePromptHistoryPages(sessionId, projected && requested);
+  const { isDraining: rawLoading } = useDrainOlderMessages(
+    sessionId,
+    !projected && requested,
+    RAW_DRAIN,
+  );
+  const isDraining = rawLoading || promptLoading;
   return {
     menu,
     mentionSuggestion,
@@ -448,7 +461,9 @@ export const TipTapInput = forwardRef<TipTapInputHandle, TipTapInputProps>(funct
   {
     value,
     onChange,
+    onComposerMounted,
     onSubmit,
+    onSendNow,
     onEscape,
     shouldHandleEscape,
     placeholder = "",
@@ -490,6 +505,7 @@ export const TipTapInput = forwardRef<TipTapInputHandle, TipTapInputProps>(funct
     value,
     onChange,
     onSubmit,
+    onSendNow,
     placeholder,
     disabled,
     className,
@@ -512,6 +528,9 @@ export const TipTapInput = forwardRef<TipTapInputHandle, TipTapInputProps>(funct
     isReverseSearchOpen: overlay.isReverseSearchOpen,
     ref,
   });
+  useEffect(() => {
+    if (editor) onComposerMounted?.();
+  }, [editor, onComposerMounted]);
   return (
     <TipTapInputSurface
       {...inputSurface}

@@ -145,25 +145,38 @@ func (h *TerminalHandler) handleAgentTerminalRoute(c *gin.Context, sessionID str
 }
 
 func (h *TerminalHandler) handleEnvironmentUserShellWS(c *gin.Context, environmentID, terminalID string) {
-	execution, err := h.lifecycleMgr.GetOrEnsureExecutionForEnvironment(c.Request.Context(), environmentID)
+	ctx := agentruntime.WithPassiveSandboxAccess(c.Request.Context())
+	execution, err := h.resolveEnvironmentTerminalExecution(ctx, environmentID, terminalID)
 	if err != nil {
 		if errors.Is(err, repoerrors.ErrTaskEnvironmentNotFound) {
 			h.closeMissingEnvironmentTerminal(c)
+			return
+		}
+		if errors.Is(err, lifecycle.ErrSandboxPaused) {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, terminalservice.ErrTaskMismatch) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "terminal not found"})
 			return
 		}
 		h.logger.Warn("environment terminal execution not ready",
 			zap.String("task_environment_id", environmentID),
 			zap.String("terminal_id", terminalID),
 			zap.Error(err))
+		if isWorkspaceStartingError(err) {
+			closeNotReadyTerminal(c, err.Error())
+			return
+		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
-	if h.shouldUseWorkspaceShell(c.Request.Context(), execution.SessionID) {
+	if h.shouldUseWorkspaceShell(ctx, execution.SessionID) {
 		remoteExecution, ok := h.waitForRemoteExecutionReadyWithTimeout(
-			c.Request.Context(), execution.SessionID, passthroughReadyTimeout,
+			ctx, execution.SessionID, passthroughReadyTimeout,
 		)
 		if !ok {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "remote execution not available"})
+			closeNotReadyTerminal(c, "remote execution not available")
 			return
 		}
 		execution = remoteExecution
@@ -186,20 +199,49 @@ func (h *TerminalHandler) handleEnvironmentUserShellWS(c *gin.Context, environme
 }
 
 func (h *TerminalHandler) closeMissingEnvironmentTerminal(c *gin.Context) {
+	closeUnavailableTerminal(c, http.StatusNotFound, "task environment not found",
+		gorillaws.CloseNormalClosure, "environment_not_found")
+}
+
+// workspaceNotReadyReason tells the web client to keep retrying a workspace
+// that is still starting.
+const (
+	workspaceNotReadyReason     = "workspace_not_ready"
+	workspaceNotReadyHTTPPrefix = workspaceNotReadyReason + ": "
+)
+
+func isWorkspaceStartingError(err error) bool {
+	return errors.Is(err, lifecycle.ErrSessionWorkspaceNotReady) &&
+		!errors.Is(err, lifecycle.ErrTaskWorkspaceArchived) &&
+		!errors.Is(err, lifecycle.ErrWorkspaceAdmissionStorage)
+}
+
+func closeNotReadyTerminal(c *gin.Context, message string) {
+	closeUnavailableTerminal(c, http.StatusServiceUnavailable, message,
+		gorillaws.CloseTryAgainLater, workspaceNotReadyReason)
+}
+
+func closeUnavailableTerminal(c *gin.Context, status int, message string, closeCode int, reason string) {
 	if !gorillaws.IsWebSocketUpgrade(c.Request) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "task environment not found"})
+		c.JSON(status, gin.H{"error": message})
 		return
 	}
 	// Browsers hide failed handshake status codes. Complete the upgrade so a
-	// retained terminal can distinguish a removed target from a temporary outage.
+	// retained terminal can distinguish these targets from a temporary outage.
 	conn, err := terminalUpgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.WriteControl(gorillaws.CloseMessage,
-		gorillaws.FormatCloseMessage(gorillaws.CloseNormalClosure, "environment_not_found"),
+		gorillaws.FormatCloseMessage(closeCode, reason),
 		time.Now().Add(time.Second))
+	// Bound frames drained while waiting for the peer's close handshake.
+	conn.SetReadLimit(4096)
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	for err == nil {
+		_, _, err = conn.ReadMessage()
+	}
 }
 
 func (h *TerminalHandler) handleRemoteUserShellWS(
@@ -209,54 +251,8 @@ func (h *TerminalHandler) handleRemoteUserShellWS(
 	terminalID string,
 ) {
 	sessionID := execution.SessionID
-	client, releaseClient := execution.AcquireAgentCtlClient()
-	if client == nil {
-		releaseClient()
-		c.JSON(http.StatusNotFound, gin.H{"error": "remote execution not available"})
-		return
-	}
-
-	label, initialCommand, httpErr := h.resolveShellLabel(c)
-	if httpErr != "" {
-		releaseClient()
-		c.JSON(http.StatusBadRequest, gin.H{"error": httpErr})
-		return
-	}
-	var initialCommandOnce bool
-	_, initialCommand, initialCommandOnce, _, httpErr = h.resolveOrdinaryTerminalLaunch(c, execution, scopeID, terminalID, label, initialCommand)
-	if httpErr != "" {
-		releaseClient()
-		c.JSON(http.StatusNotFound, gin.H{"error": httpErr})
-		return
-	}
-	// The per-terminal WS URL carries only env + terminalId, so recover the
-	// command pre-registered by wsUserShellCreate for script/dev terminals.
-	if initialCommand == "" && !initialCommandOnce {
-		if runner := h.lifecycleMgr.GetInteractiveRunner(); runner != nil {
-			initialCommand = runner.LookupShellInitialCommand(scopeID, terminalID)
-		}
-	}
-
-	// Create a per-terminal shell on agentctl (idempotent if already exists)
-	if err := client.StartShellTerminal(c.Request.Context(), terminalID, 80, 24); err != nil {
-		releaseClient()
-		h.logger.Error("failed to start remote terminal shell",
-			zap.String("session_id", sessionID),
-			zap.String("terminal_id", terminalID),
-			zap.Error(err))
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
-		return
-	}
-
-	// Open binary WS to the per-terminal shell on agentctl
-	agentctlConn, err := client.StreamShellTerminal(c.Request.Context(), terminalID)
-	releaseClient()
-	if err != nil {
-		h.logger.Error("failed to connect to remote terminal shell stream",
-			zap.String("session_id", sessionID),
-			zap.String("terminal_id", terminalID),
-			zap.Error(err))
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+	agentctlConn := h.connectRemoteUserShell(c, execution, scopeID, terminalID)
+	if agentctlConn == nil {
 		return
 	}
 
@@ -280,17 +276,6 @@ func (h *TerminalHandler) handleRemoteUserShellWS(
 		zap.String("task_environment_id", scopeID),
 		zap.String("session_id", sessionID),
 		zap.String("terminal_id", terminalID))
-
-	// Send initial command if specified
-	if initialCommand != "" {
-		if err := agentctlConn.WriteMessage(gorillaws.BinaryMessage, []byte(initialCommand+"\n")); err != nil {
-			h.logger.Debug("failed to send initial command to remote terminal shell",
-				zap.String("terminal_id", terminalID),
-				zap.Error(err))
-		} else if h.terminalSvc != nil {
-			h.terminalSvc.MarkCursorMCPAuthenticationAttemptStarted(terminalID)
-		}
-	}
 
 	h.bridgeBinaryWebSockets(clientConn, agentctlConn, terminalID)
 }
@@ -529,7 +514,7 @@ func (h *TerminalHandler) startUserShellProcess(
 		h.logger.Warn("handleUserShellWS: workspace path not ready",
 			zap.String("session_id", sessionID),
 			zap.Error(err))
-		return "", http.StatusServiceUnavailable, err.Error()
+		return "", http.StatusServiceUnavailable, workspaceNotReadyHTTPPrefix + err.Error()
 	}
 
 	shellEnv := execution.RuntimeEnvironment()
@@ -651,14 +636,12 @@ func (h *TerminalHandler) handleUserShellWS(
 	)
 	if errMsg != "" {
 		if httpStatus == http.StatusGone && errMsg == "terminal_command_completed" {
-			conn, err := terminalUpgrader.Upgrade(c.Writer, c.Request, nil)
-			if err != nil {
-				h.logger.Debug("failed to upgrade completed terminal websocket", zap.Error(err))
-				return
-			}
-			closeFrame := gorillaws.FormatCloseMessage(gorillaws.CloseNormalClosure, "initial_command_completed")
-			_ = conn.WriteControl(gorillaws.CloseMessage, closeFrame, time.Now().Add(time.Second))
-			_ = conn.Close()
+			closeUnavailableTerminal(c, http.StatusGone, errMsg,
+				gorillaws.CloseNormalClosure, "initial_command_completed")
+			return
+		}
+		if detail, ok := strings.CutPrefix(errMsg, workspaceNotReadyHTTPPrefix); ok {
+			closeNotReadyTerminal(c, detail)
 			return
 		}
 		c.JSON(httpStatus, gin.H{"error": errMsg})

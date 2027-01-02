@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync/atomic"
 
@@ -21,7 +20,11 @@ import (
 
 var ErrDynamicRoutingDisabled = errors.New("dynamic agent routing is disabled")
 
-const dynamicRouteStatusRetrying = "retrying"
+const (
+	dynamicRouteStatusActionRequired = "action_required"
+	dynamicRouteStatusRetrying       = "retrying"
+	dynamicRouteStatusWaiting        = "waiting"
+)
 
 // ProfileExecution is the caller-facing result of resolving a logical
 // profile. Concrete callers receive the same ID for both fields. Dynamic
@@ -48,8 +51,20 @@ type ProfileExecutionResolver struct {
 	engine                 *dynamic.Engine
 	bindingResolver        *dynamic.CredentialBindingResolver
 	keywordBindingResolver func(context.Context, string, *agentsettingsmodels.AgentProfile, string) dynamic.CredentialBindingDescriptor
-	enabled                atomic.Bool
-	keywordContextEnabled  atomic.Bool
+	// modelProvider resolves the provider segment named by a harness model
+	// selector. A missing lookup leaves the credential binding unqualified.
+	modelProvider func(agentName, model string) string
+	// billingType reads the registered adapter's authentication mechanism.
+	// Stored profiles do not persist this controller-only projection, so a
+	// missing lookup leaves the binding on the conservative profile scope.
+	billingType func(agentName string) string
+	enabled     atomic.Bool
+	// candidateUsage reads the last observed provider usage for one concrete
+	// profile. It never fetches; an absent observation leaves the candidate
+	// unknown, which the engine ranks below measured capacity but above a
+	// measured exhausted allowance.
+	candidateUsage          func(string) dynamic.CandidateUsage
+	sessionExcludedProvider func(context.Context, string) ([]string, error)
 }
 
 func NewProfileExecutionResolver(profiles store.Repository, engine *dynamic.Engine, enabled bool) *ProfileExecutionResolver {
@@ -64,8 +79,11 @@ func NewProfileExecutionResolver(profiles store.Repository, engine *dynamic.Engi
 
 func (r *ProfileExecutionResolver) SetEnabled(enabled bool) { r.enabled.Store(enabled) }
 
-func (r *ProfileExecutionResolver) SetKeywordContextEnabled(enabled bool) {
-	r.keywordContextEnabled.Store(enabled)
+// SetCandidateUsageLookup supplies the last observed provider usage per
+// concrete profile. The resolver only reads it while composing candidates, so
+// the lookup must not perform provider I/O.
+func (r *ProfileExecutionResolver) SetCandidateUsageLookup(lookup func(string) dynamic.CandidateUsage) {
+	r.candidateUsage = lookup
 }
 
 // Enabled reports the effective dynamic-agent-routing flag value this
@@ -74,12 +92,58 @@ func (r *ProfileExecutionResolver) SetKeywordContextEnabled(enabled bool) {
 // do not otherwise pass through a selection method.
 func (r *ProfileExecutionResolver) Enabled() bool { return r.enabled.Load() }
 
+// NativeRouteOwnersEnabled gates durable non-task routes with the same ordered
+// tier flag as the shared selection engine.
+func (r *ProfileExecutionResolver) NativeRouteOwnersEnabled() bool {
+	return r != nil && r.enabled.Load() && r.engine.OrderedTiersEnabled()
+}
+
 // SetCredentialBindingResolver supplies the installation-scoped fingerprint
 // used to share provider health between concrete profiles that prove the same
 // credential binding. A missing or incomplete descriptor remains isolated to
 // the concrete profile through the resolver's conservative fallback.
 func (r *ProfileExecutionResolver) SetCredentialBindingResolver(resolver *dynamic.CredentialBindingResolver) {
 	r.bindingResolver = resolver
+}
+
+// SetModelProviderResolver supplies the inference provider named by a harness
+// model selector such as "anthropic/claude-sonnet". Only harnesses that
+// declare ProviderQualifiedModelAgent return a non-empty provider; every other
+// harness keeps its existing credential binding.
+func (r *ProfileExecutionResolver) SetModelProviderResolver(resolve func(agentName, model string) string) {
+	r.modelProvider = resolve
+}
+
+// SetBillingTypeResolver supplies the registered adapter's authentication
+// mechanism for profiles read from storage, where BillingType is not stored.
+func (r *ProfileExecutionResolver) SetBillingTypeResolver(resolve func(agentName string) string) {
+	r.billingType = resolve
+}
+
+// SetSessionExcludedProviders supplies per-session provider exclusions, such
+// as an Office review's author provider. The lookup must be read-only.
+func (r *ProfileExecutionResolver) SetSessionExcludedProviders(lookup func(context.Context, string) ([]string, error)) {
+	r.sessionExcludedProvider = lookup
+}
+
+func (r *ProfileExecutionResolver) excludedProvidersForSession(ctx context.Context, sessionID string) (map[string]bool, error) {
+	if r == nil || r.sessionExcludedProvider == nil || sessionID == "" {
+		return nil, nil
+	}
+	providers, err := r.sessionExcludedProvider(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if len(providers) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]bool, len(providers))
+	for _, provider := range providers {
+		if provider = strings.TrimSpace(provider); provider != "" {
+			out[provider] = true
+		}
+	}
+	return out, nil
 }
 
 // NewConductor creates the lifecycle-facing conductor with the same engine,
@@ -108,24 +172,204 @@ func (r *ProfileExecutionResolver) ValidateProfile(ctx context.Context, profileI
 	if r.profiles == nil {
 		return errors.New("profile execution resolver has no profile store")
 	}
-	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
+	_, _, agent, err := r.resolveExecutionSource(ctx, profileID)
 	if err != nil {
 		return fmt.Errorf("validate profile %s: %w", profileID, err)
 	}
-	agent, err := r.profiles.GetAgent(ctx, profile.AgentID)
-	if err != nil {
-		return fmt.Errorf("validate profile family %s: %w", profileID, err)
-	}
 	if agent.Name == agents.DynamicAgentID && !r.enabled.Load() {
+		if _, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, "", profileID); ok {
+			return fallbackErr
+		}
 		return ErrDynamicRoutingDisabled
 	}
 	return nil
+}
+
+// ResolveOfficeDynamicFallback resolves an Office identity's bound dynamic
+// profile to its first enabled concrete candidate while dynamic routing is
+// disabled. It returns ok=false for non-Office or non-dynamic bindings and
+// while dynamic routing is enabled. It does not create route state or attempt
+// fallback.
+func (r *ProfileExecutionResolver) ResolveOfficeDynamicFallback(
+	ctx context.Context, sessionID, logicalProfileID string,
+) (ProfileExecution, bool, error) {
+	if r == nil || r.profiles == nil || r.enabled.Load() || logicalProfileID == "" {
+		return ProfileExecution{}, false, nil
+	}
+	logical, err := r.profiles.GetAgentProfile(ctx, logicalProfileID)
+	if err != nil {
+		return ProfileExecution{}, false, err
+	}
+	if logical == nil || logical.ExecutionAgentProfileID == "" {
+		return ProfileExecution{}, false, nil
+	}
+	_, _, agent, err := r.resolveExecutionSource(ctx, logicalProfileID)
+	if err != nil {
+		return ProfileExecution{}, true, err
+	}
+	if agent.Name != agents.DynamicAgentID {
+		return ProfileExecution{}, false, nil
+	}
+	concrete, err := r.firstEnabledOfficeCandidate(ctx, logicalProfileID)
+	if err != nil {
+		return ProfileExecution{}, true, err
+	}
+	if concrete == nil {
+		return ProfileExecution{}, true, &dynamic.NoEligibleCandidateError{
+			SessionID: sessionID, LogicalProfile: logicalProfileID,
+		}
+	}
+	concreteAgentName, err := r.agentNameForProfile(ctx, concrete)
+	if err != nil {
+		return ProfileExecution{}, true, err
+	}
+	return ProfileExecution{
+		LogicalProfileID: logicalProfileID, ExecutionProfileID: concrete.ID,
+		AgentName: concreteAgentName, RouteSessionID: sessionID, Profile: concrete,
+	}, true, nil
+}
+
+func (r *ProfileExecutionResolver) firstEnabledOfficeCandidate(
+	ctx context.Context, logicalProfileID string,
+) (*agentsettingsmodels.AgentProfile, error) {
+	if r.dynamic == nil {
+		return nil, errors.New("dynamic profile execution is not configured")
+	}
+	sourceProfileID, err := r.dynamicSourceProfileID(ctx, logicalProfileID)
+	if err != nil {
+		return nil, err
+	}
+	_, routes, err := r.dynamic.GetDynamicAgentProfile(ctx, sourceProfileID)
+	if err != nil {
+		return nil, fmt.Errorf("load dynamic profile %s: %w", logicalProfileID, err)
+	}
+	for _, route := range routes {
+		if !route.Enabled {
+			continue
+		}
+		concrete, err := r.profiles.GetAgentProfile(ctx, route.ExecutionProfileID)
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, store.ErrAgentProfileDeleted) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("resolve execution profile %s: %w", route.ExecutionProfileID, err)
+		}
+		if concrete == nil || concrete.DeletedAt != nil || !concrete.Enabled {
+			continue
+		}
+		return concrete, nil
+	}
+	return nil, nil
+}
+
+func (r *ProfileExecutionResolver) resolveExecutionSource(
+	ctx context.Context, logicalProfileID string,
+) (*agentsettingsmodels.AgentProfile, *agentsettingsmodels.AgentProfile, *agentsettingsmodels.Agent, error) {
+	logical, err := r.profiles.GetAgentProfile(ctx, logicalProfileID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve profile %s: %w", logicalProfileID, err)
+	}
+	source, err := r.resolveBoundSource(ctx, logical)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	agent, err := r.profiles.GetAgent(ctx, source.AgentID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve profile family %s: %w", logicalProfileID, err)
+	}
+	if err := r.validateBoundProfileFamily(ctx, logical, source, agent); err != nil {
+		return nil, nil, nil, err
+	}
+	return logical, source, agent, nil
+}
+
+func (r *ProfileExecutionResolver) resolveBoundSource(
+	ctx context.Context, logical *agentsettingsmodels.AgentProfile,
+) (*agentsettingsmodels.AgentProfile, error) {
+	if logical.ExecutionAgentProfileID == "" {
+		return logical, nil
+	}
+	bound, err := r.profiles.GetAgentProfile(ctx, logical.ExecutionAgentProfileID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve bound execution profile %s: %w", logical.ExecutionAgentProfileID, err)
+	}
+	if bound == nil || bound.DeletedAt != nil || !bound.Enabled {
+		return nil, fmt.Errorf("bound execution profile %s is unavailable", logical.ExecutionAgentProfileID)
+	}
+	if bound.WorkspaceID != "" && logical.WorkspaceID != "" && bound.WorkspaceID != logical.WorkspaceID {
+		return nil, fmt.Errorf("bound execution profile %s belongs to another workspace", logical.ExecutionAgentProfileID)
+	}
+	return bound, nil
+}
+
+func (r *ProfileExecutionResolver) validateBoundProfileFamily(
+	ctx context.Context,
+	logical, source *agentsettingsmodels.AgentProfile,
+	agent *agentsettingsmodels.Agent,
+) error {
+	if logical.ExecutionAgentProfileID == "" || agent.Name == agents.DynamicAgentID || r.dynamic == nil {
+		return nil
+	}
+	config, _, err := r.dynamic.GetDynamicAgentProfile(ctx, source.ID)
+	if err == nil && config != nil {
+		return fmt.Errorf("bound execution profile %s has an inconsistent profile family", source.ID)
+	}
+	return nil
+}
+
+// ProfileAgentID returns the agent a concrete profile launches, so callers can
+// tell whether two dynamic candidates run the same agent.
+func (r *ProfileExecutionResolver) ProfileAgentID(ctx context.Context, profileID string) (string, error) {
+	if r.profiles == nil {
+		return "", errors.New("profile execution resolver has no profile store")
+	}
+	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
+	if err != nil {
+		return "", fmt.Errorf("read profile %s agent: %w", profileID, err)
+	}
+	if profile == nil || profile.AgentID == "" {
+		return "", fmt.Errorf("profile %s has no agent", profileID)
+	}
+	return profile.AgentID, nil
+}
+
+// ProfileName returns the display name of a concrete or dynamic profile.
+func (r *ProfileExecutionResolver) ProfileName(ctx context.Context, profileID string) (string, error) {
+	if r.profiles == nil {
+		return "", errors.New("profile execution resolver has no profile store")
+	}
+	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
+	if err != nil {
+		return "", fmt.Errorf("read profile %s name: %w", profileID, err)
+	}
+	if profile == nil || profile.Name == "" {
+		return "", fmt.Errorf("profile %s has no name", profileID)
+	}
+	return profile.Name, nil
 }
 
 // ResolveExecution preserves the small utility resolver contract for callers
 // that do not carry a session identity.
 func (r *ProfileExecutionResolver) ResolveExecution(ctx context.Context, profileID string) (*agentsettingsmodels.AgentProfile, string, error) {
 	return r.ResolveExecutionForSession(ctx, "", profileID)
+}
+
+// ProfileLabels returns safe provider/model labels for one concrete profile.
+// Missing or unreadable profiles return empty labels rather than an error so
+// event publication never blocks lifecycle progress.
+func (r *ProfileExecutionResolver) ProfileLabels(ctx context.Context, profileID string) (string, string) {
+	if r == nil || r.profiles == nil || profileID == "" {
+		return "", ""
+	}
+	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
+	if err != nil || profile == nil {
+		return "", ""
+	}
+	provider, err := r.agentNameForProfile(ctx, profile)
+	if err != nil {
+		provider = ""
+	}
+	return provider, profile.Model
 }
 
 // LoadDynamicProfile implements dynamic.ProfileLoader for the conductor. It
@@ -151,19 +395,81 @@ func (r *ProfileExecutionResolver) ResolveExecutionForSession(ctx context.Contex
 	return execution.Profile, execution.ExecutionProfileID, nil
 }
 
+// ResolveScheduledExecution returns the concrete profile for an already
+// selected durable route generation, or selects the first candidate when no
+// route state exists yet. Callers re-dispatching an existing run use it after
+// a post-start failure has advanced the route.
+func (r *ProfileExecutionResolver) ResolveScheduledExecution(
+	ctx context.Context, sessionID, profileID string,
+) (ProfileExecution, error) {
+	if execution, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, sessionID, profileID); ok {
+		return execution, fallbackErr
+	}
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
+	if err != nil {
+		return ProfileExecution{}, err
+	}
+	if agent.Name != agents.DynamicAgentID {
+		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: source.ID, AgentName: agent.Name, Profile: source}, nil
+	}
+	if !r.enabled.Load() {
+		return ProfileExecution{}, ErrDynamicRoutingDisabled
+	}
+	if r.engine == nil {
+		return ProfileExecution{}, errors.New("dynamic profile execution is not configured")
+	}
+	state, exists, err := r.engine.LoadState(ctx, sessionID)
+	if err != nil {
+		return ProfileExecution{}, err
+	}
+	if !exists {
+		return r.ResolveExecutionDetails(ctx, sessionID, profileID)
+	}
+	if state.ExecutionProfileID == "" {
+		return r.Resolve(ctx, sessionID, profileID, state.Generation, "")
+	}
+	return r.executionFromDecision(ctx, profileID, sessionID, dynamic.RouteDecision{
+		SessionID: sessionID, LogicalProfileID: profileID,
+		ExecutionProfileID: state.ExecutionProfileID, Generation: state.Generation,
+		ProfileVersion: state.ProfileVersion, Reason: "candidate_order", Status: state.Status,
+	})
+}
+
+// ResolveExecutionAfterFailureForRoute applies a classified failure to the
+// route's current durable generation. It is used by non-task callers that do
+// not carry the generation in their event identity.
+func (r *ProfileExecutionResolver) ResolveExecutionAfterFailureForRoute(
+	ctx context.Context,
+	sessionID, profileID, currentExecutionProfileID string,
+	failure *routingerr.Error,
+) (ProfileExecution, error) {
+	if r.engine == nil {
+		return ProfileExecution{}, errors.New("dynamic profile execution is not configured")
+	}
+	state, exists, err := r.engine.LoadState(ctx, sessionID)
+	if err != nil {
+		return ProfileExecution{}, err
+	}
+	if !exists {
+		return ProfileExecution{}, dynamic.ErrRouteStateNotFound
+	}
+	return r.ResolveExecutionAfterFailure(
+		ctx, sessionID, profileID, currentExecutionProfileID, state.Generation, failure,
+	)
+}
+
 // ResolveExecutionDetails returns the concrete profile and route metadata for
 // a logical profile. Sessionless utility calls receive an isolated route ID.
 func (r *ProfileExecutionResolver) ResolveExecutionDetails(ctx context.Context, sessionID, profileID string) (ProfileExecution, error) {
-	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
-	if err != nil {
-		return ProfileExecution{}, fmt.Errorf("resolve profile %s: %w", profileID, err)
+	if execution, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, sessionID, profileID); ok {
+		return execution, fallbackErr
 	}
-	agent, err := r.profiles.GetAgent(ctx, profile.AgentID)
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
 	if err != nil {
-		return ProfileExecution{}, fmt.Errorf("resolve profile family %s: %w", profileID, err)
+		return ProfileExecution{}, err
 	}
 	if agent.Name != agents.DynamicAgentID {
-		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: profile.ID, AgentName: agent.Name, Profile: profile}, nil
+		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: source.ID, AgentName: agent.Name, Profile: source}, nil
 	}
 	if !r.enabled.Load() {
 		return ProfileExecution{}, ErrDynamicRoutingDisabled
@@ -172,6 +478,9 @@ func (r *ProfileExecutionResolver) ResolveExecutionDetails(ctx context.Context, 
 	// context belongs to an already-routed task session. Reusing that session
 	// would consume or fence the task's durable generation.
 	routeSessionID := "utility:" + uuid.NewString()
+	if r.NativeRouteOwnersEnabled() && strings.HasPrefix(sessionID, "native:") {
+		routeSessionID = sessionID
+	}
 	decision, err := r.Resolve(ctx, routeSessionID, profileID, 0, "")
 	if err != nil {
 		return ProfileExecution{}, err
@@ -191,19 +500,18 @@ func (r *ProfileExecutionResolver) ResolveExecutionAfterFailure(
 	if r.profiles == nil || r.engine == nil {
 		return ProfileExecution{}, errors.New("dynamic profile execution is not configured")
 	}
+	if execution, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, sessionID, profileID); ok {
+		return execution, fallbackErr
+	}
 	if err := r.ValidateProfile(ctx, profileID); err != nil {
 		return ProfileExecution{}, err
 	}
-	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
-	if err != nil {
-		return ProfileExecution{}, err
-	}
-	agent, err := r.profiles.GetAgent(ctx, profile.AgentID)
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
 	if err != nil {
 		return ProfileExecution{}, err
 	}
 	if agent.Name != agents.DynamicAgentID {
-		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: profile.ID, AgentName: agent.Name, Profile: profile}, nil
+		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: source.ID, AgentName: agent.Name, Profile: source}, nil
 	}
 	if sessionID == "" {
 		sessionID = "utility:" + uuid.NewString()
@@ -290,6 +598,15 @@ func (r *ProfileExecutionResolver) ReleaseAccountBlock(_ context.Context, execut
 	return r.engine.ReleaseAccountBlock(executionProfileID)
 }
 
+// AccountBlockHeld reads the same account-block resource key admission uses.
+// The second result distinguishes an unavailable runtime from a clear profile.
+func (r *ProfileExecutionResolver) AccountBlockHeld(executionProfileID string) (bool, bool) {
+	if r == nil || r.engine == nil || executionProfileID == "" {
+		return false, false
+	}
+	return r.engine.Circuits().IsHeld(dynamic.ResourceKey(dynamic.ScopeAccountBlock, executionProfileID)), true
+}
+
 // CircuitSnapshots exposes the live routing circuits to read-only surfaces.
 // An unconfigured resolver reports an empty list rather than an error: the
 // read says what the router is acting on, and an inert router acts on nothing.
@@ -355,6 +672,42 @@ func (r *ProfileExecutionResolver) UnclassifiedPolicyEnabled(
 	return dynamic.CandidateUnclassifiedEnabled(profile, candidateID)
 }
 
+// MidTurnFailoverEnabled reports whether the dynamic profile that drives a
+// route opted into automatic Try next after a mid-turn provider-capacity
+// failure. The setting is read from the profile's source document, so a
+// materialized Office route follows the profile it executes. Disabled
+// routing, a concrete or missing profile, and any load failure report false.
+func (r *ProfileExecutionResolver) MidTurnFailoverEnabled(ctx context.Context, profileID string) bool {
+	if r == nil || profileID == "" || !r.enabled.Load() || r.dynamic == nil {
+		return false
+	}
+	sourceProfileID, err := r.dynamicSourceProfileID(ctx, profileID)
+	if err != nil {
+		return false
+	}
+	config, _, err := r.dynamic.GetDynamicAgentProfile(ctx, sourceProfileID)
+	return err == nil && config != nil && config.MidTurnFailoverEnabled
+}
+
+// FailedRouteAutoRetryLimit returns the automatic failed-route retry limit of
+// the dynamic profile that drives a route, or zero when its opt-in is off. It
+// reads the same source document as MidTurnFailoverEnabled, and every load
+// failure, a concrete or missing profile, or disabled routing reports zero.
+func (r *ProfileExecutionResolver) FailedRouteAutoRetryLimit(ctx context.Context, profileID string) int {
+	if r == nil || profileID == "" || !r.enabled.Load() || r.dynamic == nil {
+		return 0
+	}
+	sourceProfileID, err := r.dynamicSourceProfileID(ctx, profileID)
+	if err != nil {
+		return 0
+	}
+	config, _, err := r.dynamic.GetDynamicAgentProfile(ctx, sourceProfileID)
+	if err != nil {
+		return 0
+	}
+	return config.FailedRouteAutoRetryLimit()
+}
+
 // ClearUnclassifiedStreak removes the session-owned count after a current
 // successful output/effect/turn event has been validated by the orchestrator.
 func (r *ProfileExecutionResolver) ClearUnclassifiedStreak(
@@ -393,19 +746,18 @@ func (r *ProfileExecutionResolver) ResolveExisting(
 	generation, profileVersion int64,
 	reason string,
 ) (ProfileExecution, error) {
+	if execution, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, sessionID, profileID); ok {
+		return execution, fallbackErr
+	}
 	if err := r.ValidateProfile(ctx, profileID); err != nil {
 		return ProfileExecution{}, err
 	}
-	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
-	if err != nil {
-		return ProfileExecution{}, err
-	}
-	agent, err := r.profiles.GetAgent(ctx, profile.AgentID)
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
 	if err != nil {
 		return ProfileExecution{}, err
 	}
 	if agent.Name != agents.DynamicAgentID {
-		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: profileID, AgentName: agent.Name, Profile: profile}, nil
+		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: source.ID, AgentName: agent.Name, Profile: source}, nil
 	}
 	if executionProfileID == "" || generation <= 0 {
 		return ProfileExecution{}, errors.New("dynamic session has no persisted execution profile")
@@ -436,6 +788,46 @@ func (r *ProfileExecutionResolver) ResolveExisting(
 	}, nil
 }
 
+// ExistingExecutionIsCandidate reports whether executionProfileID is still an
+// enabled concrete candidate of the dynamic profile the logical profile
+// currently resolves to. Office bindings can change after a session is
+// prepared; a persisted route whose concrete profile is no longer a candidate
+// must be selected again instead of resuming the stale candidate.
+func (r *ProfileExecutionResolver) ExistingExecutionIsCandidate(
+	ctx context.Context,
+	sessionID, profileID, executionProfileID string,
+) (bool, error) {
+	if r == nil || r.profiles == nil || executionProfileID == "" {
+		return false, nil
+	}
+	if execution, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, sessionID, profileID); ok {
+		if fallbackErr != nil {
+			return false, fallbackErr
+		}
+		return execution.ExecutionProfileID == executionProfileID, nil
+	}
+	if err := r.ValidateProfile(ctx, profileID); err != nil {
+		return false, err
+	}
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
+	if err != nil {
+		return false, err
+	}
+	if agent.Name != agents.DynamicAgentID {
+		return source.ID == executionProfileID, nil
+	}
+	profile, err := r.loadDynamicProfile(ctx, profileID, sessionID)
+	if err != nil {
+		return false, err
+	}
+	for _, candidate := range profile.Candidates {
+		if candidate.ID == executionProfileID {
+			return candidate.Enabled, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *ProfileExecutionResolver) Resolve(ctx context.Context, sessionID, profileID string, expectedGeneration int64, excludeProfileID string) (ProfileExecution, error) {
 	return r.resolve(ctx, sessionID, profileID, expectedGeneration, excludeProfileID, "")
 }
@@ -452,6 +844,23 @@ func (r *ProfileExecutionResolver) ResolveWithPreference(
 	return r.resolve(ctx, sessionID, profileID, expectedGeneration, excludeProfileID, preferredProfileID)
 }
 
+const (
+	// RouteActionAutoTryNext is the unattended Try next the orchestrator
+	// submits after an opted-in mid-turn provider-capacity failure. It
+	// selects exactly like try_next and records its own route reason.
+	RouteActionAutoTryNext = "auto_try_next"
+	// RouteReasonAutoProviderFailover is the route reason of that selection.
+	RouteReasonAutoProviderFailover = "auto_provider_failover"
+	// RouteActionAutoRetry is the unattended Retry the orchestrator submits
+	// for an opted-in failed route. It resumes or reselects exactly like
+	// retry and records its own route reason.
+	RouteActionAutoRetry = "auto_retry"
+	// RouteReasonAutoFailedRouteRetry is the route reason of that retry.
+	RouteReasonAutoFailedRouteRetry = dynamic.ReasonAutoFailedRouteRetry
+	// routeReasonManualRetry identifies a person restarting a waiting route.
+	routeReasonManualRetry = dynamic.ReasonManualRetry
+)
+
 // ResolveRouteAction applies a manual route action to the durable route
 // state. Retry resumes the current generation, even when its policy deadline
 // has not elapsed; try-next claims a new generation and excludes the current
@@ -466,16 +875,12 @@ func (r *ProfileExecutionResolver) ResolveRouteAction(
 	if r.profiles == nil {
 		return ProfileExecution{}, errors.New("profile execution resolver has no profile store")
 	}
-	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
 	if err != nil {
-		return ProfileExecution{}, fmt.Errorf("resolve profile %s: %w", profileID, err)
-	}
-	agent, err := r.profiles.GetAgent(ctx, profile.AgentID)
-	if err != nil {
-		return ProfileExecution{}, fmt.Errorf("resolve profile family %s: %w", profileID, err)
+		return ProfileExecution{}, err
 	}
 	if agent.Name != agents.DynamicAgentID {
-		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: profile.ID, AgentName: agent.Name, Profile: profile}, nil
+		return ProfileExecution{LogicalProfileID: profileID, ExecutionProfileID: source.ID, AgentName: agent.Name, Profile: source}, nil
 	}
 	if !r.enabled.Load() {
 		return ProfileExecution{}, ErrDynamicRoutingDisabled
@@ -489,9 +894,17 @@ func (r *ProfileExecutionResolver) ResolveRouteAction(
 
 	switch action {
 	case "retry":
-		return r.resolveRetryRouteAction(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration)
+		return r.resolveRetryRouteAction(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, "")
+	case RouteActionAutoRetry:
+		return r.resolveRetryRouteAction(
+			ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, RouteReasonAutoFailedRouteRetry,
+		)
 	case "try_next", "skip":
-		return r.resolveSkipRouteAction(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration)
+		return r.resolveSkipRouteAction(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, "manual_skip")
+	case RouteActionAutoTryNext:
+		return r.resolveSkipRouteAction(
+			ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, RouteReasonAutoProviderFailover,
+		)
 	case "cancel_wait", "stop":
 		return r.resolveCancelRouteAction(ctx, sessionID, profileID, expectedGeneration, action)
 	default:
@@ -524,10 +937,16 @@ func (r *ProfileExecutionResolver) MarkRouteActionRequired(
 	return r.engine.MarkActionRequired(ctx, sessionID, expectedGeneration, reason)
 }
 
+// resolveRetryRouteAction resumes the current generation's candidate. A
+// route left waiting because no candidate was eligible has no candidate to
+// resume, so Retry reselects in candidate order, exactly as the next launch
+// would. A non-empty reason replaces the recorded route reason (the
+// automatic retry); a person's Retry keeps the engine's reasons.
 func (r *ProfileExecutionResolver) resolveRetryRouteAction(
 	ctx context.Context,
 	sessionID, profileID, currentExecutionProfileID string,
 	expectedGeneration int64,
+	reason string,
 ) (ProfileExecution, error) {
 	state, exists, err := r.engine.LoadState(ctx, sessionID)
 	if err != nil {
@@ -536,37 +955,85 @@ func (r *ProfileExecutionResolver) resolveRetryRouteAction(
 	if exists && state.Generation != expectedGeneration {
 		return ProfileExecution{}, dynamic.ErrStaleGeneration
 	}
-	if exists {
-		if state.Status == dynamicRouteStatusRetrying {
-			// A retry can survive a process restart without its in-memory owner.
-			// Reclaim it only when this process does not own the launch.
-			if r.engine.OwnsRetryClaim(sessionID, expectedGeneration) {
-				return ProfileExecution{}, dynamic.ErrRecoveryPending
-			}
-			reclaimed, reclaimErr := r.engine.ReclaimRetrying(ctx, sessionID, expectedGeneration)
-			if reclaimErr != nil {
-				return ProfileExecution{}, reclaimErr
-			}
-			if reclaimed {
-				return r.resolve(ctx, sessionID, profileID, expectedGeneration, "", currentExecutionProfileID)
-			}
+	if !exists {
+		return r.resolveWithReason(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, reason)
+	}
+	switch {
+	case state.Status == dynamicRouteStatusRetrying:
+		// A retry can survive a process restart without its in-memory owner.
+		// Reclaim it only when this process does not own the launch.
+		if r.engine.OwnsRetryClaim(sessionID, expectedGeneration) {
 			return ProfileExecution{}, dynamic.ErrRecoveryPending
 		}
-		decision, resumeErr := r.engine.ResumePendingNow(ctx, sessionID, expectedGeneration)
-		if resumeErr == nil {
-			return r.executionFromDecisionWithRecovery(ctx, profileID, sessionID, decision)
+		reclaimed, reclaimErr := r.engine.ReclaimRetrying(ctx, sessionID, expectedGeneration)
+		if reclaimErr != nil {
+			return ProfileExecution{}, reclaimErr
 		}
-		if !errors.Is(resumeErr, dynamic.ErrRouteStateNotFound) {
-			return ProfileExecution{}, resumeErr
+		if reclaimed {
+			return r.resolveWithReason(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, reason)
 		}
+		return ProfileExecution{}, dynamic.ErrRecoveryPending
+	case state.ExecutionProfileID == "" && (state.Status == dynamicRouteStatusWaiting ||
+		state.Status == dynamicRouteStatusActionRequired):
+		return r.reselectRouteWithoutCandidate(ctx, sessionID, profileID, expectedGeneration, reason)
 	}
-	return r.resolve(ctx, sessionID, profileID, expectedGeneration, "", currentExecutionProfileID)
+	decision, resumeErr := r.engine.ResumePendingNow(ctx, sessionID, expectedGeneration)
+	if resumeErr == nil {
+		if reason != "" {
+			decision.Reason = reason
+		}
+		return r.executionFromDecisionWithRecovery(ctx, profileID, sessionID, decision)
+	}
+	if !errors.Is(resumeErr, dynamic.ErrRouteStateNotFound) {
+		return ProfileExecution{}, resumeErr
+	}
+	return r.resolveWithReason(ctx, sessionID, profileID, currentExecutionProfileID, expectedGeneration, reason)
+}
+
+// reselectRouteWithoutCandidate claims the next generation of a route with no
+// selected candidate, in candidate order and without excluding any
+// candidate. A candidate whose circuit is still open stays ineligible, so the
+// route can return to waiting.
+func (r *ProfileExecutionResolver) reselectRouteWithoutCandidate(
+	ctx context.Context,
+	sessionID, profileID string,
+	expectedGeneration int64,
+	reason string,
+) (ProfileExecution, error) {
+	profileConfig, err := r.loadDynamicProfile(ctx, profileID, sessionID)
+	if err != nil {
+		return ProfileExecution{}, err
+	}
+	if reason == "" {
+		reason = routeReasonManualRetry
+	}
+	decision, err := r.engine.SelectContextWithReason(ctx, sessionID, profileConfig, expectedGeneration, "", reason)
+	if err != nil {
+		return ProfileExecution{}, err
+	}
+	return r.executionFromDecision(ctx, profileID, sessionID, decision)
+}
+
+// resolveWithReason retries the current candidate through the ordinary
+// resolution and, for the automatic retry, records its route reason.
+func (r *ProfileExecutionResolver) resolveWithReason(
+	ctx context.Context,
+	sessionID, profileID, currentExecutionProfileID string,
+	expectedGeneration int64,
+	reason string,
+) (ProfileExecution, error) {
+	execution, err := r.resolve(ctx, sessionID, profileID, expectedGeneration, "", currentExecutionProfileID)
+	if err == nil && reason != "" {
+		execution.Decision.Reason = reason
+	}
+	return execution, err
 }
 
 func (r *ProfileExecutionResolver) resolveSkipRouteAction(
 	ctx context.Context,
 	sessionID, profileID, currentExecutionProfileID string,
 	expectedGeneration int64,
+	reason string,
 ) (ProfileExecution, error) {
 	if state, exists, err := r.engine.LoadState(ctx, sessionID); err != nil {
 		return ProfileExecution{}, err
@@ -596,7 +1063,7 @@ func (r *ProfileExecutionResolver) resolveSkipRouteAction(
 		}
 	}
 	decision, err := r.engine.SelectContextWithReason(
-		ctx, sessionID, profileConfig, expectedGeneration, currentExecutionProfileID, "manual_skip",
+		ctx, sessionID, profileConfig, expectedGeneration, currentExecutionProfileID, reason,
 	)
 	if err != nil {
 		return ProfileExecution{}, err
@@ -633,6 +1100,13 @@ func (r *ProfileExecutionResolver) resolveCancelRouteAction(
 	decision, err := r.engine.CancelPending(ctx, sessionID, expectedGeneration, reason)
 	if err != nil {
 		return ProfileExecution{}, err
+	}
+	if decision.ExecutionProfileID == "" {
+		return ProfileExecution{
+			LogicalProfileID: profileID, RouteSessionID: sessionID,
+			Generation: decision.Generation, ProfileVersion: decision.ProfileVersion,
+			Decision: decision,
+		}, nil
 	}
 	return r.executionFromDecision(ctx, profileID, sessionID, decision)
 }
@@ -702,17 +1176,25 @@ func (r *ProfileExecutionResolver) resolve(
 	if r.profiles == nil {
 		return ProfileExecution{}, errors.New("profile execution resolver has no profile store")
 	}
-	profile, err := r.profiles.GetAgentProfile(ctx, profileID)
-	if err != nil {
-		return ProfileExecution{}, fmt.Errorf("resolve profile %s: %w", profileID, err)
+	if execution, ok, fallbackErr := r.ResolveOfficeDynamicFallback(ctx, sessionID, profileID); ok {
+		return execution, fallbackErr
 	}
-	agent, err := r.profiles.GetAgent(ctx, profile.AgentID)
+	_, source, agent, err := r.resolveExecutionSource(ctx, profileID)
 	if err != nil {
-		return ProfileExecution{}, fmt.Errorf("resolve profile family %s: %w", profileID, err)
+		return ProfileExecution{}, err
 	}
 	if agent.Name != agents.DynamicAgentID {
+		excluded, excludeErr := r.excludedProvidersForSession(ctx, sessionID)
+		if excludeErr != nil {
+			return ProfileExecution{}, excludeErr
+		}
+		if excluded[agent.Name] {
+			return ProfileExecution{}, &dynamic.NoEligibleCandidateError{
+				SessionID: sessionID, LogicalProfile: profileID,
+			}
+		}
 		return ProfileExecution{
-			LogicalProfileID: profileID, ExecutionProfileID: profileID, Profile: profile,
+			LogicalProfileID: profileID, ExecutionProfileID: source.ID, AgentName: agent.Name, Profile: source,
 		}, nil
 	}
 	if !r.enabled.Load() {
@@ -856,16 +1338,23 @@ func (r *ProfileExecutionResolver) loadDynamicProfile(ctx context.Context, profi
 		return dynamic.Profile{}, fmt.Errorf("load dynamic profile %s: %w", profileID, err)
 	}
 	profile := dynamic.Profile{
-		ID: profileID, Version: config.Version,
+		ID: profileID, HistoryProfileID: sourceProfileID, Version: config.Version,
 		Candidates: make([]dynamic.Candidate, 0, len(routes)),
 	}
 	for _, route := range routes {
 		candidate := dynamic.Candidate{
-			KeywordContextEnabled: r.keywordContextEnabled.Load(),
+			KeywordContextEnabled: r.enabled.Load(),
 			ID:                    route.ExecutionProfileID, Enabled: route.Enabled,
 			BindingKey: dynamic.ResourceKey(dynamic.ScopeProfile, route.ExecutionProfileID),
 		}
 		if route.RulesJSON != "" {
+			var selection struct {
+				Selection json.RawMessage `json:"selection"`
+			}
+			if err := json.Unmarshal([]byte(route.RulesJSON), &selection); err != nil {
+				return dynamic.Profile{}, err
+			}
+			candidate.SelectionJSON = selection.Selection
 			policy, legacyRules, policyErr := decodeDynamicRoutePolicy(route.RulesJSON)
 			if policyErr != nil {
 				return dynamic.Profile{}, fmt.Errorf("decode dynamic route %s: %w", route.ExecutionProfileID, policyErr)
@@ -883,15 +1372,50 @@ func (r *ProfileExecutionResolver) loadDynamicProfile(ctx context.Context, profi
 			}
 		case concrete == nil || concrete.DeletedAt != nil || !concrete.Enabled:
 			candidate.Enabled = false
-		case r.bindingResolver != nil:
-			binding := profileCredentialBindingDescriptor(concrete)
-			candidate.BindingKey = dynamic.ResourceKey(
-				dynamic.ScopeCredential,
-				r.bindingResolver.Resolve(binding, route.ExecutionProfileID),
-			)
+		default:
+			if provider, providerErr := r.agentNameForProfile(ctx, concrete); providerErr != nil {
+				return dynamic.Profile{}, fmt.Errorf("load dynamic candidate provider %s: %w", route.ExecutionProfileID, providerErr)
+			} else {
+				candidate.ProviderID = provider
+			}
+			if r.bindingResolver != nil {
+				binding := r.profileCredentialBindingDescriptor(ctx, concrete)
+				candidate.BindingKey = dynamic.ResourceKey(
+					dynamic.ScopeCredential,
+					r.bindingResolver.Resolve(binding, route.ExecutionProfileID),
+				)
+			}
 		}
 		r.populateKeywordCandidate(ctx, sessionID, concrete, &candidate)
 		profile.Candidates = append(profile.Candidates, candidate)
+	}
+	excluded, err := r.excludedProvidersForSession(ctx, sessionID)
+	if err != nil {
+		return dynamic.Profile{}, fmt.Errorf("load excluded providers: %w", err)
+	}
+	if len(excluded) > 0 {
+		for index := range profile.Candidates {
+			if excluded[profile.Candidates[index].ProviderID] {
+				profile.Candidates[index].Enabled = false
+			}
+		}
+	}
+	// Tiers execute only for an explicitly active profile that carries tier
+	// metadata. Dormant, unreviewed, and legacy profiles keep the flat traversal.
+	orderedTiers := config.TiersActivation == agentsettingsmodels.TiersActivationActive &&
+		dynamic.HasTierMetadata(profile.Candidates)
+	profile.LegacyFlat = !orderedTiers
+	// Only enabled candidates in a pace-ranked tier read usage, so order and
+	// round-robin tiers never make the usage refresher poll their candidates.
+	if r.candidateUsage != nil && orderedTiers && r.engine.OrderedTiersEnabled() {
+		if paceIDs := dynamic.PaceCandidateIDs(profile.Candidates); len(paceIDs) > 0 {
+			for index := range profile.Candidates {
+				candidate := &profile.Candidates[index]
+				if candidate.Enabled && paceIDs[candidate.ID] {
+					candidate.Usage = r.candidateUsage(candidate.ID)
+				}
+			}
+		}
 	}
 	return profile, nil
 }
@@ -953,37 +1477,4 @@ func legacyActionPolicy(action dynamic.Action) routingpolicy.Policy {
 		policy.OnExhausted = routingpolicy.OutcomeStop
 	}
 	return policy
-}
-
-func profileCredentialBindingDescriptor(profile *agentsettingsmodels.AgentProfile) dynamic.CredentialBindingDescriptor {
-	if profile == nil {
-		return dynamic.CredentialBindingDescriptor{}
-	}
-	descriptor := dynamic.CredentialBindingDescriptor{
-		Version:              1,
-		AgentFamilyID:        profile.AgentID,
-		AuthenticationMethod: strings.TrimSpace(profile.BillingType),
-		ExecutorNamespace:    "local",
-		AuthorizationScope:   "agent_runtime",
-	}
-	secretIDs := make([]string, 0, len(profile.EnvVars))
-	for _, envVar := range profile.EnvVars {
-		if strings.TrimSpace(envVar.SecretID) != "" {
-			secretIDs = append(secretIDs, strings.TrimSpace(envVar.SecretID))
-		}
-	}
-	if len(secretIDs) > 0 {
-		sort.Strings(secretIDs)
-		descriptor.CredentialSourceKind = "profile_secret"
-		descriptor.CredentialLocator = strings.Join(secretIDs, ",")
-		// BillingType is a controller-only projection, absent on store reads.
-		// An explicit secret binding already supplies its authentication scope.
-		if descriptor.AuthenticationMethod == "" {
-			descriptor.AuthenticationMethod = "profile_secret"
-		}
-	} else if descriptor.AuthenticationMethod != "" {
-		descriptor.CredentialSourceKind = "agent_credentials"
-		descriptor.CredentialLocator = profile.AgentID + ":" + descriptor.AuthenticationMethod
-	}
-	return descriptor
 }

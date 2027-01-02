@@ -230,9 +230,9 @@ describe("useStorageMaintenance actions", () => {
     const { result } = renderHook(() => useStorageMaintenance(), { wrapper });
     await waitFor(() => expect(result.current.overview).toEqual(overview));
     await act(async () => {
-      await result.current.save(settings, "DEDICATED");
+      await result.current.save(settings, { dedicatedDocker: "DEDICATED" });
     });
-    expect(mocks.save).toHaveBeenCalledWith(settings, "DEDICATED");
+    expect(mocks.save).toHaveBeenCalledWith(settings, { dedicatedDocker: "DEDICATED" });
     expect(mocks.toast).toHaveBeenCalledWith({
       title: "Storage policy saved",
       variant: "success",
@@ -276,6 +276,24 @@ describe("useStorageMaintenance actions", () => {
     await waitFor(() => expect(result.current.error).toBe("save unavailable"));
   });
 
+  it("reloads policy after a detected Go-cache conflict", async () => {
+    mocks.save.mockRejectedValueOnce(
+      new ApiError("detected Go cache changed", 409, {
+        error_code: "detected_go_cache_changed",
+      }),
+    );
+    const { result } = renderHook(() => useStorageMaintenance(), { wrapper });
+    await waitFor(() => expect(result.current.overview).toEqual(overview));
+    mocks.fetchPolicy.mockClear();
+
+    await expect(
+      result.current.save(settings, { detectedGoCachePath: "/host/.cache/go-build" }),
+    ).rejects.toThrow("detected Go cache changed");
+
+    await waitFor(() => expect(mocks.fetchPolicy).toHaveBeenCalledTimes(1));
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+  });
+
   it("clearing Docker acknowledgement also disables global cleanup", () => {
     const updated = settingsWithDockerAcknowledgement(settings, false);
     expect(updated.docker).toMatchObject({
@@ -294,17 +312,28 @@ describe("useStorageMaintenance actions", () => {
     expect(mocks.run).toHaveBeenCalledWith(["go_cache"]);
   });
 
+  it("blocks empty selections and deduplicates the scoped allowlist", async () => {
+    const { result } = renderHook(() => useStorageMaintenance(), { wrapper });
+    await waitFor(() => expect(result.current.overview).toEqual(overview));
+    await act(async () => {
+      await result.current.runNow([]);
+      await result.current.runNow(["  ", "go_cache", "go_cache", " workspaces "]);
+    });
+    expect(mocks.run).toHaveBeenCalledTimes(1);
+    expect(mocks.run).toHaveBeenCalledWith(["go_cache", "workspaces"]);
+  });
+
   it("does not retain the prior cleanup job when a second run is rejected", async () => {
     const { result } = renderHook(() => useStorageMaintenance(), { wrapper });
     await waitFor(() => expect(result.current.overview).toEqual(overview));
     await act(async () => {
-      await result.current.runNow();
+      await result.current.runNow(["go_cache"]);
     });
     await waitFor(() => expect(result.current.cleanupJob?.id).toBe(cleanupJobId));
 
     mocks.run.mockRejectedValueOnce(new Error("storage maintenance is busy"));
     await act(async () => {
-      await result.current.runNow();
+      await result.current.runNow(["go_cache"]);
     });
 
     expect(result.current.cleanupJob).toBeUndefined();
@@ -393,7 +422,7 @@ describe("useStorageMaintenance busy feedback", () => {
     await waitFor(() => expect(result.current.overview).toEqual(overview));
 
     await act(async () => {
-      await result.current.runNow();
+      await result.current.runNow(["go_cache"]);
     });
     expect(result.current.busy).not.toBeNull();
 
@@ -416,7 +445,7 @@ describe("useStorageMaintenance pending action tracking", () => {
     let runPromise!: Promise<void>;
     let savePromise!: Promise<void>;
     await act(async () => {
-      runPromise = result.current.runNow();
+      runPromise = result.current.runNow(["go_cache"]);
       savePromise = result.current.save(settings);
     });
     await waitFor(() => expect(result.current.pendingAction).toBe("save"));
@@ -445,7 +474,7 @@ describe("useStorageMaintenance pending action tracking", () => {
     let runPromise!: Promise<void>;
     let savePromise!: Promise<void>;
     await act(async () => {
-      runPromise = result.current.runNow();
+      runPromise = result.current.runNow(["go_cache"]);
       savePromise = result.current.save(settings);
     });
     await waitFor(() => expect(result.current.pendingAction).toBe("save"));

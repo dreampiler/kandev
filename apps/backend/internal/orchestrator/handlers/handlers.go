@@ -9,12 +9,14 @@ import (
 
 	"github.com/kandev/kandev/internal/agent/runtime/routingerr"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/executors/policy"
 	"github.com/kandev/kandev/internal/orchestrator"
 	"github.com/kandev/kandev/internal/orchestrator/dto"
 	"github.com/kandev/kandev/internal/orchestrator/executor"
 	taskdto "github.com/kandev/kandev/internal/task/dto"
 	"github.com/kandev/kandev/internal/task/models"
 	taskrepo "github.com/kandev/kandev/internal/task/repository/sqlite"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 	"github.com/kandev/kandev/internal/worktree"
 	ws "github.com/kandev/kandev/pkg/websocket"
 	"go.uber.org/zap"
@@ -42,6 +44,7 @@ func (h *Handlers) RegisterHandlers(d *ws.Dispatcher) {
 	d.RegisterFunc(ws.ActionPermissionRespond, h.wsRespondToPermission)
 	d.RegisterFunc(ws.ActionTaskSessionStatus, h.wsGetTaskSessionStatus)
 	d.RegisterFunc(ws.ActionAgentCancel, h.wsCancelAgent)
+	d.RegisterFunc(ws.ActionAgentCancelTurn, h.wsCancelTurn)
 	d.RegisterFunc(ws.ActionSessionLaunch, h.wsLaunchSession)
 	d.RegisterFunc(ws.ActionSessionFork, h.wsForkConversation)
 	d.RegisterFunc(ws.ActionSessionEnsure, h.wsEnsureSession)
@@ -86,25 +89,35 @@ func (h *Handlers) wsRouteAction(ctx context.Context, msg *ws.Message) (*ws.Mess
 		ExpectedGeneration: req.ExpectedGeneration,
 	})
 	if err != nil {
+		code, message := routeActionErrorCode(err)
 		var conflict *orchestrator.RouteActionConflictError
 		if errors.As(err, &conflict) {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, err.Error(), map[string]interface{}{
+			return ws.NewError(msg.ID, msg.Action, code, message, map[string]interface{}{
 				"route": conflict.Result,
 			})
 		}
-		if errors.Is(err, taskrepo.ErrTaskNotFound) {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "session not found", nil)
+		if code == ws.ErrorCodeInternalError {
+			h.logger.Warn("route action failed", zap.String("session_id", req.SessionID), zap.Error(err))
 		}
-		if errors.Is(err, orchestrator.ErrRouteActionActiveTurn) {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, err.Error(), nil)
-		}
-		if errors.Is(err, orchestrator.ErrRouteActionRequiresDynamicProfile) {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, err.Error(), nil)
-		}
-		h.logger.Warn("route action failed", zap.String("session_id", req.SessionID), zap.Error(err))
-		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "route action failed", nil)
+		return ws.NewError(msg.ID, msg.Action, code, message, nil)
 	}
 	return ws.NewResponse(msg.ID, msg.Action, result)
+}
+
+func routeActionErrorCode(err error) (string, string) {
+	var conflict *orchestrator.RouteActionConflictError
+	switch {
+	case errors.As(err, &conflict), errors.Is(err, orchestrator.ErrRouteActionActiveTurn):
+		return ws.ErrorCodeConflict, err.Error()
+	case errors.Is(err, taskrepo.ErrTaskNotFound), errors.Is(err, models.ErrTaskSessionNotFound):
+		return ws.ErrorCodeNotFound, "session not found"
+	case errors.Is(err, taskservice.ErrForbidden):
+		return ws.ErrorCodeForbidden, err.Error()
+	case errors.Is(err, orchestrator.ErrFixedProfileHeld),
+		errors.Is(err, orchestrator.ErrRouteActionRequiresDynamicProfile):
+		return ws.ErrorCodeValidation, err.Error()
+	}
+	return ws.ErrorCodeInternalError, "route action failed"
 }
 
 // WS handlers
@@ -147,8 +160,20 @@ func (h *Handlers) wsLaunchSession(ctx context.Context, msg *ws.Message) (*ws.Me
 		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, "task_id is required", nil)
 	}
 
+	if req.AdHoc {
+		var fields map[string]json.RawMessage
+		if err := msg.ParsePayload(&fields); err != nil || fields["recovery_action"] != nil || req.ValidateAdHoc() != nil {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, orchestrator.ErrInvalidAdHocLaunch.Error(), nil)
+		}
+	}
 	resp, err := h.service.LaunchSession(ctx, &req)
 	if err != nil {
+		if code := policy.ErrorCode(err); code != "" {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, policy.DescribeDenial(err).Message, map[string]interface{}{"error_code": code})
+		}
+		if isLaunchValidationError(err) {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, err.Error(), nil)
+		}
 		if orchestrator.IsWorkflowSwitchLaunchSuperseded(err) {
 			return ws.NewResponse(msg.ID, msg.Action, &orchestrator.LaunchSessionResponse{
 				Success:               true,
@@ -205,6 +230,11 @@ func (h *Handlers) wsLaunchSession(ctx context.Context, msg *ws.Message) (*ws.Me
 		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "Failed to launch session: "+publicErr.Error(), nil)
 	}
 	return ws.NewResponse(msg.ID, msg.Action, resp)
+}
+
+func isLaunchValidationError(err error) bool {
+	return errors.Is(err, orchestrator.ErrInvalidAdHocLaunch) ||
+		errors.Is(err, orchestrator.ErrAdHocOfficeSessionUnsupported)
 }
 
 type wsForkConversationRequest struct {
@@ -512,6 +542,11 @@ func (h *Handlers) wsRecoverSession(ctx context.Context, msg *ws.Message) (*ws.M
 	// Cancel an in-progress transient provider retry loop and surface
 	// the manual recovery banner. Distinct from resume/fresh_start: it does not
 	// relaunch the agent, it stops the backoff timer.
+	if req.Action == "cancel_startup_recovery" {
+		cancelled := h.service.CancelStartupRecovery(ctx, req.TaskID, req.SessionID, req.IdempotencyKey)
+		return ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{"cancelled": cancelled})
+	}
+
 	if req.Action == "cancel_retry" {
 		cancelled := h.service.CancelTransientRetry(ctx, req.TaskID, req.SessionID)
 		return ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{"cancelled": cancelled})
@@ -546,6 +581,7 @@ func (h *Handlers) wsRecoverSession(ctx context.Context, msg *ws.Message) (*ws.M
 		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
 		SettingsPolicy: req.SettingsPolicy,
 		ErrorStamp:     req.ErrorStamp,
+		ManualAttempt:  true,
 	})
 	if err != nil {
 		if recoveryResponse, responseErr := managedCloneRelocationConflictResponse(msg, err); recoveryResponse != nil || responseErr != nil {
@@ -789,9 +825,11 @@ func (h *Handlers) wsGetTaskSessionStatus(ctx context.Context, msg *ws.Message) 
 }
 
 type wsSessionActionRequest struct {
-	SessionID string `json:"session_id"`
-	Reason    string `json:"reason,omitempty"`
-	Force     bool   `json:"force,omitempty"`
+	SessionID                  string  `json:"session_id"`
+	Reason                     string  `json:"reason,omitempty"`
+	Force                      bool    `json:"force,omitempty"`
+	ExpectedQueueIncarnationID *string `json:"expected_queue_incarnation_id,omitempty"`
+	ExpectedAgentExecutionID   *string `json:"expected_agent_execution_id,omitempty"`
 }
 
 // parseSessionAction parses a session-scoped action request, returning an error message on failure.
@@ -810,32 +848,12 @@ func (h *Handlers) parseSessionAction(msg *ws.Message) (*wsSessionActionRequest,
 
 // wsStopSession stops a session's agent.
 func (h *Handlers) wsStopSession(ctx context.Context, msg *ws.Message) (*ws.Message, error) {
-	req, errResp := h.parseSessionAction(msg)
-	if errResp != nil {
-		return errResp, nil
-	}
-	reason := req.Reason
-	if reason == "" {
-		reason = "stopped via API"
-	}
-	if err := h.service.StopSession(ctx, req.SessionID, reason, req.Force); err != nil {
-		h.logger.Error("failed to stop session", zap.String("session_id", req.SessionID), zap.Error(err))
-		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "Failed to stop session: "+err.Error(), nil)
-	}
-	return ws.NewResponse(msg.ID, msg.Action, dto.SuccessResponse{Success: true})
+	return h.wsStopSessionConfirmed(ctx, msg)
 }
 
 // wsDeleteSession deletes a session.
 func (h *Handlers) wsDeleteSession(ctx context.Context, msg *ws.Message) (*ws.Message, error) {
-	req, errResp := h.parseSessionAction(msg)
-	if errResp != nil {
-		return errResp, nil
-	}
-	if err := h.service.DeleteSession(ctx, req.SessionID); err != nil {
-		h.logger.Error("failed to delete session", zap.String("session_id", req.SessionID), zap.Error(err))
-		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "Failed to delete session: "+err.Error(), nil)
-	}
-	return ws.NewResponse(msg.ID, msg.Action, dto.SuccessResponse{Success: true})
+	return h.wsDeleteSessionConfirmed(ctx, msg)
 }
 
 // wsSetPrimarySession marks a session as the task's primary session.

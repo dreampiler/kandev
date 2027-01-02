@@ -6,6 +6,7 @@ import {
   assertNoDocumentHorizontalOverflow,
   expectLocatorContainedBy,
 } from "../../helpers/layout-assertions";
+import { waitForLatestSessionDone } from "../../helpers/session";
 import { KanbanPage } from "../../pages/kanban-page";
 import { SessionPage } from "../../pages/session-page";
 import { openConversationUsageTask } from "../chat/conversation-usage-helpers";
@@ -56,7 +57,9 @@ test.describe("Task graph", () => {
     const g = await seedGraph(apiClient, seedData);
     await testPage.goto(`/t/${g.b.id}`);
 
-    const bar = testPage.getByTestId("chat-status-bar");
+    const session = new SessionPage(testPage);
+    await session.waitForLoad();
+    const bar = session.chatStatusBar();
     const controls = bar.getByTestId("chat-status-bar-right-controls");
     const graphButton = bar.getByTestId("task-graph-button");
     await expect(graphButton).toHaveCount(1);
@@ -189,6 +192,13 @@ test.describe("Task graph", () => {
       repository_ids: [seedData.repositoryId],
       parent_id: parent.id,
     });
+    await waitForLatestSessionDone(
+      apiClient,
+      parent.id,
+      1,
+      "Graph layout session is ready",
+      30_000,
+    );
     await testPage.goto(`/t/${parent.id}?panel=task-graph`);
     await expect(testPage.getByTestId("task-graph-panel")).toBeVisible();
     await expect(testPage).not.toHaveURL(/panel=task-graph/);
@@ -203,12 +213,14 @@ test.describe("Task graph", () => {
     testPage,
     apiClient,
     seedData,
+    prCapture,
   }) => {
     const g = await seedGraph(apiClient, seedData);
     await testPage.emulateMedia({ colorScheme: "dark" });
     await testPage.goto(`/t/${g.a.id}`);
     const session = new SessionPage(testPage);
     await session.waitForLoad();
+    await testPage.evaluate(() => localStorage.removeItem("kandev.onboarding.completed"));
 
     const row = session.sidebar
       .locator("[data-testid='sidebar-task-item']")
@@ -225,6 +237,13 @@ test.describe("Task graph", () => {
       "true",
     );
 
+    await expect(testPage.getByRole("dialog", { name: "Your agents" })).toHaveCount(0);
+    expect(
+      await testPage.evaluate(() => localStorage.getItem("kandev.onboarding.completed")),
+    ).toBeNull();
+    await prCapture.screenshot("graph-focused-from-sidebar", {
+      caption: "Board Graph with the task selected from the sidebar in focus",
+    });
     const kanban = new KanbanPage(testPage);
     await kanban.goto(seedData.workflowId);
     await testPage.getByTestId("view-toggle-kanban").click();

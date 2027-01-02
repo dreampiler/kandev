@@ -18,11 +18,20 @@ const runtimeMocks = vi.hoisted(() => ({
     invalidReason: undefined as string | undefined,
     isDirty: false,
   },
+  taskMemory: {
+    snapshot: null,
+    loading: true,
+    loadFailed: false,
+    saveFailed: false,
+    invalidReason: undefined as string | undefined,
+    isDirty: false,
+  },
 }));
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
+vi.mock("./repository-order-settings", () => ({ RepositoryOrderSettings: () => null }));
 vi.mock("./agent-generated-task-title-settings", () => ({
   AgentGeneratedTaskTitleSettings: () => null,
 }));
@@ -59,6 +68,12 @@ vi.mock("./system/session-capacity-settings", () => ({
 vi.mock("./system/use-session-capacity-settings", () => ({
   useSessionCapacitySettings: () => runtimeMocks.session,
 }));
+vi.mock("./system/task-memory-settings", () => ({
+  TaskMemorySettingsContent: () => <div data-testid="task-memory" />,
+}));
+vi.mock("./system/use-task-memory-settings", () => ({
+  useTaskMemorySettings: () => runtimeMocks.taskMemory,
+}));
 
 import { StateProvider } from "@/components/state-provider";
 import { TaskBehaviorSettings } from "./task-behavior-settings";
@@ -72,6 +87,10 @@ beforeEach(() => {
   runtimeMocks.session.saveFailed = false;
   runtimeMocks.session.invalidReason = undefined;
   runtimeMocks.session.isDirty = false;
+  runtimeMocks.taskMemory.loadFailed = false;
+  runtimeMocks.taskMemory.saveFailed = false;
+  runtimeMocks.taskMemory.invalidReason = undefined;
+  runtimeMocks.taskMemory.isDirty = false;
 });
 
 afterEach(cleanup);

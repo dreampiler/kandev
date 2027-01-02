@@ -219,10 +219,16 @@ func TestAutomationMCPUpdateReturnsCommittedRevisions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = svc.store.db.Exec(`UPDATE automations SET resource_revision=resource_revision+7 WHERE id=?`, a.ID)
 	require.NoError(t, err)
+	a, err = svc.store.GetAutomation(ctx, a.ID)
+	require.NoError(t, err)
 	tx, err := svc.store.db.BeginTxx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	require.NoError(t, writeAutomationUpdateRow(ctx, tx, a.ID, a, automationUpdateCondition{a.MCPSelectionRevision, a.TaskMode}))
+	require.NoError(t, writeAutomationUpdateRow(ctx, tx, a.ID, a, automationUpdateCondition{
+		resourceRevision: a.ResourceRevision,
+		mcpRevision:      a.MCPSelectionRevision,
+		taskMode:         a.TaskMode,
+	}))
 	require.NoError(t, tx.Commit())
 	actual, err := svc.store.GetAutomation(ctx, a.ID)
 	require.NoError(t, err)
@@ -258,5 +264,11 @@ func TestAutomationMCPTemplateReloadsSavedSelection(t *testing.T) {
 	require.NotNil(t, preferences)
 	require.Equal(t, 1, preferences.Version)
 	require.EqualValues(t, 7, *preferences.ExpectedPolicyRevision)
-	require.Equal(t, mcpconfig.BuiltinPackageChoices{p.PackageConfiguration: mcpconfig.BuiltinPreferenceOn, p.PackageRichOutput: mcpconfig.BuiltinPreferenceOff, p.PackageWalkthroughs: mcpconfig.BuiltinPreferenceOff, p.PackageDiagnostics: mcpconfig.BuiltinPreferenceOff}, preferences.Packages)
+	require.Equal(t, mcpconfig.BuiltinPackageChoices{
+		p.PackageConfiguration: mcpconfig.BuiltinPreferenceOn,
+		p.PackageRichOutput:    mcpconfig.BuiltinPreferenceOff,
+		p.PackageWalkthroughs:  mcpconfig.BuiltinPreferenceOff,
+		p.PackageDiagnostics:   mcpconfig.BuiltinPreferenceOff,
+		p.PackageSubscriptions: mcpconfig.BuiltinPreferenceOff,
+	}, preferences.Packages)
 }

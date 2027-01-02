@@ -8,6 +8,16 @@ not add browser APIs or grants. See the
 [remote executor provider contract](GRPC-CONTRACT.md#remote-executor-providers)
 and [manifest declarations](../../public/plugins-manifest.md#remote-executor-providers).
 
+The optional additive `ExecutorJournalStorage` capability on
+`ExecutorResourceDescriptor` declares retained journal support. Version 1
+requires a private clean absolute `root` outside `/workspace`, a
+`resource_identity` equal to the retained `resource_handle`, and
+`lifetime: "resource"`. Omitted or unrecognized support leaves limited recovery
+without failing the launch. Unsafe roots and foreign identities reject the
+launch. Recovery requiring the recorded journal rejects a missing capability or
+changed binding. The host derives and records the owner-scoped journal path;
+providers must not expose the root or journal contents to browser surfaces.
+
 ## Loading model
 
 1. Backend boot payload gains `plugins: ActivePlugin[]` where
@@ -93,6 +103,9 @@ interface PluginHostApi {
     subscribeActiveWorkspace(listener): () => void;
     getWorkspaceIds(): readonly string[];
     subscribeWorkspaces(listener): () => void;
+    // Optional on older Hosts; labels are limited to available workspaces.
+    getWorkspaceLabels?(): readonly { id: string; label: string }[];
+    subscribeWorkspaceLabels?(listener): () => void;
     getTaskCreationContext(workspaceId: string): TaskCreationContext | null;
     subscribeTaskCreationContext(workspaceId: string, listener): () => void;
     resolveRepositoryId(identity: RepositoryIdentityInput): string | undefined;
@@ -386,9 +399,11 @@ provider-neutral code-host dashboard set: `ChangeRequestList`,
 `ChangeRequestRow`, `ChangeRequestDetail`, `IntegrationListToolbar`, `IntegrationScopeBar`,
 `IntegrationSaveQueryDialog`, `IntegrationRepositoryFilter`, `IntegrationCursorPagination`,
 `IntegrationStartTaskMenu`, `IntegrationIcon`, `IntegrationChangeRequestStatus`, and
-`TaskRowIndicator`, `PromptMentionText`, plus native integration settings
+`TaskRowIndicator`, `PromptMentionText`, plus native settings composition
 `IntegrationAuthStatusBanner`, `IntegrationEnabledControl`, `SettingsSection`,
-`SettingsCard`, and `WorkspaceScopedSection`. The authoritative list is
+`SettingsRow`, `SettingsCard`, and `WorkspaceScopedSection`. `SettingsRow`
+provides the label, description, control, control ID, and switch touch-target
+geometry used by first-party settings. The authoritative list is
 `apps/web/lib/plugins/host-api.ts` (`PLUGIN_UI`).
 
 ### Notification content formatters
@@ -574,6 +589,19 @@ Radix/portal/context-based would split React context across instances and
 break refs/`asChild`. Pure-React libs (e.g. `@tabler/icons-react`) bundle
 fine.
 
+### Repository provider readiness
+
+The native repository picker calls `getAvailability` before it calls
+`listRepositories`. The callback is scoped to one workspace and must not
+return credentials. Set `configured: true` only when the workspace has the
+provider settings it needs, `enabled: true` only when the workspace toggle
+permits browsing, and `tested: true` only after a current provider-side
+connection check succeeds. The host evaluates readiness separately for each
+workspace and refresh. It does not infer readiness from registration,
+declared action keys, or a successful or empty repository list. A registration
+without this callback remains valid for existing URL and task consumers but
+has no native browse tab.
+
 ### First-use repository inspection action
 
 A manifest-owned repository provider that supports native task creation from a
@@ -758,6 +786,36 @@ function publishAll(
 
 const unsubscribe = host.context.subscribeWorkspaces((workspaceIds) => {
   // Load or refresh the durable value for the changed workspace ids.
+});
+```
+
+Plugins may use `getWorkspaceLabels()` and `subscribeWorkspaceLabels()` to show
+workspace names alongside stable workspace ids. These optional methods return
+labels only for workspaces currently available to the user and emit changes for
+renames and removals. Older Hosts may omit them; plugins should fall back to a
+localized current-workspace label and a shortened id.
+
+To make that publication control a navigation link, pass the same id as
+`integrationId` on `registerNavItem`. The link applies only to an item in the
+`"integrations"` section, and only when the integration registration belongs to
+the same plugin. When the user turns on **Hide disabled integrations from left
+panel navigation**, the host omits the linked item while the plugin publishes
+`false` for the active workspace. An unlinked item, an unknown publication, an
+id owned by another plugin, or an item in another section stays eligible.
+
+```ts
+registry.registerIntegrationSettings({
+  id: "acme",
+  label: "Acme",
+  description: "Configure Acme.",
+  Component: AcmeSettings,
+});
+registry.registerNavItem({
+  id: "acme",
+  label: "Acme",
+  path: "/plugins/acme",
+  section: "integrations",
+  integrationId: "acme",
 });
 ```
 
@@ -1078,6 +1136,12 @@ interface NavItem {
   path: string;
   icon?: PluginIcon;
   section?: PluginNavSection;
+  // Optional link to a registerIntegrationSettings id owned by this plugin.
+  // Only an "integrations" item follows that registration's per-workspace
+  // enabled state when the user turns on "Hide disabled integrations from left
+  // panel navigation". Other sections, unknown ids, and ids owned by another
+  // plugin stay unlinked.
+  integrationId?: string;
 }
 
 interface PluginTaskStatusSnapshot {
@@ -1403,10 +1467,28 @@ interface PluginRegistry {
   // Resolving a session id to an agent/ACP transcript id (e.g. to key
   // tokscale cost data on a session) is the plugin's job, done server-side in
   // the plugin backend via the Host data API; the host only propagates ids.
-  // "plugin-settings" renders inline on a plugin's own settings page
-  // (Settings > Plugins > <plugin>, at the top above the schema-driven settings
-  // form) and forwards `{ pluginId: string, status: PluginStatus }`
-  // as `slotProps`. It is owner-scoped: the host renders only the component
+  // "plugin-personal-settings" renders a member-visible personal contribution
+  // on the plugin's own settings page (Settings > Plugins > <plugin>), before
+  // shortcuts and installation settings. It forwards
+  // `PluginPersonalSettingsSlotProps` as `slotProps`: the owner plugin id,
+  // installation status, administrator visibility, and a `shortcutLink`
+  // function scoped to the bindings declared in `ui.keybindings`. It returns
+  // the href plus a reveal handler, or null for an undeclared id.
+  // Administrators with a schema can also receive installationForm. Attach
+  // installationForm.ref to one empty div inside the personal contribution
+  // to move the host editor there. Unmounting restores the default layout.
+  // dirty and savedRevision let actions wait for a save without reading values.
+  // Optional shortcutEditor(bindingId) returns { ref } for a declared binding,
+  // or null. Attach ref to an empty div beside your own label to place the host
+  // recorder there. The ref is stable per binding. Placed bindings leave the
+  // shortcuts card, and the card disappears when all are placed.
+  //
+  // "plugin-settings" renders the administrator-only contribution alongside
+  // the schema-driven form and forwards `{ pluginId, status, savedRevision }`.
+  // savedRevision advances after successful saves for the mounted installation.
+  // Set x-kandev-settings.form_first to true to render the form first.
+  //
+  // Both slots are owner-scoped: the host renders only the component
   // registered by the plugin currently being viewed, so your card appears on
   // your own settings page and never on another plugin's — no per-id gating
   // needed in your component.
@@ -1503,10 +1585,22 @@ interface IntegrationSettingsActionProps {
 // /settings/workspaces/{workspaceId}/integrations/{id}. IDs are URL-safe, cannot
 // shadow first-party integrations, and have one active owner; unload revokes them.
 
+interface RepositoryProviderAvailability {
+  configured: boolean;
+  enabled: boolean;
+  tested: boolean;
+}
+
 interface RepositoryProviderRegistration {
   id: string;
   label: string;
   icon?: PluginIcon;
+  // Optional credential-free, workspace-scoped readiness check. All three
+  // values must be true before the host displays this provider for browsing.
+  getAvailability?(context: {
+    workspaceId: string;
+    signal: AbortSignal;
+  }): Promise<RepositoryProviderAvailability>;
   listRepositories(context: {
     workspaceId: string;
     /** Optional server-side search text. */
@@ -1723,6 +1817,26 @@ interface PluginComposerCapability {
     status: "submitted" | "blocked" | "unavailable";
     reason?: string;
   }>;
+  /** Optional. Inserts one newline at the caret. */
+  insertLineBreak?(): { status: "inserted" | "unavailable" };
+  /**
+   * Optional. Reverts the latest insertText, insertLineBreak or clear made
+   * through this capability; repeat for earlier ones. "nothing" means no
+   * change is left or the draft was edited since. A send clears the history.
+   */
+  undo?(): { status: "undone" | "nothing" | "unavailable" };
+  /** Optional. Empties the draft text, keeps attachments; undo restores it. */
+  clear?(): { status: "cleared" | "nothing" | "unavailable" };
+  /**
+   * For an explicit human interruption in the current chat. The host checks
+   * the caller's permission and cancels only the observed active turn.
+   * The draft and queued prompts are preserved. The cancellation adds no
+   * chat message and does not complete the workflow. Aborting after dispatch
+   * stops the client from waiting. The server can still cancel the turn.
+   */
+  interrupt?(signal: AbortSignal): Promise<{
+    status: "cancelled" | "idle" | "unavailable";
+  }>;
 }
 interface PluginComposerSlotProps {
   surface: PluginComposerSurface;
@@ -1752,6 +1866,8 @@ interface PluginTaskPanelConversationCapability {
 
 interface PluginTaskPanelContext {
   taskId: string;
+  /** Workspace of `taskId`, not the globally active workspace. */
+  workspaceId: string;
   sessionId: string | null;
   sessionKind: PluginSessionKind;
   presentation: PluginPresentation;
@@ -1898,6 +2014,19 @@ layout round-trip a plugin panel reference even when that plugin is no
 longer installed: the layout manager drops (not throws on) an unresolvable
 plugin panel, and `Settings > Layouts` renders a generic placeholder box for
 one it can't render live.
+
+The host passes `workspaceId` for the displayed task in both
+`visible(context)` and `PluginTaskPanelProps`. It is the task's workspace, not
+the workspace selected in global navigation, so it remains correct when the
+task is opened from another workspace. The host waits until it knows that
+workspace before it calls `visible` or renders the component; a mounted panel
+uses the unavailable state during that wait. An accepted workspace transfer
+updates the value without a page reload, re-evaluates visibility, and updates
+a component that still qualifies. This field is required on the context and
+props types. Existing registrations that do not read it and panels that omit
+`visible` keep working because the host supplies it; plugin tests that construct
+the context or props directly must include it. Declare a `min_kandev_version`
+that includes the field when the plugin reads it.
 
 Disabling or uninstalling a plugin closes any of its open panels in the
 current session and removes its add-panel-menu row; a panel your Component
@@ -2178,6 +2307,13 @@ counter in its page via the plugin's own module state. No bundled React.
 
 `registry.registerFileViewer({ id, Component })` registers a native component
 against `ui.file_viewers[].id`. The manifest owns `title` and `extensions`.
+For `read_mode: range`, register with `readMode: "range"`. The component gets
+`RangeFileViewerProps` with the same metadata and only
+`readRange(offset: number, length: number, signal: AbortSignal): Promise<ArrayBuffer>`.
+Read one section at a time, up to 256 KiB within a 1 GiB source. Admission
+requires a compatible executor. Failure ends that generation. Omit both
+mode fields for the 64 MiB whole-file API.
+
 Undeclared or duplicate runtime registrations fail. Only ready generations can
 be selected. Unload revokes registrations and aborts mounted preview work.
 
@@ -2201,3 +2337,25 @@ yet been assigned a released SDK or minimum host version.
 
 File viewers also render rich-output `FilePreview` cards in chat through the
 same registration and permission checks. See the [authoring guide](../../public/plugins-authoring.md#reuse-viewers-in-rich-file-previews) for the agent payload and lifecycle.
+
+### Personal plugin cost estimates
+
+When `host.api.supportsCostEstimates` is true, use `host.api.fetch("cost-estimates", ...)`.
+These are user-provided estimates in Kandev's plugin database. They are separate from agent
+transcript reconciliation, workspace Stats and provider invoices. Producers should obtain user
+consent and send no content. The server derives the producer from the plugin route and the
+user from authentication. A producer needs `user_state`.
+
+- POST JSON with a stable event `id`, a `model` label, optional integer `durationMs`, and integer
+  `nanoUsd` (billionths of a dollar, null for unknown). Both `id` and `model` must match `^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$`.
+  Provide `taskId` and `sessionId` when available. The first write wins for each user, producer and event ID.
+- POST `{ "id": "...", "attach": true, "taskId": "..." }` after successful task creation to
+  associate an unassigned estimate once. Wait for recording to succeed first. Identical retries return 204, missing events return 404 and conflicting assignments return 409. Task-only costs never contribute to individual session totals.
+- GET optionally accepts `since=YYYY-MM-DD` (inclusive UTC), `taskId` and `sessionId`.
+  Each result has `pluginId`, `model`, `day`, `taskOnly` (0 or 1), `events`, `durationMs`,
+  `nanoUsd` (known subtotal) and `unpriced` (count). A plugin with `api_read: [session_usage]`
+  can request `scope=session` with both IDs for the caller's estimates across plugins.
+  Task membership and the task/session pairing are checked as for task actions.
+- DELETE clears this user's estimates from this producer. Uninstall clears all producer records.
+  Disabling collection preserves existing estimates. On a successful change, producers can dispatch
+  a `kandev:cost-estimates` window event without a payload to refresh same-tab readers.

@@ -37,8 +37,6 @@ type runtimeFlagIdentity struct {
 }
 
 const (
-	keyACPV2                                      = "features.acpV2"
-	envACPV2                                      = "KANDEV_FEATURES_ACP_V2"
 	keyCodexAppServer                             = "features.codexAppServer"
 	envCodexAppServer                             = "KANDEV_FEATURES_CODEX_APP_SERVER"
 	retiredAppStatusBarKey                        = "features.appStatusBar"
@@ -60,41 +58,20 @@ var retiredRuntimeFlagIdentities = []runtimeFlagIdentity{
 	{key: "features.remoteExecutorPlugins", envVar: "KANDEV_FEATURES_REMOTE_EXECUTOR_PLUGINS"},
 	{key: retiredProviderInterruptionContinuationKey, envVar: retiredProviderInterruptionContinuationEnvVar},
 	{key: "features.dynamicCircuitBackoffEscalation", envVar: "KANDEV_FEATURES_DYNAMIC_CIRCUIT_BACKOFF_ESCALATION"},
+	{key: "features.lspBrowserContinuity", envVar: "KANDEV_FEATURES_LSP_BROWSER_CONTINUITY"},
+	{key: "features.dynamicProfileTiers", envVar: "KANDEV_FEATURES_DYNAMIC_PROFILE_TIERS"},
+	{key: "features.officeAgentErrorSessionVerdict", envVar: "KANDEV_FEATURES_OFFICE_AGENT_ERROR_SESSION_VERDICT"},
+	{key: "features.agentBackgroundWork", envVar: "KANDEV_FEATURES_AGENT_BACKGROUND_WORK"},
+	{key: "features.acpV2", envVar: "KANDEV_FEATURES_ACP_V2"},
+	{key: "features.opencodePlugin", envVar: "KANDEV_FEATURES_OPENCODE_PLUGIN"},
+	{key: "features.environmentSetup", envVar: "KANDEV_FEATURES_ENVIRONMENT_SETUP"},
+	{key: "features.integratedControl", envVar: "KANDEV_FEATURES_INTEGRATED_CONTROL"},
+	{key: "features.providerKeywordContext", envVar: "KANDEV_FEATURES_PROVIDER_KEYWORD_CONTEXT"},
+	{key: "features.claudeBackgroundPromptHandoff", envVar: "KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF"},
+	{key: "features.claudeMidTurnSteering", envVar: "KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING"},
 }
 
 var registrations = []runtimeFlagRegistration{
-	{
-		definition: RuntimeFlagDefinition{
-			Key:             "features.providerKeywordContext",
-			EnvVar:          "KANDEV_FEATURES_PROVIDER_KEYWORD_CONTEXT",
-			Kind:            KindFeature,
-			Label:           "Provider keyword and context classification",
-			Description:     "Classifies unmatched provider diagnostics using structural signals, keyword groups, and invocation context.",
-			Stability:       StabilityExperimental,
-			RiskLevel:       RiskMedium,
-			RiskDescription: "May change recovery classification for new provider diagnostics. Existing candidate policies and invocation safety checks still apply.",
-			RestartRequired: true,
-			Mutable:         true,
-		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.ProviderKeywordContext },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.ProviderKeywordContext = value },
-	},
-	{
-		definition: RuntimeFlagDefinition{
-			Key:             "features.integratedControl",
-			EnvVar:          "KANDEV_FEATURES_INTEGRATED_CONTROL",
-			Kind:            KindFeature,
-			Label:           "Integrated control",
-			Description:     "Adds dedicated navigation across authorized workspaces, coordinators, and existing conversations.",
-			Stability:       StabilityExperimental,
-			RiskLevel:       RiskLow,
-			RiskDescription: "Shows existing workspace and coordinator data. Conversation interaction retains native workspace permissions; navigation never starts an agent.",
-			RestartRequired: true,
-			Mutable:         true,
-		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.IntegratedControl },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.IntegratedControl = value },
-	},
 	{
 		definition: RuntimeFlagDefinition{
 			Key:             "features.workspaceCollaboration",
@@ -113,19 +90,15 @@ var registrations = []runtimeFlagRegistration{
 	},
 	{
 		definition: RuntimeFlagDefinition{
-			Key:             "features.lspBrowserContinuity",
-			EnvVar:          "KANDEV_FEATURES_LSP_BROWSER_CONTINUITY",
-			Kind:            KindFeature,
-			Label:           "LSP browser continuity",
-			Description:     "Keeps supported task-host language-server processes available across browser disconnects.",
-			Stability:       StabilityExperimental,
-			RiskLevel:       RiskMedium,
-			RiskDescription: "Retains the task host and language-server process while an editor is detached; enable only with the bounded lease and idle-release behavior in place.",
-			RestartRequired: true,
-			Mutable:         true,
+			Key: "features.sshConnectionManager", EnvVar: "KANDEV_FEATURES_SSH_CONNECTION_MANAGER",
+			Kind: KindFeature, Label: "SSH connection manager",
+			Description: "Enables SSH executors, connection management, and host enrollment. Disabling this blocks SSH executor launches and remote recovery.",
+			Stability:   StabilityStable, RiskLevel: RiskHigh,
+			RiskDescription: "Stores encrypted SSH credentials and authorizes remote access. Back up the database and matching master key together.",
+			RestartRequired: true, Mutable: true,
 		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.LSPBrowserContinuity },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.LSPBrowserContinuity = value },
+		read:  func(cfg *config.Config) bool { return cfg.Features.SSHConnectionManager },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.SSHConnectionManager = value },
 	},
 	{
 		definition: RuntimeFlagDefinition{
@@ -146,15 +119,31 @@ var registrations = []runtimeFlagRegistration{
 	},
 	{
 		definition: RuntimeFlagDefinition{
+			Key:             "features.agentProjects",
+			EnvVar:          "KANDEV_FEATURES_AGENT_PROJECTS",
+			Kind:            KindFeature,
+			Label:           "Agent Projects",
+			Description:     "Enables project coordinators, worker tasks, and shared project context.",
+			Stability:       StabilityExperimental,
+			RiskLevel:       RiskHigh,
+			RiskDescription: "Agent Projects create persistent workflow-free tasks and share writable filesystem context across project sessions.",
+			RestartRequired: true,
+			Mutable:         true,
+		},
+		read:  func(cfg *config.Config) bool { return cfg.Features.AgentProjects },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.AgentProjects = value },
+	},
+	{
+		definition: RuntimeFlagDefinition{
 			Key:         "features.needsYouInbox",
 			EnvVar:      "KANDEV_FEATURES_NEEDS_YOU_INBOX",
 			Kind:        KindFeature,
 			Label:       "Inbox",
-			Description: "Enables a workspace-scoped sidebar destination listing exactly the answerable clarification bundles for the active workspace, independent of Office mode.",
+			Description: "Enables the workspace Inbox for clarification questions and failed tasks. Off by default in production; independent of Office mode.",
 			Stability:   StabilityExperimental,
 			RiskLevel:   RiskLow,
-			RiskDescription: "The Inbox is a new read surface plus a per-user dismiss/snooze sidecar; it never mutates " +
-				"the underlying clarification record. Still evolving and should be reviewed before relying on it.",
+			RiskDescription: "Closing or merging an unanswered question updates the question's inbox metadata. " +
+				"Unanswered questions remain in turn history.",
 			RestartRequired: true,
 			Mutable:         true,
 		},
@@ -168,7 +157,7 @@ var registrations = []runtimeFlagRegistration{
 			Kind:        KindFeature,
 			Label:       "Authentication & users",
 			Description: "Requires every visitor to sign in and gives each user their own private workspaces. The first person to sign in after enabling becomes the admin.",
-			Stability:   StabilityExperimental,
+			Stability:   StabilityStable,
 			RiskLevel:   RiskHigh,
 			RiskDescription: "Turning this ON locks the instance behind a login after restart — the first visitor " +
 				"completes a setup wizard and becomes the admin, and existing workspaces/secrets are assigned to " +
@@ -187,11 +176,10 @@ var registrations = []runtimeFlagRegistration{
 			Kind:        KindFeature,
 			Label:       "Agent-authored canvases",
 			Description: "Enables isolated agent-authored web application canvases for tasks and workspaces.",
-			Stability:   StabilityExperimental,
+			Stability:   StabilityStable,
 			RiskLevel:   RiskHigh,
 			RiskDescription: "Canvas applications execute arbitrary packaged browser code in a sandboxed runtime and " +
-				"can access only explicitly granted Kandev data. Enable this only while reviewing the isolation, " +
-				"storage, and permission behavior of the experimental feature.",
+				"can access only explicitly granted Kandev data.",
 			RestartRequired: true,
 			Mutable:         true,
 		},
@@ -228,28 +216,12 @@ var registrations = []runtimeFlagRegistration{
 			Stability:   StabilityExperimental,
 			RiskLevel:   RiskHigh,
 			RiskDescription: "Dynamic routing can change the concrete provider used by a logical session and is still experimental. " +
-				"Shared resource circuits use a 1-minute to 4-hour backoff ladder, which can delay fixed profiles and dynamic candidates; a later provider reset time can extend it. Account holds require owner release. Enable on a controlled installation.",
+				"Shared resource circuits use a 1-minute to 4-hour backoff ladder, which can delay fixed profiles and dynamic candidates; a later provider reset time can extend it. Account holds require owner release from Settings > Agents. Set false and restart to disable.",
 			RestartRequired: true,
 			Mutable:         true,
 		},
 		read:  func(cfg *config.Config) bool { return cfg.Features.DynamicAgentRouting },
 		apply: func(cfg *config.Config, value bool) { cfg.Features.DynamicAgentRouting = value },
-	},
-	{
-		definition: RuntimeFlagDefinition{
-			Key:             keyACPV2,
-			EnvVar:          envACPV2,
-			Kind:            KindFeature,
-			Label:           "ACP v2 preview",
-			Description:     "Use ACP v2 for supported local agents.",
-			Stability:       StabilityExperimental,
-			RiskLevel:       RiskMedium,
-			RiskDescription: "After disabling the preview, reconnect running ACP v2 sessions to send new prompts.",
-			RestartRequired: true,
-			Mutable:         true,
-		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.ACPV2 },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.ACPV2 = value },
 	},
 	{
 		definition: RuntimeFlagDefinition{
@@ -269,71 +241,19 @@ var registrations = []runtimeFlagRegistration{
 	},
 	{
 		definition: RuntimeFlagDefinition{
-			Key:             "features.agentBackgroundWork",
-			EnvVar:          "KANDEV_FEATURES_AGENT_BACKGROUND_WORK",
+			Key:             "features.usageHistory",
+			EnvVar:          "KANDEV_FEATURES_USAGE_HISTORY",
 			Kind:            KindFeature,
-			Label:           "Agent background work",
-			Description:     "Enables normalized background work tracking, interactive controls, and subagent observation.",
+			Label:           "Usage history",
+			Description:     "Retains token and cost history for statistics, plugin imports, and session cost details.",
 			Stability:       StabilityExperimental,
 			RiskLevel:       RiskMedium,
-			RiskDescription: "Background work lifecycle management and UI inspection are experimental.",
+			RiskDescription: "Retained usage keeps bounded token and cost facts beyond task and session lifetime. Erasure and deletion completion remain active while this toggle is off.",
 			RestartRequired: true,
 			Mutable:         true,
 		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.AgentBackgroundWork },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.AgentBackgroundWork = value },
-	},
-	{
-		definition: RuntimeFlagDefinition{
-			Key:             "features.opencodePlugin",
-			EnvVar:          "KANDEV_FEATURES_OPENCODE_PLUGIN",
-			Kind:            KindFeature,
-			Label:           "OpenCode integration plugin",
-			Description:     "Supplies the Kandev integration plugin to supported OpenCode v2 task launches so native background shell outcomes can settle existing jobs.",
-			Stability:       StabilityExperimental,
-			RiskLevel:       RiskMedium,
-			RiskDescription: "The plugin observes native shell terminal facts through a private loopback callback. Enable it only for OpenCode v2 2.2.0 sessions; unsupported versions keep ordinary ACP behavior.",
-			RestartRequired: true,
-			Mutable:         true,
-		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.OpenCodePlugin },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.OpenCodePlugin = value },
-	},
-	{
-		definition: RuntimeFlagDefinition{
-			Key:         "features.claudeBackgroundPromptHandoff",
-			EnvVar:      "KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF",
-			Kind:        KindFeature,
-			Label:       "Claude background prompt handoff",
-			Description: "Allows Claude Code to accept a new prompt after its foreground yields while recognized background work remains active.",
-			Stability:   StabilityExperimental,
-			RiskLevel:   RiskHigh,
-			RiskDescription: "Claude ACP background lifecycle signals can be missing, delayed, duplicated, or ambiguous. " +
-				"Enabling this experiment can misclassify session activity or dispatch overlapping prompts. " +
-				"Use it only for controlled testing and disable it if a session behaves unexpectedly.",
-			RestartRequired: true,
-			Mutable:         true,
-		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.ClaudeBackgroundPromptHandoff },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.ClaudeBackgroundPromptHandoff = value },
-	},
-	{
-		definition: RuntimeFlagDefinition{
-			Key:         "features.claudeMidTurnSteering",
-			EnvVar:      "KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING",
-			Kind:        KindFeature,
-			Label:       "Claude mid-turn steering",
-			Description: "Delivers a new prompt into a Claude turn that is still generating, instead of holding it until the turn ends.",
-			Stability:   StabilityExperimental,
-			RiskLevel:   RiskHigh,
-			RiskDescription: "Whether the agent folds the delivered prompt into the running turn is decided by the agent CLI and is not advertised over the protocol, " +
-				"so the message may instead run as the next turn. Enabling this also lets two prompts overlap on one session, which can misattribute a turn's " +
-				"completion, usage, or tool state. Use it for controlled testing and disable it if a session behaves unexpectedly.",
-			RestartRequired: true,
-			Mutable:         true,
-		},
-		read:  func(cfg *config.Config) bool { return cfg.Features.ClaudeMidTurnSteering },
-		apply: func(cfg *config.Config, value bool) { cfg.Features.ClaudeMidTurnSteering = value },
+		read:  func(cfg *config.Config) bool { return cfg.Features.UsageHistory },
+		apply: func(cfg *config.Config, value bool) { cfg.Features.UsageHistory = value },
 	},
 	{
 		definition: RuntimeFlagDefinition{

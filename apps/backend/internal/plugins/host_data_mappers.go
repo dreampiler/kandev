@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/url"
@@ -22,16 +23,21 @@ import (
 // fallback.
 func (h *pluginHost) sessionToDTO(ctx context.Context, s *taskmodels.TaskSession) pluginsdk.Session {
 	return pluginsdk.Session{
-		ID:               s.ID,
-		TaskID:           s.TaskID,
-		AgentProfileID:   s.AgentProfileID,
-		AgentDisplayName: sessionSnapshotString(s.AgentProfileSnapshot, "agent_display_name"),
+		ID:              s.ID,
+		TaskID:          s.TaskID,
+		AgentProfileID:  s.AgentProfileID,
+		AgentRegistryID: sessionSnapshotString(s.AgentProfileSnapshot, "agent_name"),
+		AgentDisplayName: cmp.Or(
+			sessionSnapshotString(s.AgentProfileSnapshot, "agent_display_name"),
+			sessionSnapshotString(s.AgentProfileSnapshot, "agent_name"),
+		),
 		AgentProfileName: sessionSnapshotString(s.AgentProfileSnapshot, "name"),
 		Model:            sessionSnapshotModel(s.AgentProfileSnapshot),
 		ACPSessionID:     h.resolveACPSessionID(ctx, s),
 		State:            string(s.State),
 		StartedAt:        s.StartedAt.UTC().Format(time.RFC3339),
 		EndedAt:          timePtrToRFC3339(s.CompletedAt),
+		UpdatedAt:        s.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
 
@@ -294,6 +300,11 @@ func agentProfileDTOToSDK(p agentsettingsdto.AgentProfileDTO) pluginsdk.AgentPro
 		Name:        p.Name,
 		Model:       p.Model,
 		Mode:        p.Mode,
+
+		FallbackModel:     p.FallbackModel,
+		Kind:              p.Kind,
+		Enabled:           p.Enabled,
+		RequireExactModel: p.RequireExactModel,
 	}
 }
 

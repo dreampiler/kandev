@@ -6,10 +6,19 @@ import {
   expect,
 } from "../../fixtures/test-base";
 import { assertNoDocumentHorizontalOverflow } from "../../helpers/layout-assertions";
+import {
+  assertContributionFetchRecovery,
+  CONTRIBUTION_FETCH_FAILURE,
+  seedFreshRemoteFailureTask,
+} from "../../helpers/remote-failure-fixture";
 import type { ApiClient } from "../../helpers/api-client";
 import { waitForSessionDone } from "../../helpers/session";
 import { readTranscriptScrollState, setTranscriptScrollTop } from "../../helpers/transcript-scroll";
 import { SessionPage } from "../../pages/session-page";
+import {
+  checkRecoveryNoticeAction,
+  openRecoveryTechnicalDetails,
+} from "../../helpers/recovery-notice";
 
 type LaunchError = {
   scope?: "session" | "task";
@@ -92,6 +101,27 @@ async function recoveryWorkflow(apiClient: ApiClient, workspaceId: string, name:
 }
 
 test.describe("task launch failure recovery", () => {
+  test("shows a safe contribution fetch failure after reload", async ({
+    testPage,
+    apiClient,
+    seedData,
+    backend,
+  }, testInfo) => {
+    const fixture = await seedFreshRemoteFailureTask({
+      apiClient,
+      backend,
+      seedData,
+      title: "Contribution fetch failure",
+      prepareError: CONTRIBUTION_FETCH_FAILURE,
+    });
+    try {
+      await assertContributionFetchRecovery(testPage, fixture, false);
+      await testPage.screenshot({ path: testInfo.outputPath("contribution-fetch-desktop.png") });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test("gates a closed PR before session creation and persists Mark review done", async ({
     testPage,
     apiClient,
@@ -487,13 +517,16 @@ test.describe("task launch failure recovery", () => {
     await session.waitForLoad();
     const failureText = "Agent startup failed: The agent could not start.";
     const failureRows = testPage.getByTestId("session-recovery-history");
-    await expect(failureRows).toHaveCount(1, { timeout: 30_000 });
-    const failureRow = failureRows.first();
-    await expect(failureRow).toContainText("Required contribution access was denied.");
-    await failureRow.getByText("Technical details", { exact: true }).click();
-    await expect(failureRow.locator("details")).toContainText("Attempt: resume-1");
-    await expect(failureRow.locator("details")).toContainText(failureText);
-    await failureRow.getByText("Technical details", { exact: true }).click();
+    await expect(failureRows).toHaveCount(0, { timeout: 30_000 });
+    const recoveryCard = session.activeChat().getByTestId("session-recovery-card");
+    await expect(recoveryCard).toBeVisible({ timeout: 30_000 });
+    await expect(recoveryCard).toContainText("Required contribution access was denied.");
+    await openRecoveryTechnicalDetails(testPage, recoveryCard);
+    const detailsPanel = recoveryCard.locator("details");
+    await expect(detailsPanel).toHaveAttribute("open", "");
+    await expect(detailsPanel).toContainText("Attempt: resume-1");
+    await expect(detailsPanel).toContainText("Phase: bootstrap");
+    await openRecoveryTechnicalDetails(testPage, recoveryCard);
     await expect(testPage.getByTestId("task-shared-error")).toHaveCount(0);
     const transcript = session.activeChat().locator(".chat-message-list").first();
     await expect
@@ -502,16 +535,12 @@ test.describe("task launch failure recovery", () => {
     const initialScroll = await readTranscriptScrollState(transcript);
     expect(initialScroll.scrollHeight).toBeGreaterThan(initialScroll.clientHeight);
     expect(initialScroll.scrollTop).toBeGreaterThan(0);
-    await expect(session.activeChat().getByTestId("session-recovery-card")).toBeVisible();
 
     await prCapture.screenshot("active-recovery-desktop", {
       caption: "Desktop chat shows the failure summary alongside the recovery actions.",
       fullPage: true,
     });
-    const recoveryCard = session.activeChat().getByTestId("session-recovery-card");
-    const details = recoveryCard.getByText("Technical details", { exact: true });
-    await details.click();
-    const detailsPanel = recoveryCard.locator("details");
+    await openRecoveryTechnicalDetails(testPage, recoveryCard);
     await expect(detailsPanel).toHaveAttribute("open", "");
     await expect(detailsPanel).toContainText("Attempt: resume-1");
     await expect(detailsPanel).toContainText("Phase: bootstrap");
@@ -519,7 +548,9 @@ test.describe("task launch failure recovery", () => {
     await expect(
       testPage.getByTestId("session-recovery-card").getByTestId("recovery-resume-button"),
     ).toBeVisible();
-    await expect(testPage.getByTestId("recovery-fresh-button")).toBeVisible();
+    await checkRecoveryNoticeAction(testPage, testPage, "recovery-fresh-button", (action) =>
+      expect(action).toBeVisible(),
+    );
     const expandedScroll = await readTranscriptScrollState(transcript);
     expect(expandedScroll.scrollOwnerCount).toBe(1);
     expect(expandedScroll.scrollHeight).toBeGreaterThan(expandedScroll.clientHeight);
@@ -574,7 +605,7 @@ test.describe("task launch failure recovery", () => {
       content: "Recovered agent output",
       createdAt: new Date(Date.now() + 3_000).toISOString(),
     });
-    await expect(failureRow.getByTestId("recovery-resume-button")).toHaveCount(0);
+    await expect(failureRows).toHaveCount(0);
     await expect
       .poll(async () => (await readTranscriptScrollState(transcript)).scrollTop)
       .toBeGreaterThanOrEqual(Math.max(0, middleScrollTop - 2));
@@ -649,29 +680,19 @@ test.describe("task launch failure recovery", () => {
         ],
       },
     });
-    await expect(failureRows).toHaveCount(2);
-    const currentFailureRow = failureRows.last();
-    await expect(currentFailureRow).toContainText("The startup operation could not be completed.");
-    await expect(currentFailureRow.getByTestId("recovery-resume-button")).toHaveCount(0);
-    await expect(
-      testPage.getByTestId("session-recovery-card").getByTestId("recovery-resume-button"),
-    ).toBeVisible();
+    await expect(failureRows).toHaveCount(1);
+    const failureRow = failureRows.first();
     await expect(failureRow.getByTestId("recovery-resume-button")).toHaveCount(0);
+    await expect(recoveryCard.getByTestId("recovery-resume-button")).toBeVisible();
 
     await testPage.reload();
     await session.waitForLoad();
     const reloadedFailureRows = testPage.getByTestId("session-recovery-history");
-    await expect(reloadedFailureRows).toHaveCount(2);
+    await expect(reloadedFailureRows).toHaveCount(1);
     await expect(
       reloadedFailureRows.first().getByTestId("session-recovery-resolved"),
     ).toBeVisible();
-    await expect(reloadedFailureRows.last()).toContainText(
-      "The startup operation could not be completed.",
-    );
-    await reloadedFailureRows.first().getByText("Technical details", { exact: true }).click();
-    await expect(reloadedFailureRows.first().locator("details")).toContainText("Attempt: resume-1");
     await expect(reloadedFailureRows.first().getByTestId("recovery-resume-button")).toHaveCount(0);
-    await expect(reloadedFailureRows.last().getByTestId("recovery-resume-button")).toHaveCount(0);
     await expect(
       testPage.getByTestId("session-recovery-card").getByTestId("recovery-resume-button"),
     ).toBeVisible();

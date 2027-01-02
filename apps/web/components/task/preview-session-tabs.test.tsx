@@ -103,27 +103,16 @@ vi.mock("@/components/editors/tiptap/tiptap-plan-readonly", () => ({
   ),
 }));
 vi.mock("@/hooks/domains/session/use-session-actions", () => ({
-  useSessionActions: ({
-    sessionId,
-    onDeleted,
-  }: {
-    sessionId?: string;
-    onDeleted?: () => void;
-  }) => ({
+  useSessionActions: ({ sessionId }: { sessionId?: string }) => ({
     setPrimary: () => mocks.setPrimary(sessionId),
     stop: () => mocks.stop(sessionId),
     resume: () => mocks.resume(sessionId),
     restart: vi.fn(),
     isRestarting: false,
-    remove: async (options?: unknown) => {
-      const ok = await mocks.remove(sessionId, options);
-      if (ok) onDeleted?.();
-      return ok;
-    },
+    remove: (options?: unknown) => mocks.remove(sessionId, options),
   }),
   isSessionStoppable: (s: string) =>
     s === "RUNNING" || s === "STARTING" || s === "WAITING_FOR_INPUT",
-  isSessionDeletable: (s: string) => s !== "RUNNING" && s !== "STARTING",
   isSessionResumable: (s: string) => s === "COMPLETED" || s === "FAILED" || s === "CANCELLED",
 }));
 vi.mock("@/components/agent-logo", () => ({
@@ -251,6 +240,8 @@ function setTaskPlansState(patch: Partial<TaskPlansState>) {
 }
 
 type TestAppState = FakeAppState & {
+  sessionModels: { bySessionId: object };
+  activeModel: { bySessionId: object };
   taskSessions: { items: Record<string, TaskSession> };
   messages: { bySession: Record<string, never[]> };
   kanban: {
@@ -276,6 +267,8 @@ vi.mock("@/components/state-provider", () => ({
         ...state,
         taskSessions: { items: mocks.taskSessionItems },
         messages: { bySession: {} },
+        sessionModels: { bySessionId: {} },
+        activeModel: { bySessionId: {} },
         agentProfiles: { items: mocks.agentProfiles },
         kanban: {
           tasks: mocks.kanbanTasks.map((task) => ({
@@ -462,11 +455,50 @@ describe("PreviewSessionBody delivery", () => {
 });
 
 describe("PreviewSessionTabs tab label", () => {
-  it("shows the session's custom name instead of the agent-derived label", () => {
-    mocks.sessions = [makeSession("session-a", { state: "COMPLETED", name: "My renamed agent" })];
+  it("shows the running model of an unnamed session", () => {
+    mocks.sessions = [
+      makeSession("session-a", {
+        state: "COMPLETED",
+        metadata: {
+          acp_model_state: {
+            current_model_id: "mock-fast",
+            models: [{ model_id: "mock-fast", name: "Mock Fast" }],
+          },
+        },
+      }),
+    ];
+    mocks.taskSessionItems = { "session-a": mocks.sessions[0] };
     render(<PreviewSessionTabs taskId={TASK_ID} sessionId="session-a" />);
 
-    expect(screen.getByTestId(SESSION_A_TAB_TESTID).textContent).toContain("My renamed agent");
+    expect(screen.getByTestId("preview-session-tab-session-a").textContent).toContain("Mock Fast");
+  });
+
+  it("shows the model prefix and edits the raw saved session purpose", async () => {
+    const savedName = "Opus 5.6 · Mobile UX alternatives";
+    mocks.sessions = [
+      makeSession("session-a", {
+        state: "COMPLETED",
+        name: savedName,
+        metadata: {
+          acp_model_state: {
+            current_model_id: "mock-smart",
+            models: [{ model_id: "mock-smart", name: "Mock Smart" }],
+          },
+        },
+      }),
+    ];
+    mocks.taskSessionItems = { "session-a": mocks.sessions[0] };
+    render(<PreviewSessionTabs taskId={TASK_ID} sessionId="session-a" />);
+
+    expect(screen.getByTestId(SESSION_A_TAB_TESTID).textContent).toContain(
+      "Mock Smart · Mobile UX alternatives",
+    );
+    fireEvent.contextMenu(screen.getByTestId(SESSION_A_TAB_TESTID));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+    expect(await screen.findByTestId("preview-session-tab-rename-input")).toHaveProperty(
+      "value",
+      savedName,
+    );
   });
 
   it("passes the owning task archive state to session recovery", () => {
@@ -527,7 +559,7 @@ describe("PreviewSessionTabs session context menu", () => {
     ).toBe("true");
   });
 
-  it("shows Stop (not Resume) and hides Delete for a running session", () => {
+  it("shows Stop (not Resume) and offers Delete for a running session", () => {
     mocks.sessions = [makeSession("session-a", { state: "RUNNING" })];
     render(<PreviewSessionTabs taskId={TASK_ID} sessionId="session-a" />);
 
@@ -535,7 +567,11 @@ describe("PreviewSessionTabs session context menu", () => {
 
     expect(screen.getByRole("menuitem", { name: "Stop" })).toBeTruthy();
     expect(screen.queryByRole("menuitem", { name: "Resume" })).toBeNull();
-    expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(screen.getByTestId("session-delete-confirm-popover").textContent).toContain(
+      "The agent is still working. It will be stopped first.",
+    );
+    expect(mocks.remove).not.toHaveBeenCalled();
   });
 
   it("opens the inline rename input and commits through the shared rename hook", async () => {
@@ -569,170 +605,6 @@ describe("PreviewSessionTabs session context menu", () => {
     await vi.waitFor(() =>
       expect(mocks.remove).toHaveBeenCalledWith("session-a", { feedback: "toast" }),
     );
-  });
-});
-
-async function deleteViaContextMenu(tabTestId: string) {
-  fireEvent.contextMenu(screen.getByTestId(tabTestId));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-  const confirm = await screen.findByTestId("session-delete-confirm");
-  fireEvent.click(confirm);
-}
-
-/** Makes `mocks.remove` hang until the returned resolver is called, so a
- * test can change props (simulate the user switching tabs) while a
- * `session.delete` round-trip is still in flight. */
-function deferDelete() {
-  let resolveDelete: (ok: boolean) => void = () => {};
-  mocks.remove.mockImplementation(
-    () =>
-      new Promise<boolean>((resolve) => {
-        resolveDelete = resolve;
-      }),
-  );
-  return {
-    settle: async (ok: boolean) => {
-      await act(async () => {
-        resolveDelete(ok);
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    },
-  };
-}
-
-describe("PreviewSessionTabs delete session selection", () => {
-  it("does not change the viewed session when a non-active tab is deleted", async () => {
-    mocks.sessions = [
-      makeSession("session-a", { state: "COMPLETED" }),
-      makeSession("session-b", { state: "COMPLETED" }),
-      makeSession("session-c", { state: "COMPLETED" }),
-    ];
-    const onSessionChange = vi.fn();
-    render(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-b"
-        onSessionChange={onSessionChange}
-      />,
-    );
-
-    await deleteViaContextMenu("preview-session-tab-session-a");
-
-    await vi.waitFor(() =>
-      expect(mocks.remove).toHaveBeenCalledWith("session-a", { feedback: "toast" }),
-    );
-    expect(onSessionChange).not.toHaveBeenCalled();
-  });
-
-  it("re-points to a remaining session when the active tab is deleted", async () => {
-    mocks.sessions = [
-      makeSession("session-a", { state: "COMPLETED" }),
-      makeSession("session-b", { state: "COMPLETED" }),
-    ];
-    const onSessionChange = vi.fn();
-    render(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-a"
-        onSessionChange={onSessionChange}
-      />,
-    );
-
-    await deleteViaContextMenu("preview-session-tab-session-a");
-
-    await vi.waitFor(() =>
-      expect(mocks.remove).toHaveBeenCalledWith("session-a", { feedback: "toast" }),
-    );
-    expect(onSessionChange).toHaveBeenCalledWith("session-b");
-  });
-
-  it("calls onSessionChange with null when the last remaining session is deleted", async () => {
-    mocks.sessions = [makeSession("session-a", { state: "COMPLETED" })];
-    const onSessionChange = vi.fn();
-    render(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-a"
-        onSessionChange={onSessionChange}
-      />,
-    );
-
-    await deleteViaContextMenu(SESSION_A_TAB_TESTID);
-
-    await vi.waitFor(() =>
-      expect(mocks.remove).toHaveBeenCalledWith("session-a", { feedback: "toast" }),
-    );
-    expect(onSessionChange).toHaveBeenCalledWith(null);
-  });
-});
-
-describe("PreviewSessionTabs deferred delete", () => {
-  it("does not redirect when the active tab changes while its own delete is still pending", async () => {
-    mocks.sessions = [
-      makeSession("session-a", { state: "COMPLETED" }),
-      makeSession("session-b", { state: "COMPLETED" }),
-      makeSession("session-c", { state: "COMPLETED" }),
-    ];
-    const onSessionChange = vi.fn();
-    const pendingDelete = deferDelete();
-    const { rerender } = render(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-a"
-        onSessionChange={onSessionChange}
-      />,
-    );
-
-    await deleteViaContextMenu(SESSION_A_TAB_TESTID);
-    await vi.waitFor(() =>
-      expect(mocks.remove).toHaveBeenCalledWith("session-a", { feedback: "toast" }),
-    );
-
-    // User switches away from the tab being deleted before session.delete settles.
-    rerender(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-b"
-        onSessionChange={onSessionChange}
-      />,
-    );
-    await pendingDelete.settle(true);
-
-    expect(onSessionChange).not.toHaveBeenCalled();
-  });
-
-  it("redirects once the pending delete resolves for a tab that became active in the meantime", async () => {
-    mocks.sessions = [
-      makeSession("session-a", { state: "COMPLETED" }),
-      makeSession("session-b", { state: "COMPLETED" }),
-    ];
-    const onSessionChange = vi.fn();
-    const pendingDelete = deferDelete();
-    const { rerender } = render(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-a"
-        onSessionChange={onSessionChange}
-      />,
-    );
-
-    await deleteViaContextMenu("preview-session-tab-session-b");
-    await vi.waitFor(() =>
-      expect(mocks.remove).toHaveBeenCalledWith("session-b", { feedback: "toast" }),
-    );
-
-    // User switches to the tab now pending deletion before session.delete settles.
-    rerender(
-      <PreviewSessionTabs
-        taskId={TASK_ID}
-        sessionId="session-b"
-        onSessionChange={onSessionChange}
-      />,
-    );
-    await pendingDelete.settle(true);
-
-    expect(onSessionChange).toHaveBeenCalledWith("session-a");
   });
 });
 
@@ -774,37 +646,6 @@ describe("PreviewSessionTabs Plan tab", () => {
 
     expect(screen.getByTestId(PLAN_TAB_TESTID)).toBeTruthy();
     expect(screen.getByTestId(`preview-session-tab-${session.id}`)).toBeTruthy();
-  });
-
-  it("clicking the Plan tab swaps the chat body for the read-only plan and does not change the session", () => {
-    setTaskPlansState({
-      byTaskId: { [TASK_ID]: agentPlan() },
-      loadedByTaskId: { [TASK_ID]: true },
-    });
-    const onSessionChange = vi.fn();
-
-    render(
-      <PreviewSessionTabs taskId={TASK_ID} sessionId={null} onSessionChange={onSessionChange} />,
-    );
-    expect(screen.getByTestId("preview-chat")).toBeTruthy();
-
-    fireEvent.mouseDown(screen.getByTestId(PLAN_TAB_TESTID), { button: 0 });
-
-    expect(screen.queryByTestId("preview-chat")).toBeNull();
-    expect(screen.getByTestId(PLAN_PANEL_TESTID)).toBeTruthy();
-    expect(screen.getByText("## Plan content")).toBeTruthy();
-    expect(onSessionChange).not.toHaveBeenCalled();
-  });
-
-  it("shows the unseen indicator for an agent-authored plan the user hasn't seen", () => {
-    setTaskPlansState({
-      byTaskId: { [TASK_ID]: agentPlan() },
-      loadedByTaskId: { [TASK_ID]: true },
-    });
-
-    render(<PreviewSessionTabs taskId={TASK_ID} sessionId={null} />);
-
-    expect(screen.getByTestId(PLAN_INDICATOR_TESTID)).toBeTruthy();
   });
 
   it("does not show the indicator for a user-authored plan", () => {

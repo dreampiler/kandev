@@ -9,11 +9,17 @@ export function isProviderConfigDirty(draft: AgentProfile, savedProfile: AgentPr
   return (
     (draft.providerKind ?? "") !== (savedProfile.providerKind ?? "") ||
     (draft.providerBaseUrl ?? "") !== (savedProfile.providerBaseUrl ?? "") ||
-    (draft.providerApiKeySecretId ?? "") !== (savedProfile.providerApiKeySecretId ?? "")
+    (draft.providerApiKeySecretId ?? "") !== (savedProfile.providerApiKeySecretId ?? "") ||
+    (draft.providerApiKeyWorkspaceSlotId ?? "") !==
+      (savedProfile.providerApiKeyWorkspaceSlotId ?? "") ||
+    Boolean(draft.providerApiKeyWorkspaceProvided ?? draft.providerApiKeyWorkspaceSlotId) !==
+      Boolean(
+        savedProfile.providerApiKeyWorkspaceProvided ?? savedProfile.providerApiKeyWorkspaceSlotId,
+      )
   );
 }
 
-function areStringSetsEqual(left: string[] = [], right: string[] = []): boolean {
+export function areStringSetsEqual(left: string[] = [], right: string[] = []): boolean {
   if (left.length !== right.length) return false;
   const sortedLeft = [...left].sort();
   const sortedRight = [...right].sort();

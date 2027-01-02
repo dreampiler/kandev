@@ -20,17 +20,17 @@ func (e *Executor) SetBuiltinPolicyReader(reader BuiltinPolicyReader) { e.builti
 func (e *Executor) PrepareTaskSessionMCPProfile(ctx context.Context, taskID string, session *models.TaskSession, title bool) (p.Context, error) {
 	if session != nil {
 		if prepared := preparedMCPLaunchProfile(ctx, taskID, session.ID); prepared != nil {
-			return *prepared, nil
+			return reconcilePostMessageCapability(*prepared, session), nil
 		}
 	}
-	profile, err := e.resolveTaskSessionMCPProfile(ctx, taskID, session, title)
+	profile, err := e.resolveSessionMCPProfile(ctx, taskID, session, title)
 	if err != nil || e.builtinPolicyReader == nil {
 		return profile, err
 	}
 	switch profile.Surface {
 	case p.SurfaceAutomation:
 		return e.prepareAutomationMCPProfile(ctx, taskID, session, profile)
-	case p.SurfaceExternal, p.SurfaceCoordinator, p.SurfaceManagedConversation:
+	case p.SurfaceExternal, p.SurfaceCoordinator, p.SurfaceProjectCoordinator, p.SurfaceProjectWorker, p.SurfaceManagedConversation:
 		return profile, nil
 	}
 	if session == nil || session.TaskID != taskID || session.ID == "" {
@@ -66,10 +66,46 @@ func (e *Executor) builtinPolicySnapshot(ctx context.Context, workspaceID, taskI
 }
 
 func (e *Executor) launchMCPProfile(ctx context.Context, taskID string, session *models.TaskSession, startAgent bool) (p.Context, error) {
+	var profile p.Context
+	var err error
 	if startAgent {
-		return e.PrepareTaskSessionMCPProfile(ctx, taskID, session, true)
+		profile, err = e.PrepareTaskSessionMCPProfile(ctx, taskID, session, true)
+	} else {
+		profile, err = e.resolveSessionMCPProfile(ctx, taskID, session, false)
 	}
-	return e.resolveTaskSessionMCPProfile(ctx, taskID, session, false)
+	if err != nil {
+		return profile, err
+	}
+	profile, err = e.addEnvironmentSetupLaunchCapability(ctx, taskID, session, profile)
+	return profile, err
+}
+
+func (e *Executor) addEnvironmentSetupLaunchCapability(
+	ctx context.Context,
+	taskID string,
+	session *models.TaskSession,
+	profile p.Context,
+) (p.Context, error) {
+	if session == nil || e.environmentSetupReader == nil {
+		return profile, nil
+	}
+	if authorized, err := e.environmentSetupReader.EnvironmentSetupSessionAuthorized(ctx, taskID, session.ID); err != nil {
+		return p.Context{}, err
+	} else if authorized {
+		return profile.WithCapability(p.CapabilityEnvironmentSetup), nil
+	}
+	launchAuthorizer, ok := e.environmentSetupReader.(environmentSetupLaunchAuthorizer)
+	if !ok {
+		return profile, nil
+	}
+	authorized, err := launchAuthorizer.EnvironmentSetupLaunchSessionAuthorized(ctx, taskID, session)
+	if err != nil {
+		return p.Context{}, err
+	}
+	if authorized {
+		profile = profile.WithCapability(p.CapabilityEnvironmentSetup)
+	}
+	return profile, nil
 }
 
 // prepareExistingWorkspaceBuiltin binds the admitted package snapshot before an

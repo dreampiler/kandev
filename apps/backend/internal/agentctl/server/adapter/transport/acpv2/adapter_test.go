@@ -34,9 +34,14 @@ type wireFixture struct {
 
 func newWireFixture(t *testing.T) *wireFixture {
 	t.Helper()
+	return newWireFixtureWithTimeout(t, 8*time.Second)
+}
+
+func newWireFixtureWithTimeout(t *testing.T, timeout time.Duration) *wireFixture {
+	t.Helper()
 	adapter := NewAdapter(&shared.Config{AgentID: "claude-acp", WorkDir: t.TempDir()}, logger.Default())
 	local, remote := net.Pipe()
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(func() {
 		cancel()
 		_ = local.Close()
@@ -149,9 +154,16 @@ func (f *wireFixture) wait(done <-chan error) error {
 
 func (f *wireFixture) prompt() (<-chan error, peerFrame) {
 	f.t.Helper()
+	return f.promptGeneration(27)
+}
+
+func (f *wireFixture) promptGeneration(generation uint64) (<-chan error, peerFrame) {
+	f.t.Helper()
 	ctx := streams.WithPromptSubmissionID(f.ctx, "prompt:stable")
-	done := asyncCall(func() error { return f.adapter.Prompt(ctx, "prompt text", nil, 27) })
+	done := asyncCall(func() error { return f.adapter.Prompt(ctx, "prompt text", nil, generation) })
 	request := f.read("session/prompt")
+	started := f.event(streams.EventTypeTurnStarted)
+	require.Equal(f.t, string(fixtureSession), started.SessionID)
 	require.Equal(f.t, "prompt:stable", request.Params["idempotencyKey"])
 	require.Equal(f.t, fixtureSession, request.Params["sessionId"])
 	return done, request
@@ -324,13 +336,41 @@ func TestWireRejectsMismatchedUserMessageInEitherOrder(t *testing.T) {
 
 func TestWireResumeFencesReplayAndPreservesIdentity(t *testing.T) {
 	fixture := newWireFixture(t)
+	fixture.adapter.cfg.AgentBackgroundWorkEnabled = true
 	fixture.initialize()
+	fixture.newSession(fixtureSession)
+	addBackgroundTerminal(fixture, "terminal")
+	addBackgroundChild(fixture, "child", "child-launch")
+	fixture.update(fixtureSession, backgroundState(backgroundEntries("terminal", "child"), true))
+	initial := backgroundEventsBeforeMarker(fixture, "before-resume-marker")
+	require.Len(t, initial, 2)
+	terminalWorkID := initial[0].BackgroundWork.WorkID
+	if initial[0].BackgroundWork.Kind != streams.WorkloadKindShell {
+		terminalWorkID = initial[1].BackgroundWork.WorkID
+	}
 	load := func() error { return fixture.adapter.LoadSession(fixture.ctx, fixtureSession, nil) }
 	done := asyncCall(load)
 	request := fixture.read("session/resume")
 	require.Equal(t, fixtureSession, request.Params["sessionId"])
 	require.Equal(t, map[string]any{"type": "start"}, request.Params["replayFrom"])
 	fixture.chunk(fixtureSession, "old", "persisted text")
+	fixture.update(fixtureSession, map[string]any{
+		"sessionUpdate": "terminal_update", "terminalId": "terminal",
+		"command": "go test ./...", "output": map[string]any{"data": encodeTerminalOutput("replayed output")},
+	})
+	fixture.update(fixtureSession, map[string]any{
+		"sessionUpdate": "tool_call_update", "toolCallId": "shell-launch", "title": "Run tests",
+		"status": "completed", "content": []any{map[string]any{"type": "terminal", "terminalId": "terminal"}},
+	})
+	fixture.update(fixtureSession, map[string]any{
+		"sessionUpdate": "tool_call_update", "toolCallId": "child-launch", "title": "Spawn child",
+		"status": "completed", "content": []any{map[string]any{"type": "session", "sessionId": "child"}},
+	})
+	fixture.update(fixtureSession, map[string]any{
+		"sessionUpdate": "subagent_update", "sessionId": "child", "title": "Inspect files",
+		"description": "Find the entry point", "state": map[string]any{"state": "running"},
+	})
+	fixture.update(fixtureSession, backgroundState(backgroundEntries("child", "replay-terminal"), true))
 	fixture.reply(request, map[string]any{})
 	select {
 	case err := <-done:
@@ -341,6 +381,18 @@ func TestWireResumeFencesReplayAndPreservesIdentity(t *testing.T) {
 	require.NoError(t, fixture.wait(done))
 	require.Equal(t, streams.SessionStatusResumed, fixture.event(streams.EventTypeSessionStatus).SessionStatus)
 	fixture.event(streams.EventTypeSessionModels)
+	require.Empty(t, backgroundEventsBeforeMarker(fixture, "replay-marker"))
+	fixture.update(fixtureSession, backgroundState(backgroundEntries("child", "replay-terminal"), true))
+	current := backgroundEventsBeforeMarker(fixture, "current-snapshot-marker")
+	require.Len(t, current, 2)
+	byWorkID := make(map[string]streams.WorkloadRunObservation, len(current))
+	for _, event := range current {
+		byWorkID[event.BackgroundWork.WorkID] = *event.BackgroundWork
+	}
+	require.Equal(t, streams.RunStateUnknown, byWorkID[terminalWorkID].State)
+	replayTerminal := byWorkID[entityID(fixtureSession, "shell:replay-terminal")]
+	require.Equal(t, streams.WorkloadKindShell, replayTerminal.Kind)
+	require.Equal(t, streams.RunStateRunning, replayTerminal.State)
 	fixture.chunk(fixtureSession, "new", "live text")
 	require.Equal(t, "live text", fixture.event(streams.EventTypeMessageChunk).Text)
 	done = asyncCall(load)
@@ -393,4 +445,23 @@ func fixtureOptions(current string) []map[string]any {
 		"configId": "provider-mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current,
 		"options": []map[string]any{{"value": "ask", "name": "Ask"}, {"value": "plan", "name": "Plan"}},
 	}}
+}
+
+func TestBackgroundEvidence(t *testing.T) {
+	f := backgroundFixture(t)
+	for _, tc := range []struct {
+		id      string
+		present bool
+		want    string
+	}{{"missing", false, "unknown"}, {"empty", true, "empty"}, {"repeated", true, "empty"}} {
+		f.state("running", "")
+		f.chunk(fixtureSession, tc.id, "finished")
+		f.event(streams.EventTypeMessageChunk)
+		update := map[string]any{"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}
+		if tc.present {
+			update["background"] = []any{}
+		}
+		f.update(fixtureSession, update)
+		require.Equal(t, tc.want, f.event(streams.EventTypeComplete).Data["background_activity"])
+	}
 }

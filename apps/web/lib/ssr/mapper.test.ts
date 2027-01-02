@@ -69,6 +69,21 @@ function snapshotWithExecutor(): WorkflowSnapshot {
 
 // eslint-disable-next-line max-lines-per-function -- test describe block, splitting hurts readability
 describe("snapshotToState", () => {
+  it("hydrates completion conditions into the initial kanban state", () => {
+    const snapshot = snapshotWithPendingAction(undefined);
+    snapshot.steps[0]!.completion_conditions = {
+      version: 1,
+      state: "ready",
+      required_ci: true,
+      resolved_threads: false,
+      human_approval: true,
+    };
+
+    expect(snapshotToState(snapshot).kanban?.steps[0]?.completion_conditions).toEqual(
+      snapshot.steps[0]!.completion_conditions,
+    );
+  });
+
   it("keeps known primary session pending action values", () => {
     const state = snapshotToState(snapshotWithPendingAction("permission"));
 
@@ -79,6 +94,13 @@ describe("snapshotToState", () => {
     const state = snapshotToState(snapshotWithPendingAction("unknown"));
 
     expect(state.kanban?.tasks[0]?.primarySessionPendingAction).toBeUndefined();
+  });
+
+  it("hydrates a saved flag note from the workflow snapshot", () => {
+    const snapshot = snapshotWithPendingAction(undefined);
+    snapshot.tasks[0].flag_note = "Investigate before merging";
+
+    expect(snapshotToState(snapshot).kanban?.tasks[0]?.flagNote).toBe("Investigate before merging");
   });
 
   // The server-rendered boot payload is the first thing a board paints from,

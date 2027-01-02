@@ -4,12 +4,12 @@
 import {
   useContext,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   memo,
   useCallback,
   useMemo,
+  type ReactNode,
 } from "react";
 import { Textarea } from "@kandev/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@kandev/ui/tooltip";
@@ -64,6 +64,7 @@ import type { JiraTicket } from "@/lib/types/jira";
 import type { LinearIssue } from "@/lib/types/linear";
 import { useTaskCreatePromptMention } from "@/hooks/use-task-create-prompt-mention";
 import { cn } from "@/lib/utils";
+import { defaultFilter } from "cmdk";
 import { useTaskTitleSelectionRestore } from "@/hooks/use-task-title-selection-restore";
 import { useTranslation } from "react-i18next";
 import { t } from "@/lib/i18n";
@@ -71,11 +72,15 @@ import { PluginSlot } from "@/components/plugins/plugin-slot";
 import { TaskCreateDialogTaskCreatedContext } from "./task-create-dialog-task-created";
 import {
   composerIdentity,
-  composerInsertionText,
   useStablePluginComposerCapability,
 } from "@/lib/plugins/composer-capability";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { useTouchDrawer } from "@/hooks/use-compact-task-chrome";
+import {
+  useCreationComposerDraft,
+  useTextareaDraftField,
+  type CreationComposerDraft,
+} from "@/components/creation-composer-draft";
 import { ChatInputPluginActions } from "@/components/task/chat/chat-input-plugin-actions";
 
 export { BranchSelector } from "./branch-selector";
@@ -189,6 +194,7 @@ type ExecutorSelectorProps = {
   placeholder: string;
   triggerClassName?: string;
   popoverPortal?: boolean;
+  ariaDescribedBy?: string;
 };
 
 export const ExecutorSelector = memo(function ExecutorSelector({
@@ -226,7 +232,54 @@ export type ExecutorProfileSelectorProps = {
   placeholder: string;
   triggerClassName?: string;
   popoverPortal?: boolean;
+  ariaDescribedBy?: string;
 };
+
+type TouchExecutorProfileOptionContext = {
+  value: string;
+  searchValue: string;
+  onValueChange: (value: string) => void;
+  closeDrawer: () => void;
+};
+
+function renderTouchExecutorProfileOption(
+  option: ComboboxOption,
+  { value, searchValue, onValueChange, closeDrawer }: TouchExecutorProfileOptionContext,
+): ReactNode {
+  const keywords = option.keywords ?? [option.label, option.description ?? ""];
+  if (searchValue && defaultFilter(option.value, searchValue, keywords) <= 0) return null;
+  const item = (
+    <CommandItem
+      key={option.value}
+      value={option.value}
+      keywords={keywords}
+      disabled={option.disabled}
+      className="min-w-0 flex-1 min-h-12 py-2"
+      onSelect={() => {
+        if (option.disabled) return;
+        onValueChange(option.value);
+        closeDrawer();
+      }}
+    >
+      <span className="flex min-w-0 flex-1 items-center">
+        {option.renderLabel ? option.renderLabel() : option.label}
+      </span>
+      <IconCheck
+        className={cn(
+          "ml-2 h-4 w-4 shrink-0",
+          option.value === value ? "opacity-100" : "opacity-0",
+        )}
+      />
+    </CommandItem>
+  );
+  if (!option.renderOptionAction) return item;
+  return (
+    <div key={option.value} className="flex w-full min-w-0 items-center gap-1">
+      {item}
+      {option.renderOptionAction()}
+    </div>
+  );
+}
 
 function TouchExecutorProfileSelector({
   options,
@@ -235,17 +288,34 @@ function TouchExecutorProfileSelector({
   disabled,
   placeholder,
   triggerClassName,
+  ariaDescribedBy,
 }: ExecutorProfileSelectorProps) {
   const { t } = useTranslation();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchValue, setSearchValue] = useState("");
   const selected = options.find((option) => option.value === value);
+  const remaining = selected ? options.filter((option) => option.value !== value) : options;
+  const renderOption = (option: ComboboxOption) =>
+    renderTouchExecutorProfileOption(option, {
+      value,
+      searchValue,
+      onValueChange,
+      closeDrawer: () => setDrawerOpen(false),
+    });
   return (
-    <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
+    <Drawer
+      open={drawerOpen}
+      onOpenChange={(next) => {
+        setDrawerOpen(next);
+        if (next) setSearchValue("");
+      }}
+    >
       <DrawerTrigger asChild>
         <Button
           variant="ghost"
           role="combobox"
           aria-label={t("task:executorProfile2")}
+          aria-describedby={ariaDescribedBy}
           aria-expanded={drawerOpen}
           aria-haspopup="dialog"
           disabled={disabled}
@@ -280,35 +350,16 @@ function TouchExecutorProfileSelector({
           className="min-h-0 flex-1 border-t"
           data-testid="executor-profile-selector-dropdown"
         >
-          <CommandInput placeholder={t("task:searchProfiles")} className="h-11 min-h-12" />
+          <CommandInput
+            value={searchValue}
+            onValueChange={setSearchValue}
+            placeholder={t("task:searchProfiles")}
+            className="h-11 min-h-12"
+          />
           <CommandList className="min-h-0 flex-1 overflow-y-auto" data-vaul-no-drag>
             <CommandEmpty>{t("task:noProfileFound")}</CommandEmpty>
-            <CommandGroup>
-              {options.map((option) => (
-                <CommandItem
-                  key={option.value}
-                  value={option.value}
-                  keywords={[option.label, option.description ?? ""]}
-                  disabled={option.disabled}
-                  className="min-h-12 py-2"
-                  onSelect={() => {
-                    if (option.disabled) return;
-                    onValueChange(option.value);
-                    setDrawerOpen(false);
-                  }}
-                >
-                  <span className="flex min-w-0 flex-1 items-center">
-                    {option.renderLabel ? option.renderLabel() : option.label}
-                  </span>
-                  <IconCheck
-                    className={cn(
-                      "ml-2 h-4 w-4 shrink-0",
-                      option.value === value ? "opacity-100" : "opacity-0",
-                    )}
-                  />
-                </CommandItem>
-              ))}
-            </CommandGroup>
+            {selected ? <CommandGroup>{renderOption(selected)}</CommandGroup> : null}
+            {remaining.length ? <CommandGroup>{remaining.map(renderOption)}</CommandGroup> : null}
           </CommandList>
         </Command>
       </DrawerContent>
@@ -324,6 +375,7 @@ export const ExecutorProfileSelector = memo(function ExecutorProfileSelector({
   placeholder,
   triggerClassName,
   popoverPortal,
+  ariaDescribedBy,
 }: ExecutorProfileSelectorProps) {
   const { t } = useTranslation();
   const usesTouchDrawer = useTouchDrawer();
@@ -336,6 +388,7 @@ export const ExecutorProfileSelector = memo(function ExecutorProfileSelector({
         disabled={disabled}
         placeholder={placeholder}
         triggerClassName={triggerClassName}
+        ariaDescribedBy={ariaDescribedBy}
       />
     );
   }
@@ -349,6 +402,7 @@ export const ExecutorProfileSelector = memo(function ExecutorProfileSelector({
       emptyMessage={t("task:noProfileFound")}
       disabled={disabled}
       dropdownLabel={t("task:executorProfile2")}
+      ariaDescribedBy={ariaDescribedBy}
       className={disabled ? undefined : CURSOR_POINTER_CLASS}
       triggerClassName={cn("min-w-0", triggerClassName)}
       popoverPortal={popoverPortal}
@@ -400,6 +454,7 @@ type TaskFormInputsProps = {
   taskId?: string | null;
   workspaceId?: string | null;
   autoFocus?: boolean;
+  mobileWritingSpace?: boolean;
   initialDescription: string;
   onDescriptionChange: (hasContent: boolean) => void;
   onDescriptionValueChange?: (value: string) => void;
@@ -413,6 +468,7 @@ type TaskFormInputsProps = {
   toolbarLeadingActions?: React.ReactNode;
   toolbarAttachmentActions?: React.ReactNode;
   contextLeadingContent?: React.ReactNode;
+  hideEmptyContextRow?: boolean;
   onPendingAttachmentUploadsChange?: (pending: boolean) => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
   descriptionValueRef: React.RefObject<TaskFormInputsHandle | null>;
@@ -571,6 +627,7 @@ type DescriptionInputOptions = {
   onDescriptionValueChange?: (value: string) => void;
   attachments: FileAttachment[];
   clearAttachments: () => void;
+  resetAttachmentClaims?: () => void;
 };
 
 function useDescriptionInput({
@@ -581,14 +638,12 @@ function useDescriptionInput({
   onDescriptionValueChange,
   attachments,
   clearAttachments,
+  resetAttachmentClaims,
 }: DescriptionInputOptions) {
   const [description, setDescription] = useState(initialDescription);
   const descriptionRef = useRef(initialDescription);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  // Caret offset to restore after a non-typed value mutation (e.g. a plugin
-  // transcript splice). Consumed inside useLayoutEffect so the cursor lands
-  // before the next paint and the user sees no jump.
-  const pendingCursorRef = useRef<number | null>(null);
+  const draftRevisionRef = useRef(0);
 
   const setDescriptionValue = useCallback(
     (newValue: string) => {
@@ -607,28 +662,28 @@ function useDescriptionInput({
     if (ref) {
       ref.current = {
         getValue: () => descriptionRef.current,
-        setValue: setDescriptionValue,
+        setValue: (value) => {
+          draftRevisionRef.current += 1;
+          setDescriptionValue(value);
+        },
         getAttachments: () => attachments,
         clearAttachments,
+        resetAttachmentClaims,
       };
     }
-  }, [attachments, clearAttachments, descriptionValueRef, setDescriptionValue]);
+  }, [
+    attachments,
+    clearAttachments,
+    descriptionValueRef,
+    resetAttachmentClaims,
+    setDescriptionValue,
+  ]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     textarea.style.height = "auto";
     textarea.style.height = `${textarea.scrollHeight}px`;
-  }, [description]);
-
-  useLayoutEffect(() => {
-    const pos = pendingCursorRef.current;
-    if (pos === null) return;
-    pendingCursorRef.current = null;
-    const textarea = textareaRef.current;
-    if (!textarea) return;
-    textarea.focus();
-    textarea.setSelectionRange(pos, pos);
   }, [description]);
 
   useEffect(() => {
@@ -639,35 +694,28 @@ function useDescriptionInput({
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
   }, [autoFocus]);
 
-  const insertAtCursor = useCallback(
-    (text: string) => {
-      // Read the synchronous ref, not the render snapshot: a plugin can
-      // insert twice (or insert then submit) inside one callback, before React
-      // has re-rendered with the first insertion.
-      const current = descriptionRef.current;
-      const textarea = textareaRef.current;
-      // A caret we set but have not applied yet outranks the DOM's: after a
-      // programmatic insertion the textarea still reports the pre-insert
-      // selection until the layout effect below runs, so a second insertion in
-      // the same callback would splice at the old offset.
-      const pending = pendingCursorRef.current;
-      const start = pending ?? textarea?.selectionStart ?? current.length;
-      const end = pending ?? textarea?.selectionEnd ?? current.length;
-      const insert = composerInsertionText(text, start > 0 ? current.charAt(start - 1) : "");
-      if (!insert) return;
-      const next = current.slice(0, start) + insert + current.slice(end);
-      pendingCursorRef.current = start + insert.length;
-      setDescriptionValue(next);
-    },
-    [setDescriptionValue],
-  );
+  const textareaField = useTextareaDraftField({
+    description,
+    descriptionRef,
+    textareaRef,
+    setDescriptionValue,
+  });
 
-  return { description, descriptionRef, textareaRef, setDescriptionValue, insertAtCursor };
+  return {
+    description,
+    descriptionRef,
+    draftRevisionRef,
+    textareaRef,
+    setDescriptionValue,
+    textareaField,
+  };
 }
 
 type FormInputsToolbarProps = {
   onAttach: () => void;
   disabled?: boolean;
+  mobileWritingSpace?: boolean;
+  quickChatComposer?: boolean;
   onEnhancePrompt?: () => void;
   isEnhancingPrompt?: boolean;
   isUtilityConfigured?: boolean;
@@ -685,6 +733,8 @@ type FormInputsToolbarProps = {
 function FormInputsToolbar({
   onAttach,
   disabled,
+  mobileWritingSpace,
+  quickChatComposer,
   onEnhancePrompt,
   isEnhancingPrompt,
   isUtilityConfigured,
@@ -699,7 +749,10 @@ function FormInputsToolbar({
   toolbarAttachmentActions,
 }: FormInputsToolbarProps) {
   return (
-    <div className="flex items-center p-1">
+    <div
+      className={cn("flex min-w-0 items-center p-1", mobileWritingSpace && "shrink-0")}
+      data-testid={quickChatComposer ? "quick-chat-composer-toolbar" : undefined}
+    >
       {toolbarLeadingActions}
       <AttachButton onClick={onAttach} disabled={disabled} />
       {toolbarAttachmentActions}
@@ -732,7 +785,11 @@ function FormInputsToolbar({
           onImport={linearImport.onImport}
         />
       )}
-      <div className="ml-auto flex items-center gap-1">
+      <div
+        className={`ml-auto flex min-w-0 items-center gap-1 ${
+          quickChatComposer ? "shrink" : "shrink-0"
+        }`}
+      >
         {pluginActions}
         {toolbarActions}
       </div>
@@ -769,7 +826,7 @@ function useCreationComposerPluginActions(args: {
   description: string;
   descriptionRef: React.RefObject<string>;
   focusComposer: () => boolean;
-  insertAtCursor: (text: string) => void;
+  draft: CreationComposerDraft;
   submit?: () => boolean | Promise<boolean>;
 }) {
   const { isMobile } = useResponsiveBreakpoint();
@@ -777,10 +834,8 @@ function useCreationComposerPluginActions(args: {
   const surface = getCreationComposerSurface(args);
   const composer = useStablePluginComposerCapability(
     {
-      insertText: (text) => {
-        args.insertAtCursor(text);
-        return true;
-      },
+      insertText: args.draft.insertText,
+      draft: args.draft,
       focus: args.focusComposer,
       // Gate on the synchronous ref for the same reason the chat composer
       // reads its editor: insert-then-submit in one callback happens before
@@ -910,6 +965,16 @@ function DraggingOverlay({ isDragging }: { isDragging: boolean }) {
   );
 }
 
+function taskFormMobileLayout(mobileWritingSpace?: boolean) {
+  return {
+    root: mobileWritingSpace
+      ? "flex min-h-36 flex-1 flex-col [[data-keyboard-open=true]:not(:has(input:focus))_&]:min-h-[max(9rem,100%)]"
+      : undefined,
+    frame: mobileWritingSpace ? "flex min-h-0 flex-1 flex-col overflow-hidden" : undefined,
+    context: mobileWritingSpace ? "min-h-0 overflow-y-auto" : undefined,
+  };
+}
+
 type TaskDescriptionInputProps = {
   isLaunchPromptPreview: boolean;
   launchPromptPreview: string;
@@ -921,6 +986,7 @@ type TaskDescriptionInputProps = {
   isSessionMode: boolean;
   autoFocus?: boolean;
   disabled?: boolean;
+  mobileWritingSpace?: boolean;
   onKeyDown: TaskFormInputsProps["onKeyDown"];
   onPaste: React.ClipboardEventHandler<HTMLElement>;
   handleChange: React.ChangeEventHandler<HTMLTextAreaElement>;
@@ -940,6 +1006,7 @@ function TaskDescriptionInput({
   isSessionMode,
   autoFocus,
   disabled,
+  mobileWritingSpace,
   onKeyDown,
   onPaste,
   handleChange,
@@ -960,6 +1027,8 @@ function TaskDescriptionInput({
         placeholder={descriptionPlaceholder}
         autoFocus={autoFocus}
         disabled={disabled}
+        containerClassName={mobileWritingSpace ? "flex min-h-10 flex-1 flex-col" : undefined}
+        className={mobileWritingSpace ? "min-h-10 max-h-none flex-1 overflow-y-auto" : undefined}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
       />
@@ -977,7 +1046,13 @@ function TaskDescriptionInput({
       onPaste={onPaste}
       data-testid="task-description-input"
       rows={2}
-      className={`min-w-0 max-w-full field-sizing-fixed wrap-anywhere border-0 focus-visible:ring-0 focus-visible:ring-offset-0 ${isSessionMode ? "min-h-[120px] max-h-[240px] resize-none overflow-auto text-[13px]" : "min-h-[96px] max-h-[240px] resize-y overflow-auto text-[13px]"}`}
+      className={cn(
+        "min-w-0 max-w-full field-sizing-fixed wrap-anywhere border-0 focus-visible:ring-0 focus-visible:ring-offset-0",
+        isSessionMode
+          ? "min-h-[120px] max-h-[240px] resize-none overflow-auto text-[13px]"
+          : "min-h-[96px] max-h-[240px] resize-y overflow-auto text-[13px]",
+        mobileWritingSpace && "min-h-10 max-h-none flex-1 resize-none overflow-y-auto",
+      )}
       required={isSessionMode}
       disabled={disabled}
     />
@@ -991,6 +1066,7 @@ export const TaskFormInputs = memo(function TaskFormInputs({
   isSessionMode,
   promptReferencesEnabled = false,
   autoFocus,
+  mobileWritingSpace,
   initialDescription,
   onDescriptionChange,
   onDescriptionValueChange,
@@ -999,6 +1075,7 @@ export const TaskFormInputs = memo(function TaskFormInputs({
   attachmentController,
   quickChatComposer,
   contextLeadingContent,
+  hideEmptyContextRow,
   composerSubmitDisabled,
   toolbarActions,
   toolbarLeadingActions,
@@ -1018,6 +1095,7 @@ export const TaskFormInputs = memo(function TaskFormInputs({
   taskId = null,
 }: TaskFormInputsProps) {
   const { t } = useTranslation();
+  const mobileLayout = taskFormMobileLayout(mobileWritingSpace);
   const [isLaunchPromptPreview, setIsLaunchPromptPreview] = useState(false);
   const hasLaunchPromptPreview = Boolean(launchPreview?.stepPrompt.trim());
   useEffect(() => {
@@ -1032,12 +1110,14 @@ export const TaskFormInputs = memo(function TaskFormInputs({
   });
   const {
     attachments,
+    validationError,
     isDragging,
     setIsDragging,
     addFiles,
     handleRemoveAttachment,
     handleRetryAttachment,
     clearAttachments,
+    resetAttachmentClaims,
   } = attachmentController ?? internalAttachmentController;
   const { handlePaste, handleDragOver, handleDragLeave, handleDrop } = useAttachmentHandlers(
     disabled,
@@ -1055,16 +1135,23 @@ export const TaskFormInputs = memo(function TaskFormInputs({
       ),
     [attachments, attachmentsMutable, handleRemoveAttachment, handleRetryAttachment],
   );
-  const { description, descriptionRef, textareaRef, setDescriptionValue, insertAtCursor } =
-    useDescriptionInput({
-      initialDescription,
-      autoFocus,
-      descriptionValueRef,
-      onDescriptionChange,
-      onDescriptionValueChange,
-      attachments,
-      clearAttachments,
-    });
+  const {
+    description,
+    descriptionRef,
+    draftRevisionRef,
+    textareaRef,
+    setDescriptionValue,
+    textareaField,
+  } = useDescriptionInput({
+    initialDescription,
+    autoFocus,
+    descriptionValueRef,
+    onDescriptionChange,
+    onDescriptionValueChange,
+    attachments,
+    clearAttachments,
+    resetAttachmentClaims,
+  });
   useEffect(() => {
     onAttachmentsChange?.(attachments);
   }, [attachments, onAttachmentsChange]);
@@ -1084,23 +1171,13 @@ export const TaskFormInputs = memo(function TaskFormInputs({
   const descriptionPlaceholder =
     placeholder ??
     (isSessionMode ? t("task:describeWhatYouWantTheAgent") : t("task:writeAPromptForTheAgent"));
-  const insertComposerText = useCallback(
-    (text: string) => {
-      if (!promptReferencesEnabled) {
-        insertAtCursor(text);
-        return;
-      }
-      const input = referenceInputRef.current;
-      if (!input) return;
-      const current = descriptionRef.current;
-      const start = input.getSelectionStart();
-      const end = input.getSelectionEnd();
-      const insert = composerInsertionText(text, start > 0 ? current.charAt(start - 1) : "");
-      if (!insert) return;
-      input.insertText(insert, start, end);
-    },
-    [descriptionRef, insertAtCursor, promptReferencesEnabled],
-  );
+  const composerDraft = useCreationComposerDraft({
+    promptReferencesEnabled: Boolean(promptReferencesEnabled),
+    referenceInputRef,
+    textareaField,
+    descriptionRef,
+    draftRevisionRef,
+  });
   const focusComposer = useCallback(() => {
     if (promptReferencesEnabled) {
       const input = referenceInputRef.current;
@@ -1129,7 +1206,7 @@ export const TaskFormInputs = memo(function TaskFormInputs({
     description,
     descriptionRef,
     focusComposer,
-    insertAtCursor: insertComposerText,
+    draft: composerDraft,
     submit: onComposerSubmit,
   });
   const launchPromptPreview =
@@ -1139,20 +1216,35 @@ export const TaskFormInputs = memo(function TaskFormInputs({
 
   return (
     <div
-      className="relative min-w-0 max-w-full"
+      className={cn("relative min-w-0 max-w-full", mobileLayout.root)}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       <div
-        className={`min-w-0 max-w-full rounded-md border border-input bg-transparent focus-within:ring-2 focus-within:ring-ring/30 ${contextItems.length > 0 ? "ring-0" : ""}`}
+        className={cn(
+          "min-w-0 max-w-full rounded-md border border-input bg-transparent focus-within:border-ring",
+          mobileLayout.frame,
+        )}
       >
-        <ContextZone
-          items={contextItems}
-          leadingContent={contextLeadingContent}
-          rowClassName={quickChatComposer ? "gap-2 px-3 py-2" : undefined}
-          scrollable={!quickChatComposer}
-        />
+        <div className={mobileLayout.context}>
+          <ContextZone
+            items={contextItems}
+            leadingContent={contextLeadingContent}
+            rowClassName={quickChatComposer ? "gap-2 px-3 py-2" : undefined}
+            scrollable={!quickChatComposer}
+            hideEmptyRow={hideEmptyContextRow}
+          />
+        </div>
+        {validationError && (
+          <p
+            role="alert"
+            data-testid="task-attachment-error"
+            className="px-3 py-1 text-xs text-destructive"
+          >
+            <strong>{validationError.title}</strong> {validationError.description}
+          </p>
+        )}
         <TaskDescriptionInput
           isLaunchPromptPreview={isLaunchPromptPreview}
           launchPromptPreview={launchPromptPreview}
@@ -1163,6 +1255,7 @@ export const TaskFormInputs = memo(function TaskFormInputs({
           descriptionPlaceholder={descriptionPlaceholder}
           isSessionMode={isSessionMode}
           autoFocus={autoFocus}
+          mobileWritingSpace={mobileWritingSpace}
           disabled={disabled}
           onKeyDown={onKeyDown}
           onPaste={handlePaste}
@@ -1174,6 +1267,8 @@ export const TaskFormInputs = memo(function TaskFormInputs({
         <FormInputsToolbar
           onAttach={handleAttachClick}
           disabled={disabled}
+          mobileWritingSpace={mobileWritingSpace}
+          quickChatComposer={quickChatComposer}
           onEnhancePrompt={onEnhancePrompt}
           isEnhancingPrompt={isEnhancingPrompt}
           isUtilityConfigured={isUtilityConfigured}

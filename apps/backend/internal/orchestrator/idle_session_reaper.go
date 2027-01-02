@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -15,8 +16,8 @@ import (
 //
 // The reaper is a single owner of one background goroutine on Service. It
 // The reaper runs two separate policies over executors_running. The existing
-// disconnected-owner pass reclaims dead rows after a minimum age and never
-// stops a live process. The workspace ACP policy separately suspends settled,
+// disconnected-owner pass reclaims dead rows after a minimum age and releases
+// the runtime of settled failed or cancelled sessions. The workspace ACP policy separately suspends settled,
 // resumable sessions when their workspace opts in; it stops only the selected
 // ACP process and preserves task-owned resources.
 //
@@ -37,10 +38,9 @@ import (
 // edit and re-deploy; consumers do not.
 //
 // Disconnected-owner reclaim invariants:
-//   - Never call StopAgent / StopAgentWithReason / Kill. reclaimIdleSession
-//     routes through repairDeadRowLiveness (status=stopped, LocalPID=0,
-//     resume_token preserved); a live executor is short-circuited inside
-//     reclaimIdleSession before any side effect.
+//   - Never call StopAgent / StopAgentWithReason / Kill directly. The lifecycle
+//     cleanup handles settled failed or cancelled sessions; live resumable
+//     sessions are skipped and the resume token is preserved.
 //   - reclaimIdleSession is fail-closed: an uncertain guard is a skip,
 //     never a force. The reaper just calls the primitive in a loop,
 //     so the same invariant carries.
@@ -266,6 +266,10 @@ func (s *Service) stopIdleSessionReaper() {
 // skipped. The next tick will retry. The scan never aborts the loop
 // on a single-row error.
 func (s *Service) reclaimIdleSessionsOnce(ctx context.Context) {
+	s.idleSettlementRetries.Range(func(session, execution any) bool {
+		s.retryIdleSettlement(ctx, session.(string), execution.(string))
+		return ctx.Err() == nil
+	})
 	now := time.Now().UTC()
 	cutoff := now.Add(-s.idleReaper.minIdle)
 	var (
@@ -313,6 +317,30 @@ func (s *Service) reclaimIdleSessionsOnce(ctx context.Context) {
 				zap.String("session_id", sessionID),
 				zap.Error(err))
 		}
+	}
+}
+
+// A stopped row drops out of the idle candidates once repair commits.
+func (s *Service) retryIdleSettlement(ctx context.Context, sessionID, executionID string) {
+	release, acquired := s.tryAcquireSessionLifecycleLock(sessionID)
+	if !acquired {
+		return
+	}
+	defer release()
+	if pending, ok := s.idleSettlementRetries.Load(sessionID); !ok || pending != executionID {
+		return
+	}
+	row, err := s.repo.GetExecutorRunningBySessionID(ctx, sessionID)
+	if errors.Is(err, models.ErrExecutorRunningNotFound) || (err == nil &&
+		(row == nil || row.AgentExecutionID != executionID || row.Status != models.ExecutorRunningStatusStopped)) {
+		s.idleSettlementRetries.Delete(sessionID)
+		return
+	}
+	if err != nil || s.hasPendingRemoteRecovery(sessionID, executionID) {
+		return
+	}
+	if s.settleBackgroundWorkLocked(ctx, sessionID, executionID) {
+		s.idleSettlementRetries.Delete(sessionID)
 	}
 }
 
@@ -609,7 +637,11 @@ func buildWorkspaceIdleCandidate(
 }
 
 func (s *Service) sessionHasKnownIdleWork(ctx context.Context, sessionID string) bool {
-	if s == nil || s.agentManager == nil || sessionID == "" || s.sessionHasActiveTurn(ctx, sessionID) ||
+	return s == nil || s.sessionHasActiveTurn(ctx, sessionID) || s.sessionHasKnownIdleWorkBeyondTurn(ctx, sessionID, false)
+}
+
+func (s *Service) sessionHasKnownIdleWorkBeyondTurn(ctx context.Context, sessionID string, runtimeAbsent bool) bool {
+	if s == nil || s.agentManager == nil || sessionID == "" ||
 		(s.lspLeases != nil && s.lspLeases.HasActiveLSPLease(sessionID)) || s.hasKnownBackgroundWork(sessionID) {
 		return true
 	}
@@ -617,15 +649,21 @@ func (s *Service) sessionHasKnownIdleWork(ctx context.Context, sessionID string)
 	if err != nil || len(clarifications) > 0 {
 		return true
 	}
-	permissions, err := s.agentManager.ListPendingPermissionsBySessionID(ctx, sessionID)
-	if err != nil || len(permissions) > 0 {
-		return true
+	if !runtimeAbsent {
+		permissions, err := s.agentManager.ListPendingPermissionsBySessionID(ctx, sessionID)
+		if err != nil || len(permissions) > 0 {
+			return true
+		}
 	}
 	hasPending, err := s.messageQueue.HasPendingForSession(ctx, sessionID)
 	return err != nil || hasPending
 }
 
 func (s *Service) hasKnownBackgroundWork(sessionID string) bool {
+	_, _, _, wait := s.CommandActivitySnapshot(sessionID)
+	if wait != nil && (wait.Active > 0 || wait.Deadline > time.Now().UnixMilli()) {
+		return true
+	}
 	activity := s.lockTurnActivity(sessionID, false)
 	if activity == nil {
 		return false

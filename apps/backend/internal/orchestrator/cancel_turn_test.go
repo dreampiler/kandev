@@ -257,3 +257,50 @@ func TestCancelTurn_CallerContextEndingDoesNotAbortTheDetachedOperation(t *testi
 		t.Fatalf("turn %q still active after the detached cancel", id)
 	}
 }
+
+func TestCancelAuthorizedTurnRequiresSessionControl(t *testing.T) {
+	f := newCancelTurnFixture(t)
+	denied := errors.New("session control denied")
+	f.svc.sessionControlCheck = func(_ context.Context, sessionID string) error {
+		if sessionID != "s1" {
+			t.Errorf("session control checked %q, want s1", sessionID)
+		}
+		return denied
+	}
+	if err := f.svc.CancelAuthorizedTurn(t.Context(), "s1", "turn-1"); !errors.Is(err, denied) {
+		t.Fatalf("cancel err = %v, want access denial", err)
+	}
+	if f.activeTurnID(t) != "turn-1" || f.agentMgr.cancelAgentForPromptCalls.Load() != 0 {
+		t.Fatal("unauthorized cancellation changed the active turn")
+	}
+}
+
+func TestOpenCodeStopResume(t *testing.T) {
+	f := newCancelTurnFixture(t)
+	creator := &mockMessageCreator{}
+	f.svc.messageCreator = creator
+	if err := f.repo.SetSessionMetadataKey(t.Context(), "s1", models.SessionMetaKeyLowDiskResume,
+		models.LowDiskResumeRecord{
+			SubmissionID: "submission-cancel", ExecutionID: "exec-1",
+			StorageReason: models.AgentStorageReasonDiskSpaceLow, DispatchState: models.LowDiskResumeWaiting,
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.CancelAgent(t.Context(), "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if session, err := f.repo.GetTaskSession(t.Context(), "s1"); err != nil {
+		t.Fatal(err)
+	} else if _, hasResume := models.LoadLowDiskResumeRecord(session.Metadata); hasResume {
+		t.Fatal("successful explicit cancel retained a low-disk continuation")
+	}
+	if id := f.activeTurnID(t); id != "" {
+		t.Fatalf("active after manual stop: %s", id)
+	}
+	if err := f.svc.CancelAgent(t.Context(), "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(creator.sessionMessages) != 1 || creator.sessionMessages[0].metadata["cancelled"] != true {
+		t.Fatalf("expected one manual stop, got %+v", creator.sessionMessages)
+	}
+}

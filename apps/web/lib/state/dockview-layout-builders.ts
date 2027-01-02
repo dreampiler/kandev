@@ -72,8 +72,10 @@ export function applyLayoutFixups(
   manualRightWidth?: number | null,
   /** Environment whose build owns a reusable right width; omitted for restores. */
   ownerEnvId?: string | null,
+  maximizedGroupId?: string | null,
 ): LayoutGroupIds {
   const sv = getRootSplitviewImpl(api);
+  const overlay = isVerifiedMaximizeOverlay(api, maximizedGroupId);
   // Sidebar/right targets are horizontal widths; a vertical root's children are rows.
   const horizontalRoot = getRootOrientation(api) !== "VERTICAL";
   if (horizontalRoot) captureSidebarTarget(api, sv);
@@ -84,11 +86,23 @@ export function applyLayoutFixups(
   const oldFiles = api.getPanel("all-files");
   if (oldFiles) oldFiles.api.setTitle(t("common:files"));
 
-  if (horizontalRoot) captureRightTarget(api, sv, manualRightWidth, ownerEnvId);
+  if (horizontalRoot && !overlay) captureRightTarget(api, sv, manualRightWidth, ownerEnvId);
+  else refreshPinnedRightConstraints(api, null);
 
   logFixupsCapture(api, sv);
 
-  return resolveGroupIds(api);
+  const ids = resolveGroupIds(api);
+  return overlay ? { ...ids, centerGroupId: maximizedGroupId! } : ids;
+}
+
+function isVerifiedMaximizeOverlay(api: DockviewApi, id: string | null | undefined): boolean {
+  return (
+    !!id &&
+    api.groups.some((group) => group.id === id) &&
+    api.groups.every(
+      (group) => group.id === id || group.panels.some((panel) => panel.id === "sidebar"),
+    )
+  );
 }
 
 /** Resolve the sidebar's target width (clamped to the cap): the GLOBAL width
@@ -272,6 +286,21 @@ export function fallbackGroupPosition(api: DockviewApi): { referenceGroup: strin
   return undefined;
 }
 
+function addQuietPanel(api: DockviewApi, options: AddPanelOptions & { id: string }) {
+  const previousActive = api.activePanel;
+  const panel = api.addPanel({ ...options, inactive: true });
+  // A quiet panel that opens a new split group has no active panel yet, so
+  // dockview leaves the group blank until the user clicks its tab. Activate
+  // it inside its own group, then restore the previously active panel.
+  const group = panel?.group as { activePanel?: unknown } | undefined;
+  if (panel && group && "activePanel" in group && !group.activePanel) {
+    panel.api.setActive();
+    if (previousActive && previousActive.id !== panel.id) {
+      previousActive.api.setActive();
+    }
+  }
+}
+
 export function focusOrAddPanel(
   api: DockviewApi,
   options: AddPanelOptions & { id: string },
@@ -315,8 +344,8 @@ export function focusOrAddPanel(
   // panel's `isActive` to true and then back, which fires spurious
   // onDidActiveChange events on listeners (e.g. PlanTab's seen-mark).
   if (quiet) {
-    api.addPanel({ ...options, inactive: true });
-  } else {
-    api.addPanel(options);
+    addQuietPanel(api, options);
+    return;
   }
+  api.addPanel(options);
 }

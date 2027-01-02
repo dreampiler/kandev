@@ -1,22 +1,25 @@
-import { expect, test } from "../../fixtures/test-base";
+import { test, checkRepositorySetting } from "../../helpers/repository-order";
+import { expect } from "../../fixtures/test-base";
 
 for (const width of [390, 767, 768, 900]) {
   test(`touch help preserves the draft and returns focus at ${width}px`, async ({ testPage }) => {
     await testPage.setViewportSize({ width, height: 844 });
     await testPage.goto("/settings/preferences/task-behavior");
+    const order = testPage.locator("#repository-order");
+    await expect(order).toBeVisible();
+    const orderBox = (await order.boundingBox())!;
+    expect(orderBox.x + orderBox.width).toBeLessThanOrEqual(width);
+    expect(orderBox.height).toBeGreaterThanOrEqual(44);
     const description = (await testPage.locator("#mcp-task-profile-description").boundingBox())!;
-    const choices = testPage.locator('label[for^="mcp-task-profile-"]');
-    await expect(choices).toHaveCount(2);
-    const first = (await choices.nth(0).boundingBox())!;
-    const second = (await choices.nth(1).boundingBox())!;
-    expect(first.y).toBeGreaterThanOrEqual(description.y + description.height);
-    expect(Math.abs(first.x - description.x)).toBeLessThanOrEqual(1);
-    expect(first.height).toBeGreaterThanOrEqual(44);
-    expect(second.height).toBeGreaterThanOrEqual(44);
+    const trigger = testPage.locator("#mcp-task-profile-default");
+    await expect(trigger).toBeVisible();
+    const triggerBox = (await trigger.boundingBox())!;
+    expect(triggerBox.height).toBeGreaterThanOrEqual(44);
     if (width < 768) {
-      expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
+      expect(triggerBox.y).toBeGreaterThanOrEqual(description.y + description.height);
+      expect(Math.abs(triggerBox.x - description.x)).toBeLessThanOrEqual(1);
     } else {
-      expect(Math.abs(first.y - second.y)).toBeLessThanOrEqual(1);
+      expect(triggerBox.x).toBeGreaterThanOrEqual(description.x + description.width);
     }
     const toggle = testPage.locator("#creation-auto-focus");
     await toggle.tap();
@@ -73,4 +76,10 @@ test("long translated descriptions and help stay inside the phone viewport", asy
   ).toBe(true);
   await testPage.keyboard.press("Escape");
   await expect(titleInfo).toBeFocused();
+});
+
+// @covers AC-TASKS-REPO-ORDER-002.1, AC-TASKS-REPO-ORDER-002.4, AC-TASKS-REPO-ORDER-002.5
+test("repository order in settings", async ({ testPage, orderApi: apiClient }) => {
+  test.setTimeout(90000);
+  await checkRepositorySetting(testPage, apiClient, true);
 });

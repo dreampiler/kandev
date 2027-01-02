@@ -1,20 +1,37 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { IconCheck, IconClipboard, IconDownload, IconExternalLink } from "@tabler/icons-react";
+import {
+  IconCheck,
+  IconClipboard,
+  IconDownload,
+  IconExternalLink,
+  IconSearch,
+} from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
-import { Card, CardContent } from "@kandev/ui/card";
+import { Input } from "@kandev/ui/input";
 import { useAppStore } from "@/components/state-provider";
-import { InstallAgentCard, canInstallAgent } from "@/components/settings/install-agent-card";
+import { InstallAgentCard, installCandidates } from "@/components/settings/install-agent-card";
 import { useIsAdmin } from "@/hooks/domains/auth/use-is-admin";
 import { useAgentDiscovery } from "@/hooks/domains/settings/use-agent-discovery";
 import { useAvailableAgents } from "@/hooks/domains/settings/use-available-agents";
-import { installAgent, listAgentDiscovery, listAvailableAgents, listInstallJobs } from "@/lib/api";
+import { listAgentDiscovery, listAvailableAgents } from "@/lib/api";
 import type { InstallJob } from "@/lib/api";
-import { isHandledApiError } from "@/lib/api/client";
+import {
+  isWaitingForPostInstallReadiness,
+  useAgentSetup,
+  type AgentSetupCheck,
+} from "@/hooks/domains/settings/use-agent-setup";
+import { isHostSetupAgent } from "@/lib/host-setup-agent";
 import { copyToClipboard } from "@/lib/utils/copy-to-clipboard";
 import type { AvailableAgent, ToolStatus } from "@/lib/types/http";
+import { AgentHostSetupActions } from "@/components/settings/agent-host-setup-actions";
+import { SettingsGroup, SettingsRow } from "@/components/settings/settings-group";
+import { SettingsDisclosureRow } from "@/components/settings/settings-disclosure-row";
+import { settingsControlClassName } from "@/components/settings/settings-control";
+
+export { enqueueAgentInstall } from "@/hooks/domains/settings/use-agent-setup";
 
 function useCopyCommand() {
   const [copiedValue, setCopiedValue] = useState<string | null>(null);
@@ -40,18 +57,63 @@ function CopyButton({
   const isCopied = copiedValue === text;
   return (
     <Button
+      type="button"
       variant="ghost"
-      size="sm"
-      className="h-7 w-7 p-0 cursor-pointer shrink-0"
+      size="icon"
+      className="shrink-0 cursor-pointer"
       aria-label={isCopied ? t("agents:copied") : t("agents:copyInstallCommand")}
       onClick={() => onCopy(text)}
     >
       {isCopied ? (
-        <IconCheck className="h-3.5 w-3.5 text-green-500" />
+        <IconCheck className="size-3.5 text-green-500" />
       ) : (
-        <IconClipboard className="h-3.5 w-3.5 text-muted-foreground" />
+        <IconClipboard className="size-3.5 text-muted-foreground" />
       )}
     </Button>
+  );
+}
+
+function InstallScript({
+  script,
+  copiedValue,
+  onCopy,
+}: {
+  script: string;
+  copiedValue: string | null;
+  onCopy: (text: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <SettingsDisclosureRow label={t("agents:showInstallScript")} testId="install-script-disclosure">
+      <div className="flex min-w-0 items-start gap-1 rounded-md bg-muted px-2 py-1.5">
+        <code className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-xs">
+          {script}
+        </code>
+        <CopyButton text={script} copiedValue={copiedValue} onCopy={onCopy} />
+      </div>
+    </SettingsDisclosureRow>
+  );
+}
+
+function LocalInstallHint({ agent }: { agent: AvailableAgent }) {
+  const { t } = useTranslation();
+  if (!agent.supports_local_install) return null;
+  return (
+    <div className="space-y-1">
+      <p className="text-xs text-muted-foreground">{t("agents:localInstallHint")}</p>
+      {agent.name === "antigravity-acp" && (
+        <a
+          href="https://antigravity.google/docs/cli"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex min-h-11 items-center gap-1 text-xs text-primary underline underline-offset-4 cursor-pointer"
+          data-testid="antigravity-cli-setup-guide"
+        >
+          <IconExternalLink className="size-3" />
+          {t("agents:antigravityCLISetupGuide")}
+        </a>
+      )}
+    </div>
   );
 }
 
@@ -64,35 +126,12 @@ function InstallGuidance({
   copiedValue: string | null;
   onCopy: (text: string) => void;
 }) {
-  const { t } = useTranslation();
   if (agent.install_script) {
     return (
-      <div className="flex items-center gap-1 rounded-md bg-muted px-2 py-1.5 font-mono text-xs">
-        <code className="flex-1 truncate">{agent.install_script}</code>
-        <CopyButton text={agent.install_script} copiedValue={copiedValue} onCopy={onCopy} />
-      </div>
+      <InstallScript script={agent.install_script} copiedValue={copiedValue} onCopy={onCopy} />
     );
   }
-  if (agent.supports_local_install) {
-    return (
-      <div className="space-y-1">
-        <p className="text-xs text-muted-foreground">{t("agents:localInstallHint")}</p>
-        {agent.name === "antigravity-acp" && (
-          <a
-            href="https://antigravity.google/docs/cli"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex min-h-11 items-center gap-1 text-xs text-primary underline underline-offset-4 cursor-pointer"
-            data-testid="antigravity-cli-setup-guide"
-          >
-            <IconExternalLink className="h-3 w-3" />
-            {t("agents:antigravityCLISetupGuide")}
-          </a>
-        )}
-      </div>
-    );
-  }
-  return null;
+  return <LocalInstallHint agent={agent} />;
 }
 
 function InstallCard({
@@ -101,24 +140,79 @@ function InstallCard({
   onCopy,
   job,
   onInstall,
+  setupCheck,
+  onCheckSignIn,
+  canManage,
+  initiatedJobId,
 }: {
   agent: AvailableAgent;
   copiedValue: string | null;
   onCopy: (text: string) => void;
   job: InstallJob | undefined;
   onInstall?: (name: string) => void;
+  setupCheck?: AgentSetupCheck;
+  onCheckSignIn: (name: string) => Promise<unknown>;
+  canManage: boolean;
+  initiatedJobId?: string;
 }) {
+  const waitingForReadiness = isWaitingForPostInstallReadiness(
+    agent.name,
+    job,
+    initiatedJobId,
+    agent.host_setup,
+  );
+  const showHostSetup = agent.available || waitingForReadiness;
+  const hostSetupCheck = waitingForReadiness ? { status: "checking" as const } : setupCheck;
   return (
     <InstallAgentCard
       agent={agent}
       job={job}
-      onInstall={onInstall}
-      scriptSlot={<InstallGuidance agent={agent} copiedValue={copiedValue} onCopy={onCopy} />}
+      onInstall={agent.available || waitingForReadiness ? undefined : onInstall}
+      scriptSlot={
+        showHostSetup ? (
+          <AgentHostSetupActions
+            agentName={agent.name}
+            displayName={agent.display_name}
+            available={agent.available}
+            hostSetup={agent.host_setup}
+            loginCommand={agent.login_command}
+            canManage={canManage}
+            check={hostSetupCheck}
+            onCheckSignIn={() => onCheckSignIn(agent.name)}
+          />
+        ) : (
+          <InstallGuidance agent={agent} copiedValue={copiedValue} onCopy={onCopy} />
+        )
+      }
     />
   );
 }
 
-function ToolInstallCard({
+function ToolControl({ tool }: { tool: ToolStatus }) {
+  const { t } = useTranslation();
+  if (tool.available) {
+    return (
+      <span className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400">
+        <IconCheck className="size-3.5" aria-hidden="true" />
+        {t("agents:installed")}
+      </span>
+    );
+  }
+  if (!tool.info_url) return null;
+  return (
+    <a
+      href={tool.info_url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+    >
+      <IconExternalLink className="size-3" aria-hidden="true" />
+      {tool.info_url}
+    </a>
+  );
+}
+
+function ToolInstallRow({
   tool,
   copiedValue,
   onCopy,
@@ -127,62 +221,33 @@ function ToolInstallCard({
   copiedValue: string | null;
   onCopy: (text: string) => void;
 }) {
-  const { t } = useTranslation();
   return (
-    <Card className="border-dashed">
-      <CardContent className="py-4 flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <IconDownload className="h-5 w-5 text-muted-foreground shrink-0" />
-          <h4 className="font-medium">{tool.display_name}</h4>
-          {tool.available && (
-            <span className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400">
-              <IconCheck className="h-3.5 w-3.5" />
-              {t("agents:installed")}
-            </span>
-          )}
-        </div>
-        {tool.description && <p className="text-xs text-muted-foreground">{tool.description}</p>}
-        {!tool.available && tool.install_script && (
-          <div className="flex items-center gap-1 rounded-md bg-muted px-2 py-1.5 font-mono text-xs">
-            <code className="flex-1 truncate">{tool.install_script}</code>
-            <CopyButton text={tool.install_script} copiedValue={copiedValue} onCopy={onCopy} />
+    <div data-testid={`install-tool-${tool.name}`}>
+      <SettingsRow
+        label={
+          <span className="flex min-w-0 items-center gap-2">
+            <IconDownload className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="text-sm font-medium">{tool.display_name}</span>
+          </span>
+        }
+        description={
+          <div className="min-w-0 space-y-2">
+            {tool.description && (
+              <p className="text-xs text-muted-foreground">{tool.description}</p>
+            )}
+            {!tool.available && tool.install_script && (
+              <InstallScript
+                script={tool.install_script}
+                copiedValue={copiedValue}
+                onCopy={onCopy}
+              />
+            )}
           </div>
-        )}
-        {tool.info_url && (
-          <a
-            href={tool.info_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
-          >
-            <IconExternalLink className="h-3 w-3" />
-            {tool.info_url}
-          </a>
-        )}
-      </CardContent>
-    </Card>
+        }
+        control={<ToolControl tool={tool} />}
+      />
+    </div>
   );
-}
-
-export async function enqueueAgentInstall(
-  name: string,
-  upsertInstallJob: (job: InstallJob) => void,
-): Promise<void> {
-  try {
-    const job = await installAgent(name);
-    // The WS event will normally arrive first, but seed the store in case the
-    // WS round-trip is slower than the HTTP response.
-    upsertInstallJob(job);
-  } catch (err) {
-    if (isHandledApiError(err)) return;
-    upsertInstallJob({
-      job_id: `local-error-${name}`,
-      agent_name: name,
-      status: "failed",
-      error: err instanceof Error ? err.message : String(err),
-      started_at: new Date().toISOString(),
-    });
-  }
 }
 
 /**
@@ -194,56 +259,18 @@ export async function enqueueAgentInstall(
  *     server: clicking again while running returns the same job_id).
  */
 function useInstallAgent(onSuccess: () => Promise<void>) {
-  const installJobs = useAppStore((state) => state.installJobs.byAgent);
-  const upsertInstallJob = useAppStore((state) => state.upsertInstallJob);
-
-  useEffect(() => {
-    let cancelled = false;
-    listInstallJobs()
-      .then((resp) => {
-        if (cancelled) return;
-        // Upsert per-job rather than wholesale-replace: if a WS event
-        // already seeded an in-flight job with output chunks between page
-        // mount and this HTTP response, the snapshot from the server may
-        // be older, and a full replace would clobber the live output.
-        for (const job of resp.jobs) upsertInstallJob(job);
-      })
-      .catch(() => {
-        /* page mount; ignore */
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [upsertInstallJob]);
-
-  // When any install finishes successfully, refresh so the agent disappears
-  // from the catalogue and shows up under "Installed Agents".
-  useEffect(() => {
-    const succeeded = Object.values(installJobs).filter((j) => j.status === "succeeded");
-    if (succeeded.length > 0) {
-      void onSuccess();
-    }
-    // Intentionally only depends on the count of succeeded jobs to avoid
-    // re-firing on every output chunk during a running install.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [Object.values(installJobs).filter((j) => j.status === "succeeded").length]);
-
-  const handleInstall = useCallback(
-    (name: string) => enqueueAgentInstall(name, upsertInstallJob),
-    [upsertInstallJob],
-  );
-
-  return { installJobs, handleInstall };
+  return useAgentSetup(onSuccess);
 }
 
 /** The install catalogue: every not-yet-installed agent and companion tool. */
-export function AgentInstallCatalog() {
+export function AgentInstallCatalog({ agentHint }: { agentHint?: string }) {
   const { t } = useTranslation();
   const { copiedValue, copy } = useCopyCommand();
   const { items: availableAgents, tools } = useAvailableAgents();
   useAgentDiscovery();
   const setAgentDiscovery = useAppStore((state) => state.setAgentDiscovery);
   const setAvailableAgents = useAppStore((state) => state.setAvailableAgents);
+  const [search, setSearch] = useState("");
 
   const refresh = useCallback(async () => {
     const [discoveryResp, availableResp] = await Promise.all([
@@ -254,42 +281,86 @@ export function AgentInstallCatalog() {
     setAvailableAgents(availableResp.agents, availableResp.tools ?? []);
   }, [setAgentDiscovery, setAvailableAgents]);
 
-  const { installJobs, handleInstall } = useInstallAgent(refresh);
+  const setup = useInstallAgent(refresh);
+  const { installJobs, initiatedInstallJobIds } = setup;
   // Installing an agent is POST /agent-install/:name, an org.config.manage
   // write. The catalog stays readable; the install buttons do not render.
   const canManage = useIsAdmin();
 
-  const notInstalledAgents = useMemo(
-    () => availableAgents.filter((a: AvailableAgent) => !a.available && canInstallAgent(a)),
-    [availableAgents],
-  );
+  const orderedInstallRows = useMemo(() => {
+    const candidates = installCandidates(availableAgents);
+    const initiatedHostSetupAgents = availableAgents.filter((agent) => {
+      if (!agent.available || !isHostSetupAgent(agent.name)) return false;
+      const initiatedJobId = initiatedInstallJobIds[agent.name];
+      return initiatedJobId !== undefined && installJobs[agent.name]?.job_id === initiatedJobId;
+    });
+    const rows = [...candidates, ...initiatedHostSetupAgents];
+    if (!agentHint) return rows;
+    const preferredAgent = rows.find((agent) => agent.name === agentHint);
+    return preferredAgent
+      ? [preferredAgent, ...rows.filter((agent) => agent.name !== agentHint)]
+      : rows;
+  }, [agentHint, availableAgents, initiatedInstallJobIds, installJobs]);
   const notInstalledTools = tools.filter((tool: ToolStatus) => !tool.available);
-
-  if (notInstalledAgents.length === 0 && notInstalledTools.length === 0) {
-    return (
-      <Card>
-        <CardContent className="py-8 text-center">
-          <p className="text-sm text-muted-foreground">{t("agents:everythingInstalled")}</p>
-        </CardContent>
-      </Card>
-    );
+  const query = search.trim().toLowerCase();
+  const matches = (name: string, displayName: string, description?: string) =>
+    !query ||
+    [name, displayName, description ?? ""].some((value) => value.toLowerCase().includes(query));
+  const visibleAgents = orderedInstallRows.filter((agent) =>
+    matches(agent.name, agent.display_name, agent.description),
+  );
+  const visibleTools = notInstalledTools.filter((tool) =>
+    matches(tool.name, tool.display_name, tool.description),
+  );
+  const nothingToInstall = orderedInstallRows.length === 0 && notInstalledTools.length === 0;
+  let emptyMessage: string | null = null;
+  if (nothingToInstall) emptyMessage = t("agents:everythingInstalled");
+  else if (visibleAgents.length === 0 && visibleTools.length === 0) {
+    emptyMessage = t("agents:noMatchingAgents");
   }
 
   return (
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-      {notInstalledAgents.map((agent) => (
-        <InstallCard
-          key={agent.name}
-          agent={agent}
-          copiedValue={copiedValue}
-          onCopy={copy}
-          job={installJobs[agent.name]}
-          onInstall={canManage ? handleInstall : undefined}
+    <div className="space-y-4">
+      <div className="relative w-full sm:w-80">
+        <IconSearch
+          className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
+          aria-hidden="true"
         />
-      ))}
-      {notInstalledTools.map((tool) => (
-        <ToolInstallCard key={tool.name} tool={tool} copiedValue={copiedValue} onCopy={copy} />
-      ))}
+        <Input
+          type="search"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder={t("agents:searchAgents")}
+          aria-label={t("agents:searchAgents")}
+          className={settingsControlClassName("w-full pl-7")}
+          data-testid="install-agent-search"
+        />
+      </div>
+      <SettingsGroup title={t("agents:availableToInstall")}>
+        {emptyMessage ? (
+          <p className="py-6 text-center text-sm text-muted-foreground">{emptyMessage}</p>
+        ) : (
+          <>
+            {visibleAgents.map((agent) => (
+              <InstallCard
+                key={agent.name}
+                agent={agent}
+                copiedValue={copiedValue}
+                onCopy={copy}
+                job={installJobs[agent.name]}
+                onInstall={canManage ? setup.install : undefined}
+                setupCheck={setup.checks[agent.name]}
+                onCheckSignIn={setup.checkSignIn}
+                canManage={canManage}
+                initiatedJobId={initiatedInstallJobIds[agent.name]}
+              />
+            ))}
+            {visibleTools.map((tool) => (
+              <ToolInstallRow key={tool.name} tool={tool} copiedValue={copiedValue} onCopy={copy} />
+            ))}
+          </>
+        )}
+      </SettingsGroup>
     </div>
   );
 }

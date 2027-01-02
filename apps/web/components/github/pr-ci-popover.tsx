@@ -1,8 +1,18 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type CSSProperties,
+} from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { PopoverContent } from "@kandev/ui/popover";
+import { cn } from "@/lib/utils";
 import { useToast } from "@/components/toast-provider";
 import { useTaskSessionId, useTaskWorkspaceId } from "@/components/task/task-workspace-context";
 import { formatCompactDuration } from "@/lib/i18n/formats";
@@ -21,14 +31,21 @@ import type { CheckRun, TaskPR } from "@/lib/types/github";
 import { PRCIAutomationControls } from "./pr-ci-automation-controls";
 import { PRMergeButton } from "./pr-merge-button";
 import { PRMergeabilityRow } from "./pr-mergeability-row";
-import { PRWorkflowAttentionNotice } from "./pr-workflow-attention-notice";
-import { isAllSkippedCheckSummary } from "./pr-ci-state";
+import { PRWorkflowAttentionRow } from "./pr-workflow-attention-row";
+import { ChangeRequestCheckRows } from "@/components/integrations/change-request-check-rows";
+import { prIdentitySlug } from "@/components/github/pr-utils";
+import { PRPopoverHeader } from "./pr-popover-header";
+import { useTaskPRUnlink } from "@/hooks/domains/github/use-task-pr-unlink";
+import {
+  getDisplayChecksState,
+  getPRCIState,
+  hasDisplayChecksObservation,
+  isAllSkippedCheckSummary,
+} from "./pr-ci-state";
 import {
   ChangeRequestCIPopoverFrame,
-  ChangeRequestChecksSection,
   ChangeRequestCommentsRow,
   ChangeRequestPopoverFooter,
-  ChangeRequestPopoverHeader,
   ChangeRequestReviewRow,
   type ChangeRequestCheckRow,
 } from "@/components/integrations/change-request-ci-anatomy";
@@ -54,9 +71,86 @@ function normalizedReviewState(pr: TaskPR): "approved" | "changes_requested" | "
 }
 
 export const PR_CI_DESKTOP_POPOVER_CLASS =
-  "h-[min(28rem,calc(100dvh-2rem))] max-h-[var(--radix-popover-content-available-height)] max-w-[calc(100vw-1rem)] overflow-hidden motion-reduce:animate-none";
+  "max-h-[min(28rem,calc(100dvh-2rem),var(--radix-popover-content-available-height,100dvh))] max-w-[calc(100vw-1rem)] overflow-hidden motion-reduce:animate-none";
+
+const PR_CI_DESKTOP_FALLBACK_HEIGHT = "min(28rem, calc(100dvh - 2rem))";
+const PR_CI_DETAILS_LOADING_MIN_HEIGHT = "9rem";
+
+type OpeningHeight = number | "fallback" | null;
+
+/**
+ * Sizes a desktop GitHub disclosure from its content at opening and holds that
+ * height for the visible frame. Later details scroll inside the existing body;
+ * the next opening measures again. The content is measured at its natural
+ * height first, so a sparse card never starts at the fallback cap.
+ */
+function usePRCIDesktopOpeningHeight(open: boolean) {
+  const [node, setNode] = useState<HTMLDivElement | null>(null);
+  const [height, setHeight] = useState<OpeningHeight>(null);
+  const attachedNodeRef = useRef<HTMLDivElement | null>(null);
+  // Radix composes the forwarded ref and reattaches it on floating-ui updates.
+  // Ignore those detach/attach pairs so a pinned opening is not measured again.
+  const attachNode = useCallback((next: HTMLDivElement | null) => {
+    if (!next || attachedNodeRef.current === next) return;
+    attachedNodeRef.current = next;
+    setNode(next);
+  }, []);
+  useLayoutEffect(() => {
+    if (!open || !node) return;
+    // The cold loading reserve belongs only to the desktop opening measurement.
+    // The scroll body itself must stay shrinkable inside short drawers and a
+    // frame that was already sized from another PR's cached content.
+    const loadingBody = node.querySelector<HTMLElement>(
+      '[data-testid="pr-popover-scroll-body"][data-feedback="loading"]',
+    );
+    const previousMinHeight = loadingBody?.style.minHeight ?? "";
+    if (loadingBody) loadingBody.style.minHeight = PR_CI_DETAILS_LOADING_MIN_HEIGHT;
+    const previous = node.style.height;
+    node.style.height = "auto";
+    // offsetHeight ignores the opening scale transform, unlike a rect.
+    const natural = node.offsetHeight;
+    node.style.height = previous;
+    if (loadingBody) loadingBody.style.minHeight = previousMinHeight;
+    if (natural <= 0) {
+      setHeight("fallback");
+      return;
+    }
+    // Apply the pinned height before the state-driven render so the first
+    // frame never paints the fallback size.
+    node.style.height = `${natural}px`;
+    setHeight(natural);
+  }, [node, open]);
+  const style: CSSProperties | undefined =
+    height == null
+      ? undefined
+      : { height: height === "fallback" ? PR_CI_DESKTOP_FALLBACK_HEIGHT : `${height}px` };
+  return { contentRef: attachNode, style };
+}
+
+/** Desktop `PopoverContent` shared by the GitHub PR status disclosure entry points. */
+export function PRCIDesktopPopoverContent({
+  open,
+  className,
+  style,
+  ...props
+}: ComponentProps<typeof PopoverContent> & { open: boolean }) {
+  const opening = usePRCIDesktopOpeningHeight(open);
+  return (
+    <PopoverContent
+      ref={opening.contentRef}
+      className={cn(PR_CI_DESKTOP_POPOVER_CLASS, className)}
+      style={{ ...style, ...opening.style }}
+      {...props}
+    />
+  );
+}
 
 export function deriveAggregateCounts(pr: TaskPR): CountsView {
+  // A display observation without selected detail rows has no job counts.
+  // Do not infer a running or failed job from the state or older totals.
+  if (hasDisplayChecksObservation(pr)) {
+    return { passed: 0, failed: 0, inProgress: 0 };
+  }
   // Pre-load coarse split from aggregate fields; lazy PRFeedback fetch replaces it.
   const total = Math.max(0, pr.checks_total);
   const passing = Math.min(Math.max(0, pr.checks_passing), total);
@@ -82,36 +176,12 @@ export function hasNoChecksAtAll(
   feedback: { checks?: CheckRun[] } | null,
   isFetching: boolean,
 ): boolean {
-  return (
-    !isFetching &&
-    pr.checks_state === "" &&
-    pr.checks_total === 0 &&
-    (!feedback || (feedback.checks?.length ?? 0) === 0)
-  );
-}
-
-function PRCIPopoverHeader({
-  pr,
-  onOpenDetailPanel,
-}: {
-  pr: TaskPR;
-  onOpenDetailPanel?: () => void;
-}) {
-  const { t } = useTranslation();
-  const title = pr.pr_title || t("github:untitledPr");
-  return (
-    <ChangeRequestPopoverHeader
-      number={pr.pr_number}
-      title={title}
-      author={pr.author_login}
-      url={pr.pr_url}
-      onOpenReview={onOpenDetailPanel}
-      openDetailsLabel={t("github:openDetails", { title: `#${pr.pr_number} ${title}` })}
-      externalLabel={t("github:openPr")}
-      externalActionLabel={t("github:openPr")}
-      className="h-14 shrink-0 [@media(pointer:coarse)]:h-16 [@media(max-width:767px)]:h-16"
-    />
-  );
+  if (isFetching) return false;
+  const checksState = getDisplayChecksState(pr);
+  if (checksState !== "") return false;
+  const authoritative = hasDisplayChecksObservation(pr);
+  if (!authoritative && pr.checks_total > 0) return false;
+  return !feedback || (feedback.checks?.length ?? 0) === 0;
 }
 
 function buildWorkflowMessage(group: WorkflowGroup): string {
@@ -133,14 +203,33 @@ function emptyChecksLabel({
   loadedAllSkipped,
   persistedAllSkipped,
   checks,
+  displayState,
+  hasDisplayObservation,
+  hasMixedCI,
   t,
 }: {
   loadedAllSkipped: boolean;
   persistedAllSkipped: boolean;
   checks: CheckRun[] | undefined;
+  displayState: string;
+  hasDisplayObservation: boolean;
+  hasMixedCI: boolean;
   t: TFunction;
 }): string {
-  if (loadedAllSkipped || persistedAllSkipped) return t("github:allChecksSkipped");
+  if (loadedAllSkipped) return t("github:allChecksSkipped");
+  if (!checks && hasDisplayObservation) {
+    switch (displayState) {
+      case "failure":
+        return hasMixedCI ? t("github:checksFailedWhileRunning") : t("github:checksFailed");
+      case "pending":
+        return t("github:checksRunning");
+      case "success":
+        return t("github:checksPassed");
+      case "unstable":
+        return t("github:checksNotSuccessful");
+    }
+  }
+  if (persistedAllSkipped) return t("github:allChecksSkipped");
   if (checks?.some((check) => check.conclusion === "cancelled")) {
     return t("github:checksNotSuccessful");
   }
@@ -222,6 +311,10 @@ function PRChecksSection({
   const { precise, byBucket } = useMemo(() => preciseCheckView(feedback), [feedback]);
   const counts = precise ?? aggregateCounts;
   const rows = checkRows(byBucket, onAddAsContext);
+  const addFailures =
+    onAddAsContext && byBucket?.failed.length
+      ? () => onAddAsContext(byBucket.failed.map(buildWorkflowMessage).join("\n\n"))
+      : undefined;
   const { skippedCount, loadedAllSkipped, persistedAllSkipped } = skippedCheckView(pr, feedback);
   if (isFetching && !feedback) {
     return (
@@ -233,26 +326,22 @@ function PRChecksSection({
     );
   }
   return (
-    <ChangeRequestChecksSection
+    <ChangeRequestCheckRows
       counts={{ passed: counts.passed, pending: counts.inProgress, failed: counts.failed }}
       rows={rows}
-      loading={isFetching && !byBucket}
+      onAddFailuresToChat={addFailures}
       emptyLabel={emptyChecksLabel({
         loadedAllSkipped,
         persistedAllSkipped,
         checks: feedback?.checks,
+        displayState: getDisplayChecksState(pr),
+        hasDisplayObservation: hasDisplayChecksObservation(pr),
+        hasMixedCI: getPRCIState(pr) === "failed_in_progress",
         t,
       })}
-      skippedCount={skippedCount}
       skippedLabel={
         skippedCount > 0 ? t("github:checksSkippedCount", { count: skippedCount }) : undefined
       }
-      passRateLabel={t("github:passRate")}
-      groupLabels={{
-        success: t("github:checkBucketPassed"),
-        pending: t("github:checkBucketInProgress"),
-        failure: t("github:checkBucketFailed"),
-      }}
     />
   );
 }
@@ -333,11 +422,17 @@ export function PRCIPopover({
   enabled,
   onOpenDetailPanel,
   refreshTaskPR,
+  onRemovePR,
+  removing,
+  removeTestId,
 }: {
   pr: TaskPR;
   enabled: boolean;
   onOpenDetailPanel?: () => void;
   refreshTaskPR?: () => void | Promise<void>;
+  onRemovePR?: () => Promise<void>;
+  removing?: boolean;
+  removeTestId?: string;
 }) {
   const { t } = useTranslation();
   const workspaceId = useTaskWorkspaceId(pr.task_id);
@@ -350,41 +445,59 @@ export function PRCIPopover({
     refreshTaskPR,
   );
   const onAddAsContext = useAddCheckToContext(pr);
+  const ownUnlink = useTaskPRUnlink(pr.task_id);
+  const runUnlink = onRemovePR ?? (ownUnlink.canUnlink ? () => ownUnlink.unlink(pr.id) : undefined);
+  const unlink = runUnlink
+    ? {
+        run: () => void runUnlink(),
+        pending: removing ?? ownUnlink.pendingIds.has(pr.id),
+        testId: removeTestId ?? `pr-popover-remove-${prIdentitySlug(pr)}`,
+      }
+    : undefined;
 
   return (
     <ChangeRequestCIPopoverFrame className="min-h-0 flex-1">
-      <PRCIPopoverHeader pr={pr} onOpenDetailPanel={onOpenDetailPanel} />
+      <PRPopoverHeader pr={pr} onOpenDetailPanel={onOpenDetailPanel} unlink={unlink} />
       <div
         key={pr.id}
         data-testid="pr-popover-scroll-body"
+        data-feedback={feedback || authLost ? "available" : "loading"}
         role="region"
         aria-label={t("github:pullRequestCiStatusReviewsAnd")}
         tabIndex={0}
         className="-mx-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 [scrollbar-gutter:stable] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       >
         <div className="flex flex-col gap-2">
-          <PRWorkflowAttentionNotice pr={pr} attention={feedback?.workflow_attention} />
+          <div className="flex flex-col divide-y divide-border/50 empty:hidden">
+            <PRWorkflowAttentionRow pr={pr} attention={feedback?.workflow_attention} />
+            {authLost ? null : (
+              <>
+                <PRChecksSection
+                  pr={pr}
+                  feedback={feedback}
+                  isFetching={isFetching}
+                  onAddAsContext={onAddAsContext}
+                />
+                <PRReviewRow pr={pr} />
+                <PRCommentsRow pr={pr} />
+              </>
+            )}
+          </div>
           {authLost ? (
             <ReconnectGitHubBlock />
           ) : (
             <>
-              <PRChecksSection
-                pr={pr}
-                feedback={feedback}
-                isFetching={isFetching}
-                onAddAsContext={onAddAsContext}
-              />
-              <div className="flex flex-col gap-0">
-                <PRReviewRow pr={pr} />
-                <PRCommentsRow pr={pr} />
-              </div>
               <PRMergeabilityRow pr={pr} />
               <PRCIAutomationControls pr={pr} />
-              <PRMergeButton taskPR={pr} onMerged={refetch} compact />
             </>
           )}
         </div>
       </div>
+      {!authLost ? (
+        <div data-testid="pr-popover-merge-action" className="shrink-0 empty:hidden">
+          <PRMergeButton taskPR={pr} onMerged={refetch} compact />
+        </div>
+      ) : null}
       <div className="h-6 shrink-0 overflow-hidden">
         <PRPopoverFooter lastUpdatedAt={lastUpdatedAt} isRefreshing={isRefreshing} />
       </div>

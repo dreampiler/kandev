@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"github.com/kandev/kandev/internal/agent/hostcli"
+	"strings"
 	"time"
 
 	"github.com/kandev/kandev/internal/agent/managedruntime"
@@ -65,6 +66,12 @@ type Agent interface {
 	InstallScript() string
 }
 
+// ProjectWorkspaceDirectoriesAgent marks ACP agents that accept additional
+// server-granted project workspace roots for new and restored sessions.
+type ProjectWorkspaceDirectoriesAgent interface {
+	SupportsProjectWorkspaceDirectories() bool
+}
+
 // VirtualAgent marks an agent family that is visible to settings and profile
 // configuration but cannot launch an inference process itself.
 type VirtualAgent interface {
@@ -83,11 +90,12 @@ type LocalInstallAgent interface {
 // LocalRuntimeSelection contains the command, environment, and trusted
 // identity resolved for one host-local operation.
 type LocalRuntimeSelection struct {
-	Command        Command
-	Env            map[string]string
-	Variant        string
-	Version        string
-	AdapterVersion string
+	Command                            Command
+	Env                                map[string]string
+	Variant                            string
+	Version                            string
+	AdapterVersion                     string
+	SupportsDangerouslySkipPermissions bool
 }
 
 // LocalRuntimeAgent resolves a complete local runtime selection. It is only
@@ -115,6 +123,25 @@ type StoredProfilePreserver interface {
 func IsVirtualAgent(agent Agent) bool {
 	virtual, ok := agent.(VirtualAgent)
 	return ok && virtual.IsVirtual()
+}
+
+// ProviderQualifiedModelAgent is an optional capability for harnesses whose
+// model selector names the inference provider as the text before the first
+// "/". The provider qualifies credential-circuit keys so profiles that share
+// the harness and its credentials but select different providers do not share
+// provider health.
+type ProviderQualifiedModelAgent interface {
+	// ModelProvider returns the normalized provider segment of model, or ""
+	// when the selector carries no provider segment.
+	ModelProvider(model string) string
+}
+
+func modelProviderFromSelector(model string) string {
+	provider, _, found := strings.Cut(model, "/")
+	if !found {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(provider))
 }
 
 // InferenceAgent is an optional capability marker for agents that support
@@ -298,8 +325,18 @@ type CommandOptions struct {
 	// install-wide OpenCode choice into command construction.
 	ManagedRuntimeFamily managedruntime.OpenCodeFamily
 	ManagedRuntimeSource managedruntime.OpenCodeSource
-	// NativeRuntimeVersion is the observed version of a native OpenCode binary.
+	// NativeRuntimeVersion is the version used to build a native OpenCode
+	// command. A tolerated probe failure may substitute the selected version.
 	NativeRuntimeVersion string
+	// NativeRuntimeVersionEvidence is set only when the native binary version
+	// was actually observed. Plugin eligibility uses this field, never the
+	// command fallback.
+	NativeRuntimeVersionEvidence string
+}
+
+// PassthroughRuntimeAgent verifies the host executable a terminal launches.
+type PassthroughRuntimeAgent interface {
+	ResolvePassthroughCommand(ctx context.Context) (Command, error)
 }
 
 // PassthroughOptions are passed to BuildPassthroughCommand.
@@ -404,12 +441,19 @@ type SessionConfig struct {
 	// working directory changes. Some providers accept session/load with a new
 	// cwd but keep tool execution pinned to the session's original directory.
 	NewSessionOnWorkspaceRebind bool
-	ResumeFlag                  Param
-	CanRecover                  *bool
-	SessionDirTemplate          string
-	SessionDirTarget            string
-	ForkSessionCmd              Command
-	ContinueSessionCmd          Command
+	// FreshTransportResume forces an idle MCP reattachment to resume the native
+	// conversation on a fresh transport process because the running client
+	// caches the prior tool connection across session/resume.
+	FreshTransportResume bool
+	// LiveSessionLoad permits session/load to replace MCP endpoints in an idle,
+	// already running conversation. Cold history restoration alone is insufficient.
+	LiveSessionLoad    bool
+	ResumeFlag         Param
+	CanRecover         *bool
+	SessionDirTemplate string
+	SessionDirTarget   string
+	ForkSessionCmd     Command
+	ContinueSessionCmd Command
 }
 
 // SupportsRecovery returns whether the agent supports session recovery.
@@ -440,6 +484,13 @@ const PermissionKeyAutoApprove = "auto_approve"
 // PermissionKeyCursorForce is the Cursor-specific CLI --force toggle (unsandboxed
 // run-everything). Separate from PermissionKeyAutoApprove (agentctl ACP approval).
 const PermissionKeyCursorForce = "cursor_force"
+
+// PermissionKeyGrokAlwaysApprove opts a Grok terminal into --always-approve.
+const PermissionKeyGrokAlwaysApprove = "grok_always_approve"
+
+// PermissionKeyAntigravitySkipPermissions is the Antigravity CLI's opt-in
+// all-tool approval flag. It stays separate from the legacy profile boolean.
+const PermissionKeyAntigravitySkipPermissions = "antigravity_skip_permissions"
 
 // PermissionKeyDangerouslySkipPermissions is wired to the profile's
 // DangerouslySkipPermissions column (a dedicated bool, not the cli_flags list).

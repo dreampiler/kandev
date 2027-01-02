@@ -50,6 +50,8 @@ describe("formatRelative (catalog buckets)", () => {
   it.each([
     ["ja", "たった今", "5分前", "3時間前", "2日前"],
     ["ko", "방금", "5분 전", "3시간 전", "2일 전"],
+    ["fr", "à l'instant", "il y a 5 min", "il y a 3 h", "il y a 2 j"],
+    ["ru", "только что", "5 мин назад", "3 ч назад", "2 дн. назад"],
   ] as const)("uses the %s catalog buckets", async (locale, justNow, minutes, hours, days) => {
     await activateLocale(locale);
     expect(formatRelative(ago(30_000), now)).toBe(justNow);
@@ -98,6 +100,8 @@ describe("formatSidebarElapsedTime", () => {
     ["zh-tw", "3週"],
     ["ja", "3週間"],
     ["ko", "3주"],
+    ["fr", "3 sem"],
+    ["ru", "3 нед."],
     ["pseudo", "3ŵ"],
   ] as const)("uses the %s compact unit catalog", async (locale, expected) => {
     await activateLocale(locale);
@@ -117,6 +121,8 @@ describe("formatCompactDuration", () => {
   it.each([
     ["en", "42s", "5m", "3h", "2d"],
     ["ko", "42초", "5분", "3시간", "2일"],
+    ["fr", "42 s", "5 min", "3 h", "2 j"],
+    ["ru", "42 с", "5 мин", "3 ч", "2 дн."],
   ] as const)("formats compact units in %s", async (locale, seconds, minutes, hours, days) => {
     await activateLocale(locale);
     expect(formatCompactDuration(42, "second")).toBe(seconds);
@@ -169,6 +175,13 @@ describe("locale-aware Intl wrappers", () => {
     expect(formatDate(FORMAT_DATE, { year: "numeric" })).toBe("2026");
   });
 
+  it("formats Russian numbers, months and relative time after activation", async () => {
+    await activateLocale("ru-RU");
+    expect(formatNumber(12345.5)).toBe("12\u00a0345,5");
+    expect(formatDate(FORMAT_DATE, { month: "long" })).toBe("июль");
+    expect(formatRelativeTime(FORMAT_DATE, Date.parse(FORMAT_NOW))).toBe("12 часов назад");
+  });
+
   it("passes pt-pt to number and date formatters", async () => {
     await activateLocale("pt-pt");
     expectLocaleFormatters("pt-pt");
@@ -180,6 +193,8 @@ describe("locale-aware Intl wrappers", () => {
     ["zh-hk", "HKD", "code"],
     ["ja", "JPY", "code"],
     ["ko", "KRW", "code"],
+    ["fr", "EUR", "code"],
+    ["ru", "RUB", "code"],
   ] as const)("passes %s to number and date formatters", async (locale, currency, display) => {
     await activateLocale(locale);
     expectLocaleFormatters(locale, currencyOptions(currency, display));
@@ -316,5 +331,12 @@ describe("formatRelativeTime (locale awareness)", () => {
     const korean = formatRelativeTime(threeHoursAgo, now);
     expect(korean).toContain("3");
     expect(korean).toMatch(/시간/);
+  });
+
+  it("renders French relative time once fr is active", async () => {
+    await activateLocale("fr");
+    const french = formatRelativeTime(threeHoursAgo, now);
+    expect(french).toContain("3");
+    expect(french).toMatch(/heures/);
   });
 });

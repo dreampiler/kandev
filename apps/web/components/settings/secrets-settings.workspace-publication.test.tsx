@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StateProvider } from "@/components/state-provider";
 import { ToastProvider } from "@/components/toast-provider";
@@ -53,6 +53,7 @@ beforeEach(() => {
       value: "synthetic-workspace-input",
       scope: "workspace",
       workspace_id: WORKSPACE,
+      owner_kind: "user",
     });
     return Promise.resolve(response(saved));
   });
@@ -69,7 +70,23 @@ afterEach(async () => {
 
 function mount(initialItems?: SecretListItem[]) {
   return render(
-    <StateProvider>
+    <StateProvider
+      initialState={{
+        workspaces: {
+          activeId: WORKSPACE,
+          items: [
+            {
+              id: WORKSPACE,
+              name: "Workspace",
+              owner_id: "owner-1",
+              scopes: ["workspace.read", "secret.manage"],
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+        },
+      }}
+    >
       <ToastProvider>
         <SettingsSaveProvider>
           <SecretsSettings scope="workspace" workspaceId={WORKSPACE} initialItems={initialItems} />
@@ -93,9 +110,9 @@ async function submitCreation() {
   fireEvent.change(screen.getByPlaceholderText("Secret value"), {
     target: { value: "synthetic-workspace-input" },
   });
-  const save = screen.getByRole("button", { name: "Save changes" });
-  await waitFor(() => expect((save as HTMLButtonElement).disabled).toBe(false));
-  fireEvent.click(save);
+  fireEvent.click(
+    within(screen.getByTestId("secret-create-dialog")).getByRole("button", { name: "Add secret" }),
+  );
   await screen.findByTestId(`secret-row-${saved.id}`);
   expectSavedRow();
 }

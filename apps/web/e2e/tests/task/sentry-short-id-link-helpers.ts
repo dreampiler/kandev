@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import type { Locator, Page, Response, TestInfo } from "@playwright/test";
 import { expect } from "../../fixtures/test-base";
 import type { SeedData } from "../../fixtures/test-base";
@@ -73,7 +74,7 @@ export async function linkSentryIssue(
     await new SessionPage(page).waitForLoad();
     let surface: Locator;
     if (mobile) {
-      await page.getByTestId("mobile-task-picker-trigger").tap();
+      await openPhoneTaskSwitcher(page);
       surface = page.getByRole("dialog", { name: "Tasks", exact: true });
     } else {
       surface = page.getByTestId("task-sidebar");
@@ -129,10 +130,12 @@ async function submitSentryLink(
   await expect(row).toHaveCount(1);
   if (!mobile) await row.hover();
   await activate(row.getByRole("button", { name: "Task actions", exact: true }), mobile);
-  const link = page.getByRole("menuitem", { name: "Link", exact: true });
+  const actions = mobile ? page.getByTestId("sidebar-task-action-sheet") : page;
+  const role = mobile ? "button" : "menuitem";
+  const link = actions.getByRole(role, { name: "Link", exact: true });
   if (mobile) await link.tap();
   else await link.hover();
-  await activate(page.getByRole("menuitem", { name: "Sentry Issue", exact: true }), mobile);
+  await activate(actions.getByRole(role, { name: "Sentry Issue", exact: true }), mobile);
   const dialog = page.getByRole("dialog", { name: "Link Sentry issue", exact: true });
   await expect(dialog).toBeVisible();
   await dialog.getByTestId("task-external-link-input").fill(input);
@@ -158,7 +161,7 @@ async function submitSentryLink(
       .poll(async () => (await api.getTask(taskId)).title)
       .toBe(`${issueKey}: Sentry fixture task`);
     if (mobile) {
-      await page.getByTestId("mobile-task-picker-trigger").tap();
+      await openPhoneTaskSwitcher(page);
       await waitForFiniteAnimations(surface);
     }
     await expect(row).toBeVisible();

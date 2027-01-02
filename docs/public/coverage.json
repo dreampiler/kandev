@@ -2,19 +2,58 @@
   "version": 1,
   "areas": [
     {
-      "id": "install-and-launch",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "id": "retained-usage-reporting",
+      "audiences": ["user", "operator"],
       "stability": "stable",
-      "docs": [
-        "index",
-        "use-kandev",
-        "cli",
-        "desktop-app",
-        "run-as-a-service"
+      "docs": ["usage-history"],
+      "sources": [
+        "apps/backend/internal/analytics/repository/sqlite/usage_history_report.go",
+        "apps/backend/internal/analytics/repository/sqlite/usage_history_report_source.go",
+        "apps/backend/internal/analytics/repository/sqlite/usage_report_agent.go",
+        "apps/backend/internal/analytics/repository/sqlite/usage_history_source_adoption.go",
+        "apps/backend/internal/analytics/models/usage_report.go",
+        "apps/web/app/stats/token-usage-page-client.tsx",
+        "apps/web/app/stats/token-usage-panel.tsx",
+        "apps/web/app/stats/usage-agent-names.ts"
       ],
+      "tests": [
+        "apps/backend/internal/analytics/repository/sqlite/usage_history_queries_test.go",
+        "apps/backend/internal/analytics/repository/sqlite/usage_history_reporting_postgres_test.go",
+        "apps/backend/internal/analytics/repository/sqlite/usage_report_agent_test.go",
+        "apps/backend/internal/analytics/repository/sqlite/usage_history_source_adoption_test.go",
+        "apps/web/app/stats/token-usage-history.test.tsx",
+        "apps/web/app/stats/token-usage-panel.test.tsx",
+        "apps/web/app/stats/usage-agent-names.test.ts",
+        "apps/web/e2e/tests/layout/stats-usage-history.spec.ts",
+        "apps/web/e2e/tests/layout/mobile-stats-usage-history.spec.ts",
+        "apps/web/e2e/tests/layout/stats-usage-agents.spec.ts",
+        "apps/web/e2e/tests/layout/mobile-stats-usage-agents.spec.ts"
+      ]
+    },
+    {
+      "id": "workflow-step-usage",
+      "audiences": ["user", "operator"],
+      "stability": "stable",
+      "docs": ["workflow-usage"],
+      "sources": [
+        "apps/backend/internal/task/stepusage/report.go",
+        "apps/backend/internal/task/stepusage/aggregate.go",
+        "apps/backend/internal/analytics/handlers/workflow_usage.go",
+        "apps/web/app/stats/workflow-usage-page-client.tsx",
+        "apps/web/components/task/usage/workflow-usage-panel.tsx"
+      ],
+      "tests": [
+        "apps/backend/internal/task/stepusage/aggregate_test.go",
+        "apps/web/app/stats/workflow-usage-page-client.test.tsx",
+        "apps/web/e2e/tests/layout/stats-workflows.spec.ts",
+        "apps/web/e2e/tests/layout/mobile-stats-workflows.spec.ts"
+      ]
+    },
+    {
+      "id": "install-and-launch",
+      "audiences": ["user", "operator"],
+      "stability": "stable",
+      "docs": ["index", "use-kandev", "cli", "desktop-app", "run-as-a-service"],
       "sources": [
         "apps/cli/bin/native-shim.js",
         "apps/backend/internal/launcher/service.go",
@@ -33,16 +72,9 @@
     },
     {
       "id": "backend-configuration",
-      "audiences": [
-        "operator",
-        "contributor"
-      ],
+      "audiences": ["operator", "contributor"],
       "stability": "stable",
-      "docs": [
-        "configuration",
-        "operations",
-        "cli"
-      ],
+      "docs": ["configuration", "operations", "cli"],
       "sources": [
         "apps/backend/internal/common/config/config.go",
         "apps/backend/internal/agentctl/server/config/config.go",
@@ -56,15 +88,9 @@
     },
     {
       "id": "workspaces-and-repositories",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
-      "docs": [
-        "use-kandev",
-        "tasks-and-workflows",
-        "configuration"
-      ],
+      "docs": ["use-kandev", "tasks-and-workflows", "configuration"],
       "sources": [
         "apps/backend/internal/task/handlers/workspace_handlers.go",
         "apps/backend/internal/task/service/repository_discovery.go",
@@ -81,20 +107,12 @@
         "apps/web/components/app-sidebar/app-sidebar-workspace-picker.test.tsx",
         "apps/web/hooks/domains/workspace/use-repository-discovery.test.ts"
       ],
-      "settingsRoutes": [
-        "/settings/workspace",
-        "/settings/workspaces"
-      ],
-      "mcpTools": [
-        "list_repositories_kandev",
-        "list_workspaces_kandev"
-      ]
+      "settingsRoutes": ["/settings/workspace", "/settings/workspaces"],
+      "mcpTools": ["list_repositories_kandev", "list_workspaces_kandev"]
     },
     {
       "id": "tasks-and-workflows",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
       "docs": [
         "tasks-and-workflows",
@@ -125,20 +143,15 @@
         "list_workflows_kandev",
         "reorder_workflow_steps_kandev",
         "update_workflow_kandev",
-        "update_workflow_step_kandev"
+        "update_workflow_step_kandev",
+        "wait_for_event_kandev"
       ]
     },
     {
       "id": "office-and-quorum",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "beta",
-      "docs": [
-        "automation-and-mcp",
-        "tasks-and-workflows"
-      ],
+      "docs": ["automation-and-mcp", "tasks-and-workflows"],
       "sources": [
         "apps/backend/cmd/agentctl/kandev_task.go",
         "apps/backend/internal/office/configloader/skills/kandev-step-decision/SKILL.md",
@@ -154,15 +167,9 @@
     },
     {
       "id": "task-lifecycle",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
-      "docs": [
-        "tasks-and-workflows",
-        "coordination",
-        "git-operations"
-      ],
+      "docs": ["tasks-and-workflows", "coordination", "git-operations"],
       "sources": [
         "apps/backend/internal/orchestrator/task_operations.go",
         "apps/backend/internal/mcp/handlers/config_task_handlers.go",
@@ -172,6 +179,7 @@
         "apps/backend/internal/mcp/server/dependency_handlers.go",
         "apps/backend/internal/mcp/handlers/dependency_handlers.go",
         "apps/backend/internal/task/service/service_dependencies.go",
+        "apps/backend/internal/task/handlers/task_http_handlers.go",
         "apps/backend/internal/orchestrator/event_handlers_dependencies.go",
         "apps/backend/internal/gateway/websocket/client.go"
       ],
@@ -187,6 +195,7 @@
         "apps/backend/internal/integration/mcp_stop_task_test.go",
         "apps/backend/internal/gateway/websocket/client_mcp_actions_test.go",
         "apps/backend/internal/task/service/service_dependencies_test.go",
+        "apps/backend/internal/task/handlers/task_http_repository_ids_test.go",
         "apps/backend/internal/orchestrator/event_handlers_dependencies_test.go"
       ],
       "mcpTools": [
@@ -209,10 +218,41 @@
       ]
     },
     {
-      "id": "sessions-and-coordination",
-      "audiences": [
-        "user"
+      "id": "agent-projects",
+      "audiences": ["user"],
+      "stability": "beta",
+      "docs": ["tasks-and-workflows", "automation-and-mcp"],
+      "sources": [
+        "apps/backend/internal/projects/service.go",
+        "apps/backend/internal/projects/workers.go",
+        "apps/backend/internal/mcp/server/project_tools.go",
+        "apps/backend/internal/mcp/handlers/project_handlers.go",
+        "apps/web/components/app-sidebar/sections/projects-section.tsx",
+        "apps/web/components/task/agent-project-file-roots.tsx"
       ],
+      "tests": [
+        "apps/backend/internal/projects/service_test.go",
+        "apps/backend/internal/mcp/handlers/project_authorization_test.go",
+        "apps/backend/internal/mcp/server/server_project_mode_test.go",
+        "apps/web/components/app-sidebar/sections/projects-section.test.tsx",
+        "apps/web/e2e/tests/projects/agent-projects.spec.ts",
+        "apps/web/e2e/tests/projects/mobile-agent-projects.spec.ts"
+      ],
+      "mcpTools": [
+        "read_agent_project_notes_kandev",
+        "report_agent_project_worker_kandev",
+        "write_agent_project_notes_kandev",
+        "create_agent_project_worker_kandev",
+        "get_agent_project_kandev",
+        "get_agent_project_task_kandev",
+        "list_agent_project_workers_kandev",
+        "message_agent_project_worker_kandev",
+        "stop_agent_project_worker_kandev"
+      ]
+    },
+    {
+      "id": "sessions-and-coordination",
+      "audiences": ["user"],
       "stability": "stable",
       "docs": [
         "sessions-and-review",
@@ -235,7 +275,16 @@
         "apps/backend/internal/orchestrator/conversation_fork.go",
         "apps/web/components/task/chat/messages/message-actions.tsx",
         "apps/backend/internal/orchestrator/messagequeue/service_policy.go",
-        "apps/web/components/task/chat/queue-automation-pills.tsx"
+        "apps/web/components/task/chat/queue-automation-pills.tsx",
+        "apps/backend/internal/mcp/server/post_message.go",
+        "apps/backend/internal/mcp/server/external_task_message.go",
+        "apps/backend/internal/agentctl/server/process/posted_message.go",
+        "apps/backend/internal/mcp/handlers/agent_subscriptions.go",
+        "apps/backend/internal/mcp/profile/builtin_packages.go",
+        "apps/backend/internal/mcp/profile/builtin_descriptors.go",
+        "apps/backend/internal/mcp/server/builtin_registration.go",
+        "apps/backend/internal/orchestrator/agent_subscriptions.go",
+        "apps/backend/internal/sysprompt/builtin_packages.go"
       ],
       "tests": [
         "apps/backend/internal/mcp/handlers/spawn_session_test.go",
@@ -251,7 +300,15 @@
         "apps/backend/internal/orchestrator/conversation_fork_test.go",
         "apps/web/components/task/chat/messages/message-actions.test.tsx",
         "apps/web/e2e/tests/chat/message-queue-auto-sort-merge.spec.ts",
-        "apps/web/e2e/tests/chat/mobile-message-queue-auto-sort-merge.spec.ts"
+        "apps/web/e2e/tests/chat/mobile-message-queue-auto-sort-merge.spec.ts",
+        "apps/backend/internal/mcp/server/post_message_test.go",
+        "apps/backend/internal/mcp/server/external_mcp_task_messages_test.go",
+        "apps/backend/internal/agentctl/server/process/posted_message_test.go",
+        "apps/web/e2e/tests/chat/clarification-posted-context.spec.ts",
+        "apps/web/e2e/tests/chat/mobile-clarification-posted-context.spec.ts",
+        "apps/backend/internal/mcp/handlers/agent_subscriptions_test.go",
+        "apps/backend/internal/mcp/profile/builtin_descriptors_test.go",
+        "apps/backend/internal/mcp/server/builtin_packages_test.go"
       ],
       "mcpTools": [
         "answer_question_kandev",
@@ -259,29 +316,30 @@
         "ask_user_question_kandev",
         "get_task_conversation_kandev",
         "get_task_message_operation_kandev",
+        "get_task_message_status_kandev",
         "get_task_document_kandev",
         "list_related_tasks_kandev",
         "list_pending_agent_permissions_kandev",
         "list_pending_questions_kandev",
+        "list_subscriptions_kandev",
         "list_task_documents_kandev",
         "list_task_sessions_kandev",
         "message_task_kandev",
+        "post_message_kandev",
         "resolve_agent_permission_kandev",
+        "send_task_message_kandev",
         "spawn_session_kandev",
+        "stop_task_session_kandev",
+        "subscribe_kandev",
+        "unsubscribe_kandev",
         "write_task_document_kandev"
       ]
     },
     {
       "id": "plans-walkthroughs-and-review",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
-      "docs": [
-        "sessions-and-review",
-        "developer-tools",
-        "automation-and-mcp"
-      ],
+      "docs": ["sessions-and-review", "developer-tools", "automation-and-mcp"],
       "sources": [
         "apps/backend/internal/mcp/handlers/review.go",
         "apps/backend/internal/mcp/handlers/task_plan_edit.go",
@@ -317,15 +375,9 @@
     },
     {
       "id": "developer-workbench-and-git",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
-      "docs": [
-        "developer-tools",
-        "git-operations",
-        "sessions-and-review"
-      ],
+      "docs": ["developer-tools", "git-operations", "sessions-and-review"],
       "sources": [
         "apps/web/components/session-commands.tsx",
         "apps/web/components/task/chat/messages/shell-output-disclosure.tsx",
@@ -364,16 +416,9 @@
     },
     {
       "id": "language-server-intelligence",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "experimental",
-      "docs": [
-        "developer-tools",
-        "feature-status",
-        "configuration"
-      ],
+      "docs": ["developer-tools", "feature-status", "configuration"],
       "sources": [
         "apps/backend/internal/gateway/websocket/lsp_handler.go",
         "apps/backend/internal/agentctl/server/api/lsp.go",
@@ -391,9 +436,7 @@
     },
     {
       "id": "agents-profiles-and-prompts",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
       "docs": [
         "agents-and-profiles",
@@ -410,7 +453,11 @@
         "apps/backend/internal/agent/settings/controller/agent_update.go",
         "apps/backend/internal/agent/settings/controller/agent_update_job.go",
         "apps/backend/internal/agent/managedruntime/opencode_selection.go",
+        "apps/backend/internal/agent/hostutility/opencode_saved_login.go",
+        "apps/backend/internal/agent/settings/controller/profile_discovery.go",
         "apps/backend/internal/agent/runtime/lifecycle/session.go",
+        "apps/web/components/settings/profile-form-fields.tsx",
+        "apps/web/hooks/domains/settings/use-profile-model-capabilities.ts",
         "apps/web/components/settings/agent-runtime-update-control.tsx",
         "apps/web/app/settings/agents/page.tsx",
         "apps/web/hooks/domains/settings/use-dynamic-models.ts",
@@ -427,6 +474,7 @@
         "apps/backend/internal/common/launchwrapper/prepare.go",
         "apps/backend/internal/agentctl/server/utility/launch_wrapper.go",
         "apps/backend/internal/mcp/profile/builtin_packages.go",
+        "apps/backend/internal/mcp/profile/builtin_descriptors.go",
         "apps/web/components/mcp/builtin-package-detail.tsx"
       ],
       "tests": [
@@ -436,10 +484,15 @@
         "apps/backend/internal/mcp/server/settings_tools_test.go",
         "apps/web/components/settings/agent-profile-page.test.tsx",
         "apps/backend/internal/agent/settings/controller/opencode_migration_test.go",
+        "apps/backend/internal/agent/hostutility/opencode_saved_login_test.go",
+        "apps/backend/internal/agent/settings/controller/profile_discovery_test.go",
+        "apps/web/hooks/domains/settings/use-profile-model-capabilities.test.tsx",
         "apps/backend/internal/agent/runtime/lifecycle/session_load_failure_test.go",
         "apps/backend/internal/agentctl/server/adapter/e2e/opencode_v2_migration_test.go",
         "apps/web/e2e/tests/settings/agent-runtime-update.spec.ts",
         "apps/web/e2e/tests/settings/mobile-agent-runtime-update.spec.ts",
+        "apps/web/e2e/tests/settings/opencode-saved-login-warning.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-opencode-saved-login-warning.spec.ts",
         "apps/web/lib/settings-discovery/coverage-inventory.test.ts",
         "apps/web/hooks/domains/settings/use-dynamic-models.test.ts",
         "apps/backend/internal/agent/agents/codex_app_server_test.go",
@@ -457,7 +510,9 @@
         "apps/web/e2e/tests/cli-mode/generic-launch-wrappers.spec.ts",
         "apps/web/e2e/tests/cli-mode/mobile-generic-launch-wrappers.spec.ts",
         "apps/backend/internal/agent/mcpconfig/builtin_creation_test.go",
-        "apps/web/e2e/tests/settings/builtin-mcp-management.spec.ts"
+        "apps/web/e2e/tests/settings/builtin-mcp-management.spec.ts",
+        "apps/backend/internal/mcp/profile/builtin_descriptors_test.go",
+        "apps/backend/internal/mcp/server/builtin_packages_test.go"
       ],
       "settingsRoutes": [
         "/settings/agents",
@@ -481,13 +536,11 @@
     },
     {
       "id": "executors-and-environments",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "stable",
       "docs": [
         "executors",
+        "ssh-connection-manager",
         "automation-and-mcp",
         "coordination",
         "remote-cloud-environment",
@@ -517,7 +570,32 @@
         "apps/backend/internal/task/service/service_requests.go",
         "apps/web/app/settings/executors/page.tsx",
         "apps/web/app/settings/executors/k8s/[executorId]/page.tsx",
-        "k8s/executor-rbac.yaml"
+        "k8s/executor-rbac.yaml",
+        "apps/backend/internal/environmentsetup/service.go",
+        "apps/backend/internal/environmentsetup/checks.go",
+        "apps/backend/internal/environmentsetup/readiness.go",
+        "apps/backend/internal/task/repository/sqlite/environment_setup.go",
+        "apps/backend/internal/agent/runtime/lifecycle/environment_setup_stage.go",
+        "apps/backend/internal/task/handlers/agent_readiness.go",
+        "apps/web/components/settings/environment-setup/environment-setup-section.tsx",
+        "apps/web/components/task/environment-setup/setup-panel.tsx",
+        "apps/web/components/task-create-dialog-agent-readiness.ts",
+        "apps/backend/cmd/mock-agent/environment_setup_scenario.go",
+        "apps/backend/internal/environmentsetup/proposals.go",
+        "apps/backend/internal/environmentsetup/runs.go",
+        "apps/backend/internal/environmentsetup/handlers.go",
+        "apps/backend/internal/orchestrator/executor/environment_setup.go",
+        "apps/backend/internal/agent/runtime/lifecycle/agentctl_command.go",
+        "apps/backend/internal/agent/runtime/lifecycle/container.go",
+        "apps/web/components/settings/environment-setup/environment-setup-overview.tsx",
+        "apps/web/components/settings/environment-setup/environment-setup-section-parts.tsx",
+        "apps/web/components/settings/environment-setup/environment-setup-section-review.tsx",
+        "apps/web/components/settings/environment-setup/start-setup-dialog.tsx",
+        "apps/web/components/settings/environment-setup/setup-script-editor.tsx",
+        "apps/web/components/task/environment-setup/proposal-review.tsx",
+        "apps/web/components/task/environment-setup/clean-check-progress.tsx",
+        "apps/web/components/task/environment-setup/setup-stage-progress.tsx",
+        "apps/web/components/task-create-dialog-agent-readiness-rows.tsx"
       ],
       "tests": [
         "apps/backend/internal/agent/runtime/lifecycle/executor_ssh_reclaim_test.go",
@@ -547,32 +625,64 @@
         "apps/web/e2e/tests/docker/docker-launch.spec.ts",
         "apps/web/e2e/tests/settings/kubernetes-executor.spec.ts",
         "apps/web/e2e/tests/settings/mobile-kubernetes-executor.spec.ts",
-        "apps/web/e2e/tests/ssh/executor-crud.spec.ts"
+        "apps/web/e2e/tests/ssh/executor-crud.spec.ts",
+        "apps/backend/internal/environmentsetup/service_test.go",
+        "apps/backend/internal/task/repository/sqlite/environment_setup_test.go",
+        "apps/backend/internal/agent/runtime/lifecycle/environment_setup_stage_test.go",
+        "apps/backend/internal/agent/runtime/lifecycle/agentctl_command_test.go",
+        "apps/web/components/settings/environment-setup/environment-setup-section.test.tsx",
+        "apps/web/components/settings/environment-setup/agent-results-table.test.tsx",
+        "apps/web/components/settings/environment-setup/start-setup-dialog.test.tsx",
+        "apps/web/components/task/environment-setup/setup-panel.test.tsx",
+        "apps/web/components/task-create-dialog-agent-readiness.test.ts",
+        "apps/backend/internal/agent/runtime/lifecycle/agent_profile_check_test.go",
+        "apps/backend/internal/mcp/server/environment_setup_test.go",
+        "apps/backend/internal/mcp/handlers/environment_setup_test.go",
+        "apps/backend/internal/task/handlers/task_agent_readiness_test.go",
+        "apps/web/e2e/tests/settings/environment-setup.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-environment-setup.spec.ts",
+        "apps/web/e2e/tests/settings/environment-setup-agent.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-environment-setup-agent.spec.ts",
+        "apps/web/e2e/tests/settings/environment-setup-check.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-environment-setup-check.spec.ts",
+        "apps/web/e2e/tests/settings/environment-setup-agents.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-environment-setup-agents.spec.ts",
+        "apps/web/e2e/tests/settings/environment-setup-journey.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-environment-setup-journey.spec.ts",
+        "apps/web/e2e/tests/task/create-task-agent-readiness.spec.ts",
+        "apps/web/e2e/tests/task/mobile-create-task-agent-readiness.spec.ts",
+        "apps/web/e2e/tests/docker/environment-setup.spec.ts",
+        "apps/backend/internal/environmentsetup/checks_test.go",
+        "apps/backend/internal/agent/runtime/lifecycle/environment_setup_launch_test.go",
+        "apps/backend/internal/agent/runtime/lifecycle/manager_launch_prepare_events_test.go",
+        "apps/backend/internal/agent/runtime/lifecycle/container_config_test.go",
+        "apps/backend/internal/orchestrator/executor/executor_environment_setup_test.go",
+        "apps/backend/internal/orchestrator/setup_failure_toast_test.go",
+        "apps/web/components/task-create-dialog-agent-readiness-hook.test.ts",
+        "apps/web/e2e/tests/settings/environment-setup-agent-journey.spec.ts"
       ],
       "settingsRoutes": [
         "/settings/executor/new",
-        "/settings/executors"
+        "/settings/executors",
+        "/settings/ssh-connections",
+        "/settings/executors/ssh-connections",
+        "/settings/executors/executor-policy"
       ],
       "mcpTools": [
         "create_executor_profile_kandev",
         "delete_executor_profile_kandev",
         "list_executor_profiles_kandev",
         "list_executors_kandev",
-        "update_executor_profile_kandev"
+        "update_executor_profile_kandev",
+        "get_environment_setup_kandev",
+        "propose_environment_setup_kandev"
       ]
     },
     {
       "id": "provider-integrations",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "stable",
-      "docs": [
-        "integrations",
-        "configuration",
-        "workflow-sync"
-      ],
+      "docs": ["integrations", "configuration", "workflow-sync"],
       "sources": [
         "apps/web/components/app-sidebar/sections/integrations-section.tsx",
         "apps/backend/internal/integrations/workspacescope/workspacescope.go",
@@ -610,10 +720,7 @@
     },
     {
       "id": "automations-and-external-mcp",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "stable",
       "docs": [
         "automation-and-mcp",
@@ -635,10 +742,7 @@
         "apps/backend/internal/mcp/server/server_test.go",
         "apps/backend/internal/mcp/server/config_automation_integration_test.go"
       ],
-      "settingsRoutes": [
-        "/settings/automations",
-        "/settings/external-mcp"
-      ],
+      "settingsRoutes": ["/settings/automations", "/settings/external-mcp"],
       "mcpTools": [
         "create_automation_kandev",
         "get_mcp_config_kandev",
@@ -646,14 +750,14 @@
         "list_shared_prompts_kandev",
         "get_shared_prompt_kandev",
         "create_shared_prompt_kandev",
-        "update_shared_prompt_kandev"
+        "update_shared_prompt_kandev",
+        "export_shared_prompts_kandev",
+        "import_shared_prompts_kandev"
       ]
     },
     {
       "id": "personal-settings-and-secrets",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "stable",
       "docs": [
         "security",
@@ -714,16 +818,14 @@
     },
     {
       "id": "security-and-trust",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "stable",
       "docs": [
         "security",
         "mobile-remote-access",
         "configuration",
         "executors",
+        "ssh-connection-manager",
         "automation-and-mcp",
         "operations"
       ],
@@ -739,14 +841,9 @@
     },
     {
       "id": "authentication-and-access",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "experimental",
-      "docs": [
-        "authentication"
-      ],
+      "docs": ["authentication"],
       "sources": [
         "apps/backend/internal/auth/httpmw/middleware.go",
         "apps/backend/internal/auth/service.go",
@@ -760,20 +857,67 @@
       ],
       "settingsRoutes": [
         "/settings/system/users",
-        "/settings/account/security",
-        "/settings/account/tokens"
+        "/settings/sso",
+        "/settings/account/security"
       ]
     },
     {
-      "id": "team-access",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "id": "external-agent-access",
+      "audiences": ["user", "operator"],
       "stability": "experimental",
-      "docs": [
-        "team-access"
+      "docs": ["external-agent-access", "cli"],
+      "sources": [
+        "apps/backend/internal/auth/service_external_tokens.go",
+        "apps/backend/internal/auth/store/schema.go",
+        "apps/backend/internal/auth/httpmw/middleware.go",
+        "apps/backend/internal/backendapp/external_agent_api.go",
+        "apps/backend/internal/externalagent/apiv1/openapi.yaml",
+        "apps/backend/internal/externalagent/profiles/service.go",
+        "apps/backend/internal/externalagent/sessions/service.go",
+        "apps/backend/internal/launcher/remote/remote.go",
+        "apps/backend/internal/launcher/remote/management.go",
+        "apps/backend/internal/launcher/remote/workspaces.go",
+        "apps/backend/internal/launcher/remote/workflows.go",
+        "apps/backend/internal/launcher/remote/profiles.go",
+        "apps/backend/internal/task/handlers/external_agent_create.go",
+        "apps/backend/internal/task/handlers/external_agent_reads.go",
+        "apps/backend/internal/task/handlers/external_management_tasks.go",
+        "apps/backend/internal/task/handlers/external_management_sessions.go",
+        "apps/backend/internal/task/handlers/external_management_http.go",
+        "apps/backend/internal/task/handlers/external_management_resources.go",
+        "apps/backend/internal/task/handlers/external_management_profiles.go",
+        "apps/web/components/settings/account/api-tokens.tsx",
+        "apps/web/lib/api/domains/auth-api.ts",
+        "skills/kandev-external/SKILL.md",
+        "scripts/release/external-agent-assets.sh"
       ],
+      "tests": [
+        "apps/backend/internal/auth/service_external_tokens_test.go",
+        "apps/backend/internal/auth/store/external_grants_test.go",
+        "apps/backend/internal/backendapp/external_agent_api_test.go",
+        "apps/backend/internal/backendapp/external_agent_openapi_test.go",
+        "apps/backend/internal/launcher/remote/remote_test.go",
+        "apps/backend/internal/launcher/remote/management_test.go",
+        "apps/backend/internal/externalagent/profiles/service_test.go",
+        "apps/backend/internal/externalagent/sessions/service_test.go",
+        "apps/backend/internal/backendapp/external_management_discovery_test.go",
+        "apps/backend/internal/backendapp/external_management_sessions_test.go",
+        "apps/backend/internal/backendapp/external_management_tasks_test.go",
+        "apps/backend/internal/backendapp/external_management_workspaces_test.go",
+        "apps/web/components/settings/account/api-tokens-external.test.tsx",
+        "apps/web/e2e/tests/auth/external-agent-access.spec.ts",
+        "apps/web/e2e/tests/auth/mobile-external-agent-access.spec.ts",
+        "apps/web/e2e/tests/auth/external-management.spec.ts",
+        "apps/web/e2e/tests/auth/mobile-external-management.spec.ts",
+        "scripts/release/external-agent-assets.test.sh"
+      ],
+      "settingsRoutes": ["/settings/account/tokens"]
+    },
+    {
+      "id": "team-access",
+      "audiences": ["user", "operator"],
+      "stability": "experimental",
+      "docs": ["team-access"],
       "sources": [
         "apps/backend/internal/authz/scopes.go",
         "apps/backend/internal/authz/roles.go",
@@ -782,33 +926,36 @@
         "apps/backend/internal/task/service/service_members.go",
         "apps/web/components/settings/workspaces/workspace-team-access-card.tsx",
         "apps/web/components/task/task-assignee-control.tsx",
+        "apps/web/components/task/human-assignee-options.tsx",
+        "apps/web/components/task/simple/task-properties.tsx",
+        "apps/web/components/task/simple/components/human-assignee-picker.tsx",
         "apps/web/components/kanban-card-assignee-badge.tsx",
         "apps/web/hooks/domains/users/use-assignable-people.ts",
+        "apps/web/hooks/domains/users/use-task-assignees.ts",
         "apps/web/components/settings/workspaces/workspace-placement-card.tsx"
       ],
       "tests": [
         "apps/backend/internal/authz/resolve_test.go",
         "apps/backend/internal/authz/registry_test.go",
         "apps/backend/internal/task/service/service_team_access_test.go",
+        "apps/backend/internal/task/handlers/task_assignees_test.go",
         "apps/web/lib/types/team-access.test.ts",
         "apps/backend/internal/task/service/service_events_assignee_test.go",
         "apps/web/components/task/task-assignee-control.test.tsx",
+        "apps/web/components/task/simple/task-properties.test.tsx",
+        "apps/web/components/task/simple/components/human-assignee-picker.test.tsx",
+        "apps/web/e2e/tests/auth/task-assignees.spec.ts",
+        "apps/web/e2e/tests/auth/mobile-task-assignees.spec.ts",
         "apps/web/lib/ws/handlers/tasks-assignee.test.ts",
         "apps/web/components/settings/workspaces/workspace-placement-card.test.tsx"
       ],
-      "settingsRoutes": [
-        "/settings/units"
-      ]
+      "settingsRoutes": ["/settings/units"]
     },
     {
       "id": "organizations",
-      "audiences": [
-        "operator"
-      ],
+      "audiences": ["operator"],
       "stability": "experimental",
-      "docs": [
-        "organizations"
-      ],
+      "docs": ["organizations"],
       "sources": [
         "apps/backend/internal/org/service.go",
         "apps/backend/internal/org/store.go",
@@ -819,38 +966,37 @@
         "apps/backend/internal/authz/resolve_test.go",
         "apps/backend/internal/task/service/service_team_access_test.go"
       ],
-      "settingsRoutes": [
-        "/settings/system/organizations"
-      ]
+      "settingsRoutes": ["/settings/system/organizations"]
     },
     {
       "id": "system-health-and-maintenance",
-      "audiences": [
-        "operator"
-      ],
+      "audiences": ["operator"],
       "stability": "stable",
-      "docs": [
-        "operations",
-        "configuration",
-        "feature-status"
-      ],
+      "docs": ["operations", "configuration", "feature-status"],
       "sources": [
-        "apps/backend/internal/system/settings/store.go",
-        "apps/backend/internal/system/queuesettings/service.go",
-        "apps/backend/internal/system/storage/handler.go",
-        "apps/backend/internal/system/logbundle/service.go",
         "apps/backend/internal/mcp/handlers/diagnostic_bundle.go",
+        "apps/backend/internal/runtimeflags/registry.go",
+        "apps/backend/internal/system/logbundle/service.go",
+        "apps/backend/internal/system/queuesettings/service.go",
+        "apps/backend/internal/system/settings/store.go",
+        "apps/backend/internal/system/storage/handler.go",
+        "apps/web/components/settings/system/feature-toggle-card.tsx",
         "apps/web/components/settings/system/feature-toggles-settings.tsx",
+        "apps/web/components/settings/system/installation-controls-route.tsx",
+        "apps/web/components/settings/system/installation-controls-settings.tsx",
         "apps/web/components/settings/system/message-queue-settings.tsx",
         "apps/web/components/settings/system/storage/storage-maintenance-settings.tsx"
       ],
       "tests": [
-        "apps/backend/internal/system/settings/store_test.go",
-        "apps/backend/internal/system/queuesettings/queuesettings_test.go",
-        "apps/backend/internal/system/storage/handler_test.go",
-        "apps/backend/internal/system/logbundle/service_test.go",
         "apps/backend/internal/mcp/handlers/diagnostic_bundle_test.go",
+        "apps/backend/internal/runtimeflags/registry_test.go",
+        "apps/backend/internal/system/logbundle/service_test.go",
+        "apps/backend/internal/system/queuesettings/queuesettings_test.go",
+        "apps/backend/internal/system/settings/store_test.go",
+        "apps/backend/internal/system/storage/handler_test.go",
+        "apps/web/components/settings/system/feature-toggle-card.test.tsx",
         "apps/web/components/settings/system/feature-toggles-settings.test.tsx",
+        "apps/web/components/settings/system/installation-controls-settings.test.tsx",
         "apps/web/components/settings/system/message-queue-settings.test.tsx",
         "apps/web/components/settings/system/storage/storage-maintenance-settings.test.tsx"
       ],
@@ -861,21 +1007,18 @@
         "/settings/system/data-storage",
         "/settings/system/database",
         "/settings/system/feature-toggles",
+        "/settings/system/installation-controls",
         "/settings/system/licenses",
         "/settings/system/logs",
         "/settings/system/status",
         "/settings/system/storage",
         "/settings/system/updates"
       ],
-      "mcpTools": [
-        "get_diagnostic_bundle_kandev"
-      ]
+      "mcpTools": ["get_diagnostic_bundle_kandev"]
     },
     {
       "id": "deployment-and-platforms",
-      "audiences": [
-        "operator"
-      ],
+      "audiences": ["operator"],
       "stability": "stable",
       "docs": [
         "docker",
@@ -903,10 +1046,7 @@
     },
     {
       "id": "office-mode",
-      "audiences": [
-        "user",
-        "operator"
-      ],
+      "audiences": ["user", "operator"],
       "stability": "experimental",
       "docs": [
         "coordination",
@@ -943,7 +1083,7 @@
       ],
       "tests": [
         "apps/backend/internal/office/onboarding/service_test.go",
-        "apps/web/src/office-routes.test.ts",
+        "apps/web/src/office-routes.workspace-revision.test.tsx",
         "apps/backend/internal/office/configsync/reconcile_test.go",
         "apps/backend/internal/office/configsync/handlers_test.go",
         "apps/web/hooks/domains/office/use-office-config-sync.test.ts",
@@ -969,13 +1109,9 @@
     },
     {
       "id": "coordinator-autonomy",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "experimental",
-      "docs": [
-        "coordinator"
-      ],
+      "docs": ["coordinator"],
       "sources": [
         "apps/backend/internal/coordinator/autonomy_read.go",
         "apps/backend/internal/coordinator/ceiling.go",
@@ -994,13 +1130,9 @@
     },
     {
       "id": "coordinator-pause",
-      "audiences": [
-        "user"
-      ],
+      "audiences": ["user"],
       "stability": "experimental",
-      "docs": [
-        "coordinator"
-      ],
+      "docs": ["coordinator"],
       "sources": [
         "apps/backend/internal/coordinator/pause/pause.go",
         "apps/backend/internal/coordinator/service_pause.go",
@@ -1015,16 +1147,9 @@
     },
     {
       "id": "plugin-system",
-      "audiences": [
-        "operator",
-        "contributor"
-      ],
+      "audiences": ["operator", "contributor"],
       "stability": "experimental",
-      "docs": [
-        "plugins",
-        "plugins-authoring",
-        "plugins-manifest"
-      ],
+      "docs": ["plugins", "plugins-authoring", "plugins-manifest"],
       "sources": [
         "apps/backend/internal/plugins/handlers.go",
         "pluginsdk/host.go",
@@ -1042,15 +1167,9 @@
     },
     {
       "id": "agent-authored-canvases",
-      "audiences": [
-        "user",
-        "operator",
-        "contributor"
-      ],
+      "audiences": ["user", "operator", "contributor"],
       "stability": "experimental",
-      "docs": [
-        "canvases"
-      ],
+      "docs": ["canvases"],
       "sources": [
         "apps/backend/internal/canvas/service.go",
         "apps/backend/internal/canvas/repository.go",
@@ -1092,14 +1211,9 @@
     },
     {
       "id": "plugin-marketplace",
-      "audiences": [
-        "operator",
-        "contributor"
-      ],
+      "audiences": ["operator", "contributor"],
       "stability": "experimental",
-      "docs": [
-        "plugins-marketplace"
-      ],
+      "docs": ["plugins-marketplace"],
       "sources": [
         "apps/backend/internal/plugins/marketplace/catalog.go",
         "apps/backend/internal/plugins/marketplace/sourcestore.go",
@@ -1113,16 +1227,9 @@
     },
     {
       "id": "websocket-protocol",
-      "audiences": [
-        "contributor",
-        "integrator"
-      ],
+      "audiences": ["contributor", "integrator"],
       "stability": "stable",
-      "docs": [
-        "websocket-api",
-        "architecture",
-        "extending-kandev"
-      ],
+      "docs": ["websocket-api", "architecture", "extending-kandev"],
       "sources": [
         "apps/backend/pkg/websocket/actions.go",
         "apps/backend/pkg/websocket/handler.go"
@@ -1134,9 +1241,7 @@
     },
     {
       "id": "contributor-workflow",
-      "audiences": [
-        "contributor"
-      ],
+      "audiences": ["contributor"],
       "stability": "stable",
       "docs": [
         "contributing",
@@ -1148,13 +1253,77 @@
         "extending-kandev",
         "release-process"
       ],
+      "sources": ["CONTRIBUTING.md", "Makefile"],
+      "tests": [
+        ".github/scripts/lint-harness-files.test.py",
+        ".github/scripts/lint-action-pinning_test.py"
+      ]
+    },
+    {
+      "id": "application-themes",
+      "audiences": ["user", "operator", "contributor"],
+      "stability": "stable",
+      "docs": ["appearance", "themes-authoring"],
       "sources": [
-        "CONTRIBUTING.md",
-        "Makefile"
+        "apps/backend/internal/plugins/themes/validate.go",
+        "apps/backend/internal/plugins/theme_reviews.go",
+        "apps/web/components/theme/app-theme.tsx"
       ],
       "tests": [
-        "scripts/lint-harness-files.test.py",
-        ".github/scripts/lint-action-pinning_test.py"
+        "apps/backend/internal/plugins/themes/sample_test.go",
+        "apps/web/e2e/tests/settings/application-themes.spec.ts",
+        "apps/web/e2e/tests/settings/mobile-application-themes.spec.ts"
+      ]
+    },
+    {
+      "id": "database-cleanup",
+      "audiences": ["operator"],
+      "stability": "stable",
+      "docs": ["operations"],
+      "sources": [
+        "apps/backend/internal/system/cleanup/service.go",
+        "apps/backend/internal/system/cleanup/analysis.go",
+        "apps/backend/internal/system/cleanup/runner.go",
+        "apps/backend/internal/system/cleanup/schedule.go",
+        "apps/backend/internal/system/cleanup/handler.go",
+        "apps/backend/internal/system/cleanup/measure.go",
+        "apps/backend/internal/task/models/accounting_guard.go",
+        "apps/backend/internal/backendapp/cleanup_candidates.go",
+        "apps/web/components/settings/system/database-cleanup.tsx",
+        "apps/web/components/settings/system/cleanup-review.tsx",
+        "apps/web/components/settings/system/cleanup-schedule.tsx",
+        "apps/web/components/settings/system/data-logs-settings.tsx"
+      ],
+      "tests": [
+        "apps/backend/internal/system/cleanup/usage_test.go",
+        "apps/backend/internal/system/cleanup/analysis_test.go",
+        "apps/backend/internal/system/cleanup/runner_test.go",
+        "apps/backend/internal/system/cleanup/schedule_test.go",
+        "apps/web/components/settings/system/database-cleanup.test.tsx",
+        "apps/web/components/settings/system/cleanup-review.test.tsx",
+        "apps/web/e2e/tests/system/database-cleanup.spec.ts",
+        "apps/web/e2e/tests/system/mobile-database-cleanup.spec.ts",
+        "apps/web/e2e/tests/system/database-page.spec.ts",
+        "apps/web/e2e/tests/system/mobile-database-page.spec.ts",
+        "apps/web/e2e/tests/system/backups-page.spec.ts",
+        "apps/web/e2e/tests/auth/system-data-storage-member-gating.spec.ts",
+        "apps/web/e2e/tests/auth/mobile-system-data-storage-member-gating.spec.ts"
+      ]
+    },
+    {
+      "id": "usage-reconciliation",
+      "audiences": ["operator"],
+      "stability": "stable",
+      "docs": ["usage-reconciliation"],
+      "sources": [
+        "apps/backend/cmd/usage-reconcile/main.go",
+        "apps/backend/internal/costs/reconcile/reconciliation.go",
+        "apps/backend/internal/costs/reconcile/apply.go",
+        "apps/backend/internal/common/usagecorrection/types.go"
+      ],
+      "tests": [
+        "apps/backend/internal/costs/reconcile/reconciliation_test.go",
+        "apps/backend/internal/task/usage/writer_integration_test.go"
       ]
     }
   ],
@@ -1187,6 +1356,10 @@
       {
         "route": "/settings/system",
         "reason": "Redirect to System status."
+      },
+      {
+        "route": "/settings/system/executor-policy",
+        "reason": "Legacy redirect to Executors > Executor policy."
       },
       {
         "route": "/settings/system/message-queue",

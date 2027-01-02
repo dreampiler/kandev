@@ -22,6 +22,7 @@ import { useTaskDetachDialog } from "@/hooks/use-detach-task";
 import { useNestTaskByDrag } from "@/hooks/use-nest-task";
 import { useSidebarSelection, SidebarBulkDialogs } from "./task-session-sidebar-selection";
 import { useTaskRemoval } from "@/hooks/use-task-removal";
+import { useUnarchiveTask } from "@/hooks/use-unarchive-task";
 import { repositorySlug } from "@/lib/repository-slug";
 import {
   buildSwitchToSession,
@@ -46,6 +47,7 @@ import type { WipQueueStatus } from "@/lib/kanban/wip-queue";
 import { applySidebarPageMetadata } from "./sidebar-page-metadata";
 import { findSidebarTask } from "./task-session-sidebar-task-lookup";
 import { useArchiveActions } from "./task-session-sidebar-archive-actions";
+import { announceTaskUnarchived } from "@/lib/tasks/task-unarchived-events";
 
 type TaskSessionSidebarProps = {
   workspaceId: string | null;
@@ -119,7 +121,11 @@ function buildSidebarTaskItems(params: {
   return allTasks.map((task) => buildSidebarItem(task, context));
 }
 
-export function useSidebarData(workspaceId: string | null, activeTaskOnly = false) {
+export function useSidebarData(
+  workspaceId: string | null,
+  activeTaskOnly = false,
+  subject?: AggregatedSidebarTasks["allTasks"],
+) {
   const activeTaskId = useAppStore((state) => state.tasks.activeTaskId);
   const activeSessionId = useAppStore((state) => state.tasks.activeSessionId);
   const sessionsById = useAppStore((state) => state.taskSessions.items);
@@ -137,7 +143,7 @@ export function useSidebarData(workspaceId: string | null, activeTaskOnly = fals
   }, [activeSessionId, activeTaskId, sessionsById]);
 
   const {
-    allTasks,
+    allTasks: sidebarTasks,
     pendingRemovalTaskIds,
     allSteps,
     stepsByWorkflowId,
@@ -154,6 +160,7 @@ export function useSidebarData(workspaceId: string | null, activeTaskOnly = fals
     retryWorkspaceContext,
   } = useWorkspaceSidebarTasks(workspaceId, activeTaskOnly);
 
+  const allTasks = subject ?? sidebarTasks;
   const tasksWithRepositories = useMemo(
     () =>
       buildSidebarTaskItems({
@@ -297,13 +304,19 @@ function useSidebarTaskSelection(params: {
     (taskId: string) => {
       const state = store.getState();
       const task = findSidebarTask(state, taskId, pageTasks);
+      const pendingAction = effectiveTaskPendingAction(task);
       const onTaskRoute =
         !!pathname && (pathname.startsWith("/t/") || pathname.startsWith("/office/tasks/"));
-      if (!onTaskRoute && !task?.isArchived && !effectiveTaskPendingAction(task)) {
+      if (!onTaskRoute && !task?.isArchived && !pendingAction) {
         setActiveTask(taskId);
         router.push(linkToTask(taskId));
         return;
       }
+      // A pending action asks for its session; otherwise the sidebar restores one.
+      const navigationOptions = (selectedTaskId: string, sessionId?: string) =>
+        sessionId && !pendingAction
+          ? { restoredTaskSession: { taskId: selectedTaskId, sessionId } }
+          : undefined;
       selectTaskWithLayout({
         taskId,
         task: task ?? undefined,
@@ -315,8 +328,16 @@ function useSidebarTaskSelection(params: {
         setActiveTask,
         setPreparingTaskId,
         navigateToTask: onTaskRoute
-          ? (selectedTaskId, sessionId) => router.replace(linkToTask(selectedTaskId, { sessionId }))
-          : (selectedTaskId, sessionId) => router.push(linkToTask(selectedTaskId, { sessionId })),
+          ? (selectedTaskId, sessionId) =>
+              router.replace(
+                linkToTask(selectedTaskId, { sessionId }),
+                navigationOptions(selectedTaskId, sessionId),
+              )
+          : (selectedTaskId, sessionId) =>
+              router.push(
+                linkToTask(selectedTaskId, { sessionId }),
+                navigationOptions(selectedTaskId, sessionId),
+              ),
         selectionSignal: selectionControllerRef.current?.signal,
       });
     },
@@ -466,6 +487,16 @@ export const TaskSessionSidebar = memo(function TaskSessionSidebar({
   const highlightedSelectedTaskId = onTaskRoute ? selectedTaskId : null;
 
   const sidebarActions = useSidebarActions(store, allTasks, workspaceId);
+  const { pendingTaskIds: unarchivingTaskIds, unarchive } = useUnarchiveTask();
+  const handleUnarchiveTask = useCallback(
+    (taskId: string) => {
+      void unarchive(taskId, (settledTaskId, isActive) => {
+        page.refresh();
+        if (isActive) announceTaskUnarchived(settledTaskId);
+      });
+    },
+    [page.refresh, unarchive],
+  );
   const { preparingTaskId, taskMoveError } = sidebarActions;
   const taskLinkHandlers = useSidebarTaskLinking(workspaceId, sidebarActions);
   const repositories =
@@ -536,6 +567,8 @@ export const TaskSessionSidebar = memo(function TaskSessionSidebar({
     collapsedSubtaskParents,
     toggleSubtaskCollapsed,
     sidebarActions,
+    onUnarchiveTask: handleUnarchiveTask,
+    unarchivingTaskIds,
     taskLinkHandlers,
     pinnedTaskIds,
     togglePinnedTask,

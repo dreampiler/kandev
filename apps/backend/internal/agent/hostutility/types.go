@@ -39,6 +39,8 @@ type AgentCapabilities struct {
 	Status Status `json:"status"`
 	Error  string `json:"error,omitempty"`
 
+	HostSetup *HostSetupReadiness `json:"host_setup,omitempty"`
+
 	ProtocolVersion    int                `json:"protocol_version,omitempty"`
 	LoadSession        bool               `json:"load_session,omitempty"`
 	PromptCapabilities PromptCapabilities `json:"prompt_capabilities,omitempty"`
@@ -133,11 +135,18 @@ type ModelConfigResolutionRequest struct {
 // includes the authorization principal and profile identity; secret values
 // stay in Env only for the bounded subprocess lifetime.
 type ProfileProbeContext struct {
+	// ReuseScope is the authorized caller boundary for short-lived baseline reuse.
+	ReuseScope             string
 	Scope                  string
 	Env                    map[string]string
 	CLIFlags               []string
 	CommandPrefix          []string
 	CopilotSelectedPlugins []string
+	// CredentialIdentity is the opaque protected grant reference.
+	CredentialIdentity string
+	// CredentialRevision is the safe revision of a resolved protected grant.
+	// It participates in cache identity instead of the token value.
+	CredentialRevision string
 }
 
 type ProfileCapabilityRequest struct {
@@ -146,9 +155,11 @@ type ProfileCapabilityRequest struct {
 }
 
 type ProfileCapabilityResult struct {
-	Capabilities    AgentCapabilities
-	ContextRevision string
-	ReasonCode      string `json:"-"`
+	CopilotFusionTiers []string
+	OverriddenEnvKey   string `json:"overridden_env_key,omitempty"`
+	Capabilities       AgentCapabilities
+	ContextRevision    string
+	ReasonCode         string `json:"-"`
 }
 
 // ModelConfigResolution is the provider's complete option snapshot for one

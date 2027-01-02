@@ -62,6 +62,18 @@ func (c *Controller) GetAgentProfileRecentUse(ctx context.Context) ([]dto.AgentP
 	return result, nil
 }
 
+func (c *Controller) GetRepositoryRecentUse(ctx context.Context) ([]dto.RepositoryRecentUseDTO, error) {
+	records, err := c.svc.GetRepositoryRecentUse(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]dto.RepositoryRecentUseDTO, 0, len(records))
+	for _, record := range records {
+		result = append(result, dto.FromRepositoryRecentUse(record))
+	}
+	return result, nil
+}
+
 // RecordAgentProfileRecentUse records one successful profile launch in the
 // requested operational selector context.
 func (c *Controller) RecordAgentProfileRecentUse(
@@ -85,10 +97,12 @@ func (c *Controller) RecordAgentProfileRecentUse(
 func (c *Controller) UpdateUserSettings(ctx context.Context, req dto.UpdateUserSettingsRequest) (dto.UserSettingsResponse, error) {
 	settings, err := c.svc.UpdateUserSettings(ctx, &service.UpdateUserSettingsRequest{
 		SidebarLayoutState:                req.SidebarLayoutState,
+		OfficeTaskFilters:                 req.OfficeTaskFilters,
 		WorkspaceID:                       req.WorkspaceID,
 		KanbanViewMode:                    req.KanbanViewMode,
 		StartupPage:                       req.StartupPage,
 		WorkflowFilterID:                  req.WorkflowFilterID,
+		WorkflowFilterIDs:                 req.WorkflowFilterIDs,
 		RepositoryIDs:                     req.RepositoryIDs,
 		TasksListSort:                     req.TasksListSort,
 		TasksListGroup:                    req.TasksListGroup,
@@ -100,11 +114,14 @@ func (c *Controller) UpdateUserSettings(ctx context.Context, req dto.UpdateUserS
 		EscapeCancelsAgent:                req.EscapeCancelsAgent,
 		ChatSubmitKey:                     req.ChatSubmitKey,
 		ReviewAutoMarkOnScroll:            req.ReviewAutoMarkOnScroll,
+		ChangesPanelShowIgnored:           req.ChangesPanelShowIgnored,
+		FilesPanelShowIgnored:             req.FilesPanelShowIgnored,
 		ConfirmTaskArchive:                req.ConfirmTaskArchive,
 		PreventAutoStartAgentOnOpen:       req.PreventAutoStartAgentOnOpen,
 		UnreadDivider:                     req.UnreadDivider,
 		UnreadTaskDot:                     req.UnreadTaskDot,
 		UnreadTaskDotHideDelaySeconds:     req.UnreadTaskDotHideDelaySeconds,
+		ShowMediumPriorityIcon:            req.ShowMediumPriorityIcon,
 		AgentGeneratedTaskTitles:          req.AgentGeneratedTaskTitles,
 		PromptSuggestions:                 req.PromptSuggestions,
 		AutoFocusNewTasks:                 req.AutoFocusNewTasks,
@@ -122,6 +139,7 @@ func (c *Controller) UpdateUserSettings(ctx context.Context, req dto.UpdateUserS
 		LspAutoInstallLanguages:           req.LspAutoInstallLanguages,
 		LspServerConfigs:                  req.LspServerConfigs,
 		MarkdownPreviewByDefault:          req.MarkdownPreviewByDefault,
+		MarkdownPreviewWidth:              req.MarkdownPreviewWidth,
 		LspStatusLocation:                 req.LspStatusLocation,
 		SavedLayouts:                      req.SavedLayouts,
 		SidebarViews:                      req.SidebarViews,
@@ -163,6 +181,7 @@ func (c *Controller) UpdateUserSettings(ctx context.Context, req dto.UpdateUserS
 		QuickChatTabOrderByWorkspace:      req.QuickChatTabOrderByWorkspace,
 		KanbanHiddenStepIDs:               req.KanbanHiddenStepIDs,
 		WorkflowIDsWithAutoHideEmptySteps: req.WorkflowIDsWithAutoHideEmptySteps,
+		RepositoryPickerSort:              req.RepositoryPickerSort,
 		KanbanSort:                        req.KanbanSort,
 		KanbanPriorityFilterTokens:        req.KanbanPriorityFilterTokens,
 	})
@@ -182,8 +201,15 @@ func systemMetricsDisplayPatch(patch *dto.SystemMetricsDisplaySettingsPatch) *se
 		return nil
 	}
 	return &service.SystemMetricsDisplaySettingsPatch{
-		ShowInTopbar: patch.ShowInTopbar,
-		Simplified:   patch.Simplified,
+		ShowInTopbar:          patch.ShowInTopbar,
+		Simplified:            patch.Simplified,
+		SessionVisibility:     patch.SessionVisibility,
+		Labels:                patch.Labels,
+		Indicator:             patch.Indicator,
+		Rings:                 patch.Rings,
+		Values:                patch.Values,
+		SessionDetailsTrigger: patch.SessionDetailsTrigger,
+		CollectAllSessions:    patch.CollectAllSessions,
 	}
 }
 

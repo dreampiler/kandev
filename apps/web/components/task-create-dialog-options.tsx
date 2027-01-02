@@ -1,5 +1,6 @@
 "use client";
 
+import { useExecutorAvailability } from "@/hooks/domains/system/use-executor-policy";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAppStore, useAppStoreApi } from "@/components/state-provider";
@@ -23,20 +24,24 @@ import type {
   Executor,
   ExecutorProfile,
 } from "@/lib/types/http";
-import type { AvailableAgent } from "@/lib/types/http-agents";
 import type { AgentProfileOption } from "@/lib/state/slices";
 import { useAvailableAgents } from "@/hooks/domains/settings/use-available-agents";
 import { useFeature } from "@/hooks/domains/features/use-feature";
 import { isSelectableAgentProfile } from "@/lib/state/slices/settings/types";
-import { formatUserHomePath, truncateRepoPath } from "@/lib/utils";
+import { cn, formatUserHomePath, truncateRepoPath } from "@/lib/utils";
 import { getExecutorIcon } from "@/lib/executor-icons";
 import {
   executorProfileUnavailableReason,
+  executorProfilePolicyReason,
   localizedExecutorProviderMessage,
   executorProviderRetentionText,
 } from "@/lib/executor-provider-display";
 import { AgentLogo } from "@/components/agent-logo";
+import { advertisedModelIDs } from "@/lib/advertised-model-ids";
 import { getCapabilityWarning } from "@/lib/capability-warning";
+import { normalizeRecoveryEstimate } from "@/lib/session-recovery-summary";
+import { recoveryEstimateOutputText, recoveryWorkspaceLifetimeText } from "@/lib/recovery-display";
+import { ExecutorRecoveryEstimateInfo } from "@/components/executor-recovery-estimate";
 import { useTouchDrawer } from "@/hooks/use-compact-task-chrome";
 import { branchOptionValue, buildBranchKeywords } from "./branch-picker-options";
 import {
@@ -53,6 +58,7 @@ type OptionItem = {
   disabled?: boolean;
   disabledReason?: string;
   description?: string;
+  renderOptionAction?: () => React.ReactNode;
 };
 
 function ModelProbeWarning({ note }: { note: string }) {
@@ -189,16 +195,21 @@ export function useBranchOptions(branchOptionsRaw: Branch[]) {
   }, [branchOptionsRaw]);
 }
 
-// advertisedModelIDs returns the currently advertised model IDs for an agent
-// from the host-utility probe cache (empty when the probe has not landed).
-function advertisedModelIDs(availableAgents: AvailableAgent[], agentName: string): string[] {
-  const agent = availableAgents.find((a) => a.name === agentName);
-  return agent?.model_config?.available_models?.map((m) => m.id) ?? [];
+/** Drops the lock from the closed selector when the dialog already states the sign-in. */
+function warningForTrigger(
+  profile: AgentProfileOption,
+  warning: ReturnType<typeof getCapabilityWarning>,
+  coveredProfileId: string | undefined,
+) {
+  const covered = profile.id === coveredProfileId && profile.capability_status === "auth_required";
+  return covered ? null : warning;
 }
 
 export function useAgentProfileOptions(
   agentProfiles: AgentProfileOption[],
   context?: AgentProfileRecentUseContext,
+  /** A profile whose missing sign-in is already stated next to the trigger. */
+  signInCoveredProfileId?: string,
 ): OptionItem[] {
   const { t } = useTranslation();
   const { items: availableAgents } = useAvailableAgents();
@@ -240,14 +251,21 @@ export function useAgentProfileOptions(
           model: profile.model,
         });
       }
-      const renderProfileLabel = (modelProbeWarning: React.ReactNode) => (
+      const triggerWarning = warningForTrigger(profile, warning, signInCoveredProfileId);
+      const renderProfileLabel = (
+        modelProbeWarning: React.ReactNode,
+        shownWarning: typeof warning = warning,
+      ) => (
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="flex shrink-0 items-center justify-between gap-2">
             <span className="flex shrink-0 items-center gap-1.5">
               <AgentLogo agentName={profile.agent_name} className="shrink-0" />
               <span>{agentLabel}</span>
-              {warning && (
-                <warning.Icon className={`size-3.5 ${warning.color}`} title={warning.title} />
+              {shownWarning && (
+                <shownWarning.Icon
+                  className={`size-3.5 ${shownWarning.color}`}
+                  title={shownWarning.title}
+                />
               )}
               {modelProbeWarning}
             </span>
@@ -277,10 +295,19 @@ export function useAgentProfileOptions(
         renderTriggerLabel: () =>
           renderProfileLabel(
             modelProbeNote ? <ModelProbeWarningIndicator note={modelProbeNote} /> : null,
+            triggerWarning,
           ),
       };
     });
-  }, [agentProfiles, availableAgents, context, dynamicRoutingEnabled, recentProfileIds, t]);
+  }, [
+    agentProfiles,
+    availableAgents,
+    context,
+    dynamicRoutingEnabled,
+    recentProfileIds,
+    signInCoveredProfileId,
+    t,
+  ]);
 }
 
 export function useExecutorOptions(executors: Executor[]): OptionItem[] {
@@ -312,19 +339,34 @@ export function computeExecutorHint(
   executors: Executor[],
   executorId: string,
   repoCount: number,
+  sourceCount = repoCount,
+  folderCount = 0,
 ): string | null {
   const selectedExecutor = executors.find((e: Executor) => e.id === executorId);
-  if (selectedExecutor?.type === "worktree") {
+  if (!selectedExecutor) return null;
+  return executorHintForType(selectedExecutor.type, repoCount, sourceCount, folderCount);
+}
+
+function executorHintForType(
+  executorType: string,
+  repoCount: number,
+  sourceCount: number,
+  folderCount: number,
+): string | null {
+  if (sourceCount === 0) return t("task:executorHintScratch");
+  if (folderCount > 0 && repoCount === 0) return t("task:executorHintFolderOnly");
+  if (folderCount > 0) return t("task:executorHintMixedSources");
+  if (executorType === "worktree") {
     if (repoCount > 1) {
       return t("task:executorHintWorktreeMulti");
     }
     return t("task:executorHintWorktreeSingle");
   }
-  if (selectedExecutor?.type === "local_docker" || selectedExecutor?.type === "remote_docker") {
+  if (executorType === "local_docker" || executorType === "remote_docker") {
     return t("task:executorHintDocker");
   }
-  if (selectedExecutor?.type === "local" || selectedExecutor?.type === "local_pc")
-    return t("task:executorHintLocal");
+  if (executorType === "local" || executorType === "local_pc")
+    return t("task:executorHintLocal", { count: repoCount });
   return null;
 }
 
@@ -332,16 +374,19 @@ export function useExecutorHint(
   executors: Executor[],
   executorId: string,
   repoCount: number,
+  sourceCount = repoCount,
+  folderCount = 0,
 ): string | null {
   return useMemo(
-    () => computeExecutorHint(executors, executorId, repoCount),
-    [executors, executorId, repoCount],
+    () => computeExecutorHint(executors, executorId, repoCount, sourceCount, folderCount),
+    [executors, executorId, repoCount, sourceCount, folderCount],
   );
 }
 
 export type ExecutorProfileOptionItem = OptionItem & {
   executorType?: string;
   executorName?: string;
+  recoveryEstimate?: import("@/lib/types/http").RecoveryEstimate | null;
 };
 
 export type ExecutorProfileOptionsConfig = {
@@ -351,54 +396,163 @@ export type ExecutorProfileOptionsConfig = {
    * capability gates.
    */
   disabledReasonFor?: (profile: ExecutorProfile) => string | null;
+  /** Replaces inline recovery facts with an option-level disclosure action. */
+  showRecoveryEstimateAction?: boolean;
 };
+
+const POLICY_REASON_KEYS = {
+  deployment: "system:executorPolicyDeployment",
+  local_dependency: "system:executorPolicyDependency",
+  administrator: "system:executorPolicyUnavailable",
+} as const;
+
+function profileRecoveryEstimate(profile: ExecutorProfile) {
+  return normalizeRecoveryEstimate(profile.recovery_estimate);
+}
+
+type ExecutorProfileOptionContext = {
+  t: ReturnType<typeof useTranslation>["t"];
+  effective: NonNullable<NonNullable<ReturnType<typeof useExecutorAvailability>>["effective"]>;
+  disabledReasonFor?: (profile: ExecutorProfile) => string | null;
+  showRecoveryEstimateAction: boolean;
+};
+
+function renderExecutorProfileOptionLabel({
+  profile,
+  Icon,
+  executorLabel,
+  description,
+  recoveryDescription,
+  includeRecovery,
+  isTrigger = false,
+}: {
+  profile: ExecutorProfile;
+  Icon: ReturnType<typeof getExecutorIcon>;
+  executorLabel: string;
+  description?: string;
+  recoveryDescription: string | null;
+  includeRecovery: boolean;
+  isTrigger?: boolean;
+}) {
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-2">
+      <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 py-1">
+        <span className="flex min-w-0 items-center justify-between gap-2">
+          <span data-testid="executor-profile-option-name" className="min-w-0 flex-1 truncate">
+            {profile.name}
+          </span>
+          {executorLabel && !(isTrigger && executorLabel === profile.name) && (
+            <Badge
+              data-testid="executor-profile-option-provider"
+              aria-hidden={!isTrigger && executorLabel === profile.name}
+              variant="outline"
+              className={cn(
+                "hidden min-w-0 shrink-0 overflow-hidden text-xs sm:flex",
+                isTrigger ? "whitespace-nowrap" : "max-w-[35%] md:max-w-[40%]",
+              )}
+            >
+              <span className="block min-w-0 max-w-full truncate">{executorLabel}</span>
+            </Badge>
+          )}
+        </span>
+        {description && (
+          <span className="min-w-0 break-words text-xs text-muted-foreground">{description}</span>
+        )}
+        {includeRecovery && recoveryDescription && (
+          <span className="min-w-0 break-words text-[11px] text-muted-foreground">
+            {recoveryDescription}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
+
+function renderRecoveryEstimateAction(
+  profileName: string,
+  estimate: import("@/lib/types/http").RecoveryEstimate | null,
+  enabled: boolean,
+) {
+  if (!enabled || !estimate) return undefined;
+  return () => (
+    <ExecutorRecoveryEstimateInfo estimate={estimate} profileName={profileName} nested />
+  );
+}
+
+function buildExecutorProfileOption(
+  profile: ExecutorProfile,
+  context: ExecutorProfileOptionContext,
+): ExecutorProfileOptionItem {
+  const { t, effective, disabledReasonFor, showRecoveryEstimateAction } = context;
+  const Icon = getExecutorIcon(profile.executor_type ?? "local");
+  const providerUnavailableReason = executorProfileUnavailableReason(profile, t);
+  const source = executorProfilePolicyReason(profile, effective);
+  const policyReason = source ? t(POLICY_REASON_KEYS[source]) : null;
+  const disabledReason =
+    policyReason ?? providerUnavailableReason ?? disabledReasonFor?.(profile) ?? null;
+  const retentionText = executorProviderRetentionText(profile.provider, t);
+  const description = policyReason ?? providerUnavailableReason ?? retentionText ?? undefined;
+  const executorLabel = localizedExecutorProviderMessage(
+    profile.provider,
+    "display_name",
+    profile.provider?.display_name ?? profile.executor_name ?? "",
+    t,
+  );
+  const recoveryEstimate = profileRecoveryEstimate(profile);
+  const recoveryDescription = recoveryEstimate
+    ? [
+        recoveryWorkspaceLifetimeText(recoveryEstimate.workspace_lifetime, t),
+        recoveryEstimateOutputText(recoveryEstimate.output_recovery, t),
+      ].join(" · ")
+    : null;
+  const renderLabel = (includeRecovery: boolean, isTrigger = false) =>
+    renderExecutorProfileOptionLabel({
+      profile,
+      Icon,
+      executorLabel,
+      description,
+      recoveryDescription,
+      includeRecovery,
+      isTrigger,
+    });
+  return {
+    value: profile.id,
+    label: profile.name,
+    description,
+    recoveryEstimate,
+    executorType: profile.executor_type,
+    executorName: profile.executor_name,
+    disabled: !!disabledReason,
+    disabledReason: disabledReason ?? undefined,
+    renderLabel: () => renderLabel(!showRecoveryEstimateAction),
+    renderTriggerLabel: () => renderLabel(false, true),
+    renderOptionAction: renderRecoveryEstimateAction(
+      profile.name,
+      recoveryEstimate,
+      showRecoveryEstimateAction,
+    ),
+  };
+}
 
 export function useExecutorProfileOptions(
   allProfiles: ExecutorProfile[],
   config?: ExecutorProfileOptionsConfig,
 ): ExecutorProfileOptionItem[] {
   const { t } = useTranslation();
+  const effective = useExecutorAvailability()?.effective ?? {};
   const disabledReasonFor = config?.disabledReasonFor;
-  return useMemo(() => {
-    return allProfiles.map((profile) => {
-      const Icon = getExecutorIcon(profile.executor_type ?? "local");
-      const providerUnavailableReason = executorProfileUnavailableReason(profile, t);
-      const disabledReason = providerUnavailableReason ?? disabledReasonFor?.(profile) ?? null;
-      const retentionText = executorProviderRetentionText(profile.provider, t);
-      const description = providerUnavailableReason ?? retentionText ?? undefined;
-      const executorLabel = localizedExecutorProviderMessage(
-        profile.provider,
-        "display_name",
-        profile.provider?.display_name ?? profile.executor_name ?? "",
-        t,
-      );
-      return {
-        value: profile.id,
-        label: profile.name,
-        description,
-        executorType: profile.executor_type,
-        executorName: profile.executor_name,
-        disabled: !!disabledReason,
-        disabledReason: disabledReason ?? undefined,
-        renderLabel: () => (
-          <span className="flex min-w-0 flex-1 items-center gap-2">
-            <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-            <span className="flex min-w-0 flex-1 flex-col gap-0.5 py-1">
-              <span className="flex min-w-0 items-center justify-between gap-2">
-                <span className="truncate">{profile.name}</span>
-                {executorLabel && (
-                  <Badge variant="outline" className="shrink-0 text-xs">
-                    {executorLabel}
-                  </Badge>
-                )}
-              </span>
-              {description && (
-                <span className="truncate text-xs text-muted-foreground">{description}</span>
-              )}
-            </span>
-          </span>
-        ),
-      };
-    });
-  }, [allProfiles, disabledReasonFor, t]);
+  const showRecoveryEstimateAction = config?.showRecoveryEstimateAction ?? false;
+  return useMemo(
+    () =>
+      allProfiles.map((profile) =>
+        buildExecutorProfileOption(profile, {
+          t,
+          effective,
+          disabledReasonFor,
+          showRecoveryEstimateAction,
+        }),
+      ),
+    [allProfiles, disabledReasonFor, effective, showRecoveryEstimateAction, t],
+  );
 }

@@ -8,6 +8,8 @@ import { PageTopbar } from "@/components/page-topbar";
 import { AutomationEditor } from "@/components/automations/automation-editor";
 import { SettingsSaveProvider } from "@/components/settings/settings-save-provider";
 import { useAppStore } from "@/components/state-provider";
+import { useForegroundRefresh } from "@/hooks/use-foreground-refresh";
+import { useReconnectRefresh } from "@/hooks/use-reconnect-refresh";
 import { useRouter } from "@/lib/routing/client-router";
 import { cn } from "@/lib/utils";
 import { stopAutomationRun, updateTrigger } from "@/lib/api/domains/automation-api";
@@ -16,10 +18,16 @@ import { nextFiring } from "./automation-rows";
 import { RunsDrawer } from "./runs-drawer";
 import { RunsRail } from "./runs-rail";
 import { RunTranscript } from "./run-transcript";
+import {
+  AutomationCredentialErrorMessage,
+  parseAutomationCredentialRunError,
+} from "@/components/automations/automation-credential-error";
 import { isOpenRun } from "./run-status";
 import { AUTOMATIONS_HREF, runHref, type AutomationDetailTab } from "./runs-view";
 import { useAutomationActivity } from "./use-automation-activity";
 import { useLiveRefresh } from "./use-live-refresh";
+import { useAutomationChanged } from "./use-automation-changed";
+import { useAutomationRunRecorded } from "./use-automation-run-recorded";
 import { useRailWidth } from "./use-rail-width";
 import { useManualTrigger } from "./use-manual-trigger";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
@@ -43,6 +51,14 @@ function useWorkspaceGuard(automation: Automation | null, onLeave: () => void): 
   return foreign;
 }
 
+function isSessionlessCredentialFailure(run: AutomationRun): boolean {
+  return (
+    !run.session_id &&
+    !isOpenRun(run.status) &&
+    parseAutomationCredentialRunError(run.error_message) !== null
+  );
+}
+
 /**
  * The run the pane is showing. An explicit `?run=` wins; otherwise the newest,
  * because "what did it say last night" is the question this page exists for.
@@ -50,11 +66,19 @@ function useWorkspaceGuard(automation: Automation | null, onLeave: () => void): 
  * empty pane that reads as a broken link.
  */
 function selectRun(runs: AutomationRun[], requestedId: string | undefined): AutomationRun | null {
-  const openable = runs.filter((run) => Boolean(run.session_id));
-  if (openable.length === 0) return null;
-  const requested = requestedId ? openable.find((run) => run.id === requestedId) : undefined;
+  // A workspace owner may receive stop authority while the protected session
+  // identifier remains redacted. Keep that run selectable for its safe status
+  // and Stop control without opening its transcript.
+  const selectable = runs.filter(
+    (run) =>
+      Boolean(run.session_id) ||
+      (run.can_stop && isOpenRun(run.status)) ||
+      isSessionlessCredentialFailure(run),
+  );
+  if (selectable.length === 0) return null;
+  const requested = requestedId ? selectable.find((run) => run.id === requestedId) : undefined;
   if (requested) return requested;
-  return openable.reduce((newest, run) =>
+  return selectable.reduce((newest, run) =>
     Date.parse(run.created_at) > Date.parse(newest.created_at) ? run : newest,
   );
 }
@@ -112,17 +136,19 @@ function DetailHeader({
         <>
           {/* Waiting until tomorrow to find out whether a schedule works is the
               reason this sits on the reading surface and not only in settings. */}
-          <Button
-            variant="outline"
-            size="sm"
-            className="cursor-pointer text-xs"
-            onClick={runNow}
-            disabled={disabled}
-            data-testid="automation-run-now"
-          >
-            <IconPlayerPlay className="h-3.5 w-3.5" />
-            {triggering ? t("automations:starting") : t("automations:runNow")}
-          </Button>
+          {automation?.can_trigger_now ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="max-md:min-h-11 [@media(any-pointer:coarse)]:min-h-11 cursor-pointer text-xs"
+              onClick={runNow}
+              disabled={disabled}
+              data-testid="automation-run-now"
+            >
+              <IconPlayerPlay className="h-3.5 w-3.5" />
+              {triggering ? t("automations:starting") : t("automations:runNow")}
+            </Button>
+          ) : null}
           <Button
             variant="ghost"
             size="icon-sm"
@@ -150,6 +176,28 @@ function LoadError({ message, onRetry }: { message: string; onRetry: () => void 
       <p className="text-sm text-destructive">{message}</p>
       <Button variant="outline" size="sm" className="cursor-pointer" onClick={onRetry}>
         {t("automations:tryAgain")}
+      </Button>
+    </div>
+  );
+}
+
+/** A deleted automation cannot be retried, so the only way on is back to the list. */
+function AutomationMissing({ onLeave }: { onLeave: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className="flex flex-col items-center gap-3 px-4 py-16 text-center"
+      role="status"
+      data-testid="automation-missing"
+    >
+      <p className="text-sm text-muted-foreground">{t("automations:automationNoLongerExists")}</p>
+      <Button
+        variant="outline"
+        size="sm"
+        className="cursor-pointer [@media(pointer:coarse)]:min-h-11"
+        onClick={onLeave}
+      >
+        {t("automations:openAutomations")}
       </Button>
     </div>
   );
@@ -226,6 +274,7 @@ function ActivityView({
       </p>
     );
   }
+  const credentialError = parseAutomationCredentialRunError(selected.error_message);
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="automation-activity">
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 py-2">
@@ -237,7 +286,7 @@ function ActivityView({
             {t(statusLabelKey(selected.status))}
           </p>
         </div>
-        {isOpenRun(selected.status) && (
+        {isOpenRun(selected.status) && selected.can_stop && (
           <Button
             variant="destructive"
             size="sm"
@@ -256,15 +305,34 @@ function ActivityView({
           {t("automations:failedToStopRun", { error: stopError })}
         </p>
       )}
-      {/* Keyed on the exact session turn so selecting two runs in one shared
-          session remounts the conversation for the requested firing. */}
-      <RunTranscript
-        key={`${selected.session_id}:${selected.turn_id ?? ""}:${selected.id}`}
-        sessionId={selected.session_id ?? ""}
-        taskId={selected.task_id || null}
-        turnId={selected.turn_id}
-      />
+      {credentialError ? (
+        <div className="shrink-0 border-b border-border/60 px-4 py-3">
+          <AutomationCredentialErrorMessage error={credentialError} context="run" />
+        </div>
+      ) : null}
+      <RunConversation run={selected} />
     </div>
+  );
+}
+
+function RunConversation({ run }: { run: AutomationRun }) {
+  const { t } = useTranslation();
+  if (run.session_id) {
+    // Each firing in a shared session has its own transcript boundary.
+    return (
+      <RunTranscript
+        key={`${run.session_id}:${run.turn_id ?? ""}:${run.id}`}
+        sessionId={run.session_id}
+        taskId={run.task_id || null}
+        turnId={run.turn_id}
+      />
+    );
+  }
+  if (!isOpenRun(run.status)) return null;
+  return (
+    <p className={MUTED_NOTE} data-testid="automation-run-read-restricted">
+      {t("automations:credentialRunOwnerStopInfo")}
+    </p>
   );
 }
 
@@ -353,6 +421,27 @@ function DetailBody({
   );
 }
 
+function needsPolling({
+  foreign,
+  notFound,
+  openRuns,
+  hasVisibleOpenRun,
+  hasPendingRetries,
+  settling,
+  error,
+}: {
+  foreign: boolean;
+  notFound: boolean;
+  openRuns: number;
+  hasVisibleOpenRun: boolean;
+  hasPendingRetries: boolean;
+  settling: boolean;
+  error: string | null;
+}): boolean {
+  if (foreign || notFound) return false;
+  return openRuns > 0 || hasVisibleOpenRun || hasPendingRetries || settling || error != null;
+}
+
 export function AutomationDetailPage({
   automationId,
   tab,
@@ -363,8 +452,17 @@ export function AutomationDetailPage({
   runId?: string;
 }) {
   const router = useRouter();
-  const { automation, runs, openRuns, loading, error, refresh } =
-    useAutomationActivity(automationId);
+  const {
+    automation,
+    runs,
+    openRuns,
+    hasPendingRetries,
+    loading,
+    error,
+    notFound,
+    refresh,
+    refreshIfIdle,
+  } = useAutomationActivity(automationId);
   const { runNow, triggering, settling } = useManualTrigger(automationId, refresh);
   const enableSchedule = useCallback(
     async (triggerId: string) => {
@@ -385,7 +483,26 @@ export function AutomationDetailPage({
   // excludes some task/session states, but the rail still truthfully says
   // Running until the run query returns a terminal status.
   const hasVisibleOpenRun = runs.some((run) => isOpenRun(run.status));
-  useLiveRefresh(!foreign && (openRuns > 0 || hasVisibleOpenRun || settling), refresh);
+  useLiveRefresh(
+    needsPolling({
+      foreign,
+      notFound,
+      openRuns,
+      hasVisibleOpenRun,
+      hasPendingRetries,
+      settling,
+      error,
+    }),
+    refreshIfIdle,
+  );
+  // The active workspace is known before the first read settles, so a change
+  // committed during that read is not missed.
+  const activeWorkspaceId = useAppStore((state) => state.workspaces.activeId);
+  const eventWorkspaceId = foreign ? undefined : (activeWorkspaceId ?? automation?.workspace_id);
+  useAutomationChanged(eventWorkspaceId, automationId, refresh);
+  useAutomationRunRecorded(eventWorkspaceId, automationId, refresh);
+  useForegroundRefresh(refreshIfIdle, !foreign && !notFound, automationId);
+  useReconnectRefresh(refresh, !foreign && !notFound);
   const rail = useRailWidth();
   const { isMobile } = useResponsiveBreakpoint();
 
@@ -403,7 +520,8 @@ export function AutomationDetailPage({
         loading={loading}
         disabled={triggering || !automation || foreign}
       />
-      {error && <LoadError message={error} onRetry={refresh} />}
+      {notFound && <AutomationMissing onLeave={leaveForList} />}
+      {error && !notFound && <LoadError message={error} onRetry={refresh} />}
       {show && (
         <DetailBody
           automation={automation}

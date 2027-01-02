@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
 	"github.com/kandev/kandev/internal/agentruntime"
@@ -15,7 +16,7 @@ import (
 const (
 	taskEnvironmentRepoStatusActive  = "active"
 	taskEnvironmentRepoStatusFailed  = "failed"
-	taskEnvironmentRepoStatusDeleted = "deleted"
+	taskEnvironmentRepoStatusDeleted = models.TaskEnvironmentRepoStatusDeleted
 )
 
 // validateReuseEnvironmentInventory proves that every repository/branch slot
@@ -61,10 +62,20 @@ func (e *Executor) validateReuseEnvironmentInventoryWithIdentity(
 	} else if spec, ok := topLevelLaunchRepoSpec(req); ok {
 		specs = []RepoSpec{spec}
 	}
-	for _, spec := range specs {
-		if got := canonicalInventoryMatches(spec, rows, req.UseWorktree); got != 1 {
+	for index := range specs {
+		spec := &specs[index]
+		if canonicalInventoryMatches(*spec, rows, req.UseWorktree) == 0 {
+			repaired, err := e.repairSSHCloneBranchIdentity(ctx, req, env, spec, rows)
+			if err != nil {
+				return err
+			}
+			if repaired {
+				rows = env.Repos
+			}
+		}
+		if got := canonicalInventoryMatches(*spec, rows, req.UseWorktree); got != 1 {
 			return fmt.Errorf("%w: canonical workspace repository inventory has no matching entry for repository %q branch %q",
-				models.ErrWorkspaceReuseUnsafe, spec.RepositoryID, launchRepoBranchIdentitySlug(spec))
+				models.ErrWorkspaceReuseUnsafe, spec.RepositoryID, launchRepoBranchIdentitySlug(*spec))
 		}
 	}
 	return nil
@@ -340,6 +351,7 @@ func (e *Executor) reuseExistingEnvironment(ctx context.Context, req *LaunchAgen
 	if env == nil {
 		return
 	}
+	syncLaunchRequestEnvironmentPaths(req, env)
 	if env.ExecutorType != "" && env.ExecutorType != req.ExecutorType {
 		e.logger.Info("skipping task environment reuse: executor type changed",
 			zap.String("task_id", req.TaskID),
@@ -450,6 +462,14 @@ func extractContainerControlAuthTokenSecretID(metadata map[string]interface{}) s
 	}
 	secretID, _ := metadata[lifecycle.MetadataKeyContainerControlAuthSecret].(string)
 	return secretID
+}
+
+func extractSpritesTokenSecretID(metadata map[string]interface{}) string {
+	if metadata == nil {
+		return ""
+	}
+	secretID, _ := metadata[lifecycle.MetadataKeySpritesTokenSecret].(string)
+	return strings.TrimSpace(secretID)
 }
 
 type repositoryWorktreeKey struct {
@@ -609,15 +629,31 @@ func topLevelLaunchRepoSpec(req *LaunchAgentRequest) (RepoSpec, bool) {
 	}, true
 }
 
+// topLevelBranchIdentitySlug derives the branch slot key for a top-level
+// launch. A required-reuse Local or Local PC launch with no checkout or base
+// branch keeps whatever branch is already on disk, so the repository default
+// branch cannot name its slot. Every other launch falls back to the default.
 func topLevelBranchIdentitySlug(req *LaunchAgentRequest) string {
 	branch := req.CheckoutBranch
 	if branch == "" {
 		branch = req.BaseBranch
 	}
+	if branch == "" && topLevelLocalReuseKeepsCheckoutBranch(req) {
+		return ""
+	}
 	if branch == "" {
 		branch = req.DefaultBranch
 	}
 	return worktree.SanitizeBranchSlug(branch)
+}
+
+// topLevelLocalReuseKeepsCheckoutBranch reports whether a required-reuse Local
+// or Local PC launch keeps the checkout already on disk. Its branch identity
+// is untracked until an explicit checkout or base branch names one.
+func topLevelLocalReuseKeepsCheckoutBranch(req *LaunchAgentRequest) bool {
+	return req.WorkspaceReuseRequired && !req.UseWorktree &&
+		models.IsLocalWorkspaceExecutorType(req.ExecutorType) &&
+		req.CheckoutBranch == "" && req.BaseBranch == ""
 }
 
 func launchRepoBranchIdentitySlug(spec RepoSpec) string {

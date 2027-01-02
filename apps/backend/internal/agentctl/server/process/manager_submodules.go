@@ -262,7 +262,7 @@ func (m *Manager) reconcileWorkspaceTrackerGraph(
 	used := make(map[*WorkspaceTracker]struct{}, len(desiredTrackers))
 	for _, desired := range desiredTrackers {
 		identity := repositoryTrackerIdentity(desired.RepositoryName(), desired.workDir)
-		if existing := oldByIdentity[identity]; existing != nil {
+		if existing := oldByIdentity[identity]; canReuseRepositoryTracker(existing, desired) {
 			syncTrackerConfiguration(existing, desired, roots)
 			m.prepareTrackerComparisonTarget(existing, false)
 			desired.Stop()
@@ -341,11 +341,21 @@ func liveRepositoryTrackersByIdentity(trackers []*WorkspaceTracker) map[reposito
 	return byIdentity
 }
 
+func canReuseRepositoryTracker(existing, desired *WorkspaceTracker) bool {
+	if existing == nil || !existing.live() {
+		return false
+	}
+	// A tracker built before checkout writes the index has no usable git
+	// scope. Rescan must replace it once the rebuilt tracker has an index.
+	return existing.gitIndexPath != "" || desired.gitIndexPath == ""
+}
+
 func canReuseRootTracker(oldRoot, desiredRoot *WorkspaceTracker) bool {
 	return oldRoot.live() &&
 		repositoryTrackerIdentity(oldRoot.RepositoryName(), oldRoot.workDir) ==
 			repositoryTrackerIdentity(desiredRoot.RepositoryName(), desiredRoot.workDir) &&
-		oldRoot.suppressGitPublication == desiredRoot.suppressGitPublication
+		oldRoot.suppressGitPublication == desiredRoot.suppressGitPublication &&
+		(oldRoot.gitIndexPath != "" || desiredRoot.gitIndexPath == "")
 }
 
 // installWorkspaceTrackerGraph publishes a replacement graph and moves
@@ -448,6 +458,35 @@ func (m *Manager) discoverSubmoduleTrackers(
 	workspaceRoot string,
 	depth int,
 ) []*WorkspaceTracker {
+	if parent == nil {
+		return nil
+	}
+	if parent.gitIndexPath == "" {
+		_, gitEntryErr := os.Lstat(filepath.Join(parent.workDir, ".git"))
+		if errors.Is(gitEntryErr, os.ErrNotExist) {
+			m.logger.Debug("submodule discovery skipped for non-repository tracker",
+				zap.String("repository_name", parent.RepositoryName()),
+				zap.String("path", parent.workDir),
+				zap.String("operation", "submodule_discovery"))
+			return nil
+		}
+		if gitEntryErr != nil {
+			m.logger.Warn("could not inspect Git metadata for submodule discovery",
+				zap.String("repository_name", parent.RepositoryName()),
+				zap.String("path", parent.workDir),
+				zap.String("error_class", fsdiagnostics.ErrorClass(gitEntryErr)),
+				zap.String("operation", "submodule_discovery"))
+			return nil
+		}
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		m.logger.Debug("submodule discovery canceled",
+			zap.String("repository_name", parent.RepositoryName()),
+			zap.String("path", parent.workDir),
+			zap.String("error_class", fsdiagnostics.ErrorClass(ctx.Err())),
+			zap.String("operation", "submodule_discovery"))
+		return nil
+	}
 	if depth >= maxSubmoduleDiscoveryDepth {
 		m.logger.Warn("submodule discovery depth limit reached",
 			append([]zap.Field{
@@ -459,12 +498,16 @@ func (m *Manager) discoverSubmoduleTrackers(
 	}
 	paths, err := listGitlinkPaths(ctx, parent.workDir, "HEAD")
 	if err != nil {
-		m.logger.Warn("could not discover submodules",
-			append([]zap.Field{
-				zap.String("repository_name", parent.RepositoryName()),
-				zap.String("path", parent.workDir),
-				zap.Error(err),
-			}, submoduleDiagnosticFields(err)...)...)
+		fields := append([]zap.Field{
+			zap.String("repository_name", parent.RepositoryName()),
+			zap.String("path", parent.workDir),
+			zap.Error(err),
+		}, submoduleDiagnosticFields(err)...)
+		if errors.Is(err, context.Canceled) {
+			m.logger.Debug("submodule discovery canceled", fields...)
+		} else {
+			m.logger.Warn("could not discover submodules", fields...)
+		}
 		return nil
 	}
 	parentAnchor, _ := parent.ResolveBaseAnchor(ctx)
@@ -482,12 +525,16 @@ func (m *Manager) discoverSubmoduleTrackers(
 		if parentAnchor != "" {
 			anchor, err = gitlinkCommitAt(ctx, parent.workDir, parentAnchor, relativePath)
 			if err != nil {
-				m.logger.Warn("could not resolve submodule comparison anchor",
-					append([]zap.Field{
-						zap.String("repository_name", name),
-						zap.String("parent_anchor", parentAnchor),
-						zap.Error(err),
-					}, submoduleDiagnosticFields(err)...)...)
+				fields := append([]zap.Field{
+					zap.String("repository_name", name),
+					zap.String("parent_anchor", parentAnchor),
+					zap.Error(err),
+				}, submoduleDiagnosticFields(err)...)
+				if errors.Is(err, context.Canceled) {
+					m.logger.Debug("submodule comparison anchor resolution canceled", fields...)
+				} else {
+					m.logger.Warn("could not resolve submodule comparison anchor", fields...)
+				}
 			}
 		}
 		child.SetComparisonAnchor(anchor)
@@ -552,7 +599,7 @@ func (m *Manager) initializedSubmodulePath(workspaceRoot, parentPath, relativePa
 		return "", false
 	}
 	if resolveGitIndexPath(childPath) == "" {
-		m.logger.Warn("submodule discovery rejected uninitialized child",
+		m.logger.Warn("submodule discovery could not resolve child Git index",
 			append([]zap.Field{zap.String("path", childPath)}, submoduleDiagnosticFields(nil)...)...)
 		return "", false
 	}

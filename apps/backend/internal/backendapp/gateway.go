@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -19,6 +20,7 @@ import (
 	"github.com/kandev/kandev/internal/entityrefs"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
+	"github.com/kandev/kandev/internal/events/occurrence"
 	gateways "github.com/kandev/kandev/internal/gateway/websocket"
 	"github.com/kandev/kandev/internal/github"
 	"github.com/kandev/kandev/internal/gitlab"
@@ -124,10 +126,9 @@ func provideGateway(
 	notificationSettings commonconfig.NotificationsConfig,
 	dataDir string,
 	registerCleanup func(func() error),
-	lspContinuityEnabled bool,
 	acquireSessionFence func(string) func(),
 	webhookPrivateNetworksAllowed bool,
-	lspMaxConnections ...int,
+	lspMaxConnections int,
 ) (*gateways.Gateway, *notificationservice.Service, *notificationcontroller.Controller, *terminalservice.Service, error) {
 	gateway, err := gateways.Provide(log)
 	if err != nil {
@@ -143,6 +144,9 @@ func provideGateway(
 			ptyBackend = terminalservice.NewInteractiveRunnerBackend(lifecycleMgr.GetInteractiveRunner())
 		}
 		terminalSvc = terminalservice.New(terminalRepo, ptyBackend, log)
+		if lifecycleMgr != nil {
+			terminalSvc.SetRemoteShellResolver(lifecycleMgr.ExistingTerminalClient)
+		}
 		if taskRepo != nil {
 			terminalSvc.SetTaskEnvironmentReader(taskRepo)
 		}
@@ -158,13 +162,10 @@ func provideGateway(
 		if terminalSvc != nil {
 			gateway.SetTerminalService(terminalSvc)
 		}
-		gateway.SetLSPHandler(lifecycleMgr, userSvc, lspMaxConnections...)
-		if lspContinuityEnabled {
-			gateway.LSPHandler.EnableContinuity(acquireSessionFence, eventBus)
-			orchestratorSvc.SetLSPLeaseLifecycle(gateway.LSPHandler)
-			if registerCleanup != nil {
-				registerCleanup(gateway.LSPHandler.Close)
-			}
+		gateway.SetLSPHandler(lifecycleMgr, userSvc, lspMaxConnections, acquireSessionFence, eventBus)
+		orchestratorSvc.SetLSPLeaseLifecycle(gateway.LSPHandler)
+		if registerCleanup != nil {
+			registerCleanup(gateway.LSPHandler.Close)
 		}
 		gateway.SetVscodeProxy(lifecycleMgr)
 		gateway.SetPortProxy(lifecycleMgr)
@@ -206,6 +207,9 @@ func provideGateway(
 
 		workspaceFileHandlers := agenthandlers.NewWorkspaceFileHandlers(lifecycleMgr, log, taskRepo)
 		workspaceFileHandlers.RegisterHandlers(gateway.Dispatcher)
+
+		taskEnvironmentHandlers := agenthandlers.NewTaskEnvironmentHandlers(lifecycleMgr, lifecycleMgr, taskSvc, log)
+		taskEnvironmentHandlers.RegisterHandlers(gateway.Dispatcher)
 
 		shellHandlers := agenthandlers.NewShellHandlers(lifecycleMgr, scriptSvc, log)
 		if terminalSvc != nil {
@@ -313,7 +317,19 @@ func provideGateway(
 	}
 
 	go gateway.Hub.Run(processRuntimeContext(ctx))
-	gateways.RegisterTaskNotifications(ctx, eventBus, gateway.Hub, log)
+	taskNotifications := gateways.RegisterTaskNotifications(ctx, eventBus, gateway.Hub, log)
+	if taskSvc != nil {
+		var modeMu sync.Mutex
+		gateway.Hub.AddSessionModeListener(func(sessionID string, _ gateways.SessionMode) {
+			// Listeners run outside the hub lock, so a delivered mode can be
+			// obsolete. Apply the current one, one transition at a time.
+			modeMu.Lock()
+			defer modeMu.Unlock()
+			taskSvc.SetTimelineSubscribed(sessionID, gateway.Hub.GetSessionMode(sessionID) != gateways.SessionModePaused)
+		})
+		taskNotifications.SetProtectedTaskLookup(taskSvc.IsProtectedAutomationTask)
+		taskNotifications.SetProtectedAutomationRunLookup(taskSvc.IsProtectedAutomationRun)
+	}
 	if taskRepo != nil && eventBus != nil {
 		var loadPullRequests statussummary.PullRequestLoader
 		if githubSvc != nil {
@@ -385,6 +401,20 @@ func provideGateway(
 					return nil, err
 				}
 				return statussummary.CompletionGateSummaryFromSnapshot(gate), nil
+			},
+			LoadWorkflowCompletion: func(ctx context.Context, taskID string) (*statussummary.WorkflowCompletionSummary, error) {
+				evaluation, err := taskRepo.GetCurrentWorkflowCompletionEvaluation(ctx, taskID)
+				if err != nil {
+					return nil, err
+				}
+				if summary := statussummary.WorkflowCompletionSummaryFromEvaluation(evaluation); summary != nil {
+					return summary, nil
+				}
+				wait, err := taskRepo.GetCurrentWorkflowWaitForTask(ctx, taskID)
+				if err != nil {
+					return nil, err
+				}
+				return statussummary.WorkflowCompletionSummaryFromWait(wait), nil
 			},
 			LoadQuotaWait: func(ctx context.Context, taskID string) (*statussummary.QuotaWaitSummary, error) {
 				return loadTaskQuotaWait(ctx, taskRepo, taskID)
@@ -868,20 +898,7 @@ func isErrorTerminatedTurnCompletion(data map[string]interface{}) bool {
 }
 
 func clarificationNotificationOccurrence(data map[string]interface{}) (taskID, sessionID, pendingID string, ok bool) {
-	if data["type"] != "clarification_request" || data["requests_input"] != true || data["author_type"] != "agent" {
-		return "", "", "", false
-	}
-	metadata, metadataOK := data["metadata"].(map[string]interface{})
-	pendingID, pendingOK := metadata["pending_id"].(string)
-	if !metadataOK || !pendingOK || pendingID == "" {
-		return "", "", "", false
-	}
-	taskID, taskOK := data["task_id"].(string)
-	sessionID, sessionOK := data["session_id"].(string)
-	if !taskOK || !sessionOK || taskID == "" || sessionID == "" {
-		return "", "", "", false
-	}
-	return taskID, sessionID, pendingID, true
+	return occurrence.ClarificationNotification(data)
 }
 
 type createdChangeAssociationRouter struct {

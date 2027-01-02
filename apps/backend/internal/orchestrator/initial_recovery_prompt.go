@@ -49,6 +49,13 @@ func (s *Service) prepareInitialRecoveryPrompt(
 	if task == nil || task.IsEphemeral {
 		return nil, nil
 	}
+	if session.IsAdHoc() || (submission != nil && submission.DirectPrompt) {
+		if submission == nil {
+			return nil, nil
+		}
+		content, refs := s.applyDirectPromptReferenceContext(ctx, submission.Content, session.IsPassthrough, "", false)
+		return &initialRecoveryPromptPlan{receipt: &initialRecoveryPrompt{content: content, referenceContext: refs, planMode: submission.PlanMode}}, nil
+	}
 	if submission != nil {
 		explicitLaunch := false
 		if raw, ok := session.Metadata[models.SessionMetaKeyInitialPromptExplicitLaunch].(bool); ok {
@@ -239,6 +246,14 @@ func (s *Service) initialRecoveryWorkflowBinding(
 ) (*models.CeilingWorkflowEntryBinding, error) {
 	if task == nil || step == nil || step.ID == "" {
 		return nil, nil
+	}
+	if step.SessionTarget != nil && step.SessionTarget.Kind == wfmodels.WorkflowSessionTargetInitial {
+		if _, routePresent := models.LoadWorkflowSessionRoute(task.Metadata); !routePresent {
+			snapshot, available := models.LoadWorkflowInitialSessionSnapshot(task.Metadata)
+			if !available || snapshot.SessionID != sessionID {
+				return nil, fmt.Errorf("%w: workflow destination session changed", ErrCeilingLaunchSuperseded)
+			}
+		}
 	}
 	if route, ok := models.LoadWorkflowSessionRoute(task.Metadata); ok &&
 		route.DestinationStepID != "" && route.DestinationStepID != step.ID {

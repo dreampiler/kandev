@@ -4,8 +4,10 @@ import {
   DEFAULT_SCALE,
   calculateMermaidFitScale,
   getElementContentWidth,
+  observeContentWidth,
   reportMermaidRenderFailure,
   sanitizeMermaidCode,
+  scrollbarFrameAllowance,
   selectMermaidSource,
 } from "./mermaid-utils";
 
@@ -130,6 +132,52 @@ describe("calculateMermaidFitScale", () => {
   });
 });
 
+describe("scrollbarFrameAllowance", () => {
+  it("ignores sub-pixel overflow from rounding", () => {
+    expect(
+      scrollbarFrameAllowance({
+        drawingWidth: 1201,
+        scale: DEFAULT_SCALE,
+        viewportWidth: 900,
+        scrollbarHeight: 15,
+      }),
+    ).toBe(0);
+  });
+
+  it("adds nothing when the drawing fits at its initial scale", () => {
+    expect(
+      scrollbarFrameAllowance({
+        drawingWidth: 800,
+        scale: DEFAULT_SCALE,
+        viewportWidth: 900,
+        scrollbarHeight: 15,
+      }),
+    ).toBe(0);
+  });
+
+  it("reserves the classic scrollbar height when the drawing still overflows at the minimum scale", () => {
+    expect(
+      scrollbarFrameAllowance({
+        drawingWidth: 4000,
+        scale: 0.1,
+        viewportWidth: 300,
+        scrollbarHeight: 15,
+      }),
+    ).toBe(15);
+  });
+
+  it("adds nothing for overlay scrollbars that take no layout space", () => {
+    expect(
+      scrollbarFrameAllowance({
+        drawingWidth: 4000,
+        scale: 0.1,
+        viewportWidth: 300,
+        scrollbarHeight: 0,
+      }),
+    ).toBe(0);
+  });
+});
+
 describe("getElementContentWidth", () => {
   it("subtracts horizontal padding from the element client width", () => {
     const el = document.createElement("div");
@@ -215,6 +263,24 @@ describe("sanitizeMermaidCode", () => {
     const input = "flowchart TD\n  A[First; second] --> B";
 
     expect(sanitizeMermaidCode(input)).toBe(input);
+  });
+});
+
+describe("sanitizeMermaidCode metadata", () => {
+  // @covers AC-UI-MERMAID-RENDERING-001.5
+  it.each([
+    String.raw`---
+title: "Request \"[GET /api] |a/b| (x/y)\""
+---`,
+    String.raw`%%{init: {
+      "themeVariables": {"fontFamily": "Request \"[GET /api] |a/b| (x/y)\""}
+    }}%%`,
+  ])("preserves escaped quotes in Mermaid metadata %s", async (metadata) => {
+    const input = metadata + '\nflowchart LR\n  A -->|"calls"| B -->|a/b| C';
+    await expect(validateMermaidSource(input)).resolves.toBe(true);
+    const output = sanitizeMermaidCode(input);
+    expect(output).toBe(metadata + '\nflowchart LR\n  A -->|"calls"| B -->|"a/b"| C');
+    await expect(validateMermaidSource(output)).resolves.toBe(true);
   });
 });
 
@@ -322,6 +388,54 @@ describe("sanitizeMermaidCode labels", () => {
 
     expect(sanitizeMermaidCode(input)).toBe(input);
   });
+
+  // @covers AC-UI-MERMAID-RENDERING-001.5
+  it("preserves chained edge labels after a quoted label", async () => {
+    for (const secondLabel of ['"runs"', "runs"]) {
+      const input = `flowchart LR\n  A -->|"calls"| B -->|${secondLabel}| C`;
+
+      await expect(validateMermaidSource(input)).resolves.toBe(true);
+      const output = sanitizeMermaidCode(input);
+      expect(output).toBe(input);
+      await expect(validateMermaidSource(output)).resolves.toBe(true);
+    }
+  });
+
+  // @covers AC-UI-MERMAID-RENDERING-001.5
+  it("preserves quoted edge labels with pipes and quotes a later slash label", async () => {
+    const input = 'flowchart LR\n  A -->|"calls|more"| B -->|a/b| C';
+    const expected = 'flowchart LR\n  A -->|"calls|more"| B -->|"a/b"| C';
+
+    const output = sanitizeMermaidCode(input);
+    expect(output).toBe(expected);
+    await expect(validateMermaidSource(output)).resolves.toBe(true);
+    expect(sanitizeMermaidCode(output)).toBe(expected);
+  });
+});
+
+describe("sanitizeMermaidCode edge label backslashes", () => {
+  // @covers AC-UI-MERMAID-RENDERING-001.5
+  it("preserves a quoted edge label ending in a literal backslash", async () => {
+    const input = 'flowchart LR\n  A -->|"C:\\"| B -->|runs| C';
+
+    await expect(validateMermaidSource(input)).resolves.toBe(true);
+    const output = sanitizeMermaidCode(input);
+    expect(output).toBe(input);
+    await expect(validateMermaidSource(output)).resolves.toBe(true);
+    expect(sanitizeMermaidCode(output)).toBe(input);
+  });
+
+  // @covers AC-UI-MERMAID-RENDERING-001.5
+  it("quotes a later slash label after a quoted label with a literal trailing backslash", async () => {
+    const input = 'flowchart LR\n  A -->|"calls"| B -->|"C:\\"| C -->|a/b| D -->|"done"| E';
+    const expected = 'flowchart LR\n  A -->|"calls"| B -->|"C:\\"| C -->|"a/b"| D -->|"done"| E';
+
+    await expect(validateMermaidSource(input)).resolves.toBe(true);
+    const output = sanitizeMermaidCode(input);
+    expect(output).toBe(expected);
+    await expect(validateMermaidSource(output)).resolves.toBe(true);
+    expect(sanitizeMermaidCode(output)).toBe(expected);
+  });
 });
 
 describe("reportMermaidRenderFailure", () => {
@@ -353,5 +467,42 @@ describe("reportMermaidRenderFailure", () => {
     reportMermaidRenderFailure(new Error("Parse error"), source, source);
 
     expect(consoleError).toHaveBeenCalledWith(expect.not.stringContaining("Normalized diagram:"));
+  });
+});
+
+describe("observeContentWidth", () => {
+  it("reports each content width change and disconnects on teardown", () => {
+    const callbacks: Array<() => void> = [];
+    const disconnect = vi.fn();
+    class FakeResizeObserver {
+      constructor(callback: () => void) {
+        callbacks.push(callback);
+      }
+      observe() {}
+      disconnect() {
+        disconnect();
+      }
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+    // The test page has no layout width, so the width is controlled directly.
+    let width = 300;
+    const element = document.createElement("div");
+    Object.defineProperty(element, "clientWidth", { get: () => width });
+    const onChange = vi.fn();
+    try {
+      const stop = observeContentWidth(element, onChange);
+
+      callbacks[0]?.();
+      expect(onChange).not.toHaveBeenCalled();
+
+      width = 400;
+      callbacks[0]?.();
+      expect(onChange).toHaveBeenCalledTimes(1);
+
+      stop();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -10,7 +10,7 @@ Use the narrowest test that proves a rule, then cover the real boundary when beh
 ## Quick path
 
 1. Format the changed files and run the focused package or Vitest test for the changed rule.
-2. For Go lint, use the changed-package hook below. Use broader local checks when the affected boundary requires them.
+2. Group Go tests that share a package and build configuration. Use the manual lint check below for diagnosis or missing CI coverage.
 3. Add Playwright coverage for every `apps/web/` behavior change.
 4. Run PostgreSQL, container, real-agent, or desktop layers only when the change crosses that boundary.
 
@@ -27,21 +27,29 @@ make lint
 
 `make test` runs backend, web, CLI, and repository-script tests. By default, it does **not** run browser Playwright, PostgreSQL-backed cases, real agent adapters, Sprites, real container executors, or a live Tauri launch. PostgreSQL cases do run when `KANDEV_TEST_POSTGRES_DSN` is supplied.
 
-Use `make test-e2e` for the browser suite. It builds the backend and web app before Playwright. Every change under `apps/web/` must add or update a Playwright scenario.
+Use `make test-e2e` for the browser suite. It builds the backend and web app before Playwright. During development, select the journeys affected by UI behavior changes.
 
 ## Local Go lint
 
-The commit hook lints the complete packages containing staged Go files. To check specific changed files from the repository root:
+Normal commits run `gofmt` on staged backend Go files. PR CI runs
+`golangci-lint` in Backend Static Checks. Check that the job ran for your
+revision. For local diagnosis, run the manual check from the repository
+root with the files whose packages you want to lint.
 
 ```bash
 bash scripts/lint-go-changed apps/backend/internal/common/gitref/gitref.go
 ```
 
-For a committed PR diff, use `pre-commit run go-lint --from-ref <base-sha> --to-ref HEAD`. If the PR targets another branch, set `kandev.lintBaseRef` to its local remote-tracking ref so the wrapper uses the correct comparison base.
+For a committed PR diff, use `pre-commit run --hook-stage manual go-lint --from-ref <base-sha> --to-ref HEAD`. If the PR targets another branch, set `kandev.lintBaseRef` to its local remote-tracking ref so the wrapper uses the correct comparison base.
 
-The wrapper defaults to `GOMEMLIMIT=3GiB`, `GOMAXPROCS=2`, two lint CPUs, and two Go build workers. Explicit environment values and `GOFLAGS=-p=N` override those defaults; other Go flags are preserved. The memory setting is a soft target for each Go process, not a limit on the combined process tree.
+The manual lint timeout defaults to five minutes. On a constrained host,
+set `KANDEV_GO_LINT_TIMEOUT=15m` for one run. Accepted values range from
+`1m` through `30m`. Check for active jobs before retrying. Queue time outside
+the linter can extend elapsed time beyond this setting.
 
-Run lint and race/build suites sequentially. CI retains full-backend lint coverage. `make lint` and `make lint-backend` still select the entire backend; use OS-level resource limits covering subprocesses when running a full local scan. `--new-from-rev` filters reported findings and does not narrow the packages analyzed.
+The wrapper defaults to `GOMEMLIMIT=3GiB` and sets `GOMAXPROCS`, lint CPUs, and Go build workers to the number of online CPUs, up to eight. Set `GOMAXPROCS=2` on a machine with little memory. Explicit environment values and `GOFLAGS=-p=N` override those defaults; other Go flags are preserved. The memory setting is a soft target for each Go process, not a limit on the combined process tree.
+
+Run lint and race/build suites sequentially. PR CI lints the packages you changed, plus the e2e-tagged harness. It lints the whole backend when `.golangci.yml`, `go.mod` or `go.sum` changes, as do `main`, merge-queue and manual runs. `make lint` and `make lint-backend` still select the entire backend; use OS-level resource limits covering subprocesses when running a full local scan. `--new-from-rev` filters reported findings and does not narrow the packages analyzed.
 
 ## Backend tests
 
@@ -55,7 +63,7 @@ CGO_ENABLED=1 go test -tags fts5 ./internal/agent/runtime/lifecycle -run TestNam
 
 Use temporary databases and directories, `httptest`, fake clocks/providers, and existing fixtures. Test validation and state transitions at the service layer, malformed transport input at handlers, and retry/cancellation/status at background boundaries.
 
-A persistence change needs fresh-schema, replay, and representative old-row coverage. PostgreSQL tests read `KANDEV_TEST_POSTGRES_DSN`; CI starts PostgreSQL 16 and gives tests isolated schemas. Run that path when SQL, rebinding, migrations, or backend startup changes.
+A persistence change needs fresh-schema, replay, and representative old-row coverage. PostgreSQL tests read `KANDEV_TEST_POSTGRES_DSN`; CI starts PostgreSQL 16 and gives tests isolated schemas. Run that path when SQL, rebinding, migrations, or backend startup changes. The PostgreSQL 16 jobs run only tests whose source can reach that variable or whose name contains `Postgres`; in the listed packages, read it directly or through `internal/testutil` rather than building the name at run time.
 
 ## Web and CLI tests
 
@@ -104,12 +112,15 @@ Projects in `apps/web/e2e/playwright.config.ts` are:
 
 | Project | Scope |
 |---|---|
-| `routing` | Office routing cases that restart the backend with distinct provider configuration |
+| `dynamic-routing` | Desktop multi-provider dynamic-routing, rollout, workflow, utility, and Office execution-profile specs that restart the backend with distinct provider configuration |
+| `dynamic-routing-mobile` | Pixel 5 dynamic-routing and Office execution-profile specs |
 | `chromium` | Main desktop-browser journeys |
 | `mobile-chrome` | Pixel 5 responsive browser journeys, not a native mobile app |
 | `containers` | Real Docker executor and Docker-hosted SSH target; selectable directly and skipped without Docker |
 
-The root `make test-e2e` target runs the managed runner once per declared project (`routing`, `auth`, `chromium`, `mobile-chrome`, `containers`), so it covers the same projects Playwright would run unscoped. The managed `pnpm e2e:run` command defaults to `chromium`; select another project explicitly.
+The root `make test-e2e` target runs the managed runner once per declared project (`dynamic-routing`, `dynamic-routing-mobile`, `auth`, `chromium`, `mobile-chrome`, `containers`), so it covers the same projects Playwright would run unscoped. The managed `pnpm e2e:run` command defaults to `chromium`; select another project explicitly.
+
+Full review runs skip some mobile specs only when a pull request includes a non-test backend Go change and every changed path is backend, plugin SDK, documentation or release-note content. A mobile spec is skipped only when the run schedules its desktop twin, the same file name without `mobile-`. Runs on `main` keep all of them.
 
 Run container-backed cases explicitly:
 

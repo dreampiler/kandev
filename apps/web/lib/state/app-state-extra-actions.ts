@@ -1,3 +1,4 @@
+import type { PRAttentionSliceActions } from "./slices/pr-attention/types";
 import type { UISliceActions as UIA } from "./slices/ui/types";
 import type {
   SystemSliceActions,
@@ -12,8 +13,7 @@ import type {
   OfficeSliceActions,
   PluginsSliceActions,
   ReviewSliceActions,
-  NeedsYouInboxSliceActions,
-  FailedInboxSliceActions,
+  InboxSliceActions,
   PreviewFeedbackSliceActions,
   InboxHistorySliceActions,
 } from "./slices";
@@ -40,7 +40,7 @@ export type AppStateExtraActions = Pick<
   CoordinatorsSliceActions &
   PluginsSliceActions &
   ReviewSliceActions &
-  NeedsYouInboxSliceActions &
-  FailedInboxSliceActions &
+  InboxSliceActions &
+  PRAttentionSliceActions &
   InboxHistorySliceActions &
   PreviewFeedbackSliceActions;

@@ -235,6 +235,24 @@ describe("agent-generated task title defaults", () => {
   });
 });
 
+// @covers AC-UI-IGNORED-FILES-VISIBILITY-001.2
+describe("ignored files preference defaults", () => {
+  it("defaults Changes off and Files on", () => {
+    const fields = buildCoreFields({});
+    expect(fields.changesPanelShowIgnored).toBe(false);
+    expect(fields.filesPanelShowIgnored).toBe(true);
+  });
+
+  it("preserves explicit choices", () => {
+    const fields = buildCoreFields({
+      changes_panel_show_ignored: true,
+      files_panel_show_ignored: false,
+    });
+    expect(fields.changesPanelShowIgnored).toBe(true);
+    expect(fields.filesPanelShowIgnored).toBe(false);
+  });
+});
+
 // @covers AC-UI-PROMPT-SUGGEST-001.1
 describe("prompt suggestion preference defaults", () => {
   it("defaults the switch to disabled", () => {
@@ -327,11 +345,30 @@ describe("buildCoreFields", () => {
     expect(parseSystemMetricsDisplay({ show_in_topbar: true, simplified: true } as never)).toEqual({
       showInTopbar: true,
       simplified: true,
+      sessionVisibility: "active",
+      indicator: "icons",
+      rings: false,
+      values: true,
+      sessionDetailsTrigger: "click",
+      collectAllSessions: true,
     });
     expect(parseSystemMetricsDisplay(undefined)).toEqual({
       showInTopbar: false,
       simplified: false,
+      sessionVisibility: "active",
+      indicator: "labels",
+      rings: true,
+      values: true,
+      sessionDetailsTrigger: "click",
+      collectAllSessions: true,
     });
+
+    expect(
+      parseSystemMetricsDisplay({ session_visibility: "off" } as never).sessionVisibility,
+    ).toBe("off");
+    const labels = { cpu: "CPU", memory: "", disk: "D" };
+    expect(parseSystemMetricsDisplay({ labels } as never).labels).toEqual(labels);
+    expect(parseSystemMetricsDisplay({ labels: null } as never).labels).toBeUndefined();
   });
 
   it("maps portable app status bar order", () => {
@@ -413,6 +450,37 @@ describe("buildCoreFields", () => {
   });
 });
 
+it("parses the values preference with an on default", () => {
+  expect(parseSystemMetricsDisplay({ values: false } as never).values).toBe(false);
+  expect(parseSystemMetricsDisplay(undefined).values).toBe(true);
+});
+
+it("normalizes indicator, rings and details trigger preferences", () => {
+  expect(parseSystemMetricsDisplay({ collect_all_sessions: false } as never)).toMatchObject({
+    collectAllSessions: false,
+  });
+  expect(
+    parseSystemMetricsDisplay({
+      indicator: "none",
+      rings: false,
+      values: false,
+      session_details_trigger: "hover",
+    } as never),
+  ).toMatchObject({
+    indicator: "none",
+    rings: false,
+    values: false,
+    sessionDetailsTrigger: "hover",
+  });
+  expect(
+    parseSystemMetricsDisplay({
+      simplified: false,
+      indicator: "icons",
+      rings: true,
+    } as never),
+  ).toMatchObject({ indicator: "icons", rings: true });
+});
+
 describe("buildCoreFields task-create last-used mapping", () => {
   it("does not mark an empty task-create last-used object as synced", () => {
     const settings = {
@@ -426,6 +494,7 @@ describe("buildCoreFields task-create last-used mapping", () => {
       agentProfileId: null,
       executorProfileId: null,
       workflowIdsByWorkspace: {},
+      workspaceSourcesByWorkspace: {},
       synced: false,
     });
   });
@@ -463,8 +532,47 @@ describe("buildCoreFields task-create last-used mapping", () => {
         "workspace-1": "workflow-1",
         "workspace-2": "workflow-2",
       },
+      workspaceSourcesByWorkspace: {},
       synced: true,
     });
+  });
+});
+
+describe("Quick Chat remembered setup mapping", () => {
+  it("maps bindings and ordered sources while retaining an explicit empty source list", () => {
+    const result = buildCoreFields({
+      quick_chat_last_used_by_workspace: {
+        "workspace-1": {
+          agent_profile_id: "agent-1",
+          executor_id: "executor-1",
+          executor_profile_id: "profile-1",
+          workspace_sources: [],
+        },
+      },
+    });
+
+    expect(result.quickChatLastUsedByWorkspace).toEqual({
+      "workspace-1": {
+        agentProfileId: "agent-1",
+        executorId: "executor-1",
+        executorProfileId: "profile-1",
+        workspaceSources: [],
+      },
+    });
+  });
+
+  it("preserves remembered setup when a partial settings update omits it", () => {
+    const current = createDefaultUserSettings();
+    current.quickChatLastUsedByWorkspace["workspace-1"] = {
+      agentProfileId: "agent-1",
+      executorId: "executor-1",
+      executorProfileId: "profile-1",
+      workspaceSources: [{ kind: "repository", repository_id: "repo-1", base_branch: "main" }],
+    };
+
+    expect(
+      mapUserSettingsData({ keyboard_shortcuts: {} }, current).quickChatLastUsedByWorkspace,
+    ).toEqual(current.quickChatLastUsedByWorkspace);
   });
 });
 
@@ -868,10 +976,32 @@ describe("task creation auto-focus preference", () => {
   });
 });
 
+// @covers AC-UI-MARKDOWN-PREVIEW-WIDTH-001.3
+it("keeps a saved preview width across partial updates and falls back on unknown values", () => {
+  const fresh = createDefaultUserSettings();
+  expect(fresh.markdownPreviewWidth).toBe("compact");
+  const wide = mapUserSettingsData({ markdown_preview_width: "wide" }, fresh);
+  expect(mapUserSettingsData({}, wide).markdownPreviewWidth).toBe("wide");
+  expect(mapUserSettingsData({ markdown_preview_width: "future" }, wide).markdownPreviewWidth).toBe(
+    "compact",
+  );
+});
+
 it("defaults Markdown Preview on and preserves explicit false across partial updates", () => {
   const fresh = createDefaultUserSettings();
   expect(fresh.markdownPreviewByDefault).toBe(true);
   const disabled = mapUserSettingsData({ markdown_preview_by_default: false }, fresh);
   expect(disabled.markdownPreviewByDefault).toBe(false);
   expect(mapUserSettingsData({}, disabled).markdownPreviewByDefault).toBe(false);
+});
+
+// @covers AC-TASKS-REPO-ORDER-002.1
+it("defaults repository order to recent and preserves it across sparse updates", () => {
+  const fresh = createDefaultUserSettings();
+  expect(fresh.repositoryPickerSort).toBe("recent");
+  const saved = mapUserSettingsData({ repository_picker_sort: "alphabetical" }, fresh);
+  expect(mapUserSettingsData({}, saved).repositoryPickerSort).toBe("alphabetical");
+  expect(
+    mapUserSettingsData({ repository_picker_sort: "unknown" }, saved).repositoryPickerSort,
+  ).toBe("recent");
 });

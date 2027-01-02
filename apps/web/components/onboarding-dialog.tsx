@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useAppStore } from "@/components/state-provider";
 import {
   Dialog,
   DialogContent,
@@ -24,10 +25,10 @@ import {
   IconArrowDown,
 } from "@tabler/icons-react";
 import { Kbd } from "@kandev/ui/kbd";
-import { listAvailableAgents, listWorkflowTemplates } from "@/lib/api";
-import { listAgentsAction } from "@/app/actions/agents";
+import { listAvailableAgents } from "@/lib/api";
 import { backendReloadCoordinator } from "@/lib/platform/backend-reload-coordinator";
 import { StepAgents } from "@/components/onboarding/step-agents";
+import { useOnboardingPolling } from "@/components/onboarding/use-onboarding-polling";
 import { buildAgentSettings, type AgentSetting } from "@/components/onboarding/agent-settings";
 import {
   TOTAL_ONBOARDING_STEPS,
@@ -36,6 +37,7 @@ import {
 import type { AvailableAgent, ToolStatus, WorkflowTemplate } from "@/lib/types/http";
 import { Trans, useTranslation } from "react-i18next";
 import { getExecutorIcon, getExecutorLabel } from "@/lib/executor-icons";
+import { cn } from "@/lib/utils";
 
 interface OnboardingDialogProps {
   open: boolean;
@@ -117,7 +119,8 @@ function OnboardingStepDots({ step }: { step: number }) {
       {Array.from({ length: TOTAL_STEPS }).map((_, i) => (
         <div
           key={i}
-          className={`h-1.5 rounded-full transition-all ${i === step ? "w-6 bg-primary" : "w-1.5 bg-muted-foreground/30"}`}
+          data-testid="onboarding-step-dot"
+          className={`h-1.5 rounded-full motion-safe:transition-[width,background-color] ${i === step ? "w-6 bg-primary" : "w-1.5 bg-muted-foreground/30"}`}
         />
       ))}
     </div>
@@ -126,11 +129,38 @@ function OnboardingStepDots({ step }: { step: number }) {
 
 function useOnboardingResources(open: boolean) {
   const [availableAgents, setAvailableAgents] = useState<AvailableAgent[]>([]);
+  const sharedAvailableAgents = useAppStore((state) => state.availableAgents.items);
+  const setSharedAvailableAgents = useAppStore((state) => state.setAvailableAgents);
   const [tools, setTools] = useState<ToolStatus[]>([]);
   const [agentSettings, setAgentSettings] = useState<Record<string, AgentSetting>>({});
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [loadingAgents, setLoadingAgents] = useState(true);
   const [loadingTemplates, setLoadingTemplates] = useState(true);
+  const refreshGeneration = useRef(0);
+
+  const fetchAgents = useCallback(async () => {
+    const generation = ++refreshGeneration.current;
+    const response = await listAvailableAgents({ cache: "no-store" });
+    const agents = response.agents ?? [];
+    const current = generation === refreshGeneration.current;
+    if (current) {
+      setAvailableAgents(agents);
+      setSharedAvailableAgents(agents, response.tools ?? []);
+      setTools(response.tools ?? []);
+    }
+    return { agents, current };
+  }, [setSharedAvailableAgents]);
+  const refreshAgents = useCallback(async () => (await fetchAgents()).agents, [fetchAgents]);
+
+  useEffect(() => {
+    if (open) return;
+    refreshGeneration.current += 1;
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || sharedAvailableAgents.length === 0) return;
+    setAvailableAgents(sharedAvailableAgents);
+  }, [open, sharedAvailableAgents]);
 
   useEffect(() => {
     if (!open) return;
@@ -140,72 +170,14 @@ function useOnboardingResources(open: boolean) {
     });
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-
-    // Poll while any agent is still in the "probing" state — the host-utility
-    // probes async at boot and the dialog can open before they all resolve.
-    // Without re-polling, agents that flip status mid-session stay stuck on
-    // the initial badge in the UI. Re-poll on transient fetch errors too:
-    // a single 500 shouldn't strand the dialog on stale probing status.
-    let lastSawProbing = true;
-    const pollOnce = (firstRun: boolean) => {
-      Promise.all([
-        listAvailableAgents({ cache: "no-store" }),
-        firstRun ? listAgentsAction() : Promise.resolve(null),
-      ])
-        .then(([availRes, savedRes]) => {
-          if (cancelled) return;
-          const agents = availRes.agents ?? [];
-          setAvailableAgents(agents);
-          setTools(availRes.tools ?? []);
-          if (savedRes) {
-            const fetchedSettings = buildAgentSettings(agents, savedRes.agents ?? []);
-            setAgentSettings((currentSettings) => {
-              const nextSettings = { ...fetchedSettings };
-              for (const [agentName, currentSetting] of Object.entries(currentSettings)) {
-                if (
-                  currentSetting.dirty &&
-                  nextSettings[agentName]?.profileId === currentSetting.profileId
-                ) {
-                  nextSettings[agentName] = currentSetting;
-                }
-              }
-              return nextSettings;
-            });
-          }
-          lastSawProbing = agents.some((a) => a.model_config.status === "probing");
-        })
-        .catch(() => {
-          // Keep polling on transient errors — backend may be momentarily
-          // unreachable while still resolving probes.
-        })
-        .finally(() => {
-          if (cancelled) return;
-          if (firstRun) setLoadingAgents(false);
-          if (lastSawProbing) {
-            timeoutId = setTimeout(() => pollOnce(false), 2000);
-          }
-        });
-    };
-
-    pollOnce(true);
-    listWorkflowTemplates()
-      .then((res) => {
-        if (!cancelled) setTemplates(res.templates ?? []);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoadingTemplates(false);
-      });
-
-    return () => {
-      cancelled = true;
-      if (timeoutId) clearTimeout(timeoutId);
-    };
-  }, [open]);
+  useOnboardingPolling({
+    open,
+    fetchAgents,
+    setAgentSettings,
+    setTemplates,
+    setLoadingAgents,
+    setLoadingTemplates,
+  });
 
   return {
     availableAgents,
@@ -215,6 +187,7 @@ function useOnboardingResources(open: boolean) {
     templates,
     loadingAgents,
     loadingTemplates,
+    refreshAgents,
   };
 }
 
@@ -297,6 +270,7 @@ export function OnboardingDialog({ open, onComplete }: OnboardingDialogProps) {
     templates,
     loadingAgents,
     loadingTemplates,
+    refreshAgents,
   } = useOnboardingResources(open);
   const { handleSkip, handleNext, handleBack, handleGetStarted, updateSetting, isSaving } =
     useOnboardingActions({
@@ -311,11 +285,11 @@ export function OnboardingDialog({ open, onComplete }: OnboardingDialogProps) {
   return (
     <Dialog open={open && !reloadRequired} onOpenChange={() => {}}>
       <DialogContent
-        className={
-          step === 0 || step === 1
-            ? "flex max-h-[min(720px,calc(100dvh_-_2rem))] flex-col overflow-hidden sm:max-w-3xl"
-            : "sm:max-w-3xl"
-        }
+        className={cn(
+          "sm:max-w-3xl motion-reduce:data-open:zoom-in-100 motion-reduce:data-closed:zoom-out-100",
+          (step === 0 || step === 1) &&
+            "flex max-h-[min(720px,calc(100dvh_-_2rem))] flex-col overflow-hidden",
+        )}
         showCloseButton={false}
       >
         <DialogHeader className="shrink-0">
@@ -336,6 +310,7 @@ export function OnboardingDialog({ open, onComplete }: OnboardingDialogProps) {
               tools={tools}
               agentSettings={agentSettings}
               loading={loadingAgents}
+              onRefreshAgents={refreshAgents}
               onUpdateSetting={updateSetting}
               onModelResolutionChange={onModelResolutionChange}
             />

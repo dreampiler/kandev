@@ -11,6 +11,7 @@ import (
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/github"
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 )
 
 // workspaceDenied reports whether err is the per-user workspace access
@@ -20,6 +21,10 @@ import (
 // codebase (see internal/jira/handlers.go).
 func workspaceDenied(err error) bool {
 	return errors.Is(err, repoerrors.ErrWorkspaceNotFound)
+}
+
+func workspaceForbidden(err error) bool {
+	return errors.Is(err, taskservice.ErrForbidden)
 }
 
 // Controller holds HTTP route handlers for workflow sync.
@@ -33,9 +38,16 @@ func RegisterRoutes(router *gin.Engine, svc *Service, log *logger.Logger) {
 	ctrl := &Controller{service: svc, logger: log}
 	api := router.Group("/api/v1/workflow-sync")
 	api.GET("/config", ctrl.httpGetConfig)
+	api.GET("/providers", ctrl.httpGetProviders)
 	api.POST("/config", ctrl.httpSetConfig)
 	api.DELETE("/config", ctrl.httpDeleteConfig)
 	api.POST("/sync", ctrl.httpForceSync)
+}
+
+// httpGetProviders serves the sync provider catalog: the built-in providers
+// plus the ones contributed by installed, active plugins, each flagged.
+func (c *Controller) httpGetProviders(ctx *gin.Context) {
+	ctx.JSON(http.StatusOK, gin.H{"providers": c.service.ProviderCatalog()})
 }
 
 func (c *Controller) workspaceID(ctx *gin.Context) string {
@@ -94,6 +106,10 @@ func (c *Controller) httpSetConfig(ctx *gin.Context) {
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "workspace not found"})
 		return
 	}
+	if workspaceForbidden(err) {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
+		return
+	}
 	if errors.Is(err, ErrInvalidConfig) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -113,6 +129,10 @@ func (c *Controller) httpDeleteConfig(ctx *gin.Context) {
 	err := c.service.DeleteConfigForWorkspace(ctx.Request.Context(), workspaceID)
 	if workspaceDenied(err) {
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "workspace not found"})
+		return
+	}
+	if workspaceForbidden(err) {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 		return
 	}
 	if err != nil {
@@ -137,6 +157,10 @@ func (c *Controller) httpForceSync(ctx *gin.Context) {
 	}
 	if workspaceDenied(syncErr) {
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "workspace not found"})
+		return
+	}
+	if workspaceForbidden(syncErr) {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 		return
 	}
 	if errors.Is(syncErr, ErrNotConfigured) {

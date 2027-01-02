@@ -71,6 +71,14 @@ func TestMapUserSettingsStateIncludesTurnChangedFilesPreference(t *testing.T) {
 	}
 }
 
+func TestMapUserSettingsStateIncludesMediumPriorityIconPreference(t *testing.T) {
+	settings := userdto.FromUserSettings(&usermodels.UserSettings{ShowMediumPriorityIcon: true})
+	state := mapUserSettingsState(userdto.UserSettingsResponse{Settings: settings}, "workspace-1")
+	if state["showMediumPriorityIcon"] != true {
+		t.Fatalf("showMediumPriorityIcon = %#v, want true", state["showMediumPriorityIcon"])
+	}
+}
+
 func TestMapKanbanStepStateIncludesProfileSessionPolicies(t *testing.T) {
 	step := mapKanbanStepState(taskdto.WorkflowStepDTO{
 		ID:                        "step-policy",
@@ -198,14 +206,18 @@ func TestBootDependencyProjectionIncludesRelatedTasks(t *testing.T) {
 
 // The task chip's label source: a task page reached by a page load hydrates
 // kanban.tasks from this whitelist.
-func TestMapKanbanTaskStateIncludesIdentifierAndWorkspaceID(t *testing.T) {
+func TestMapKanbanTaskStateIncludesTaskLabels(t *testing.T) {
 	task := mapKanbanTaskState(taskdto.TaskDTO{
 		ID:          "task-1",
 		Identifier:  "KAN-42",
 		WorkspaceID: "ws-1",
+		FlagNote:    "Check links",
 	})
 	if task["identifier"] != "KAN-42" {
 		t.Fatalf("kanban task identifier = %#v, want KAN-42", task["identifier"])
+	}
+	if task["flagNote"] != "Check links" {
+		t.Fatalf("kanban task flagNote = %#v, want Check links", task["flagNote"])
 	}
 	if task["workspaceId"] != "ws-1" {
 		t.Fatalf("kanban task workspaceId = %#v, want ws-1", task["workspaceId"])
@@ -421,5 +433,18 @@ func TestTasksPageBootDataResolvesFacetQueryWithoutDiscardingSelection(t *testin
 				t.Fatalf("first-page query sorts = %q, want exactly one built-in %q: a facet is page-local and must not reach the order-by input", sorts, usermodels.TasksListSortDefault)
 			}
 		})
+	}
+}
+
+// The move preview refreshes when a task's pinned or chosen profiles change, so
+// the first paint must carry both records.
+func TestMapKanbanTaskStateCarriesWorkflowProfileRouting(t *testing.T) {
+	snapshot := &models.WorkflowProfileSnapshot{WorkflowID: "wf-1", DefaultProfileID: "profile-default"}
+	overrides := &models.WorkflowAgentOverrides{WorkflowID: "wf-1"}
+	state := mapKanbanTaskState(taskdto.TaskDTO{
+		ID: "task-1", WorkflowProfileSnapshot: snapshot, WorkflowAgentOverrides: overrides,
+	})
+	if state["workflowProfileSnapshot"] != snapshot || state["workflowAgentOverrides"] != overrides {
+		t.Fatalf("boot task lost its profile routing: %#v", state)
 	}
 }

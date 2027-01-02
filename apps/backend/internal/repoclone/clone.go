@@ -61,11 +61,12 @@ type Config struct {
 
 // Cloner handles git clone and fetch operations.
 type Cloner struct {
-	config           Config
-	protocolResolver GitProtocolResolver
-	logger           *logger.Logger
-	credentials      GitCredentialProvider
-	repoMus          sync.Map
+	config               Config
+	protocolResolver     GitProtocolResolver
+	logger               *logger.Logger
+	credentials          GitCredentialProvider
+	allowInsecureHTTPFor func(string) bool
+	repoMus              sync.Map
 }
 
 // GitCredentialProvider resolves the workspace automation identity selected
@@ -127,6 +128,16 @@ func newCloner(cfg Config, resolver GitProtocolResolver, dataDir string, log *lo
 // SetGitCredentialProvider configures workspace-scoped Git transport auth.
 func (c *Cloner) SetGitCredentialProvider(provider GitCredentialProvider) {
 	c.credentials = provider
+}
+
+// SetPluginInsecureHTTPPolicy wires the live per-provider HTTP opt-in policy.
+// A nil policy keeps every non-built-in provider HTTPS-only.
+func (c *Cloner) SetPluginInsecureHTTPPolicy(policy func(string) bool) {
+	c.allowInsecureHTTPFor = policy
+}
+
+func (c *Cloner) allowsInsecureHTTPForProvider(providerID string) bool {
+	return c.allowInsecureHTTPFor != nil && c.allowInsecureHTTPFor(providerID)
 }
 
 func (c *Cloner) repoMu(path string) *ctxmutex.Mutex {
@@ -707,6 +718,7 @@ func (c *Cloner) workspaceCloneAuthRequest(
 	if provider == "" {
 		provider = githubProvider
 	}
+	allowInsecureHTTP := c.allowsInsecureHTTPForProvider(provider)
 	if provider != githubProvider && (provider == gitlabProvider || strings.TrimSpace(token) != "") {
 		auth, err := credentialAuth(request.CloneURL, credentialOrigin, token)
 		return request.CloneURL, auth, err
@@ -720,7 +732,7 @@ func (c *Cloner) workspaceCloneAuthRequest(
 		if err != nil {
 			return "", nil, err
 		}
-	} else if err := ValidateHTTPSCloneOrigin(request.CloneURL, request.ProviderHost); err != nil {
+	} else if err := ValidateCloneOrigin(request.CloneURL, request.ProviderHost, allowInsecureHTTP); err != nil {
 		return "", nil, fmt.Errorf("validate provider clone origin: %w", err)
 	}
 	if c.credentials == nil {
@@ -735,15 +747,15 @@ func (c *Cloner) workspaceCloneAuthRequest(
 	if strings.TrimSpace(password) == "" {
 		return "", nil, ErrWorkspaceCredentialUnavailable
 	}
-	parsed, err := url.Parse(httpsURL)
-	if err != nil || parsed.Host == "" {
+	origin, err := ProviderOrigin(httpsURL, allowInsecureHTTP)
+	if err != nil {
 		return "", nil, fmt.Errorf("parse managed clone URL %q: host is required", request.CloneURL)
 	}
 	if username == "" {
 		username = "x-access-token"
 	}
 	return httpsURL, &cloneAuth{
-		origin: parsed.Scheme + "://" + parsed.Host, username: username, password: password,
+		origin: origin, username: username, password: password,
 	}, nil
 }
 
@@ -1012,12 +1024,66 @@ func (c *Cloner) clone(ctx context.Context, cloneURL, targetPath string, auth *c
 		args = append(args, "--filter=blob:none")
 	}
 	args = append(args, gitNoTags, "--", cloneURL, targetPath)
-	if out, err := c.runConfiguredGitCombined(ctx, gitCloneTimeout, args,
-		func(cmd *exec.Cmd) (func(), error) { return configureGitCommand(cmd, auth) },
-	); err != nil {
+	if out, err := c.runClone(ctx, args, auth, false); err != nil {
 		return fmt.Errorf("git clone failed: %s: %w", redactCloneOutput(string(out), authToken(auth)), err)
 	}
 	return nil
+}
+
+func (c *Cloner) runClone(ctx context.Context, args []string, auth *cloneAuth, requireFilter bool) ([]byte, error) {
+	report, _ := ctx.Value(progressKey{}).(func(Progress))
+	writer := &transferWriter{report: report}
+	if report != nil {
+		report(Progress{Kind: "repository_clone"})
+		args = append([]string{"clone", "--progress"}, args[1:]...)
+	}
+	out, err := c.runConfiguredGitCombined(ctx, gitCloneTimeout, args, func(cmd *exec.Cmd) (func(), error) {
+		cleanup, err := configureGitCommand(cmd, auth)
+		if report != nil {
+			cmd.Env = append(cmd.Env, "LC_ALL=C")
+			cmd.Stderr = writer
+		}
+		return cleanup, err
+	})
+	if report != nil {
+		writer.record()
+		writer.flush()
+		out = cloneFailureOutput(out, writer, err)
+	}
+	// Git can exit successfully after ignoring a required filter.
+	if err == nil && requireFilter && (writer.filterUnsupported || strings.Contains(strings.ToLower(string(out)), filterUnsupportedWarning)) {
+		err = errFilterUnsupported
+	}
+	if report != nil {
+		report(Progress{
+			Kind: "repository_clone", Done: true, Failed: err != nil,
+			AuthFailed: err != nil && writer.authFailed, FailureCode: cloneFailureCode(err),
+		})
+	}
+	return out, err
+}
+
+func cloneFailureOutput(output []byte, writer *transferWriter, err error) []byte {
+	if err == nil {
+		return output
+	}
+	if writer.authFailed {
+		return []byte("Git authentication failed")
+	}
+	if len(writer.diagnostic) == 0 {
+		return output
+	}
+	if len(output) > 0 && output[len(output)-1] != '\n' {
+		output = append(output, '\n')
+	}
+	return append(output, writer.diagnostic...)
+}
+
+func cloneFailureCode(err error) string {
+	if errors.Is(err, errFilterUnsupported) {
+		return FailureCodeUnsupportedFilter
+	}
+	return ""
 }
 
 func (c *Cloner) runConfiguredGitCombined(
@@ -1026,27 +1092,47 @@ func (c *Cloner) runConfiguredGitCombined(
 	args []string,
 	configure func(*exec.Cmd) (func(), error),
 ) ([]byte, error) {
+	report, _ := ctx.Value(progressKey{}).(func(Progress))
+	fetch := report != nil && len(args) > 2 && args[0] == "-C" && args[2] == "fetch"
 	template := subproc.NewGitCommand(ctx, args...)
 	cleanup, err := configure(template)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
+	if fetch {
+		template.Env = append(template.Env, "LC_ALL=C")
+	}
 
-	output, runErr, execCtxErr := subproc.RunGitCombinedAfterAcquire(
-		ctx,
-		subproc.GitLifecycle,
-		execTimeout,
-		func(execCtx context.Context) *exec.Cmd {
-			cmd := subproc.NewGitCommand(execCtx, args...)
-			cmd.Dir = template.Dir
-			cmd.Env = append([]string(nil), template.Env...)
-			cmd.ExtraFiles = append([]*os.File(nil), template.ExtraFiles...)
-			return cmd
-		},
-	)
+	build := func(execCtx context.Context) *exec.Cmd {
+		cmd := subproc.NewGitCommand(execCtx, args...)
+		cmd.Dir = template.Dir
+		cmd.Env = append([]string(nil), template.Env...)
+		cmd.ExtraFiles = append([]*os.File(nil), template.ExtraFiles...)
+		cmd.Stderr = template.Stderr
+		return cmd
+	}
+	if template.Stderr != nil {
+		runErr, ctxErr := subproc.RunGitAfterAcquire(ctx, subproc.GitLifecycle, execTimeout, build)
+		return nil, errors.Join(runErr, ctxErr)
+	}
+	if fetch {
+		report(Progress{Kind: "repository_fetch"})
+	}
+	output, runErr, execCtxErr := subproc.RunGitCombinedAfterAcquire(ctx, subproc.GitLifecycle, execTimeout, build)
 	if runErr == nil {
 		runErr = execCtxErr
+	}
+	if fetch {
+		authFailed := runErr != nil && isGitAuthenticationFailure(output)
+		failureCode := ""
+		if authFailed {
+			failureCode = FailureCodeAuthentication
+		}
+		report(Progress{
+			Kind: "repository_fetch", Done: true, Failed: runErr != nil,
+			AuthFailed: authFailed, FailureCode: failureCode,
+		})
 	}
 	return output, runErr
 }

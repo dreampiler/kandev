@@ -5,6 +5,7 @@ import {
   IconArrowUp,
   IconFileTextSpark,
   IconPaperclip,
+  IconPlayerStopFilled,
   IconPlayerPauseFilled,
 } from "@tabler/icons-react";
 
@@ -23,8 +24,10 @@ import type { PluginPresentation } from "@/lib/plugins/types";
 import { useTranslation } from "react-i18next";
 import { t } from "@/lib/i18n";
 import { useComposerActivity } from "./composer-disclosure";
+import { SendOptionsMenu, useSendOptionsMenu, type SendNowOption } from "./send-options-menu";
 
 type SubmitButtonProps = {
+  standardPhone?: boolean;
   isAgentBusy: boolean;
   canCancelAgent?: boolean;
   sessionId: string | null;
@@ -34,10 +37,14 @@ type SubmitButtonProps = {
   hasContent: boolean;
   isDisabled: boolean;
   submitDisabledReason?: string;
+  /** Keeps a disabled send control activatable so it can explain the refusal. */
+  onRefusedSubmit?: () => void;
   isSending: boolean;
   planModeEnabled: boolean;
   onCancel: () => void | Promise<void>;
   onSubmit: () => void;
+  /** Adds the menu that can also replace the running turn. */
+  sendNow?: SendNowOption;
   submitShortcut: (typeof SHORTCUTS)[keyof typeof SHORTCUTS];
   presentation?: PluginPresentation;
 };
@@ -53,6 +60,8 @@ type SendSubmitButtonProps = Pick<
   | "isSending"
   | "planModeEnabled"
   | "onSubmit"
+  | "sendNow"
+  | "onRefusedSubmit"
   | "submitShortcut"
 > & {
   tooltipDescription?: string;
@@ -69,6 +78,42 @@ function submitTooltipDescription(
   return undefined;
 }
 
+function mobileSubmitName(
+  presentation: PluginPresentation,
+  isAgentBusy: boolean,
+  planModeEnabled: boolean,
+) {
+  if (presentation !== "mobile") return undefined;
+  return submitTooltipDescription(isAgentBusy, planModeEnabled) ?? t("task:send");
+}
+
+/** A refused send stays dimmed but activatable so it can say why. */
+function submitControlProps(
+  isDisabled: boolean,
+  name: string | undefined,
+  onSubmit: () => void,
+  onRefusedSubmit?: () => void,
+) {
+  if (isDisabled && onRefusedSubmit) {
+    // Focusable while refused, so it needs a name on desktop too.
+    return {
+      "aria-disabled": true,
+      "aria-label": name ?? t("task:send"),
+      onClick: onRefusedSubmit,
+    };
+  }
+  return { disabled: isDisabled, "aria-label": name, onClick: onSubmit };
+}
+
+function SubmitIcon({
+  isSending,
+  planModeEnabled,
+}: Pick<SubmitButtonProps, "isSending" | "planModeEnabled">) {
+  if (isSending) return <GridSpinner className="text-primary-foreground" />;
+  if (planModeEnabled) return <IconFileTextSpark className="h-4 w-4" />;
+  return <IconArrowUp className="h-4 w-4" />;
+}
+
 function SendSubmitButton({
   isAgentBusy,
   sessionId,
@@ -78,16 +123,22 @@ function SendSubmitButton({
   isSending,
   planModeEnabled,
   onSubmit,
+  sendNow,
+  onRefusedSubmit,
   submitShortcut,
   presentation = "desktop",
   tooltipDescription,
 }: SendSubmitButtonProps) {
   const { t } = useTranslation();
+  const name = mobileSubmitName(presentation, isAgentBusy, planModeEnabled);
+  const menu = useSendOptionsMenu(Boolean(sendNow) && !isDisabled);
+  const { onClick, ...control } = submitControlProps(isDisabled, name, onSubmit, onRefusedSubmit);
   return (
     <KeyboardShortcutTooltip
       shortcut={submitShortcut}
       description={tooltipDescription}
       enabled={presentation !== "mobile" && (!isDisabled || !!tooltipDescription)}
+      suppressed={menu.replacesTooltip}
     >
       <span
         className="relative inline-flex"
@@ -100,18 +151,20 @@ function SendSubmitButton({
           size="icon"
           className={cn(
             presentation === "mobile"
-              ? "min-h-11 min-w-11 rounded-full cursor-pointer"
+              ? "phone-action min-h-11 min-w-11 rounded-full cursor-pointer"
               : "h-7 w-7 rounded-full cursor-pointer",
             planModeEnabled && "bg-violet-600 hover:bg-violet-500",
+            "aria-disabled:cursor-not-allowed aria-disabled:opacity-45",
           )}
-          disabled={isDisabled}
+          {...control}
+          {...menu.triggerProps}
+          onClick={() => {
+            if (!menu.consumePendingClick()) onClick();
+          }}
           onMouseDown={(e) => e.preventDefault()}
-          onClick={onSubmit}
           data-testid="submit-message-button"
         >
-          {isSending && <GridSpinner className="text-primary-foreground" />}
-          {!isSending && planModeEnabled && <IconFileTextSpark className="h-4 w-4" />}
-          {!isSending && !planModeEnabled && <IconArrowUp className="h-4 w-4" />}
+          <SubmitIcon isSending={isSending} planModeEnabled={planModeEnabled} />
         </Button>
         <ChatSubmitPluginDecoration
           sessionId={sessionId}
@@ -123,12 +176,21 @@ function SendSubmitButton({
           isDisabled={isDisabled}
           planModeEnabled={planModeEnabled}
         />
+        {sendNow && (
+          <SendOptionsMenu
+            menu={menu}
+            sendNow={sendNow}
+            submitShortcut={submitShortcut}
+            onSubmit={onSubmit}
+          />
+        )}
       </span>
     </KeyboardShortcutTooltip>
   );
 }
 
 export function SubmitButton({
+  standardPhone,
   isAgentBusy,
   canCancelAgent = false,
   sessionId,
@@ -141,10 +203,13 @@ export function SubmitButton({
   planModeEnabled,
   onCancel,
   onSubmit,
+  sendNow,
+  onRefusedSubmit,
   submitShortcut,
   presentation = "desktop",
 }: SubmitButtonProps) {
   const { t } = useTranslation();
+  const StopIcon = standardPhone ? IconPlayerStopFilled : IconPlayerPauseFilled;
   const showSendButton = !isAgentBusy || hasContent;
   const storeApi = useAppStoreApi();
   const isCancelling = useAppStore((state) => {
@@ -174,7 +239,7 @@ export function SubmitButton({
   }, [onCancel, sessionId, storeApi]);
 
   return (
-    <div className="flex items-center gap-1">
+    <div className={cn("flex items-center", !standardPhone && "gap-1")}>
       {canCancelAgent && (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -183,7 +248,7 @@ export function SubmitButton({
               variant="secondary"
               size="icon"
               className={cn(
-                presentation === "mobile" ? "min-h-11 min-w-11" : "h-7 w-7",
+                presentation === "mobile" ? "phone-action min-h-11 min-w-11" : "h-7 w-7",
                 "rounded-full cursor-pointer bg-destructive/10 text-destructive hover:bg-destructive/20 disabled:cursor-not-allowed disabled:opacity-70",
               )}
               onClick={handleCancelClick}
@@ -194,7 +259,7 @@ export function SubmitButton({
               {isCancelling ? (
                 <GridSpinner className="text-destructive" ariaLabel={t("task:cancelling")} />
               ) : (
-                <IconPlayerPauseFilled className="h-3.5 w-3.5" />
+                <StopIcon className="h-3.5 w-3.5" />
               )}
             </Button>
           </TooltipTrigger>
@@ -213,6 +278,8 @@ export function SubmitButton({
           isSending={isSending}
           planModeEnabled={planModeEnabled}
           onSubmit={onSubmit}
+          sendNow={sendNow}
+          onRefusedSubmit={onRefusedSubmit}
           submitShortcut={submitShortcut}
           presentation={presentation}
           tooltipDescription={tooltipDescription}
@@ -233,11 +300,12 @@ export function PlanToggleButton({
   onPlanModeChange: (enabled: boolean) => void;
   presentation?: "desktop" | "mobile";
 }) {
+  const { t } = useTranslation();
   const keyboardShortcuts = useAppStore((s) => s.userSettings.keyboardShortcuts);
-  const planModeShortcutLabel = formatShortcut(getShortcut("TOGGLE_PLAN_MODE", keyboardShortcuts));
+  const shortcut = formatShortcut(getShortcut("TOGGLE_PLAN_MODE", keyboardShortcuts));
   const tooltip = planModeAvailable
-    ? `Toggle plan mode (${planModeShortcutLabel}) - Agent collaborates on the plan without implementing changes`
-    : `Toggle plan layout (${planModeShortcutLabel}) - View and edit the plan (agent cannot read/write it without MCP)`;
+    ? t("task:planModeToggleTooltip", { shortcut })
+    : t("task:planLayoutToggleTooltip", { shortcut });
 
   return (
     <Tooltip>

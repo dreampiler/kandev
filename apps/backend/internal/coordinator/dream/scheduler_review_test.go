@@ -41,9 +41,7 @@ func (f *fixture) waitRunning() coordinator.Dream {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if rows := f.dreams(); len(rows) == 1 {
-			f.ep.mu.Lock()
-			started := f.ep.message != ""
-			f.ep.mu.Unlock()
+			started := f.ep.promptedMessage() != ""
 			if started {
 				return rows[0]
 			}
@@ -201,8 +199,8 @@ func TestEpisode_BindFailureArchivesTheCreatedTask(t *testing.T) {
 	if got.Status != coordinator.DreamFailed || got.Reason != ReasonRunError {
 		t.Fatalf("row = %+v", got)
 	}
-	if len(f.ep.archived) != 1 || f.ep.archived[0] != "task-x" {
-		t.Fatalf("archived = %v, want the unbound task", f.ep.archived)
+	if archived := f.ep.archivedIDs(); len(archived) != 1 || archived[0] != "task-x" {
+		t.Fatalf("archived = %v, want the unbound task", archived)
 	}
 }
 
@@ -217,16 +215,16 @@ func TestEpisode_LostLeaseBeforeBindingArchivesTheTask(t *testing.T) {
 		return "task-y", nil
 	})
 	f.sch.Tick(context.Background(), f.coord.ID)
+	// Losing the lease marks the row finished before the worker archives the task.
+	f.sch.wg.Wait()
 	got := f.waitFinished()
 	if got.Reason != ReasonPaused || got.EpisodeTaskID != "" {
 		t.Fatalf("row = %+v", got)
 	}
-	if len(f.ep.archived) != 1 || f.ep.archived[0] != "task-y" {
-		t.Fatalf("archived = %v, want the task the row never named", f.ep.archived)
+	if archived := f.ep.archivedIDs(); len(archived) != 1 || archived[0] != "task-y" {
+		t.Fatalf("archived = %v, want the task the row never named", archived)
 	}
-	f.ep.mu.Lock()
-	defer f.ep.mu.Unlock()
-	if f.ep.message != "" {
+	if f.ep.promptedMessage() != "" {
 		t.Fatal("the episode went on to prompt after losing its lease")
 	}
 }

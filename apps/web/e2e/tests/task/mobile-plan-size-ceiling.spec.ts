@@ -1,9 +1,10 @@
+import { switchMobileTaskView } from "../../helpers/mobile-task-views";
 // Filename starts with "mobile-" so this runs under the mobile-chrome project.
 import { test, expect } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 import { dwell, watchWs } from "../../helpers/causal-waits";
 import { attachGatewayTrafficCapture } from "../../helpers/ws-traffic";
-import { formatBytes } from "../../../lib/utils/format-bytes";
+import { planSizeLabel } from "./plan-size-ceiling-helpers";
 
 const CEILING_BYTES = 262_144;
 const SUBMITTED_BYTES = 300_000;
@@ -73,7 +74,7 @@ test.describe("mobile: plan content size ceiling", () => {
     await session.waitForChatIdle({ timeout: 45_000 });
 
     await session.togglePlanMode();
-    await testPage.getByRole("navigation").getByRole("button", { name: "Plan", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Plan");
     await expect(session.planPanel).toBeVisible({ timeout: 10_000 });
 
     const rejectedCreate = wsWatcher.waitForResponse("task.plan.create", { timeout: 30_000 });
@@ -84,8 +85,8 @@ test.describe("mobile: plan content size ceiling", () => {
 
     const banner = session.planPanel.getByTestId("plan-save-error-banner");
     await expect(banner).toBeVisible({ timeout: 10_000 });
-    await expect(banner).toContainText(formatBytes(rejection.limit));
-    await expect(banner).toContainText(formatBytes(rejection.submitted));
+    await expect(banner).toContainText(planSizeLabel(rejection.limit));
+    await expect(banner).toContainText(planSizeLabel(rejection.submitted));
     await expect(session.planEditor()).toContainText(MARKER);
     await expect(await apiClient.getTaskPlan(task.id)).toBeNull();
 

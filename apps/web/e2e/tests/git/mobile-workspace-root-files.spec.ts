@@ -1,22 +1,97 @@
+import { switchMobileTaskView } from "../../helpers/mobile-task-views";
 import { expect, test } from "../../fixtures/test-base";
 import fs from "node:fs";
 import path from "node:path";
 import {
   createWorkspaceRootFilesFixture,
+  addRecentCheckoutCommit,
   deepRootDirectoryPath,
   deepRootFileContent,
   deepRootFilePath,
   DEEP_TREE_LEVEL_COUNT,
+  expectChangesPRPlacement,
   expectRootFileUnstagedInRepository,
   expectWorkspaceRootFileContents,
   moveRootFileToSecondRepository,
   setChangesPanelLayout,
+  seedChangesPanelBoundaryPRs,
+  measureOutsideFilesGap,
   WORKSPACE_ROOT_NESTED_FILE_CONTENT,
   WORKSPACE_ROOT_NESTED_FILE_PATH,
   workspaceRootFileMarker,
   writeWorkspaceRootFileAndWait,
 } from "./workspace-root-files.helpers";
 import { watchWs } from "../../helpers/causal-waits";
+
+// @covers AC-UI-CHANGES-ROOTS-001.2 AC-UI-CHANGES-ROOTS-001.5
+test("keeps the last repository above outside files", async ({
+  testPage,
+  apiClient,
+  seedData,
+  backend,
+  prCapture,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  const watcher = watchWs(testPage);
+  const { session, taskId, sessionId, repoPaths, gitEnv, repositoryIds, scopedRepositoryName } =
+    await createWorkspaceRootFilesFixture({
+      testPage,
+      apiClient,
+      seedData,
+      backend,
+      watcher,
+    });
+  const headBranch = addRecentCheckoutCommit(repoPaths[1]!, gitEnv);
+  const { taskWideURL, scopedURL } = await seedChangesPanelBoundaryPRs({
+    apiClient,
+    taskId,
+    workspaceId: seedData.workspaceId,
+    scopedRepositoryId: repositoryIds[1]!,
+    headBranch,
+  });
+  await expect.poll(() => apiClient.listTaskPRs(taskId)).toHaveLength(2);
+  await testPage.reload();
+  await session.waitForLoad();
+  await session.waitForChatIdle();
+  await setChangesPanelLayout(testPage, "tree");
+  const initialListing = watcher.waitForResponse("workspace.root_files.list", {
+    requestWhere: (payload) => payload.session_id === sessionId,
+  });
+  await switchMobileTaskView(testPage, /Changes$/);
+  await initialListing;
+
+  const panel = testPage.getByTestId("mobile-changes-panel");
+  const rootFiles = panel.getByTestId("changes-workspace-root-files");
+  await expect(rootFiles).toBeVisible();
+  await expectChangesPRPlacement(panel, { taskWideURL, scopedURL, scopedRepositoryName });
+  const lastRepository = panel.getByTestId("changes-repo-header").last();
+  await expect(lastRepository).toBeVisible();
+  await expect(lastRepository).toHaveAttribute("aria-expanded", "true");
+
+  const expandedGap = await measureOutsideFilesGap(panel);
+  await testPage.screenshot({ path: testInfo.outputPath("changes-boundary-expanded.png") });
+  await prCapture.screenshot("changes-boundary", {
+    caption: "Phone Changes panel with the final commit above Outside repositories.",
+  });
+  expect(expandedGap).not.toBeNull();
+  expect(expandedGap!).toBeGreaterThanOrEqual(0);
+
+  await lastRepository.tap();
+  await expect(lastRepository).toHaveAttribute("aria-expanded", "false");
+  const collapsedGap = await measureOutsideFilesGap(panel);
+  expect(collapsedGap).not.toBeNull();
+  expect(collapsedGap!).toBeGreaterThanOrEqual(0);
+
+  await lastRepository.tap();
+  await expect(lastRepository).toHaveAttribute("aria-expanded", "true");
+  const restoredGap = await measureOutsideFilesGap(panel);
+  expect(restoredGap).not.toBeNull();
+  expect(restoredGap!).toBeGreaterThanOrEqual(0);
+  await rootFiles.getByRole("button", { name: "dashboard.json" }).tap();
+  const viewer = testPage.getByTestId("mobile-file-viewer-panel");
+  await expect(viewer).toBeVisible();
+  await expect(viewer.getByText(workspaceRootFileMarker, { exact: true })).toBeVisible();
+});
 
 test("opens and moves workspace root files on a phone without staging or overwriting", async ({
   testPage,
@@ -39,10 +114,7 @@ test("opens and moves workspace root files on a phone without staging or overwri
   const initialListing = watcher.waitForResponse("workspace.root_files.list", {
     requestWhere: (payload) => payload.session_id === sessionId,
   });
-  await testPage
-    .getByRole("navigation")
-    .getByRole("button", { name: /Changes$/ })
-    .tap();
+  await switchMobileTaskView(testPage, /Changes$/);
   await initialListing;
   const panel = testPage.getByTestId("mobile-changes-panel");
   const rootFiles = panel.getByTestId("changes-workspace-root-files");
@@ -134,26 +206,17 @@ test("opens and moves workspace root files on a phone without staging or overwri
     viewer.getByText(deepRootFileContent(DEEP_TREE_LEVEL_COUNT), { exact: true }),
   ).toBeVisible();
 
-  await testPage
-    .getByRole("navigation")
-    .getByRole("button", { name: /Changes$/ })
-    .tap();
+  await switchMobileTaskView(testPage, /Changes$/);
   await nestedRow.getByRole("button", { name: WORKSPACE_ROOT_NESTED_FILE_PATH }).tap();
   await expect(viewer).toBeVisible();
   await expect(viewer.getByText(WORKSPACE_ROOT_NESTED_FILE_CONTENT, { exact: true })).toBeVisible();
-  await testPage
-    .getByRole("navigation")
-    .getByRole("button", { name: /Changes$/ })
-    .tap();
+  await switchMobileTaskView(testPage, /Changes$/);
   await rootFiles.getByRole("button", { name: "dashboard.json" }).tap();
 
   await expect(viewer).toBeVisible();
   await expect(viewer.getByText(workspaceRootFileMarker, { exact: true })).toBeVisible();
 
-  await testPage
-    .getByRole("navigation")
-    .getByRole("button", { name: /Changes$/ })
-    .tap();
+  await switchMobileTaskView(testPage, /Changes$/);
   const destinationName = await moveRootFileToSecondRepository(
     testPage,
     rootFiles,
@@ -198,4 +261,16 @@ test("opens and moves workspace root files on a phone without staging or overwri
     `${workspaceRootFileMarker}\n`,
   );
   await expectRootFileUnstagedInRepository(repoPaths, gitEnv, 1, "dashboard.json");
+
+  await testPage.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  const conflictRow = rootFiles.getByTestId("workspace-root-file-row-dashboard.json");
+  await conflictRow.getByRole("button", { name: "Show more actions" }).tap();
+  await testPage.getByRole("menuitem", { name: "Delete", exact: true }).tap();
+  const confirmDelete = testPage.getByTestId("root-file-delete-confirm");
+  await expect(confirmDelete).toBeVisible();
+  expect(fs.existsSync(path.join(workspaceRoot, "dashboard.json"))).toBe(true);
+  await confirmDelete.tap();
+  await expect(conflictRow).toHaveCount(0);
+  expect(fs.existsSync(path.join(workspaceRoot, "dashboard.json"))).toBe(false);
 });

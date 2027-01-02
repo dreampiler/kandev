@@ -443,15 +443,15 @@ func TestLaunchSession_RejectsMismatchedTaskSessionBeforeAttachmentClaim(t *test
 
 // LaunchSession must consult the installed task-prompt checker before doing
 // anything else for an ordinary (non-restore) intent: this is the seam
-// backendapp wires to AuthorizeTaskPromptScope so that session.launch cannot
+// backendapp wires to AuthorizeTaskSessionPromptStart so that session.launch cannot
 // bypass the coordinator attended-only restriction that message.add already
 // enforces (docs/specs/coordinator/system-design/copilot.md#attended-only).
 func TestLaunchSession_ConsultsTaskPromptCheckerForOrdinaryIntent(t *testing.T) {
 	wantErr := errors.New("workspace.manage required")
-	var calledWith string
+	var calledWith, calledWithSession string
 	service := &Service{}
-	service.SetTaskPromptChecker(func(_ context.Context, taskID string) error {
-		calledWith = taskID
+	service.SetTaskPromptChecker(func(_ context.Context, taskID, sessionID string) error {
+		calledWith, calledWithSession = taskID, sessionID
 		return wantErr
 	})
 
@@ -463,8 +463,8 @@ func TestLaunchSession_ConsultsTaskPromptCheckerForOrdinaryIntent(t *testing.T) 
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("LaunchSession error = %v, want %v", err, wantErr)
 	}
-	if calledWith != "task-coordinator" {
-		t.Fatalf("task prompt checker called with %q, want %q", calledWith, "task-coordinator")
+	if calledWith != "task-coordinator" || calledWithSession != "session-1" {
+		t.Fatalf("task prompt checker called with (%q, %q), want the requested task and session", calledWith, calledWithSession)
 	}
 }
 
@@ -639,14 +639,15 @@ func (m *continuationAdmissionAgentManager) CleanupStaleExecutionBySessionIDIfCu
 }
 
 type continuationGenerationCASFailureRepository struct {
-	*sqliterepo.Repository
-	commitErr error
+	Repository *sqliterepo.Repository
+	commitErr  error
 }
 
-func (r *continuationGenerationCASFailureRepository) CommitHarnessSessionGeneration(
+func (r *continuationGenerationCASFailureRepository) CommitHarnessSessionGenerationForExecution(
 	context.Context,
 	*models.HarnessSessionGeneration,
 	int64,
+	string, string,
 ) (bool, error) {
 	return false, r.commitErr
 }
@@ -745,8 +746,8 @@ func TestRecoverSession_ContextContinuationCommitsBeforePromptAdmission(t *testi
 		return &executor.PromptResult{}, nil
 	}
 	svc := createTestServiceWithAgent(baseRepo, newMockStepGetter(), newMockTaskRepo(), manager)
-	svc.repo = repo
-	svc.executor = withTestCapabilities(executor.NewExecutor(manager, repo, testLogger(), executor.ExecutorConfig{}))
+	svc.repo = newRepoDouble(repo)
+	svc.executor = withTestCapabilities(executor.NewExecutor(manager, newRepoDouble(repo), testLogger(), executor.ExecutorConfig{}))
 
 	_, err = svc.RecoverSession(ctx, taskID, sessionID, sessionRecoveryActionContinueFromHistory)
 	if !errors.Is(err, commitErr) {

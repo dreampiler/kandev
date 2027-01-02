@@ -23,6 +23,7 @@ import {
 import { PassthroughToolbar } from "./passthrough-toolbar";
 import { PreviewSessionTabMenu } from "./preview-session-tab-menu";
 import { SessionTabDialogs } from "./session-tab-menu";
+import { useSessionTitles } from "./use-session-titles";
 import { TabRenameInput } from "./tab-rename-input";
 import { PreviewPlanPanel, usePreviewPlanSummary } from "./preview-plan-panel";
 import { PreviewRecoveryRegion } from "./preview-plan-recovery";
@@ -35,11 +36,11 @@ import { limitSessionName, useSessionRenameCommitter } from "./use-session-renam
 import {
   buildAgentLabelsById,
   isSessionActive,
-  pickActiveSessionId,
   resolveAgentLabelFor,
   sortSessions,
 } from "./session-sort";
 import { useTranslation } from "react-i18next";
+import { TimedSessionRecoveryIndicator } from "./session-recovery-indicator";
 
 const LABEL_SEPARATOR = " \u2022 ";
 const PLAN_TAB_ID = "plan";
@@ -51,6 +52,7 @@ type PreviewSessionTabsProps = {
   sessionId: string | null;
   isArchived?: boolean;
   ensureSession?: UseEnsureTaskSessionResult;
+  sessionlessChatContent?: React.ReactNode;
   workspaceId?: string | null;
   onSessionChange?: (sessionId: string | null) => void;
 };
@@ -131,7 +133,6 @@ function useBuildPreviewTabs({
   taskId,
   isPrimarySession,
   dialogs,
-  handleSessionRemoved,
 }: {
   sortedSessions: TaskSession[];
   profilesById: Record<string, AgentProfileOption>;
@@ -139,23 +140,32 @@ function useBuildPreviewTabs({
   taskId: string;
   isPrimarySession: (session: TaskSession) => boolean;
   dialogs: PreviewDialogsState;
-  handleSessionRemoved: (sessionId: string) => void;
 }): SessionTab[] {
+  const titles = useSessionTitles(sortedSessions);
   return useMemo(
     () =>
       sortedSessions.map((session) => {
         const profile = session.agent_profile_id ? profilesById[session.agent_profile_id] : null;
-        // Custom name wins over the agent-derived label, mirroring the
-        // full-page tab title (resolveSessionTabTitle) so a rename is
-        // visible here, not just persisted.
-        const label = session.name || resolveProfileSubLabel(session, profile, agentLabelsById);
+        const label =
+          titles[session.id] || resolveProfileSubLabel(session, profile, agentLabelsById);
+
         return {
           id: session.id,
+          truncate: !session.name,
           label,
-          icon: isSessionActive(session.state) ? (
-            <RunningSpinner />
-          ) : (
-            <SessionAgentLogo profile={profile} />
+          icon: (
+            <span className="inline-flex min-w-0 items-center gap-1">
+              {isSessionActive(session.state) ? (
+                <RunningSpinner />
+              ) : (
+                <SessionAgentLogo profile={profile} />
+              )}
+              <TimedSessionRecoveryIndicator
+                session={session}
+                sessionName={label}
+                testId={`preview-session-tab-recovery-${session.id}`}
+              />
+            </span>
           ),
           testId: `preview-session-tab-${session.id}`,
           className: PREVIEW_TAB_CLASS_NAME,
@@ -166,7 +176,6 @@ function useBuildPreviewTabs({
               isPrimary={isPrimarySession(session)}
               onRename={dialogs.setRenamingSessionId}
               onRequestDelete={dialogs.handleRequestDelete}
-              onSessionRemoved={handleSessionRemoved}
               onShareRequested={dialogs.setShareSessionId}
               onHandoff={dialogs.handleHandoffProfile}
             />
@@ -174,7 +183,7 @@ function useBuildPreviewTabs({
           content:
             dialogs.renamingSessionId === session.id ? (
               <TabRenameInput
-                initial={label}
+                initial={session.name || label}
                 seqBadge={null}
                 onCommit={dialogs.handleCommitRename}
                 onCancel={() => dialogs.setRenamingSessionId(null)}
@@ -184,15 +193,7 @@ function useBuildPreviewTabs({
             ) : undefined,
         };
       }),
-    [
-      sortedSessions,
-      agentLabelsById,
-      profilesById,
-      taskId,
-      isPrimarySession,
-      dialogs,
-      handleSessionRemoved,
-    ],
+    [sortedSessions, titles, agentLabelsById, profilesById, taskId, isPrimarySession, dialogs],
   );
 }
 
@@ -228,10 +229,10 @@ function PreviewSessionTabDialogHost({
     : null;
   return (
     <SessionTabDialogs
-      confirmDelete={false}
-      menuDeleteOpen={dialogs.menuDeleteState !== null}
-      menuDeleteAnchorRef={dialogs.menuDeleteAnchorRef}
-      menuDeleteFocusBoundaryRef={dialogs.menuDeleteFocusBoundaryRef}
+      deleteOpen={dialogs.menuDeleteState !== null}
+      deleteAnchorRef={dialogs.menuDeleteAnchorRef}
+      deleteFocusBoundaryRef={dialogs.menuDeleteFocusBoundaryRef}
+      sessionState={deleteTargetSession?.state ?? null}
       setConfirmDelete={dialogs.handleMenuDeleteOpenChange}
       isPrimary={deleteTargetSession ? isPrimarySession(deleteTargetSession) : false}
       sessionCount={sortedSessions.length}
@@ -265,6 +266,7 @@ export function PreviewSessionTabs({
   sessionId,
   isArchived,
   ensureSession,
+  sessionlessChatContent,
   workspaceId,
   onSessionChange,
 }: PreviewSessionTabsProps) {
@@ -291,10 +293,7 @@ export function PreviewSessionTabs({
     [primarySessionId],
   );
 
-  const activeSessionId = useMemo(
-    () => pickActiveSessionId(sortedSessions, sessionId),
-    [sortedSessions, sessionId],
-  );
+  const activeSessionId = sessionId;
   const activeSession = useMemo(
     () => sortedSessions.find((s) => s.id === activeSessionId) ?? null,
     [sortedSessions, activeSessionId],
@@ -320,24 +319,6 @@ export function PreviewSessionTabs({
     disabled: Boolean(isArchived),
   });
   const dialogs = usePreviewSessionTabDialogs(taskId, sortedSessions);
-  // `handleSessionRemoved` is captured once by `useSessionActions`'s `remove`
-  // closure at the moment delete is confirmed, and `session.delete` can take
-  // a WS round-trip to settle. Reading these off refs (updated every render)
-  // instead of closing over `activeSessionId`/`sortedSessions` means the
-  // eventual `onDeleted` call sees which tab is active *now*, not which one
-  // was active when the delete was requested.
-  const activeSessionIdRef = useRef(activeSessionId);
-  activeSessionIdRef.current = activeSessionId;
-  const sortedSessionsRef = useRef(sortedSessions);
-  sortedSessionsRef.current = sortedSessions;
-  const handleSessionRemoved = useCallback(
-    (removedSessionId: string) => {
-      if (removedSessionId !== activeSessionIdRef.current) return;
-      const remaining = sortedSessionsRef.current.filter((s) => s.id !== removedSessionId);
-      onSessionChange?.(remaining[0]?.id ?? null);
-    },
-    [onSessionChange],
-  );
 
   // Do not force the Plan view while the session list is still loading. The
   // first render can have zero sessions before the list arrives, and treating
@@ -353,7 +334,6 @@ export function PreviewSessionTabs({
     taskId,
     isPrimarySession,
     dialogs,
-    handleSessionRemoved,
   });
 
   const tabs = useMemo<SessionTab[]>(() => [...sessionTabs, planTab], [sessionTabs, planTab]);
@@ -381,6 +361,7 @@ export function PreviewSessionTabs({
       >
         <PreviewNoSessionsState
           ensureSession={ensureSession}
+          sessionlessChatContent={sessionlessChatContent}
           resumption={resumption}
           workspaceId={workspaceId}
         />
@@ -407,6 +388,7 @@ export function PreviewSessionTabs({
             listClassName="bg-transparent p-0 !h-7 gap-1 overflow-x-auto overflow-y-hidden min-w-0 shrink [@media(pointer:coarse)]:!h-11 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]"
           />
         </div>
+        {hasNoSessions && sessionlessChatContent}
         <div className="flex-1 min-h-0">
           <PreviewTabBody
             viewMode={viewMode}
@@ -600,7 +582,9 @@ export function PreviewSessionBody({
   resumption?: SessionRecoveryOwner;
 }) {
   if (session.is_passthrough) {
-    return <PassthroughToolbar sessionId={session.id} taskId={taskId} />;
+    return (
+      <PassthroughToolbar sessionId={session.id} taskId={taskId} isVisible={false} detailActive />
+    );
   }
 
   return (
@@ -652,15 +636,18 @@ function PreviewEmptyState() {
 /** Sessionless state: preparing/error/empty, per `ensureSession`. */
 function PreviewNoSessionsState({
   ensureSession,
+  sessionlessChatContent,
   resumption,
   workspaceId,
 }: {
   ensureSession?: UseEnsureTaskSessionResult;
+  sessionlessChatContent?: React.ReactNode;
   resumption: ReturnType<typeof useSessionResumption>;
   workspaceId?: string | null;
 }) {
   const { t } = useTranslation();
 
+  if (ensureSession?.status === "manual_start_required") return sessionlessChatContent;
   if (ensureSession?.status === "preparing") {
     return <PreviewLoadingState label={t("task:preparingWorkspace2")} />;
   }

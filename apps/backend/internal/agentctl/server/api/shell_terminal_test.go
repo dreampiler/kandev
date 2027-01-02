@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
 )
 
 func shellTerminalRequest(t *testing.T, srv *Server, method, path string, body any) *httptest.ResponseRecorder {
@@ -101,6 +105,95 @@ func TestShellTerminalEndpoints_UnknownTerminal(t *testing.T) {
 	}
 }
 
+func TestShellTerminalStartAppliesSettingsOnlyOnCreate(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		// The POSIX-command fixture has no terminal emulator for shell startup queries.
+		t.Setenv("SHELL", "/bin/sh")
+	}
+	srv := newTestServer(t)
+	t.Cleanup(func() { require.NoError(t, srv.procMgr.ShellManager().StopAll()) })
+	source := t.TempDir()
+	t.Cleanup(func() {
+		if t.Failed() {
+			data, err := os.ReadFile(filepath.Join(source, "deliveries"))
+			t.Logf("terminal settings deliveries: data=%q err=%v", data, err)
+			if session, ok := srv.procMgr.ShellManager().Get("script-settings"); ok {
+				t.Logf("terminal status=%+v output=%q", session.Status(), session.GetBufferedOutput())
+			}
+		}
+	})
+	srv.procMgr.SetWorkspaceSourceRoots([]string{source})
+	body := map[string]any{
+		"terminal_id":     "script-settings",
+		"working_dir":     source,
+		"initial_command": "printf x >> deliveries",
+	}
+	start := func() map[string]any {
+		t.Helper()
+		rec := shellTerminalRequest(t, srv, http.MethodPost, "/api/v1/shell/terminal/start", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+		return result
+	}
+	require.Equal(t, true, start()["created"])
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Join(source, "deliveries"))
+		return err == nil && string(data) == "x"
+	}, 10*time.Second, 10*time.Millisecond)
+	retry := start()
+	require.Equal(t, false, retry["created"])
+	require.Equal(t, true, retry["initial_command_sent"])
+	session, ok := srv.procMgr.ShellManager().Get("script-settings")
+	require.True(t, ok)
+	_, err := session.Write([]byte("printf y >> deliveries\n"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Join(source, "deliveries"))
+		return err == nil && string(data) == "xy"
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestShellTerminalScopedStopAndInstanceTeardown(t *testing.T) {
+	srv := newTestServer(t)
+	t.Cleanup(func() { require.NoError(t, srv.procMgr.ShellManager().StopAll()) })
+	rec := shellTerminalRequest(t, srv, http.MethodPost, "/api/v1/shell/terminal/start", map[string]any{
+		"terminal_id": "bottom-panel",
+		"scope":       map[string]string{"environment_id": "env-1"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = shellTerminalRequest(t, srv, http.MethodDelete, "/api/v1/shell/terminal/bottom-panel?environment_id=env-2", nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	rec = shellTerminalRequest(t, srv, http.MethodGet, "/api/v1/shell/terminals", nil)
+	require.JSONEq(t, `[{"terminal_id":"bottom-panel","scope":{"environment_id":"env-1"},"running":true}]`, rec.Body.String())
+
+	rec = shellTerminalRequest(t, srv, http.MethodPost, "/api/v1/stop", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = shellTerminalRequest(t, srv, http.MethodGet, "/api/v1/shell/terminals", nil)
+	require.JSONEq(t, "[]", rec.Body.String())
+	rec = shellTerminalRequest(t, srv, http.MethodPost, "/api/v1/shell/terminal/start", map[string]any{
+		"terminal_id": "bottom-panel",
+		"attach_only": true,
+	})
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
+func TestShellTerminalFallsBackForDirectoryOutsideWorkspace(t *testing.T) {
+	srv := newTestServer(t)
+	t.Cleanup(func() { require.NoError(t, srv.procMgr.ShellManager().StopAll()) })
+	root := srv.procMgr.WorkDir()
+	link := filepath.Join(root, "external-directory")
+	require.NoError(t, os.Symlink(t.TempDir(), link))
+	rec := shellTerminalRequest(t, srv, http.MethodPost, "/api/v1/shell/terminal/start", map[string]string{
+		"terminal_id": "fallback",
+		"working_dir": link,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	session, ok := srv.procMgr.ShellManager().Get("fallback")
+	require.True(t, ok)
+	require.Equal(t, root, session.Status().Cwd)
+}
+
 // TestShellTerminalLifecycle drives a real PTY session end to end: start,
 // stream input over the binary WebSocket protocol, observe it echoed back,
 // resize through the 0x01-prefixed control frame, read the replayed buffer over
@@ -179,6 +272,39 @@ func TestShellTerminalLifecycle(t *testing.T) {
 	if after.Code != http.StatusNotFound {
 		t.Errorf("buffer after stop = %d, want 404 (body %s)", after.Code, after.Body.String())
 	}
+}
+
+func TestShellTerminalStreamStripsClipboardReplay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the initial command uses POSIX printf syntax")
+	}
+	srv := newTestServer(t)
+	const terminalID = "term-replay-strip"
+	start := shellTerminalRequest(t, srv, http.MethodPost, "/api/v1/shell/terminal/start", shellTerminalStartRequest{
+		TerminalID:     terminalID,
+		InitialCommand: "printf 'shell-replay-before-\\033]52;c;YQ==\\ashell-replay-after\\n'",
+	})
+	require.Equal(t, http.StatusOK, start.Code, start.Body.String())
+	t.Cleanup(func() {
+		if err := srv.procMgr.ShellManager().StopAll(); err != nil {
+			t.Errorf("stop all terminals: %v", err)
+		}
+	})
+	session, ok := srv.procMgr.ShellManager().Get(terminalID)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return strings.Contains(string(session.GetBufferedOutput()), "shell-replay-after")
+	}, wsTestTimeout, 10*time.Millisecond, "shell replay output")
+
+	httpServer := httptest.NewServer(srv.Router())
+	defer httpServer.Close()
+	conn, _, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(httpServer.URL, "http")+"/api/v1/shell/terminal/"+terminalID+"/stream", nil)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	streamed := readShellTerminalUntil(t, conn, "shell-replay-after")
+	require.Contains(t, streamed, "shell-replay-before")
+	require.NotContains(t, streamed, "\x1b]52;")
 }
 
 // readShellTerminalUntil accumulates binary frames until the marker appears.

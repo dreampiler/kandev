@@ -4,20 +4,6 @@ import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { IconChevronRight, IconLoader2, IconRefresh } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@kandev/ui/dialog";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@kandev/ui/drawer";
 import type {
   RuntimeUpdateGroup,
   RuntimeUpdateManagerModel,
@@ -26,6 +12,7 @@ import type { RuntimeRowListProps, RuntimeUpdateBulkProps } from "./agent-runtim
 import { RuntimeRowList } from "./agent-runtime-update-rows";
 import { RuntimeUpdateBatchResults } from "./agent-runtime-update-batch-results";
 import { RuntimeReviewHeader, RuntimeReviewNotices } from "./agent-runtime-update-review";
+import { SettingsDialog } from "./settings-dialog";
 
 export type RuntimeUpdateOverviewProps = {
   model: RuntimeUpdateManagerModel;
@@ -178,6 +165,21 @@ function RuntimeBatchOverview({
   );
 }
 
+function previewFailureCoverage(
+  bulk: RuntimeUpdateBulkProps | undefined,
+  rows: RuntimeUpdateManagerModel["rows"],
+): { rowCount: number; groupCount: number; uncovered: boolean } {
+  if (!bulk) return { rowCount: 0, groupCount: 0, uncovered: false };
+  const availableKeys = new Set(rows.map((row) => row.key));
+  const failures = Object.keys(bulk.previewFailures);
+  const rowCount = failures.filter((key) => availableKeys.has(key)).length;
+  const uncovered = failures.length > rowCount;
+  let groupCount = 0;
+  if (uncovered) groupCount = failures.length;
+  else if (rowCount > 1) groupCount = rowCount;
+  return { rowCount, groupCount, uncovered };
+}
+
 function RuntimeReviewOverview({
   model,
   bulk,
@@ -204,6 +206,9 @@ function RuntimeReviewOverview({
   onGroupOpenChange: (group: RuntimeUpdateGroup, open: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const failures = previewFailureCoverage(bulk, model.groups.available);
+  const singleRowFailure = failures.rowCount === 1 && !failures.uncovered;
+  const previewCheckPending = statusLoading || refreshing;
   return (
     <>
       <RuntimeOverviewStatus
@@ -224,13 +229,23 @@ function RuntimeReviewOverview({
       )}
       {bulk?.batch.status === "review" && (
         <>
-          <RuntimeReviewHeader bulk={bulk} loading={statusLoading || refreshing} />
+          <RuntimeReviewHeader
+            bulk={bulk}
+            loading={previewCheckPending}
+            previewFailureCount={failures.groupCount}
+            showPreviewWarning={failures.uncovered || failures.groupCount > 1}
+          />
           <RuntimeReviewNotices bulk={bulk} />
         </>
       )}
       {model.groups.available.length > 0 && (
         <div aria-labelledby="runtime-manager-available">
-          <RuntimeRowList rows={model.groups.available} {...listProps} />
+          <RuntimeRowList
+            rows={model.groups.available}
+            {...listProps}
+            previewFailureCount={singleRowFailure ? 1 : 0}
+            previewCheckPending={previewCheckPending}
+          />
         </div>
       )}
       {model.individualOnlyCount > 0 && (
@@ -376,7 +391,7 @@ export function RuntimeUpdateOverviewSurface(props: RuntimeUpdateOverviewProps) 
   const footer = (
     <>
       {footerBefore}
-      <div className="flex w-full flex-wrap items-center justify-end gap-2">
+      <div className="col-span-2 flex w-full flex-wrap items-center justify-end gap-2">
         <Button
           type="button"
           variant="outline"
@@ -400,38 +415,20 @@ export function RuntimeUpdateOverviewSurface(props: RuntimeUpdateOverviewProps) 
       </div>
     </>
   );
-  if (isMobile) {
-    return (
-      <Drawer open onOpenChange={(open) => !open && onClose()}>
-        <DrawerContent
-          className="flex max-h-[92dvh] flex-col overflow-hidden data-[vaul-drawer-direction=bottom]:max-h-[92dvh]"
-          data-testid="runtime-manager-drawer"
-        >
-          <DrawerHeader className="shrink-0 px-4 py-3 text-left">
-            <DrawerTitle>{t("agents:runtimeManagerTitle")}</DrawerTitle>
-            <DrawerDescription>{t("agents:runtimeManagerDescription")}</DrawerDescription>
-          </DrawerHeader>
-          {body}
-          <div className="shrink-0 space-y-2 border-t px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
-            {footer}
-          </div>
-        </DrawerContent>
-      </Drawer>
-    );
-  }
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent
-        className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:min-w-[44rem] sm:max-w-3xl"
-        data-testid="runtime-manager-dialog"
-      >
-        <DialogHeader className="shrink-0 px-4 pb-2 pt-3">
-          <DialogTitle>{t("agents:runtimeManagerTitle")}</DialogTitle>
-          <DialogDescription>{t("agents:runtimeManagerDescription")}</DialogDescription>
-        </DialogHeader>
-        {body}
-        <div className="shrink-0 space-y-2 border-t px-4 py-3">{footer}</div>
-      </DialogContent>
-    </Dialog>
+    <SettingsDialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title={t("agents:runtimeManagerTitle")}
+      description={t("agents:runtimeManagerDescription")}
+      size="wide"
+      contentTestId={isMobile ? "runtime-manager-drawer" : "runtime-manager-dialog"}
+      footer={footer}
+      bodyClassName="flex min-h-0 flex-col overflow-hidden p-0"
+    >
+      {body}
+    </SettingsDialog>
   );
 }

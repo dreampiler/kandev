@@ -1,3 +1,5 @@
+import { getMetricsHistory } from "@/lib/system-metric-history";
+import { createPRAttentionSlice } from "./slices/pr-attention/pr-attention-slice";
 import { invalidateExecutorCatalogue } from "@/lib/api/executor-catalogue";
 import { createStore } from "zustand/vanilla";
 import { immer } from "zustand/middleware/immer";
@@ -24,15 +26,17 @@ import {
   createJiraSlice,
   createLinearSlice,
   createOfficeSlice,
+  createAgentSubscriptionsSlice,
+  createAgentProjectsSlice,
   createFeaturesSlice,
+  createEnvironmentSetupSlice,
   createAuthSlice,
   createAutomationsSlice,
   createCoordinatorsSlice,
   createSystemSlice,
   createPluginsSlice,
   createReviewSlice,
-  createNeedsYouInboxSlice,
-  createFailedInboxSlice,
+  createInboxSlice,
   createPreviewFeedbackSlice,
   createInboxHistorySlice,
 } from "./slices";
@@ -50,6 +54,7 @@ export function createAppStore(initialState?: HydrationState) {
     withTaskOverviewNormalization(
       immer((set, get, api) => ({
         ...merged,
+        ...createAgentSubscriptionsSlice(set, get),
         ...createTaskOverviewSlice(set, get, api),
         ...createKanbanSlice(set, get),
         ...createWorkspaceSlice(set, get),
@@ -61,7 +66,9 @@ export function createAppStore(initialState?: HydrationState) {
         ...createJiraSlice(set, get),
         ...createLinearSlice(set, get),
         ...createOfficeSlice(set, get),
+        ...createAgentProjectsSlice<AppState>(set),
         ...createFeaturesSlice(set),
+        ...createEnvironmentSetupSlice(set),
         ...createAuthSlice(set),
         ...createSystemSlice(set, get),
         setAgentRuntime: (snapshot) =>
@@ -73,8 +80,8 @@ export function createAppStore(initialState?: HydrationState) {
         ...createCoordinatorsSlice(set),
         ...createPluginsSlice(set, get),
         ...createReviewSlice(set),
-        ...createNeedsYouInboxSlice(set),
-        ...createFailedInboxSlice(set, get),
+        ...createInboxSlice(set, get),
+        ...createPRAttentionSlice(set, get),
         ...createPreviewFeedbackSlice(set),
         ...createInboxHistorySlice(set),
         // Re-assert merged initial state so caller-supplied values win over slice defaults.
@@ -102,10 +109,13 @@ export function createAppStore(initialState?: HydrationState) {
       state.auth.user?.status !== previousAuth.user?.status ||
       state.auth.mode !== previousAuth.mode;
     if (changedUser || loggedOut || changedAuthority) {
+      getMetricsHistory(store).clear();
       invalidateExecutorCatalogue();
       previousAuth = state.auth;
+      store.getState().clearSessionResources();
       store.getState().setExecutors([]);
       store.getState().setSettingsData({ executorsLoaded: false });
+      store.getState().resetWorkspaceRunningTaskCounts();
     }
     previousAuth = state.auth;
     syncQuickChatSelectionIdentity(state.auth);

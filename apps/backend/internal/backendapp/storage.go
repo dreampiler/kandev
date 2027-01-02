@@ -3,16 +3,20 @@ package backendapp
 import (
 	"context"
 	"fmt"
+	"github.com/kandev/kandev/internal/sshconnections"
 
 	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
 
 	settingsstore "github.com/kandev/kandev/internal/agent/settings/store"
 	analyticsrepository "github.com/kandev/kandev/internal/analytics/repository"
+	analyticssqlite "github.com/kandev/kandev/internal/analytics/repository/sqlite"
+	analyticsservice "github.com/kandev/kandev/internal/analytics/service"
 	"github.com/kandev/kandev/internal/auth/hostnames"
 	authstore "github.com/kandev/kandev/internal/auth/store"
 	"github.com/kandev/kandev/internal/common/config"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/common/usagehistory"
 	"github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/persistence"
 	"github.com/kandev/kandev/internal/persistence/requiredstores"
@@ -21,6 +25,7 @@ import (
 	"github.com/kandev/kandev/internal/startup"
 	systemsettings "github.com/kandev/kandev/internal/system/settings"
 	"github.com/kandev/kandev/internal/task/repository"
+	tasksqliterepo "github.com/kandev/kandev/internal/task/repository/sqlite"
 	"github.com/kandev/kandev/internal/telemetrycontract"
 	terminalrepo "github.com/kandev/kandev/internal/terminal/repository"
 	utilitystore "github.com/kandev/kandev/internal/utility/store"
@@ -29,9 +34,18 @@ import (
 	editorstore "github.com/kandev/kandev/internal/editors/store"
 	notificationstore "github.com/kandev/kandev/internal/notifications/store"
 	"github.com/kandev/kandev/internal/office"
+	"github.com/kandev/kandev/internal/office/routingmigration"
 	promptstore "github.com/kandev/kandev/internal/prompts/store"
 	"github.com/kandev/kandev/internal/runtimeflags"
 	userstore "github.com/kandev/kandev/internal/user/store"
+)
+
+var (
+	provideAnalyticsRepository            = analyticsrepository.Provide
+	applyStartupRuntimeFlagsForStorage    = applyStartupRuntimeFlags
+	validateResolvedFeaturePairForStorage = validateResolvedFeaturePair
+	reconcileUsageHistoryToggleForStorage = reconcileUsageHistoryToggle
+	newUsageHistoryProjectionForStorage   = newUsageHistoryProjection
 )
 
 func provideRepositories(ctx context.Context, cfg *config.Config, log *logger.Logger, version string) (*db.Pool, *Repositories, []func() error, error) {
@@ -101,11 +115,16 @@ func provideRepositories(ctx context.Context, cfg *config.Config, log *logger.Lo
 	if err := checkStartupContext(ctx, "analytics repository"); err != nil {
 		return nil, nil, nil, err
 	}
-	analyticsRepo, cleanup, err := analyticsrepository.Provide(writer, reader)
+	analyticsRepo, cleanup, err := provideAnalyticsRepository(writer, reader)
+	cleanups = append(cleanups, cleanup)
 	if err := recordRequiredStore(ctx, tracker, "analytics", err); err != nil {
 		return nil, nil, nil, fmt.Errorf("analytics store: %w", err)
 	}
-	cleanups = append(cleanups, cleanup)
+	retainer, ok := analyticsRepo.(usagehistory.Retainer)
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("analytics store does not provide transactional usage retention")
+	}
+	taskRepoImpl.SetUsageHistoryRetainer(retainer)
 	if err := checkStartupContext(ctx, "agent settings repository"); err != nil {
 		return nil, nil, nil, err
 	}
@@ -182,6 +201,17 @@ func provideRepositories(ctx context.Context, cfg *config.Config, log *logger.Lo
 	}
 	cleanups = append(cleanups, cleanup)
 
+	sshConnectionStore, err := sshconnections.NewStore(writer)
+	if err == nil {
+		err = sshConnectionStore.MigrateLegacyExecutors(ctx)
+	}
+	if err == nil {
+		err = sshConnectionStore.RecoverAbandonedRuntimeLaunches(ctx)
+	}
+	if err := recordRequiredStore(ctx, tracker, "ssh-connections", err); err != nil {
+		return nil, nil, nil, fmt.Errorf("SSH connection store: %w", err)
+	}
+	sshConnectionStore.ActivateMigrationMetrics()
 	if err := checkStartupContext(ctx, "system settings and hostname repositories"); err != nil {
 		return nil, nil, nil, err
 	}
@@ -228,17 +258,90 @@ func provideRepositories(ctx context.Context, cfg *config.Config, log *logger.Lo
 		Auth:                             authRepo,
 		HostnameCache:                    hostnameCache,
 		SystemSettings:                   systemSettings,
+		SSHConnections:                   sshConnectionStore,
+		SSHIdentityVault:                 secrets.NewSSHIdentityVault(masterKeyProvider),
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
+	if !applyStartupRuntimeFlagsForStorage(ctx, cfg, repos, log) {
+		return nil, nil, nil, fmt.Errorf("resolve startup runtime flags")
+	}
+	if !validateResolvedFeaturePairForStorage(cfg, log) {
+		return nil, nil, nil, fmt.Errorf("validate resolved feature configuration")
+	}
+	if cfg.Features.DynamicAgentRouting {
+		if err := checkStartupContext(ctx, "legacy office routing migration"); err != nil {
+			return nil, nil, nil, err
+		}
+		if _, err := routingmigration.Migrate(ctx, writer, log); err != nil {
+			return nil, nil, nil, fmt.Errorf("legacy Office routing migration: %w", err)
+		}
+	}
+	enabled := cfg.Features.UsageHistory
+	toggler, ok := analyticsRepo.(interface{ SetUsageHistoryEnabled(bool) })
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("analytics store does not support usage history toggle")
+	}
+	toggler.SetUsageHistoryEnabled(enabled)
+	if statistics, ok := analyticsRepo.(interface {
+		SetStepUsageSource(analyticssqlite.StepUsageSource)
+	}); ok {
+		statistics.SetStepUsageSource(tasksqliterepo.OpenStepUsageSnapshot)
+	}
+	taskRepoImpl.SetUsageHistoryEnabled(enabled)
+	if err := checkStartupContext(ctx, "usage history reconciliation"); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := reconcileUsageHistoryToggleForStorage(ctx, enabled, analyticsRepo); err != nil {
+		return nil, nil, nil, err
+	}
 	logGitCredentialReissueSignerSelected(log, reissueSignerSource)
+	if enabled {
+		projector, ok := analyticsRepo.(analyticsservice.UsageProjectionBatchStore)
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("analytics store does not support usage history projection")
+		}
+		if err := checkStartupContext(ctx, "usage history projection"); err != nil {
+			return nil, nil, nil, err
+		}
+		control := newUsageHistoryProjectionForStorage(ctx, projector, log)
+		repos.UsageHistoryStop = control.stop
+		repos.usageHistoryControl = control
+		cleanups = append(cleanups, control.stop)
+	}
 	initialized = true
 	startup.EndStep(ctx, startup.StepStoresRepositories)
 	startup.SetPhase(ctx, startup.InitializingServices)
 	startup.BeginStep(ctx, startup.StepStoresServices)
 	startup.SetTotal(ctx, startup.StepStoresServices, int64(tracker.SweepTotal(startup.StepStoresServices)))
 	return pool, repos, cleanups, nil
+}
+
+func reconcileUsageHistoryToggle(ctx context.Context, enabled bool, analyticsRepo analyticsrepository.Repository) error {
+	if enabled {
+		resumer, ok := analyticsRepo.(interface {
+			ResumeUsageHistoryAfterDisabledPeriod(context.Context) error
+		})
+		if !ok {
+			return fmt.Errorf("analytics store does not support usage history resume")
+		}
+		return wrapUsageHistoryToggleError("resume", resumer.ResumeUsageHistoryAfterDisabledPeriod(ctx))
+	}
+	reopener, ok := analyticsRepo.(interface {
+		ReopenUsageHistoryAfterDisabledPeriod(context.Context) error
+	})
+	if !ok {
+		return fmt.Errorf("analytics store does not support usage history reopen")
+	}
+	return wrapUsageHistoryToggleError("reopen", reopener.ReopenUsageHistoryAfterDisabledPeriod(ctx))
+}
+
+func wrapUsageHistoryToggleError(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s usage history after disabled period: %w", action, err)
 }
 
 func checkStartupContext(ctx context.Context, stage string) error {

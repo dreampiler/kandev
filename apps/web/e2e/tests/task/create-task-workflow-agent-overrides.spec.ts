@@ -1,6 +1,7 @@
 import { expect, test } from "../../fixtures/test-base";
 import type { Locator, Page } from "@playwright/test";
 import { useRegularMode } from "../../helpers/regular-mode";
+import { openCreateTaskDialog, submitTaskWithoutAgent } from "../../helpers/create-task-dialog";
 import { KanbanPage } from "../../pages/kanban-page";
 import { SessionPage } from "../../pages/session-page";
 import { waitForSessionDone } from "../../helpers/session";
@@ -8,6 +9,7 @@ import {
   cleanupColdWorkflowMetadataScenario,
   createOverrideTask,
   deleteFixtureTasks,
+  expectPreviewModel,
   hasWorkflowSnapshot,
   previewWorkflowMove,
   recordWorkflowMetadataRequests,
@@ -75,10 +77,21 @@ test.describe("task-specific workflow agent overrides", () => {
       },
     });
 
+    // A persisted collapsed navigation layout must not hide the creation path.
+    const { settings } = await apiClient.getUserSettings();
+    const layout = settings.sidebar_layouts_by_workspace![seedData.workspaceId];
+    await apiClient.saveUserSettings({
+      sidebar_layout_state: {
+        workspace_id: seedData.workspaceId,
+        expected_revision: layout.revision,
+        layout: { ...layout, navigation_height: 0, navigation_expanded: false },
+      },
+    });
+
     try {
       const kanban = new KanbanPage(testPage);
       await kanban.goto();
-      await kanban.createTaskButton.first().click();
+      await openCreateTaskDialog(testPage);
 
       const dialog = testPage.getByTestId("create-task-dialog");
       await expect(dialog).toBeVisible();
@@ -120,7 +133,7 @@ test.describe("task-specific workflow agent overrides", () => {
         `task-create-workflow-agent-override-${fixture.profileA.id}`,
       );
       await expect(restoredRow.getByTestId("agent-profile-selector")).toContainText(
-        "Use workflow profile",
+        `${fixture.profileA.name} (default)`,
       );
       await restoredRow.getByTestId("agent-profile-selector").click();
       await testPage
@@ -152,7 +165,7 @@ test.describe("task-specific workflow agent overrides", () => {
       );
 
       await kanban.goto();
-      await kanban.createTaskButton.first().click();
+      await openCreateTaskDialog(testPage);
       const freshDialog = testPage.getByTestId("create-task-dialog");
       await expect(freshDialog).toBeVisible();
       await freshDialog.getByTestId("task-create-advanced-settings-trigger").click();
@@ -160,7 +173,7 @@ test.describe("task-specific workflow agent overrides", () => {
         .getByTestId("task-create-workflow-agent-overrides")
         .getByTestId(`task-create-workflow-agent-override-${fixture.profileA.id}`);
       await expect(freshRow.getByTestId("agent-profile-selector")).toContainText(
-        "Use workflow profile",
+        `${fixture.profileA.name} (default)`,
       );
       await freshDialog.getByRole("button", { name: "Cancel", exact: true }).click();
 
@@ -183,9 +196,7 @@ test.describe("task-specific workflow agent overrides", () => {
       await plannedTopbarStep.hover();
       const plannedTopbarPopover = testPage.getByTestId("workflow-step-popover");
       await expect(plannedTopbarPopover).toBeVisible();
-      await expect(plannedTopbarPopover.getByTestId("workflow-move-preview")).toContainText(
-        "mock-slow",
-      );
+      await expectPreviewModel(plannedTopbarPopover, "mock-slow");
       await testPage.mouse.move(0, 0);
 
       const plannedAboveChatButton = sessionPage.activeChat().getByTestId("proceed-next-step");
@@ -193,9 +204,7 @@ test.describe("task-specific workflow agent overrides", () => {
       await plannedAboveChatButton.hover();
       const plannedAboveChatOptions = testPage.getByTestId("proceed-next-step-options");
       await expect(plannedAboveChatOptions).toBeVisible();
-      await expect(plannedAboveChatOptions.getByTestId("workflow-move-preview")).toContainText(
-        "mock-slow",
-      );
+      await expectPreviewModel(plannedAboveChatOptions, "mock-slow");
       await testPage.mouse.move(0, 0);
       await plannedAboveChatButton.click();
       await waitForWorkflowStep(apiClient, runtimeTask.id, fixture.implementStep.id);
@@ -224,9 +233,7 @@ test.describe("task-specific workflow agent overrides", () => {
       await actualTopbarStep.hover();
       const actualTopbarPopover = testPage.getByTestId("workflow-step-popover");
       await expect(actualTopbarPopover).toBeVisible();
-      await expect(actualTopbarPopover.getByTestId("workflow-move-preview")).toContainText(
-        "mock-slow",
-      );
+      await expectPreviewModel(actualTopbarPopover, "mock-slow");
       await testPage.mouse.move(0, 0);
 
       const actualAboveChatButton = sessionPage.activeChat().getByTestId("proceed-next-step");
@@ -234,9 +241,7 @@ test.describe("task-specific workflow agent overrides", () => {
       await actualAboveChatButton.hover();
       const actualAboveChatOptions = testPage.getByTestId("proceed-next-step-options");
       await expect(actualAboveChatOptions).toBeVisible();
-      await expect(actualAboveChatOptions.getByTestId("workflow-move-preview")).toContainText(
-        "mock-slow",
-      );
+      await expectPreviewModel(actualAboveChatOptions, "mock-slow");
       await testPage.mouse.move(0, 0);
 
       const planned = await previewWorkflowMove(
@@ -486,8 +491,7 @@ test.describe("task-specific workflow agent overrides", () => {
         .click();
       await expect(row.getByTestId("agent-profile-selector")).toContainText(fixture.profileB.name);
 
-      await dialog.getByTestId("submit-start-agent-chevron").click();
-      await testPage.getByTestId("submit-create-without-agent").click();
+      await submitTaskWithoutAgent(testPage);
       await expect(dialog).not.toBeVisible({ timeout: 15_000 });
 
       const createdTaskId = taskIdFromUrl(testPage.url());
@@ -584,8 +588,7 @@ test.describe("task-specific workflow agent overrides", () => {
         .getByRole("option", { name: new RegExp(escapeRegExp(fixture.profileB.name)) })
         .click();
 
-      await dialog.getByTestId("submit-start-agent-chevron").click();
-      await testPage.getByTestId("submit-create-without-agent").click();
+      await submitTaskWithoutAgent(testPage);
       await expect(dialog).not.toBeVisible({ timeout: 15_000 });
 
       const createdTaskId = taskIdFromUrl(testPage.url());

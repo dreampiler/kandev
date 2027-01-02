@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { test, expect } from "../../fixtures/test-base";
 import { waitForFiniteAnimations } from "../../helpers/animations";
 import { SessionPage } from "../../pages/session-page";
@@ -12,7 +13,7 @@ test("phone task picker retains keyboard and touch task actions", async ({
   const { navigation, target } = await seedKeyboardRows(apiClient, seedData);
   await testPage.goto(`/t/${navigation.task_id}`);
   await new SessionPage(testPage).waitForLoad();
-  await testPage.getByTestId("mobile-task-picker-trigger").tap();
+  await openPhoneTaskSwitcher(testPage);
   const row = testPage
     .getByTestId("mobile-task-switcher-list")
     .getByTestId("sidebar-task-item")
@@ -24,7 +25,7 @@ test("phone task picker retains keyboard and touch task actions", async ({
   await expect(testPage).toHaveURL(new RegExp(`/t/${target.task_id}`));
   await testPage.goto(`/t/${navigation.task_id}`);
   await new SessionPage(testPage).waitForLoad();
-  await testPage.getByTestId("mobile-task-picker-trigger").tap();
+  await openPhoneTaskSwitcher(testPage);
   await expect(row).toBeVisible();
   const originalUrl = testPage.url();
   const selected = await row.getAttribute("data-multiselected");
@@ -32,7 +33,7 @@ test("phone task picker retains keyboard and touch task actions", async ({
   for (const key of ["Enter", "Space"]) {
     await tabTo(testPage, actions);
     await actions.press(key);
-    const menu = testPage.getByRole("menu").last();
+    const menu = testPage.getByTestId("sidebar-task-action-sheet");
     await expect(menu).toBeVisible();
     expect(testPage.url()).toBe(originalUrl);
     expect(await row.getAttribute("data-multiselected")).toBe(selected);
@@ -45,7 +46,7 @@ test("phone task picker retains keyboard and touch task actions", async ({
     await expect(menu).toBeHidden();
   }
   await actions.tap();
-  const menu = testPage.getByRole("menu").last();
+  const menu = testPage.getByTestId("sidebar-task-action-sheet");
   await expect(menu).toBeVisible();
   expect(testPage.url()).toBe(originalUrl);
   await testPage.keyboard.press("Escape");

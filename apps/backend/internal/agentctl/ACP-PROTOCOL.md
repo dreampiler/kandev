@@ -20,6 +20,14 @@ raw `prompt_suggestion` filter; `adapter_prompt_suggestion.go` owns window and
 origin handling. Failed or same-ID transitions keep the prior window ambiguous.
 Design: `docs/specs/agents/system-design/native-prompt-suggestion-capability.md`.
 
+### Inferred MCP transport (Mistral Vibe)
+
+`acp.Adapter.Initialize` stores the HTTP MCP capability when the handshake
+implementation name is exactly `@mistralai/mistral-vibe` and both HTTP and SSE
+capabilities are false. Vibe accepts Streamable HTTP entries while omitting the
+flags. An advertised transport always wins, and no other peer inherits the
+inference. Design: `docs/specs/agents/system-design/mistral-vibe-acp.md`.
+
 ### ACP permission identity and injected MCP approval
 
 The ACP client preserves `ToolCall.Name` and `ToolCall.Meta` on the internal
@@ -45,6 +53,15 @@ boundary, and additional `__` sequences in the tool suffix. This prevents a
 server such as `kandev__external` from being read as the reserved `kandev`
 server. Tool names with these ambiguous forms keep the pending flow.
 
+Antigravity CLI uses the typed `mcp_kandev_<tool>` name observed in tool-call
+notifications. The adapter scopes notification correlation to the Antigravity
+CLI runtime and requires both the native session ID and tool-call ID to match
+when `session/request_permission` omits the name. The process manager resolves
+the alias only against the live Core tool catalog and the exact injected
+endpoint. A configured server whose name can also parse from the alias makes
+the identity ambiguous and keeps the request pending. Other Antigravity
+runtimes do not use this alias rule.
+
 ### ACP frame debug logging (`adapter/transport/shared/acplog.go`)
 
 When `KANDEV_DEBUG_AGENT_MESSAGES=true` (on by default in the **dev** profile), the ACP adapter dumps every raw + normalized frame to **per-session** JSONL files:
@@ -54,7 +71,8 @@ When `KANDEV_DEBUG_AGENT_MESSAGES=true` (on by default in the **dev** profile), 
 - One kept-open buffered writer + dedicated mutex per session (no global lock on the hot path); rotates on a per-file byte cap.
 - A `shared.Janitor` (owned by `cmd/agentctl/main.go run()`, `Start`/`Stop`) flushes periodically and prunes oldest-by-mtime first, enforcing a total-file cap and an age cap so an always-on dev session can't fill the disk. It also closes idle writers so handles don't leak.
 - Age and count pruning check the active writer registry and unlink under the same manager lock used by writer registration. This protects only active segments held by this agentctl process; rotated segments and files open in another agentctl sharing the directory are not protected. Active segments still count toward the count limit, so the directory can exceed it only when those open segments alone exceed the limit.
-- Agent subprocesses never inherit these settings. `launchwrapper.IsAgentDebugSetting` defines the set (`KANDEV_DEBUG_AGENT_MESSAGES`, `KANDEV_DEBUG_LOG_DIR`, `KANDEV_DEBUG_ACP_*`), and agent config, utility probes, and ACP `terminal/create` remove it, including explicit per-instance and terminal overrides. The owning agentctl reads its own process environment, so its logging is unaffected. The `acp` test package's `TestMain` points the registry at a temporary directory and exits before tests run if that directory cannot be created.
+- Agent subprocesses never inherit these settings. `launchwrapper.IsAgentDebugSetting` defines the set (`KANDEV_DEBUG_AGENT_MESSAGES`, `KANDEV_DEBUG_LOG_DIR`, `KANDEV_DEBUG_ACP_*`), and agent config, utility probes, and ACP `terminal/create` remove it, including explicit per-instance and terminal overrides. The owning agentctl reads its own process environment, so its logging is unaffected. The `acp` and `acpv2` test packages' `TestMain` point the registry at a temporary directory and exit before tests run if that directory cannot be created.
+- ACP v2 logs decoded `session/update` notifications once in the raw log under the notification's session ID, including replay arrivals, SDK-supported metadata, and `state_update.background` even when projection emits no event. The normalized log records each projected session event with a nonempty session ID in delivery order, preserving child attribution. Sessionless setup, authentication, and MCP control traffic are excluded; full JSON-RPC wire capture remains an explicit `acpdbg` operation.
 - Dev-only live tail of a stuck session from an in-memory ring buffer (zero disk growth): `GET /api/v1/debug/acp/{session}?n=200`.
 
 Env knobs (all optional): `KANDEV_DEBUG_ACP_MAX_FILES` (default 200), `KANDEV_DEBUG_ACP_RETENTION_HOURS` (default 48), `KANDEV_DEBUG_ACP_MAX_FILE_BYTES` (default 8 MiB).

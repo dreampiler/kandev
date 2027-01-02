@@ -192,29 +192,33 @@ func TestRichOutputDocs_MakeExplicitAndCSVUseDiscoverable(t *testing.T) {
 			}
 			require.NotEmpty(t, richOutputLine)
 			assert.LessOrEqual(t, utf8.RuneCountInString(richOutputLine), 750)
+			assert.Contains(t, richOutputLine, ".kandev-artifacts/<file>")
 			if name == "task" {
 				for _, phrase := range []string{
 					"For structured comparisons, recorded checks, charts/graphs/plots, file previews or KPI/metrics with data, call now",
 					"No ASCII/SVG/HTML/separate app",
-					"discover schema/examples",
-					"Workspace-relative",
+					"discover schema.",
+					".kandev-artifacts/",
 					"Label series with units",
 					"Otherwise prose or small Markdown tables",
 					"Kandev owns layout/styling",
+					"Screenshots: save in cwd, or $KANDEV_TASK_ARTIFACTS_DIR if set (FilePreview: .kandev-artifacts/<file>, no repo).",
 				} {
 					assert.Contains(t, richOutputLine, phrase)
 				}
 				for _, recipe := range []string{inlineRecipe, csvRecipe, metricsRecipe} {
 					assert.NotContains(t, richOutputLine, recipe,
-						"task context should obtain rich-output schemas and examples through discovery")
+						"task context should obtain rich-output schemas through discovery")
 				}
 				return
 			}
 			for _, phrase := range []string{
 				"structured comparisons, recorded checks, charts/graphs/plots, file previews or KPI/metrics with data, call now",
 				"version=2,catalog_version=1,spec.root/spec.elements",
-				"workspace CSV charts", "tool discovery", "No ASCII/SVG/HTML/separate app",
+				"workspace CSV sources", "tool discovery", "No ASCII/SVG/HTML/separate app",
 				"small Markdown tables", "Kandev owns axes, legends, tooltips, layout", "Label series with units",
+				"Screenshots: save in cwd, or $KANDEV_TASK_ARTIFACTS_DIR if set (FilePreview: .kandev-artifacts/<file>, no repo).",
+				"FilePreview sandboxUri: exact alias.",
 			} {
 				assert.Contains(t, richOutputLine, phrase)
 			}
@@ -542,15 +546,16 @@ func TestWalkthroughDocs_MatchSchema(t *testing.T) {
 func TestRichOutputEvidenceDiscoveryGuidance(t *testing.T) {
 	for _, prompt := range []string{sysprompt.KandevContext(), sysprompt.OfficeContext()} {
 		assert.Contains(t, prompt, "For structured comparisons, recorded checks, charts/graphs/plots, file previews or KPI/metrics with data, call now")
-		for _, component := range []string{"Table", "StatusList", "Callout"} {
+		for _, component := range []string{"Table", "StatusList", "Callout", "FilePreview"} {
 			assert.Contains(t, prompt, component)
 		}
 	}
 	s := newTaskModeServer(t, &testBackend{}, "task-current")
 	tool := s.mcpServer.ListTools()[richOutputToolName]
-	assert.Contains(t, tool.Tool.Description, "For structured comparisons, recorded checks")
+	assert.Contains(t, tool.Tool.Description, "For structured comparisons, recorded checks, chart/graph/plot/KPI/metrics with data: call directly")
 	assert.Contains(t, tool.Tool.Description, "Each element: {type,props,children}")
 	assert.Contains(t, tool.Tool.Description, "Table columns:{key,label}[]; rows:string[][]")
+	assert.Contains(t, tool.Tool.Description, "FilePreview: cwd or .kandev-artifacts/; multi-repo: set repo, except artifacts.")
 	for _, component := range []string{"Table", "StatusList", "Callout"} {
 		assert.Contains(t, tool.Tool.Description, component)
 	}

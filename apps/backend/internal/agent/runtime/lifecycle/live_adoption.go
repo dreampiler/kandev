@@ -3,7 +3,6 @@ package lifecycle
 import (
 	"context"
 	"fmt"
-	"time"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/journal"
@@ -26,7 +25,7 @@ func (m *Manager) adoptExistingAgentSession(
 		InstanceID:               execution.ID,
 		SessionID:                execution.SessionID,
 		RuntimeName:              execution.RuntimeName,
-		ProviderSessionID:        execution.ACPSessionID,
+		ProviderSessionID:        execution.ACPSessionID(),
 		Client:                   client,
 		Metadata:                 execution.MetadataSnapshot(),
 		expectedDeliveryStreamID: execution.DeliveryStreamID,
@@ -50,7 +49,13 @@ func (m *Manager) adoptExistingAgentSession(
 	if err := m.restoreExistingAgentDelivery(ctx, execution, recovered.agentSessionAssociation, recovered.DeliveryStatus, recovered); err != nil {
 		return err
 	}
-	execution.ACPSessionID = recovered.agentSessionAssociation.NativeSessionID
+	execution.setACPSessionID(recovered.agentSessionAssociation.NativeSessionID)
+	if execution.LLMProxy == nil {
+		execution.LLMProxy = restoreLLMProxyIntent(execution.MetadataSnapshot())
+	}
+	if err := m.reconcileLLMProxyBinding(ctx, execution, client); err != nil {
+		return err
+	}
 	if err := m.attachExistingAgentStreams(ctx, execution, client); err != nil {
 		return err
 	}
@@ -85,7 +90,7 @@ func validateExistingAgentIdentity(
 	if association.NativeSessionID == "" {
 		return fmt.Errorf("existing agent has no initialized native session")
 	}
-	if execution.ACPSessionID != "" && execution.ACPSessionID != association.NativeSessionID {
+	if recordedID := execution.ACPSessionID(); recordedID != "" && recordedID != association.NativeSessionID {
 		return fmt.Errorf("existing native session does not match the recorded conversation")
 	}
 	return nil
@@ -180,14 +185,8 @@ func (m *Manager) attachExistingAgentStreams(
 	if client.HasAgentStream() {
 		m.streamManager.ConnectWorkspaceStream(execution, nil)
 	} else {
-		updatesReady := make(chan struct{})
-		m.streamManager.ConnectAll(execution, updatesReady)
-		select {
-		case <-updatesReady:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Second):
-			return fmt.Errorf("timed out attaching to existing agent stream")
+		if err := m.streamManager.ConnectAllAndWait(ctx, execution); err != nil {
+			return err
 		}
 	}
 	if err := m.streamManager.ReplayRecoveredDelivery(ctx, execution); err != nil {

@@ -16,8 +16,10 @@ import type {
   PluginActionGroupProps as PublicPluginActionGroupProps,
   PluginActionProps as PublicPluginActionProps,
   PluginNavSection as PublicPluginNavSection,
+  PluginPersonalSettingsSlotProps as PublicPluginPersonalSettingsSlotProps,
   PluginRegistry as PublicPluginRegistry,
   PluginSessionMessagesQuery as PublicPluginSessionMessagesQuery,
+  PluginSettingsRowProps as PublicPluginSettingsRowProps,
   PluginSessionMessagesState as PublicPluginSessionMessagesState,
   PluginSessionTurnsState as PublicPluginSessionTurnsState,
   PluginTaskPanelContext as PublicPluginTaskPanelContext,
@@ -45,7 +47,10 @@ import type {
   PluginActionGroupProps,
   PluginActionProps,
   PluginNavSection,
+  PluginPersonalSettingsSlotProps,
   PluginRegistry,
+  PluginSettingsRowProps,
+  NavItem,
   PluginSessionMessagesQuery,
   PluginSessionMessagesState,
   PluginSessionTurnsState,
@@ -73,6 +78,12 @@ type HasUseLayoutEffect = "useLayoutEffect" extends keyof PublicHostReact ? true
 type HasPromptMentionText = "PromptMentionText" extends keyof PublicPluginUIApi ? true : false;
 type HasConversationApi = "conversation" extends keyof PublicPluginHostApi ? true : false;
 type HasTaskMenuItems = "items" extends keyof PublicTaskMenuActionRegistration ? true : false;
+type HasTaskPanelWorkspaceId = "workspaceId" extends keyof PublicPluginTaskPanelContext
+  ? true
+  : false;
+type TaskPanelWorkspaceIdIsString = PublicPluginTaskPanelProps["workspaceId"] extends string
+  ? true
+  : false;
 type HasActionClassName = "className" extends keyof PublicPluginActionProps ? true : false;
 type ActionIsCallable = PublicPluginUIApi["Action"] extends (
   props: PublicPluginActionProps,
@@ -110,6 +121,9 @@ const taskCreatedPluginConsumerProps: PublicPluginComposerSlotProps = {
     insertText: () => ({ status: "inserted" }),
     focus: () => ({ status: "focused" }),
     submit: async () => ({ status: "submitted" }),
+    insertLineBreak: () => ({ status: "inserted" }),
+    undo: () => ({ status: "undone" }),
+    clear: () => ({ status: "cleared" }),
   },
   registerTaskCreatedHandler,
 };
@@ -145,6 +159,17 @@ const legacyTaskPanelRegistration: PublicTaskPanelRegistration = {
   id: "legacy",
   title: "Legacy",
   Component: () => null,
+};
+
+const legacyNavItem: Parameters<PublicPluginRegistry["registerNavItem"]>[0] = {
+  id: "legacy",
+  label: "Legacy",
+  path: "/legacy",
+};
+const linkedNavItem: Parameters<PublicPluginRegistry["registerNavItem"]>[0] = {
+  ...legacyNavItem,
+  section: "integrations",
+  integrationId: "legacy-integration",
 };
 
 function publicHostContract(value: PluginHostApi): PublicPluginHostApi {
@@ -218,6 +243,8 @@ describe("public plugin SDK", () => {
       TaskPanelRegistration,
       PublicTaskPanelRegistration
     > = true;
+    const publicTaskPanelHasWorkspaceId: HasTaskPanelWorkspaceId = true;
+    const taskPanelWorkspaceIdIsString: TaskPanelWorkspaceIdIsString = true;
     const publicReactHasLayoutEffect: HasUseLayoutEffect = true;
     const publicUiHasPromptMentionText: HasPromptMentionText = true;
     const publicHostHasConversation: HasConversationApi = true;
@@ -243,12 +270,27 @@ describe("public plugin SDK", () => {
     expect(taskPanelContextIsCanonical).toBe(true);
     expect(taskPanelPropsAreCanonical).toBe(true);
     expect(taskPanelRegistrationIsCanonical).toBe(true);
+    expect(publicTaskPanelHasWorkspaceId).toBe(true);
+    expect(taskPanelWorkspaceIdIsString).toBe(true);
     expect(publicReactHasLayoutEffect).toBe(true);
     expect(publicUiHasPromptMentionText).toBe(true);
     expect(publicHostHasConversation).toBe(true);
     expect(legacyTaskPanelRegistration.title).toBe("Legacy");
     expect(publicHostContract).toBeTypeOf("function");
     expect(publicRegistryContract).toBeTypeOf("function");
+  });
+});
+
+describe("plugin nav item SDK contract", () => {
+  it("accepts an optional integration link on a nav item", () => {
+    const navItemIsCanonical: SameType<
+      NavItem,
+      Parameters<PublicPluginRegistry["registerNavItem"]>[0]
+    > = true;
+    const linkedNavItemIsHostNavItem: NavItem = linkedNavItem;
+    expect(navItemIsCanonical).toBe(true);
+    expect(linkedNavItemIsHostNavItem.integrationId).toBe("legacy-integration");
+    expect(legacyNavItem.integrationId).toBeUndefined();
   });
 });
 
@@ -303,6 +345,46 @@ describe("task menu submenu SDK contract", () => {
     // optional `items` field.
     expect(flatOnlyTaskMenuAction.run).toBeTypeOf("function");
     expect(submenuTaskMenuAction.items).toBeTypeOf("function");
+  });
+});
+
+describe("plugin settings SDK contract", () => {
+  it("publishes the host SettingsRow and personal-settings slot contracts", () => {
+    const rowPropsAreCanonical: SameType<PluginSettingsRowProps, PublicPluginSettingsRowProps> =
+      true;
+    const personalPropsAreCanonical: SameType<
+      PluginPersonalSettingsSlotProps,
+      PublicPluginPersonalSettingsSlotProps
+    > = true;
+    const rowConsumerProps: PublicPluginSettingsRowProps = {
+      label: "Setting",
+      description: "Explanation",
+      control: null,
+      controlId: "setting-control",
+      touchTarget: "switch",
+    };
+    const personalConsumerProps: PublicPluginPersonalSettingsSlotProps = {
+      pluginId: "example",
+      status: "active",
+      isAdministrator: false,
+      shortcutLink: (bindingId) => ({
+        href: `/settings/plugins/example#${bindingId}`,
+        onClick: () => {},
+      }),
+    };
+
+    expect(rowPropsAreCanonical).toBe(true);
+    expect(personalPropsAreCanonical).toBe(true);
+    const adminProps: PublicPluginPersonalSettingsSlotProps = {
+      ...personalConsumerProps,
+      isAdministrator: true,
+      installationForm: { ref: () => {}, dirty: false, savedRevision: 0 },
+      shortcutEditor: (bindingId) => (bindingId === "toggle" ? { ref: () => {} } : null),
+    };
+    expect(adminProps.shortcutEditor?.("other")).toBeNull();
+    expect(adminProps.installationForm?.dirty).toBe(false);
+    expect(rowConsumerProps.controlId).toBe("setting-control");
+    expect(personalConsumerProps.shortcutLink("toggle")?.href).toContain("toggle");
   });
 });
 

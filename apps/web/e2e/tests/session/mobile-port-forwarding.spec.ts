@@ -132,7 +132,7 @@ test.describe("Port forwarding on mobile", () => {
     ports.setSession(sessions[0].id);
 
     await expect(session.portForwardButton).not.toBeVisible();
-    await session.mobileSessionMenu.tap();
+    await session.openPhoneTaskSwitcher();
     await expect(session.mobilePortForwardingToggle).toHaveCount(0);
     await testPage.getByRole("dialog", { name: "Tasks", exact: true }).press("Escape");
     await openPorts(session);
@@ -308,7 +308,9 @@ for (const width of [320, 767]) {
     const { session } = await seedPorts(testPage, apiClient, seedData, `Phone geometry ${width}`);
     await session.mobilePanels.scrollIntoViewIfNeeded();
     await session.mobilePanels.tap();
-    await waitForFiniteAnimations(testPage.getByRole("dialog", { name: "Panels", exact: true }));
+    await waitForFiniteAnimations(
+      testPage.getByRole("dialog", { name: "Task views", exact: true }),
+    );
     const rowBox = await session.mobilePortForwardingOpen.boundingBox();
     expect(rowBox!.height).toBeGreaterThanOrEqual(44);
     await session.mobilePortForwardingOpen.tap();

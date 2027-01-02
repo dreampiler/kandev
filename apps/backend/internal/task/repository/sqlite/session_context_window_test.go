@@ -89,6 +89,7 @@ func TestUpdateSessionContextWindowQueryGuardsEligibility(t *testing.T) {
 	require.Contains(t, postgresQuery, "WHEN NOT ?::boolean")
 	require.Contains(t, postgresQuery, "jsonb_set")
 	require.NotContains(t, postgresQuery, "json_extract")
+	require.NotContains(t, postgresQuery, "context_window_native_disabled}')::int")
 }
 
 func TestUpdateSessionContextWindowCompactionEligibilitySurvivesReopen(t *testing.T) {
@@ -188,4 +189,134 @@ func TestUpdateSessionContextWindowMissingMarkerKeepsLegacyInference(t *testing.
 	count, err = repo.UpdateSessionContextWindow(ctx, sessionID, sample(80000))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count, "a missing marker must retain legacy eligibility")
+}
+
+func TestUpdateSessionContextWindowPluginObservationPreservesCompactionInference(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepoForSessionTests(t)
+	seedForMsgTest(t, repo, "task-plugin-ctx", "session-plugin-ctx", "turn-plugin-ctx")
+
+	pluginSample := func(used int64) map[string]interface{} {
+		sample := contextWindowSample(used, false)
+		sample["plugin_observation"] = true
+		return sample
+	}
+	update := func(sample map[string]interface{}) int64 {
+		t.Helper()
+		count, err := repo.UpdateSessionContextWindow(ctx, "session-plugin-ctx", sample)
+		require.NoError(t, err)
+		return count
+	}
+
+	require.EqualValues(t, 0, update(contextWindowSample(120000, false)), "native baseline")
+	require.EqualValues(t, 0, update(pluginSample(30000)), "plugin drop must not infer compaction")
+	require.EqualValues(t, 0, update(pluginSample(20000)), "second plugin drop must not infer compaction")
+	session, err := repo.GetTaskSession(ctx, "session-plugin-ctx")
+	require.NoError(t, err)
+	window, ok := session.Metadata[models.SessionMetaKeyContextWindow].(map[string]interface{})
+	require.True(t, ok)
+	require.EqualValues(t, 20000, window["used"])
+	require.Equal(t, true, window["plugin_observation"])
+	require.EqualValues(t, 0, session.Metadata[models.SessionMetaKeyContextCompactionCount])
+
+	require.EqualValues(t, 1, update(contextWindowSample(50000, false)),
+		"native drop compares with the last native baseline, not plugin readings")
+	session, err = repo.GetTaskSession(ctx, "session-plugin-ctx")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, session.Metadata[models.SessionMetaKeyContextCompactionCount])
+
+	require.EqualValues(t, 1, update(pluginSample(10000)), "plugin reading after a compacted native baseline")
+	require.EqualValues(t, 2, update(contextWindowSample(40000, false)),
+		"next native drop still infers against the previous native reading")
+	session, err = repo.GetTaskSession(ctx, "session-plugin-ctx")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, session.Metadata[models.SessionMetaKeyContextCompactionCount])
+	window, ok = session.Metadata[models.SessionMetaKeyContextWindow].(map[string]interface{})
+	require.True(t, ok)
+	require.EqualValues(t, 40000, window["used"])
+}
+
+func TestUpdateSessionContextWindowPluginFirstDoesNotHideLegacyNativeBaseline(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepoForSessionTests(t)
+	seedForMsgTest(t, repo, "task-plugin-first", "session-plugin-first", "turn-plugin-first")
+
+	update := func(sample map[string]interface{}) int64 {
+		t.Helper()
+		count, err := repo.UpdateSessionContextWindow(ctx, "session-plugin-first", sample)
+		require.NoError(t, err)
+		return count
+	}
+	require.EqualValues(t, 0, update(contextWindowSample(120000, false)))
+	plugin := contextWindowSample(150000, false)
+	plugin["plugin_observation"] = true
+	require.EqualValues(t, 0, update(plugin))
+	require.EqualValues(t, 1, update(contextWindowSample(50000, false)))
+}
+
+func TestUpdateSessionContextWindowPluginObservationAfterReset(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepoForSessionTests(t)
+	seedForMsgTest(t, repo, "task-plugin-reset", "session-plugin-reset", "turn-plugin-reset")
+
+	update := func(sample map[string]interface{}) int64 {
+		t.Helper()
+		count, err := repo.UpdateSessionContextWindow(ctx, "session-plugin-reset", sample)
+		require.NoError(t, err)
+		return count
+	}
+	pluginSample := func(used int64) map[string]interface{} {
+		sample := contextWindowSample(used, false)
+		sample["plugin_observation"] = true
+		return sample
+	}
+	require.EqualValues(t, 0, update(contextWindowSample(120000, false)))
+	require.EqualValues(t, 0, update(pluginSample(30000)))
+	require.NoError(t, repo.SetSessionMetadataKey(ctx, "session-plugin-reset", models.SessionMetaKeyContextWindow, nil))
+	require.EqualValues(t, 0, update(pluginSample(20000)),
+		"a plugin reading after reset must not restore the old native baseline")
+	require.EqualValues(t, 0, update(contextWindowSample(10000, false)),
+		"the first native reading after reset establishes a fresh baseline")
+	require.EqualValues(t, 1, update(contextWindowSample(5000, false)),
+		"a later native drop infers one compaction")
+	session, err := repo.GetTaskSession(ctx, "session-plugin-reset")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, session.Metadata[models.SessionMetaKeyContextCompactionCount])
+}
+
+// requireUnknownContextWindowKeepsBaseline runs on both database engines.
+func requireUnknownContextWindowKeepsBaseline(t *testing.T, repo *Repository, sessionID string) {
+	t.Helper()
+	ctx := context.Background()
+	update := func(sample map[string]interface{}) int64 {
+		t.Helper()
+		count, err := repo.UpdateSessionContextWindow(ctx, sessionID, sample)
+		require.NoError(t, err)
+		return count
+	}
+	start := update(contextWindowSample(120000, false))
+	for _, unknown := range []map[string]interface{}{
+		{"source": "acp", "state": "used_unknown", "size": int64(200000)},
+		{"source": "acp", "state": "size_unknown"},
+	} {
+		require.Equal(t, start, update(unknown), "an unknown reading is not a compaction")
+		session, err := repo.GetTaskSession(ctx, sessionID)
+		require.NoError(t, err)
+		window, ok := session.Metadata[models.SessionMetaKeyContextWindow].(map[string]interface{})
+		require.True(t, ok)
+		require.Equal(t, unknown["state"], window["state"])
+		require.NotContains(t, window, "used", "a cleared reading must not survive a reload")
+	}
+	require.Equal(t, start, update(contextWindowSample(130000, false)), "growth across the gap is not a compaction")
+	update(map[string]interface{}{"source": "acp", "state": "size_unknown"})
+	require.Equal(t, start+1, update(contextWindowSample(50000, false)), "a drop across the gap is one compaction")
+
+	_, err := repo.UpdateSessionContextWindow(ctx, sessionID, map[string]interface{}{"state": "known"})
+	require.Error(t, err, "a known reading needs a count")
+}
+
+func TestUpdateSessionContextWindowUnknownKeepsBaseline(t *testing.T) {
+	repo := newRepoForSessionTests(t)
+	seedForMsgTest(t, repo, "task-unknown-ctx", "session-unknown-ctx", "turn-unknown-ctx")
+	requireUnknownContextWindowKeepsBaseline(t, repo, "session-unknown-ctx")
 }

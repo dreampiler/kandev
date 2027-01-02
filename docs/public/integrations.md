@@ -34,6 +34,9 @@ For GitLab, Kandev resolves only the active task workspace's connection. It prov
 
 A task can therefore display a pull or merge request while its worktree cannot push, or edit a repository while Kandev cannot read provider state. Diagnose the failing credential path separately. An App token redeemed through the broker is minted for that repository. PAT and named-CLI tokens remain bearer credentials with all provider-granted scopes once delivered to the trusted Git or `gh` subprocess; lease matching prevents accidental cross-repository redemption but cannot narrow those tokens at GitHub. GitLab integration tokens are provided only to tasks in their configured workspace and should be treated as credentials that task agents may receive.
 
+If `features.needsYouInbox` is enabled, linked GitHub pull requests that need human action appear in the **Waiting on you** group in Inbox. Kandev reads PR status through the workspace's GitHub connection. If GitHub needs attention, for example after an expired login, a rate limit, or several failed refreshes, **Needs you** explains the problem. Other Inbox sources remain available.
+See [Use Inbox](sessions-and-review.md#use-inbox) for eligibility, counts, and status recovery.
+
 ## Open integration settings
 
 Select **Settings > Workspaces > _Workspace_ > Integrations**, then choose a provider. The direct routes are:
@@ -237,8 +240,13 @@ path on desktop hover or focus and in a touch-accessible drawer on mobile.
   GitHub** when it does not. Both entry points show **Task Git access**.
 - **Managed workspace credentials** use the selected PAT, named GitHub CLI account, or GitHub App
   through Kandev's task/repository-scoped broker. Kandev provides a short-lived Git helper and `gh`
-  shim; stored PATs and App private keys are not exposed to the task. An executor-profile
+  shim. An executor-profile
   `GH_TOKEN` or `GITHUB_TOKEN` takes precedence.
+- In tasks without repositories, authorized users can run `gh` as the workspace's
+  named CLI account or PAT. The CLI receives the account's full permissions,
+  including writes to accessible repositories. Use only trusted executors.
+  Attach a repository for GitHub App access. If managed access is unavailable,
+  `gh` reports an error instead of using the computer's active login.
 - Managed leases expire after 12 hours without use. Eligible launches receive a 30-day bearer
   capability for automatic lease recovery by default. The signer is derived from the installation's
   `master.key`; configuration, backup, and retained-process recovery guidance is in
@@ -357,6 +365,32 @@ copyable settings for that pending import. It is short-lived and single-use.
 If the App is already in the catalog, Kandev directs you to the known registration instead of
 storing a second copy of the same root credentials.
 
+#### Connect an already-installed App through the API
+
+Use this API path when an App is already installed on GitHub and its new-installation page opens access settings without returning to Kandev. You need an active App registration in Kandev, its existing GitHub installation ID, permission to configure the destination workspace, and GitHub user access to that installation. Keep the registration's existing installation callback URL configured and reachable.
+
+1. Send an authenticated request to `POST /api/v1/github/app/install/start` with your workspace, Kandev registration ID, and GitHub installation ID:
+
+   ```json
+   {
+     "workspace_id": "<workspace-id>",
+     "app_registration_id": "<registration-id>",
+     "installation_id": 123456
+   }
+   ```
+
+   Replace `123456` with the existing installation ID. Optional `team_managed` retains the normal workspace management rules. Omitting `installation_id`, or sending null, starts the existing new-installation flow; a supplied ID must be a positive integer.
+
+2. Open the returned `url` in your browser and authorize the App. Kandev verifies the authorizing user's access to the selected installation before replacing the workspace connection. Do not add an installation ID to the callback or change the registered redirect URL.
+3. Read `GET /api/v1/github/connections?workspace_id=<workspace-id>` using your authenticated Kandev session. Confirm `automation` identifies the expected `app_registration_id`, `installation_id`, and status. A suspended installation remains suspended.
+4. Repeat the start and browser authorization for each independently configured workspace that should use the same installation.
+
+This procedure reuses the existing GitHub installation without reinstalling the App or changing its repository grant. It does not create a personal **My GitHub** connection or change task Git access. Verify managed task credentials separately; explicit executor-profile GitHub tokens continue to take precedence.
+
+Leaving the browser flow unfinished preserves the current connection. Pending attempts expire after ten minutes and survive a backend restart. Failed or consumed attempts require a new start. Changing the destination connection or losing management permission while authorization is pending prevents the old attempt from replacing the current connection. Disconnecting one workspace leaves the other workspace connections and the GitHub installation intact.
+
+Use this procedure only when one compatible backend serves start, callback, and disconnect requests. Before reverting to a version without existing-installation onboarding while retaining the database, stop the backend and keep it stopped for at least ten minutes before starting the older version. Older versions cannot cancel these pending attempts on disconnect; waiting lets all unused attempts expire. After upgrading again, start fresh browser authorizations. If a browser result is missing, read back the workspace connection before retrying because the write may have completed before the redirect.
+
 Each registration uses its own ID in every public route. The UI supplies complete URLs; these path
 templates are useful when checking a proxy or GitHub setting:
 
@@ -382,7 +416,7 @@ For full Kandev behavior, request the smallest applicable repository/organizatio
 | Issues | Read and write | Issue browsing and updates. |
 | Checks | Read | Check runs and conclusions. |
 | Commit statuses | Read | Commit status reporting. |
-| Actions | Read | Workflow-run status. |
+| Actions | Read | Workflow-run status. Write is required only for **Auto-approve CI** on fork pull requests. |
 | Administration | Read | Branch-protection details. |
 | Members | Read | Organization/team membership lookups. |
 | Workflows | Write | Changes under `.github/workflows`; omit when agents must not edit workflow files. |
@@ -398,6 +432,8 @@ it.
 </details>
 
 ### Configure and use the workspace
+
+When a Review Watch finds a fork PR or cannot verify the source repository, Kandev creates the task and waits for you to select **Start Task**. The empty chat and Edit dialog warn that starting the review can run setup scripts from the PR with access to executor credentials.
 
 <details>
 <summary>Workspace GitHub details</summary>
@@ -432,9 +468,14 @@ For a task with linked GitHub pull requests, open the PR status control above th
 
 If a current pull-request head has a GitHub Actions workflow that requires maintainer approval, the PR status control shows **Awaiting maintainer approval**, even when GitHub reports no checks. Detailed desktop and mobile views show the workflow name, the reason, and a link to GitHub. Approval-only workflow attention is not a failed check, does not start **Auto-fix CI & address comments**, and does not make the pull request ready for **Auto-merge or requeue when ready**. If GitHub does not provide enough evidence, Kandev keeps the workflow state unavailable or marks the last same-head observation as stale instead of claiming approval.
 
-Task lists, Kanban cards, and the task picker show an amber lock when the current PR head awaits maintainer approval. A failed check's red cross takes priority over the lock, while a merge conflict's red triangle takes priority over both. Hover the icon on desktop or tap it on a phone to see each condition, including the approval reason, in the PR details.
+To start those held runs automatically, open **Workspace settings**, **Workflows**, expand **Advanced settings** on the review workflow, enable **Auto-approve CI**, and save. The switch starts off for every existing, new, duplicated, and imported workflow. Kandev applies it only to linked public fork pull requests in that workflow and the workspace's GitHub repository scope. It uses the workspace automation connection, verifies the current pull-request head, run, fork identity, and job evidence, and requests approval for one exact run attempt. The PR automation row shows the saved policy and its source workflow. If the connection lacks write access or the run is ambiguous, Kandev leaves manual approval available in GitHub and shows a short reason beside the run link; a later sync can retry after the permission or evidence changes. If GitHub rejects an approval request, or a request may have reached GitHub, Kandev does not repeat that run attempt. A new commit or rerun is a distinct attempt.
 
-The pull-request icon shows one marker in its upper-right corner. A red triangle means a merge conflict and takes priority over CI and workflow-approval markers. Otherwise, a red cross means a check failed. An amber ring means checks are queued or active. An amber exclamation mark means workflow attention that is not an approval gate. Automation dots keep their existing corners.
+In task lists, Kanban cards, and the task picker, hover the pull-request icon on desktop or tap it on a phone to see each condition in the PR details.
+
+- An amber spinner means checks are queued or running. It turns red if a check on the same pull request has failed. When checks finish, a red cross marks a remaining failure.
+- An amber lock means a workflow needs maintainer approval. An amber triangle means a workflow needs other attention. A failed check takes priority over these symbols.
+- A red triangle marks a merge conflict and takes priority over other symbols. While checks run, the triangle or lock appears below the spinner.
+- The auto-fix dot appears at the upper left and the auto-merge dot along the bottom.
 
 The accessible name and PR details retain each condition. After a conflict clears, the current eligible CI or approval marker appears without another refresh. A missing marker does not prove that CI passed.
 
@@ -551,9 +592,11 @@ On desktop, hovering the MR topbar control for a task with one linked MR opens a
 
 GitLab settings include **Merge request review watches** and **Issue watches**. Each watch selects a workflow and initial step, optional repository/base branch and profile overrides, a task prompt, project paths, raw GitLab query parameters, a 60–3,600 second poll interval, an optional maximum in-flight task count, and an **Auto**, **Always**, or **Never** cleanup policy. Issue watches can also require labels. Leaving project paths empty searches every project visible to the connected user.
 
+When the watch's repository is the merge request's own GitLab project, a review watch also tries to link each task it creates to the merge request that triggered it. The link gives the task its MR badge and controls. If linking fails, the task stays and the watch does not create it again, so link the merge request from the task yourself. Manual linking also needs a task repository that matches the merge request's project. Without one, add the matching repository to the task first.
+
 With no custom query, a review watch searches open MRs that directly request the connected user as reviewer; an issue watch searches open issues assigned to that user. A custom query replaces those default constraints. GitLab has no team review-request equivalent, so the broader **Direct and group-compatible requests** setting currently behaves like direct user requests.
 
-A new match creates at most one task for that watch and external item. MR-created tasks are linked to the MR; issue-created tasks retain issue metadata but are not durable issue associations. Watch controls let you edit, pause/enable, run now, reset, and delete. Invalid or removed workspace dependencies self-disable the affected watch and leave its error visible.
+A new match creates at most one task for that watch and external item. MR-created tasks are linked to the MR when their repository matches; issue-created tasks retain issue metadata but are not durable issue associations. Watch controls let you edit, pause/enable, run now, reset, and delete. Invalid or removed workspace dependencies self-disable the affected watch and leave its error visible.
 
 You can close a review or issue watch dialog while its Save is pending. The
 submitted change can still finish and report its result. If you open another
@@ -705,18 +748,20 @@ Enter the site URL (a missing scheme is normalized to HTTPS), choose **Cloud** o
 
 | Deployment | Method | Required values |
 |---|---|---|
-| Jira Cloud | API token (recommended) | Atlassian account email and API token. |
+| Jira Cloud | API token (recommended) | Atlassian account or service account email and API token. |
 | Jira Cloud | OAuth 2.0 | Approval from the Atlassian account in a browser window. |
 | Jira Cloud | Browser session | Only the value of the `cloud.session.token` or `tenant.session.token` cookie. Do not include the cookie name or `=`. |
 | Server/Data Center | Personal access token | Bearer personal access token with the required read/write access. |
 
-Cloud API tokens are not accepted for Server/Data Center, and Server/Data Center PATs are not the Cloud token flow. Browser-session JWTs expire and are less reliable than an API token; Kandev surfaces the decoded expiry and warns as it approaches.
+Cloud API tokens are not accepted for Server/Data Center, and Server/Data Center PATs are not the Cloud token flow. Classic API tokens call the site directly; scoped tokens (service-account tokens, prefix `ATSTT`) are routed through Atlassian's API gateway without changing the entered site URL. Browser-session JWTs expire and are less reliable than an API token; Kandev surfaces the decoded expiry and warns as it approaches.
 
 For OAuth, select **Connect with Atlassian**. Then approve the connection in the browser window. Kandev completes the connection when Atlassian returns the result. If the automatic return fails, paste the full callback URL into Kandev.
 
 When editing, a blank secret preserves the saved credential only if the URL, account identity, and authentication method still match. Supply a new secret when changing those identity fields. Save, select **Test connection**, and check the background health result.
 
 ### Jira issue watches
+
+You can **Cancel** a pending watch save and open another watch form. The submitted request still finishes and reports its result, while the later draft keeps its fields, focus and saving state. Changing the workspace in a new watch clears its workflow, step and repository choices while keeping the other draft fields.
 
 Create a watch with JQL, test the query, then choose a workflow and starting step. A new watch starts with `project = PROJ AND status = "Open" ORDER BY created DESC`; replace `PROJ` before testing. Repository selection is optional: leaving it blank creates repo-less tasks. When a repository is selected, choose its default branch, a local branch such as `main`, or a qualified remote branch such as `origin/main`. Kandev saves the remote name with the selected branch. Before a watcher-created task worktree is made, branch freshness follows the repository's [worktree and branch lifecycle](git-operations.md#managed-worktree-and-branch-lifecycle) policy. **Always pull before creating a new worktree** controls that refresh; selecting `origin/main` does not enable a pull for this watcher. Blank agent and executor profile fields follow the [watch task profiles and launch rules](#watch-task-profiles-and-launch-errors). Customize the task prompt and set a poll interval, which defaults to 300 seconds and accepts 60–3,600 seconds.
 

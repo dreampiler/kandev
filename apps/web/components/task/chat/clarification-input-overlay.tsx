@@ -4,6 +4,7 @@
 
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -29,6 +30,7 @@ import type {
   LateClarificationState,
 } from "@/hooks/use-late-clarification-message";
 import type { MessageAdmissionOutcome } from "@/hooks/use-message-handler";
+import type { ClarificationGroupApi } from "@/hooks/domains/session/use-clarification-group";
 import { useClarificationEscapeGuard } from "@/hooks/use-clarification-escape-guard";
 import {
   CLARIFICATION_CUSTOM_TEXT_MAX_RUNES,
@@ -46,19 +48,23 @@ import { QuestionImageGallery } from "./question-image-gallery";
 import { buildReviewSegments } from "@/lib/question-review/segments";
 import { regionCommentsReady } from "@/lib/question-review/regions";
 import {
-  ChoiceStageImageRef,
+  ChoiceStageImageHint,
+  choiceStageImageId,
   QuestionReviewButton,
   QuestionReviewPlaceholder,
 } from "./question-review/question-review-controls";
 import { QuestionReviewDialog } from "./question-review/question-review-dialog";
+import { ShowImageContext } from "./question-review/review-image-request";
 import {
   isQuestionReviewAvailable,
   useQuestionReview,
 } from "./question-review/use-question-review";
 import {
-  useClarificationAuthorityReset,
+  clarificationDraftBundleKey,
   useClarificationDraft,
+  useRegisterRetainedClarificationPanel,
 } from "./clarification-draft-context";
+import { useClarificationAuthorityReset } from "./use-clarification-authority-reset";
 import { sameAttachmentIDs } from "./use-clarification-answer-attachments";
 import { ClarificationMarkdown } from "./clarification-markdown";
 import { useTranslation } from "react-i18next";
@@ -95,6 +101,10 @@ type ClarificationInputOverlayProps = {
   initialAnswers?: readonly ClarificationAnswer[];
   /** Shares late-message admission state across transcript and active hosts. */
   lateAnswerState?: LateClarificationState;
+  clarificationGroup?: ClarificationGroupApi;
+  retainLateDraft?: boolean;
+  retainedInPanel?: boolean;
+  waitingQuestion?: boolean;
 };
 
 type SingleQuestionMeta = {
@@ -146,6 +156,13 @@ function isQuestionAnsweredAt(
   return questionId ? Boolean(answers[questionId]) : false;
 }
 
+function firstOpenQuestionIndex(
+  messages: readonly Message[],
+  answers: Record<string, ClarificationAnswer>,
+): number {
+  return messages.findIndex((_, index) => !isQuestionAnsweredAt(messages, answers, index));
+}
+
 function computeAllAnswered(
   sortedMessages: Message[],
   answers: Record<string, ClarificationAnswer>,
@@ -173,9 +190,10 @@ type CardProps = {
   customActive: boolean;
   isSubmitting: boolean;
   showAgentDisconnected: boolean;
+  showWaitingQuestion: boolean;
   onSelectOption: (optionId: string) => void;
   onCustomDraftChange: (text: string) => void;
-  onSubmitCustom: (text: string) => void;
+  onSubmitCustom: (text: string, toOpenQuestion?: boolean) => void;
   onRequestFinalSubmit: () => void;
   attachmentActions?: ReactNode;
   onPasteFiles?: (files: File[], issue?: "unreadable-image") => void;
@@ -195,9 +213,8 @@ function clarificationAttachmentInputProps(props: CardProps) {
 }
 
 function renderCardOptionPreview(props: CardProps, option: ClarificationOption): ReactNode {
-  const { question, metadata } = props.meta;
-  if (props.stageOwnsImages) return <ChoiceStageImageRef question={question} option={option} />;
-  if (!option.images?.length) return null;
+  const { metadata } = props.meta;
+  if (props.stageOwnsImages || !option.images?.length) return null;
   return (
     <QuestionImages
       pendingId={metadata.pending_id}
@@ -210,8 +227,63 @@ function renderCardOptionPreview(props: CardProps, option: ClarificationOption):
   );
 }
 
-function ClarificationCard(props: CardProps) {
+function ClarificationCardIntro({
+  meta,
+  index,
+  total,
+  showAgentDisconnected,
+  showWaitingQuestion,
+}: Pick<CardProps, "meta" | "index" | "total" | "showAgentDisconnected" | "showWaitingQuestion">) {
   const { t } = useTranslation();
+  const { question, metadata } = meta;
+  return (
+    <>
+      {showAgentDisconnected && (
+        <div
+          data-testid="clarification-deferred-notice"
+          className="mb-2 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
+        >
+          <IconInfoCircle className="h-3.5 w-3.5 flex-shrink-0" />
+          {t("task:theAgentHasMovedOn")}
+        </div>
+      )}
+      {showWaitingQuestion && (
+        <div
+          data-testid="clarification-waiting-notice"
+          className="mb-2 flex items-center gap-1.5 text-xs text-sky-600 dark:text-sky-400"
+        >
+          <IconInfoCircle className="h-3.5 w-3.5 flex-shrink-0" />
+          {t("task:anotherQuestionWaiting")}
+        </div>
+      )}
+      {(total > 1 || metadata.question.title) && (
+        <div className="flex items-center gap-2 mb-2 text-xs text-muted-foreground">
+          {total > 1 && (
+            <span data-testid="clarification-progress-chip">
+              {t("task:questionOfTotal", { index: index + 1, total })}
+            </span>
+          )}
+          {metadata.question.title && (
+            <span data-testid="clarification-question-title" className="text-muted-foreground/70">
+              {total > 1 ? "· " : ""}
+              <ClarificationMarkdown variant="inline">
+                {metadata.question.title}
+              </ClarificationMarkdown>
+            </span>
+          )}
+        </div>
+      )}
+      <ClarificationMarkdown
+        variant="block"
+        className="mb-3 max-w-none text-sm font-medium [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
+      >
+        {question.prompt}
+      </ClarificationMarkdown>
+    </>
+  );
+}
+
+function ClarificationCard(props: CardProps) {
   const {
     meta,
     index,
@@ -222,6 +294,7 @@ function ClarificationCard(props: CardProps) {
     customActive,
     isSubmitting,
     showAgentDisconnected,
+    showWaitingQuestion,
     onSelectOption,
     onCustomDraftChange,
     onSubmitCustom,
@@ -236,29 +309,13 @@ function ClarificationCard(props: CardProps) {
         data-question-index={String(index)}
         className="px-4 pt-1 pb-4"
       >
-        {(total > 1 || metadata.question.title) && (
-          <div className="flex items-center gap-2 mb-2 text-xs text-muted-foreground">
-            {total > 1 && (
-              <span data-testid="clarification-progress-chip">
-                {t("task:questionOfTotal", { index: index + 1, total })}
-              </span>
-            )}
-            {metadata.question.title && (
-              <span data-testid="clarification-question-title" className="text-muted-foreground/70">
-                {total > 1 ? "· " : ""}
-                <ClarificationMarkdown variant="inline">
-                  {metadata.question.title}
-                </ClarificationMarkdown>
-              </span>
-            )}
-          </div>
-        )}
-        <ClarificationMarkdown
-          variant="block"
-          className="mb-3 max-w-none text-sm font-medium [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
-        >
-          {question.prompt}
-        </ClarificationMarkdown>
+        <ClarificationCardIntro
+          meta={meta}
+          index={index}
+          total={total}
+          showAgentDisconnected={showAgentDisconnected}
+          showWaitingQuestion={showWaitingQuestion}
+        />
         {!props.stageOwnsImages && (
           <QuestionImages
             pendingId={metadata.pending_id}
@@ -276,16 +333,12 @@ function ClarificationCard(props: CardProps) {
           customActive={customActive}
           onSelectOption={onSelectOption}
           renderOptionPreview={(option) => renderCardOptionPreview(props, option)}
+          renderOptionBadge={
+            props.stageOwnsImages
+              ? (option) => <ChoiceStageImageHint question={question} option={option} />
+              : undefined
+          }
         />
-        {showAgentDisconnected && (
-          <div
-            data-testid="clarification-deferred-notice"
-            className="mt-2 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
-          >
-            <IconInfoCircle className="h-3.5 w-3.5 flex-shrink-0" />
-            {t("task:theAgentHasMovedOn")}
-          </div>
-        )}
         {question.allow_custom_text !== false && (
           <ClarificationCustomInput
             draft={customDraft}
@@ -487,6 +540,8 @@ type CarouselBodyProps = {
   allAnswered: boolean;
   isSubmitting: boolean;
   agentDisconnected: boolean;
+  lateMode: boolean;
+  waitingQuestion: boolean;
   shortcutScopeRef: RefObject<HTMLElement | null>;
   armedEventRef: RefObject<KeyboardEvent | null>;
   keyboardShortcutsEnabled: boolean;
@@ -507,8 +562,71 @@ type QuestionHandlerCtx = {
   activeIndex: number;
   total: number;
   setActiveIndex: (idx: number) => void;
+  /** Index of the first question without an answer, or -1. */
+  firstOpenIndex: number;
   setCustomDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
 };
+
+type ClarificationCarouselControlsProps = {
+  meta: SingleQuestionMeta;
+  total: number;
+  activeIndex: number;
+  setActiveIndex: (index: number) => void;
+  isSubmitting: boolean;
+  emphasizeNext: boolean;
+  keyboardShortcutsEnabled: boolean;
+  shortcutScopeRef: RefObject<HTMLElement | null>;
+  armedEventRef: RefObject<KeyboardEvent | null>;
+  canSubmit: boolean;
+  onSelectOption: (optionId: string) => void;
+  onDismiss: () => void;
+  onSubmit: () => void;
+};
+
+function ClarificationCarouselControls({
+  meta,
+  total,
+  activeIndex,
+  setActiveIndex,
+  isSubmitting,
+  emphasizeNext,
+  keyboardShortcutsEnabled,
+  shortcutScopeRef,
+  armedEventRef,
+  canSubmit,
+  onSelectOption,
+  onDismiss,
+  onSubmit,
+}: ClarificationCarouselControlsProps) {
+  return (
+    <>
+      {total > 1 && (
+        <ClarificationCarouselNav
+          activeIndex={activeIndex}
+          total={total}
+          isSubmitting={isSubmitting}
+          emphasizeNext={emphasizeNext}
+          onPrev={() => setActiveIndex(Math.max(0, activeIndex - 1))}
+          onNext={() => setActiveIndex(Math.min(total - 1, activeIndex + 1))}
+        />
+      )}
+      <CarouselKeyboardShortcuts
+        enabled={keyboardShortcutsEnabled && !isSubmitting}
+        scopeRef={shortcutScopeRef}
+        armedEventRef={armedEventRef}
+        meta={meta}
+        activeIndex={activeIndex}
+        total={total}
+        canSubmit={canSubmit}
+        onPick={(idx) => onSelectOption(meta.question.options[idx].option_id)}
+        onPrev={() => setActiveIndex(Math.max(0, activeIndex - 1))}
+        onNext={() => setActiveIndex(Math.min(total - 1, activeIndex + 1))}
+        onDismiss={onDismiss}
+        onSubmit={onSubmit}
+      />
+    </>
+  );
+}
 
 type AnswerSubmitter = (override?: Record<string, ClarificationAnswer>) => void | Promise<void>;
 
@@ -527,7 +645,7 @@ function chooseSubmitter(
 type QuestionHandlers = {
   onSelectOption: (optionId: string) => void;
   onCustomDraftChange: (value: string) => void;
-  onSubmitCustom: (text: string) => void;
+  onSubmitCustom: (text: string, toOpenQuestion?: boolean) => void;
 };
 
 type SelectionState = {
@@ -553,15 +671,17 @@ function deriveSelectionState(
 }
 
 function buildQuestionHandlers(ctx: QuestionHandlerCtx): QuestionHandlers {
-  const { meta, group, stayOnAnswer, activeIndex, total, setActiveIndex, setCustomDrafts } = ctx;
+  const { meta, group, stayOnAnswer, activeIndex, total, firstOpenIndex } = ctx;
+  const { setActiveIndex, setCustomDrafts } = ctx;
 
   // Every answer now records a draft. Single-question bundles submit only
   // through the explicit trailing Send action, so files can be attached after
   // a choice is made.
-  const commitAnswer = (answer: ClarificationAnswer) => {
+  const commitAnswer = (answer: ClarificationAnswer, toOpenQuestion = false) => {
     group.recordAnswer(meta.questionId, answer);
     if (stayOnAnswer) return;
     if (activeIndex < total - 1) setActiveIndex(activeIndex + 1);
+    else if (toOpenQuestion && firstOpenIndex >= 0) setActiveIndex(firstOpenIndex);
   };
 
   return {
@@ -595,17 +715,34 @@ function buildQuestionHandlers(ctx: QuestionHandlerCtx): QuestionHandlers {
         custom_text: trimmed,
       });
     },
-    onSubmitCustom(text) {
+    onSubmitCustom(text, toOpenQuestion) {
       const trimmed = text.trim();
       if (!trimmed) return;
-      commitAnswer({
-        question_id: meta.questionId,
-        selected_options: [],
-        custom_text: trimmed,
-      });
+      commitAnswer(
+        { question_id: meta.questionId, selected_options: [], custom_text: trimmed },
+        toOpenQuestion,
+      );
     },
   };
 }
+function anyAgentDisconnected(messages: Message[]): boolean {
+  return messages.some(
+    (m) => (m.metadata as ClarificationRequestMetadata | undefined)?.agent_disconnected === true,
+  );
+}
+
+/** Selecting a choice in the review view also brings its image onto the stage. */
+function useSelectAndShowImage(meta: SingleQuestionMeta | null, stageOwnsImages?: boolean) {
+  const showStageImage = useContext(ShowImageContext);
+  return (optionId: string, select: (optionId: string) => void) => {
+    select(optionId);
+    if (!stageOwnsImages || !meta) return;
+    const option = meta.question.options.find((candidate) => candidate.option_id === optionId);
+    const imageId = choiceStageImageId(option);
+    if (imageId) showStageImage?.(imageId);
+  };
+}
+
 function ClarificationCarouselBody({
   previewsEnabled,
   stageOwnsImages,
@@ -620,6 +757,8 @@ function ClarificationCarouselBody({
   allAnswered,
   isSubmitting,
   agentDisconnected,
+  lateMode,
+  waitingQuestion,
   shortcutScopeRef,
   armedEventRef,
   keyboardShortcutsEnabled,
@@ -631,12 +770,9 @@ function ClarificationCarouselBody({
   onFinalSubmit,
   onDismiss,
 }: CarouselBodyProps) {
+  const selectAndShow = useSelectAndShowImage(meta, stageOwnsImages);
   const total = sortedMessages.length;
-  const showAgentDisconnectedAtTop =
-    agentDisconnected ||
-    sortedMessages.some(
-      (m) => (m.metadata as ClarificationRequestMetadata | undefined)?.agent_disconnected === true,
-    );
+  const showAgentDisconnectedAtTop = agentDisconnected || anyAgentDisconnected(sortedMessages);
   const isSingleQuestion = total === 1;
 
   if (!meta) return null;
@@ -647,16 +783,19 @@ function ClarificationCarouselBody({
     customDrafts,
   );
 
-  const { onSelectOption, onCustomDraftChange, onSubmitCustom } = buildQuestionHandlers({
+  const handlers = buildQuestionHandlers({
     meta,
     group,
     // The review view keeps the images of the answered question on screen.
     stayOnAnswer: isSingleQuestion || Boolean(stageOwnsImages),
     activeIndex,
     total,
+    firstOpenIndex: firstOpenQuestionIndex(sortedMessages, group.answers),
     setActiveIndex,
     setCustomDrafts,
   });
+  const { onCustomDraftChange, onSubmitCustom } = handlers;
+  const onSelectOption = (optionId: string) => selectAndShow(optionId, handlers.onSelectOption);
 
   return (
     <>
@@ -672,7 +811,8 @@ function ClarificationCarouselBody({
         customDraft={draft}
         customActive={customActive}
         isSubmitting={isSubmitting}
-        showAgentDisconnected={activeIndex === 0 && showAgentDisconnectedAtTop}
+        showAgentDisconnected={lateMode || (activeIndex === 0 && showAgentDisconnectedAtTop)}
+        showWaitingQuestion={waitingQuestion}
         onSelectOption={onSelectOption}
         onCustomDraftChange={onCustomDraftChange}
         onSubmitCustom={onSubmitCustom}
@@ -683,27 +823,18 @@ function ClarificationCarouselBody({
         finalSubmitDisabled={finalSubmitDisabled}
         onFinalSubmit={onFinalSubmit}
       />
-      {!isSingleQuestion && (
-        <ClarificationCarouselNav
-          activeIndex={activeIndex}
-          total={total}
-          isSubmitting={isSubmitting}
-          emphasizeNext={Boolean(stageOwnsImages) && Boolean(group.answers[meta.questionId])}
-          onPrev={() => setActiveIndex(Math.max(0, activeIndex - 1))}
-          onNext={() => setActiveIndex(Math.min(total - 1, activeIndex + 1))}
-        />
-      )}
-      <CarouselKeyboardShortcuts
-        enabled={keyboardShortcutsEnabled && !isSubmitting}
-        scopeRef={shortcutScopeRef}
-        armedEventRef={armedEventRef}
+      <ClarificationCarouselControls
         meta={meta}
-        activeIndex={activeIndex}
         total={total}
+        activeIndex={activeIndex}
+        setActiveIndex={setActiveIndex}
+        isSubmitting={isSubmitting}
+        emphasizeNext={Boolean(stageOwnsImages) && Boolean(group.answers[meta.questionId])}
+        keyboardShortcutsEnabled={keyboardShortcutsEnabled}
+        shortcutScopeRef={shortcutScopeRef}
+        armedEventRef={armedEventRef}
         canSubmit={allAnswered}
-        onPick={(idx) => onSelectOption(meta.question.options[idx].option_id)}
-        onPrev={() => setActiveIndex(Math.max(0, activeIndex - 1))}
-        onNext={() => setActiveIndex(Math.min(total - 1, activeIndex + 1))}
+        onSelectOption={onSelectOption}
         onDismiss={onDismiss}
         onSubmit={onSubmit}
       />
@@ -730,6 +861,10 @@ export function ClarificationInputOverlay({
   canExpandPanel,
   collapseContentId,
   lateAnswerState,
+  clarificationGroup,
+  retainLateDraft = false,
+  retainedInPanel = false,
+  waitingQuestion = false,
 }: ClarificationInputOverlayProps) {
   const { t } = useTranslation();
   const [inspectingImage, setInspectingImage] = useState(false);
@@ -738,7 +873,8 @@ export function ClarificationInputOverlay({
     () => sortMessagesByQuestionIndex(resolveQuestionMessages(messages)),
     [messages],
   );
-  const group = useClarificationGroup(sortedMessages, onOutcome, onLateAnswer);
+  const localGroup = useClarificationGroup(sortedMessages, onOutcome, onLateAnswer);
+  const group = clarificationGroup ?? localGroup;
   const questionIds = useMemo(
     () =>
       sortedMessages
@@ -767,8 +903,9 @@ export function ClarificationInputOverlay({
     effectiveLateStatus === "sending";
   const lateInteraction = lateMode || group.lateAnswerState !== "idle";
   const draftKey = group.pendingId
-    ? JSON.stringify([sortedMessages[0]?.session_id, group.pendingId, mode])
+    ? clarificationDraftBundleKey(sortedMessages[0]?.session_id ?? null, group.pendingId)
     : null;
+  useRegisterRetainedClarificationPanel(draftKey, retainedInPanel);
   const draftQuestions = useMemo(
     () =>
       sortedMessages.flatMap((message) => {
@@ -794,8 +931,8 @@ export function ClarificationInputOverlay({
     pendingId: group.pendingId,
     available: isQuestionReviewAvailable({
       hasImages: reviewSegments.some((segment) => segment.images.length > 0),
-      lateInteraction,
-      submitState: group.submitState,
+      lateStatus: lateMode ? effectiveLateStatus : group.lateAnswerState,
+      submitState: lateMode ? "idle" : group.submitState,
     }),
   });
   const {
@@ -807,21 +944,37 @@ export function ClarificationInputOverlay({
     setActiveIndex,
     savedAnswers,
     generation,
+    dismissPanel,
   } = useClarificationDraft(
     draftKey,
     group.answers,
-    group.submitState === "ok" || group.submitState === "expired",
+    group.submitState === "ok" ||
+      group.submitState === "expired" ||
+      effectiveLateStatus === "sent" ||
+      effectiveLateStatus === "queued",
     {
       questions: draftQuestions,
       questionTotal: readQuestionTotal(sortedMessages[0]),
       mode,
+      retainLateDraft,
+      retainedInPanel,
     },
   );
   useClarificationAuthorityReset(generation, group.answers, group.clearAnswer);
+  const dismissLateDraft = useCallback(() => {
+    if (retainLateDraft) dismissPanel();
+    onDismiss();
+  }, [dismissPanel, onDismiss, retainLateDraft]);
   const attachmentsReady = attachments.allReady && regionCommentsReady(annotations);
-  const restoredAnswers = lateMode
+  const sentAnswers = lateMode
     ? (lateAnswerState?.snapshot?.answers ?? initialAnswers)
-    : (initialAnswers ?? savedAnswers);
+    : initialAnswers;
+  // A retained draft is at least as recent as the last submitted snapshot.
+  const restoredAnswers =
+    (lateMode && retainLateDraft ? savedAnswers : undefined) ??
+    sentAnswers ??
+    (lateMode ? undefined : savedAnswers);
+  const overwriteDrafts = lateMode && restoredAnswers !== savedAnswers;
   const initialAnswersKey = JSON.stringify(restoredAnswers ?? []);
   useEffect(() => {
     if (!restoredAnswers || restoredAnswers.length === 0) return;
@@ -837,14 +990,25 @@ export function ClarificationInputOverlay({
         // answer payload is trimmed before recording, so it only fills a
         // question that has no raw draft of its own (including an explicitly
         // empty one). Late-answer snapshots keep their existing overwrite.
-        if (!lateMode && Object.hasOwn(current, answer.question_id)) continue;
+        if (!overwriteDrafts && Object.hasOwn(current, answer.question_id)) continue;
         if (next[answer.question_id] === answer.custom_text) continue;
         next[answer.question_id] = answer.custom_text;
         changed = true;
       }
       return changed ? next : current;
     });
-  }, [group.recordAnswer, initialAnswersKey, lateMode, restoredAnswers]);
+    setAnnotations((current) => {
+      const next = { ...current };
+      let changed = false;
+      for (const answer of restoredAnswers) {
+        if (!answer.annotations?.length) continue;
+        if (!overwriteDrafts && Object.hasOwn(current, answer.question_id)) continue;
+        next[answer.question_id] = answer.annotations;
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [group.recordAnswer, initialAnswersKey, overwriteDrafts, restoredAnswers, setAnnotations]);
   // Clamp the active index to the current bundle size so late-arriving
   // messages or shrunk bundles never put us out of range.
   const total = sortedMessages.length;
@@ -892,11 +1056,19 @@ export function ClarificationInputOverlay({
     if (
       group.submitState === "ok" ||
       group.lateAnswerState === "sent" ||
-      group.lateAnswerState === "queued"
+      group.lateAnswerState === "queued" ||
+      effectiveLateStatus === "sent" ||
+      effectiveLateStatus === "queued"
     ) {
       attachments.clearAll();
     }
-  }, [attachments.clearAll, attachments.totalCount, group.lateAnswerState, group.submitState]);
+  }, [
+    attachments.clearAll,
+    attachments.totalCount,
+    effectiveLateStatus,
+    group.lateAnswerState,
+    group.submitState,
+  ]);
 
   useResolveCallback(lateMode ? "idle" : group.submitState, onResolved);
 
@@ -990,7 +1162,7 @@ export function ClarificationInputOverlay({
           <button
             type="button"
             className="min-h-11 cursor-pointer underline underline-offset-2 md:min-h-0"
-            onClick={onDismiss}
+            onClick={dismissLateDraft}
             data-testid="clarification-late-success-close"
           >
             {t("task:close")}
@@ -1005,11 +1177,22 @@ export function ClarificationInputOverlay({
       {group.submitState === "error" && (
         <ClarificationStatusBanner
           state={group.submitState}
+          errorCode={group.lastResult?.errorCode}
           onRetry={() => {
             if (attachmentsReady) void group.retry(enrichAnswers(group.answers));
           }}
         />
       )}
+      {lateInteraction &&
+        ((lateMode && effectiveLateStatus === "error") ||
+          (!lateMode && group.lateAnswerState === "error")) && (
+          <ClarificationStatusBanner
+            state="error"
+            onRetry={() => {
+              if (attachmentsReady) void retryLateAnswer(enrichAnswers(group.answers));
+            }}
+          />
+        )}
       {sharedContext && (
         <div data-testid="clarification-context" className="mx-4 mt-3 mb-2 text-[13px]">
           <ClarificationMarkdown variant="context">{sharedContext}</ClarificationMarkdown>
@@ -1029,6 +1212,8 @@ export function ClarificationInputOverlay({
         allAnswered={allAnswered}
         isSubmitting={isSubmitting}
         agentDisconnected={agentDisconnected}
+        lateMode={lateMode}
+        waitingQuestion={waitingQuestion}
         shortcutScopeRef={review.open ? review.scopeRef : shortcutScopeRef}
         armedEventRef={armedEventRef}
         keyboardShortcutsEnabled={keyboardShortcutsEnabled && !inspectingImage}
@@ -1040,7 +1225,7 @@ export function ClarificationInputOverlay({
         showFinalSubmit={!lateInteraction && total === 1 && allowCustomText}
         finalSubmitDisabled={!allAnswered || !attachmentsReady}
         onFinalSubmit={handleSubmit}
-        onDismiss={review.open ? review.closeReview : onDismiss}
+        onDismiss={review.open ? review.closeReview : dismissLateDraft}
       />
     </>
   );
@@ -1070,23 +1255,13 @@ export function ClarificationInputOverlay({
         }
         showSingleQuestionSubmit={!lateInteraction && total === 1 && !allowCustomText}
         lateMode={lateInteraction}
-        onLateClose={onDismiss}
+        onLateClose={dismissLateDraft}
         onCollapse={onCollapse}
         onToggleSize={onToggleSize}
         sizeExpanded={sizeExpanded}
         canExpandPanel={canExpandPanel}
         collapseContentId={collapseContentId}
       />
-      {lateInteraction &&
-        ((lateMode && effectiveLateStatus === "error") ||
-          (!lateMode && group.lateAnswerState === "error")) && (
-          <ClarificationStatusBanner
-            state="error"
-            onRetry={() => {
-              if (attachmentsReady) void retryLateAnswer(enrichAnswers(group.answers));
-            }}
-          />
-        )}
       {review.open ? <QuestionReviewPlaceholder /> : form}
       {review.open && group.pendingId && (
         <QuestionReviewDialog
@@ -1099,7 +1274,8 @@ export function ClarificationInputOverlay({
           sessionId={sortedMessages[0]?.session_id ?? ""}
           form={form}
           submit={{
-            show: !lateInteraction && (total > 1 || !allowCustomText),
+            show: lateInteraction || total > 1 || !allowCustomText,
+            label: lateInteraction ? "late" : "submit",
             enabled: allAnswered && attachmentsReady,
             submitting: isSubmitting,
             onSubmit: handleSubmit,

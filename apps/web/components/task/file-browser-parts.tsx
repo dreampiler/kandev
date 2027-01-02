@@ -47,7 +47,12 @@ export function shouldShowFileTreeTouchActions(isMobile: boolean, isFinePointer:
   return isMobile || !isFinePointer;
 }
 
-function treeNodePaddingLeft(depth: number, isDir: boolean): string {
+function treeNodePaddingLeft(depth: number, isDir: boolean, touchMode: boolean): string {
+  if (touchMode) {
+    const baseIndent = isDir ? 8 : 24;
+    const maxIndent = isDir ? 24 : 40;
+    return `${Math.min(depth * 8 + baseIndent, maxIndent)}px`;
+  }
   return `${depth * 12 + 8 + (isDir ? 0 : 20)}px`;
 }
 
@@ -87,7 +92,15 @@ function TreeNodeExpandChevron({
   return <IconChevronRight className="h-3 w-3 text-muted-foreground/60" />;
 }
 
-/** Directory or file icon for a tree node. */
+/** Directory or file icon for a tree node, muted when Git ignores it. */
+function TreeNodeIcon(props: { node: FileTreeNode; isExpanded: boolean; isActive: boolean }) {
+  return (
+    <span className={cn("flex flex-shrink-0", props.node.is_ignored && "opacity-60")}>
+      <TreeNodeFileIcon {...props} />
+    </span>
+  );
+}
+
 function TreeNodeFileIcon({
   node,
   isExpanded,
@@ -236,9 +249,9 @@ export const TreeNodeItem = React.memo(function TreeNodeItem(props: TreeNodeRowP
       className={cn(
         getTreeNodeRowClass(isActive, isActiveFolder, isSelected, props.isDragging, isDropTarget),
         showTouchActions &&
-          "relative min-h-11 pr-11 has-[[data-testid=file-delete-inline-confirmation]]:flex-wrap has-[[data-testid=file-delete-inline-confirmation]]:pr-2",
+          "relative min-h-11 py-0 pr-[3.25rem] has-[[data-testid=file-delete-inline-confirmation]]:flex-wrap has-[[data-testid=file-delete-inline-confirmation]]:pr-2",
       )}
-      style={{ paddingLeft: treeNodePaddingLeft(row.depth, node.is_dir) }}
+      style={{ paddingLeft: treeNodePaddingLeft(row.depth, node.is_dir, !!showTouchActions) }}
       onClick={handleClick}
       draggable={!!props.onDragStart}
       onDragStart={(e) => props.onDragStart?.(node.path, e)}
@@ -259,7 +272,7 @@ export const TreeNodeItem = React.memo(function TreeNodeItem(props: TreeNodeRowP
           />
         </span>
       )}
-      <TreeNodeFileIcon node={node} isExpanded={isExpanded} isActive={isActive} />
+      <TreeNodeIcon node={node} isExpanded={isExpanded} isActive={isActive} />
       <TreeNodeName
         node={node}
         displayName={row.displayName}
@@ -351,7 +364,7 @@ export function SearchResultsList({
             className={cn(
               "group flex w-full items-center gap-1 px-2 py-0.5 text-left text-sm cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary",
               "hover:bg-muted",
-              showTouchActions && "relative min-h-11 pr-11",
+              showTouchActions && "relative min-h-11 py-0 pr-[3.25rem]",
             )}
             onClick={() => onOpenFile(path)}
           >
@@ -401,13 +414,16 @@ export type FileBrowserContentAreaProps = {
   sessionId?: string;
   isSearchActive: boolean;
   searchResults: string[] | null;
+  ignoredSearchTruncated?: boolean;
   repositoryDisplayLabels?: Record<string, string>;
   isSessionFailed: boolean;
+  sharedAgentctlReady?: boolean;
   sessionError?: string | null;
   loadState: string;
   isLoadingTree: boolean;
   tree: FileTreeNode | null;
   loadError: string | null;
+  environmentEnded?: boolean;
   creatingInPath: string | null;
   fileStatuses: Map<string, GitFileStatus>;
   visibleRows: FileBrowserRow[];
@@ -527,7 +543,7 @@ function VirtualizedFileTreeView(props: FileBrowserContentAreaProps) {
     estimateSize: (index) => {
       const row = virtualRows[index];
       if (row?.type === "create") return 44;
-      return props.showTouchActions ? 48 : 28;
+      return props.showTouchActions ? 44 : 28;
     },
     getItemKey: (index) => {
       const row = virtualRows[index];

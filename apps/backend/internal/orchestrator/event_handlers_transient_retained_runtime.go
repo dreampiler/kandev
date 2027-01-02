@@ -194,8 +194,9 @@ func (s *Service) retryRetainedRuntimePrompt(
 	}
 	_, err := s.promptTask(ctx, taskID, sessionID, prompt.text, prompt.model, prompt.planMode, prompt.attachments,
 		false, launchOriginAutomatic, promptTaskOptions{
-			capacityIntent: turnCapacityOverride,
-			onAccepted:     onAccepted,
+			capacityIntent:  turnCapacityOverride,
+			automaticReplay: true,
+			onAccepted:      onAccepted,
 			beforeProviderAdmission: func() error {
 				if current, ok := s.transientRetries.Load(sessionID); !ok || current != entry || entry.policy.expired(s.transientRetryNow()) {
 					return ErrResumeAttemptCancelled
@@ -236,10 +237,14 @@ func (s *Service) finishRetainedRetryWithoutDispatch(
 	if state == nil {
 		return
 	}
+	var notify func(context.Context)
 	state.mu.Lock()
 	defer func() {
 		state.mu.Unlock()
 		release()
+		if notify != nil {
+			notify(context.WithoutCancel(ctx))
+		}
 	}()
 	if current, ok := s.transientRetries.Load(sessionID); !ok || current != entry {
 		return
@@ -274,4 +279,8 @@ func (s *Service) finishRetainedRetryWithoutDispatch(
 	}
 	s.retireTransientRetryNoticeLocked(sessionID, state)
 	s.resolveTransientRetryMessagesLocked(settlementCtx, sessionID)
+	switch disposition {
+	case recoveryDispositionRefused, recoveryDispositionExhausted, recoveryDispositionWindowExpired:
+		notify = s.turnFailureNotification(taskID, sessionID, data.TurnID)
+	}
 }

@@ -97,10 +97,6 @@ func sessionScopeCases() []deniedCase {
 			_, err := s.EnsureSession(context.Background(), taskID)
 			return err
 		}},
-		{"SteerTask", func(s *Service) error {
-			_, err := s.SteerTask(context.Background(), taskID, sessionID, "steer", "", false, nil)
-			return err
-		}},
 		{"ResumeDetachedClarification", func(s *Service) error {
 			return s.ResumeDetachedClarification(
 				context.Background(),
@@ -109,6 +105,10 @@ func sessionScopeCases() []deniedCase {
 		}},
 		{"ProbeBackgroundWorkloads", func(s *Service) error {
 			_, err := s.ProbeBackgroundWorkloads(context.Background(), sessionID)
+			return err
+		}},
+		{"TaskSessionPostMessageGuidance", func(s *Service) error {
+			_, err := s.TaskSessionPostMessageGuidance(context.Background(), taskID, sessionID)
 			return err
 		}},
 	}

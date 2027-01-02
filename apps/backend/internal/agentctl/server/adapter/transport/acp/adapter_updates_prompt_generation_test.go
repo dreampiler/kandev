@@ -19,7 +19,7 @@ func TestQueuedACPContentKeepsGenerationAfterPromptEnds(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(`{"sessionId":"s1","update":{"sessionUpdate":"`+kind+`","content":{"type":"text","text":"buffered output"}}}`), &notification))
 			a.mu.Lock()
 			_, turn := a.registerPromptTurn(t.Context(), 42)
-			a.enqueueACPUpdate(notification)
+			enqueueTestUpdate(a, notification)
 			a.clearPromptTurn(turn)
 			a.mu.Unlock()
 			require.True(t, a.syncNotifQueue())
@@ -34,7 +34,7 @@ func TestQueuedACPContentKeepsGenerationAfterPromptEnds(t *testing.T) {
 	}
 }
 
-func TestEnqueueACPUpdateSnapshotsPromptGenerationBeforeWorkerConversion(t *testing.T) {
+func TestEnqueueACPUpdateSnapshotsClaudeTurnEndEvidenceBeforeWorkerConversion(t *testing.T) {
 	a := newTestAdapter()
 	a.agentID = claudeAgentID
 	// Foreground-idle delivery is gated on the negotiated prompt-queueing
@@ -54,7 +54,7 @@ func TestEnqueueACPUpdateSnapshotsPromptGenerationBeforeWorkerConversion(t *test
 	// prompt-turn lock, not the adapter state lock.
 	a.mu.Lock()
 	_, oldTurn := a.registerPromptTurn(context.Background(), 42)
-	a.enqueueACPUpdate(notification)
+	enqueueTestUpdate(a, notification)
 	a.clearPromptTurn(oldTurn)
 	_, replacementTurn := a.registerPromptTurn(context.Background(), 99)
 	a.mu.Unlock()
@@ -77,6 +77,9 @@ func TestEnqueueACPUpdateSnapshotsPromptGenerationBeforeWorkerConversion(t *test
 	}
 	if idle.PromptGeneration != 42 {
 		t.Fatalf("foreground-idle generation = %d, want enqueue-time generation 42", idle.PromptGeneration)
+	}
+	if !idle.ProviderTurnEndEvidence {
+		t.Fatal("Claude's origin-bearing usage update must carry provider turn-end evidence")
 	}
 }
 
@@ -150,9 +153,6 @@ func TestHandleACPUpdate_HumanOriginOnlySuppressesUnsupportedHumanTurnHandoff(t 
 				}
 				if events[1].PromptGeneration != 0 {
 					t.Fatalf("synthetic idle generation = %d, want 0", events[1].PromptGeneration)
-				}
-				if handoff, _ := events[1].Data[streams.AgentEventDataPromptHandoff].(bool); handoff {
-					t.Fatal("generation-zero idle incorrectly attested human prompt handoff")
 				}
 			}
 		})

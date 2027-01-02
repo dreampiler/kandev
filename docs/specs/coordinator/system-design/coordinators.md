@@ -23,15 +23,7 @@ requirements:
 
 ## Purpose and boundaries
 
-This design covers the `features.coordinator` flag, the `internal/coordinator`
-package with its store and CRUD routes, the backend wiring, workspace deletion
-and the Coordinators settings tab. The conversation, tool surface, stall
-records and proposals reuse the same package and store and are designed in
-[copilot](copilot.md), [needs-you](needs-you.md) and [proposals](proposals.md).
-
-Tasks, sessions, agent profiles, executor profiles and workspace scopes are
-used through their owners' existing services; this design adds no field to
-them.
+`internal/coordinator` owns the store, CRUD routes, startup wiring, workspace deletion and settings tab. [Copilot](copilot.md), [needs-you](needs-you.md) and [proposals](proposals.md) share that store. Tasks, sessions, profiles and workspace scopes use their existing services and schemas.
 
 ## Requirement mapping
 
@@ -48,6 +40,14 @@ them.
 | `REQ-COORDINATOR-COORDINATORS-009` | [Configure sections](#configure-sections) |
 
 ## Flag and wiring
+
+Startup resolves the four compatibility bits (`features.coordinator`, its
+Phase2/Phase3/Phase31 siblings) by consecutive-true prefix and derives
+cumulative permissions for services, routes, tools, jobs and `/api/v1/features`.
+The running coordinator bit gates [Integrated Control](../../ui/system-design/integrated-control-navigation.md) at Proposals or higher. Kanban overview stays independent.
+Settings exposes one level selector via
+`PUT /api/v1/runtime-flags/coordinator-level`; individual coordinator PATCHes
+are rejected.
 
 - `features.coordinator` is registered through the typed registry in
   `internal/runtimeflags/registry.go` (environment `KANDEV_FEATURES_COORDINATOR`),
@@ -255,15 +255,10 @@ so a redelivered event is harmless.
 
 ## Phase 2
 
-- `features.coordinatorPhase2` is registered in
-  `internal/runtimeflags/registry.go` (environment
-  `KANDEV_FEATURES_COORDINATOR_PHASE2`), `RestartRequired: true`, and in
-  `profiles.yaml` as `prod: "false"`, `dev: "false"`, `e2e: "true"`
-  (`007.1`). The client `features` type gains `coordinatorPhase2`. The
-  backend computes `phase2 := features.Coordinator && features.CoordinatorPhase2`
-  once at startup and passes it to the coordinator service, the MCP server's
-  coordinator registration, the guard and the executor's coordinator branch.
-  The client derives the same value from both flags.
+- Control or higher enables phase 2. Compatibility flag
+  `features.coordinatorPhase2` remains registered and restart-required; startup
+  derives `phase2` once for services, MCP, guard and executor, including the
+  client `features` boolean.
   The registry entry's `Label` is "Coordinator control", its `Description`
   says it adds permissions, standing orders, goals, the activity log and
   more proposal kinds to the Coordinator, and takes effect only while

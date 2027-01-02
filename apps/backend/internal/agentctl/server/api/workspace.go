@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/server/process"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/common/ptyoutput"
 	"go.uber.org/zap"
 )
 
@@ -69,9 +71,12 @@ func (s *Server) handleWorkspaceStreamWS(c *gin.Context) {
 	// Subscribe to shell output if shell is available
 	var shellOutputCh chan []byte
 	if shell != nil {
-		shellOutputCh = make(chan []byte, 256)
-		shell.Subscribe(shellOutputCh)
-		defer shell.Unsubscribe(shellOutputCh)
+		_, queue := shell.Subscribe()
+		defer shell.Unsubscribe(queue)
+		outputCtx, cancelOutput := context.WithCancel(c.Request.Context())
+		defer cancelOutput()
+		shellOutputCh = make(chan []byte)
+		go forwardShellOutput(outputCtx, queue, shellOutputCh)
 	}
 
 	// Send connected message
@@ -88,7 +93,7 @@ func (s *Server) handleWorkspaceStreamWS(c *gin.Context) {
 	// Handle incoming messages (shell_input, shell_resize, ping) in a goroutine
 	var shellWriter io.Writer
 	if shell != nil {
-		shellWriter = shell
+		shellWriter = workspaceShellWriter(s.procMgr.WriteWorkspaceShellInput)
 	}
 	// A quiet instance cannot reveal a departed client through a write failure.
 	// Ending input must also release this connection's forwarding subscriptions.
@@ -105,6 +110,25 @@ func (s *Server) handleWorkspaceStreamWS(c *gin.Context) {
 	// concurrent rotation.
 	s.forwardWorkspaceStream(stream, sub, shellOutputCh, done, inputDone, credentialInvalidatedFromContext(c))
 }
+
+func forwardShellOutput(ctx context.Context, queue *ptyoutput.Queue, output chan<- []byte) {
+	defer close(output)
+	for {
+		data, err := queue.Next(ctx)
+		if err != nil {
+			return
+		}
+		select {
+		case output <- data:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+type workspaceShellWriter func([]byte) (int, error)
+
+func (write workspaceShellWriter) Write(data []byte) (int, error) { return write(data) }
 
 // forwardWorkspaceStream forwards workspace events and shell output to the
 // WebSocket until the client goes away (inputDone closes, or a write fails) or
@@ -151,6 +175,9 @@ func (s *Server) forwardWorkspaceStream(
 	}
 }
 
+// includeIgnoredQuery opts a tree or search read into ignored files.
+const includeIgnoredQuery = "include_ignored"
+
 // handleFileTree handles file tree requests via HTTP GET
 func (s *Server) handleFileTree(c *gin.Context) {
 	path := c.Query("path")
@@ -161,7 +188,8 @@ func (s *Server) handleFileTree(c *gin.Context) {
 		}
 	}
 
-	tree, err := s.procMgr.GetWorkspaceTracker().GetFileTree(path, depth)
+	tree, ignoreFailed, err := s.procMgr.WorkspaceFileTree(
+		c.Request.Context(), path, depth, c.Query(includeIgnoredQuery) == "true")
 	if err != nil {
 		if errors.Is(err, process.ErrWorkspaceExclusionsChanged) {
 			c.JSON(http.StatusConflict, types.FileTreeResponse{Error: err.Error()})
@@ -171,7 +199,7 @@ func (s *Server) handleFileTree(c *gin.Context) {
 		return
 	}
 
-	c.JSON(200, types.FileTreeResponse{Root: tree})
+	c.JSON(200, types.FileTreeResponse{Root: tree, IgnoreStatusFailed: ignoreFailed})
 }
 
 func (s *Server) handleWorkspaceRootFiles(c *gin.Context) {
@@ -179,6 +207,16 @@ func (s *Server) handleWorkspaceRootFiles(c *gin.Context) {
 	if err != nil {
 		s.logger.Error("failed to list workspace root files", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list workspace root files"})
+		return
+	}
+	c.JSON(http.StatusOK, listing)
+}
+
+func (s *Server) handleWorkspaceIgnoredFiles(c *gin.Context) {
+	listing, err := s.procMgr.WorkspaceIgnoredEntries(c.Request.Context())
+	if err != nil {
+		s.logger.Error("failed to list ignored files", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list ignored files"})
 		return
 	}
 	c.JSON(http.StatusOK, listing)
@@ -205,6 +243,10 @@ func (s *Server) handleFileContent(c *gin.Context) {
 		status := http.StatusBadRequest
 		if errors.Is(err, process.ErrFileNotFound) {
 			status = http.StatusNotFound
+		}
+		var tooLarge *types.FileTooLargeError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
 		}
 		c.JSON(status, types.FileContentResponse{Path: path, Error: err.Error(), Size: size})
 		return
@@ -281,7 +323,13 @@ func (s *Server) handleFileUpdate(c *gin.Context) {
 	}
 
 	// Apply the diff
-	newHash, resolution, err := s.procMgr.GetWorkspaceTracker().ApplyFileDiff(c.Request.Context(), scopedPath, req.Path, req.Diff, req.OriginalHash, req.DesiredContent)
+	ownedCtx, release, err := s.procMgr.BeginOwnedOperation(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, streams.FileUpdateResponse{Path: req.Path, Error: err.Error()})
+		return
+	}
+	defer release()
+	newHash, resolution, err := s.procMgr.GetWorkspaceTracker().ApplyFileDiff(ownedCtx, scopedPath, req.Path, req.Diff, req.OriginalHash, req.DesiredContent)
 	if err != nil {
 		c.JSON(400, streams.FileUpdateResponse{
 			Path:    req.Path,
@@ -309,7 +357,8 @@ func (s *Server) handleFileSearch(c *gin.Context) {
 		}
 	}
 
-	results, err := s.procMgr.SearchWorkspaceFileResultsWithError(query, limit)
+	results, ignoredTruncated, err := s.procMgr.SearchWorkspaceFiles(
+		c.Request.Context(), query, limit, c.Query(includeIgnoredQuery) == "true")
 	if err != nil {
 		c.JSON(http.StatusConflict, types.FileSearchResponse{Error: err.Error()})
 		return
@@ -319,7 +368,9 @@ func (s *Server) handleFileSearch(c *gin.Context) {
 		files = append(files, result.Path)
 	}
 
-	c.JSON(200, types.FileSearchResponse{Files: files, Results: results})
+	c.JSON(200, types.FileSearchResponse{
+		Files: files, Results: results, IgnoredTruncated: ignoredTruncated,
+	})
 }
 
 // handleWorkspaceContentSearch searches matching lines across every task repository.
@@ -373,7 +424,13 @@ func (s *Server) handleFileCreate(c *gin.Context) {
 
 	s.logger.Info("handleFileCreate: creating file", zap.String("path", req.Path), zap.String("repo", req.Repo))
 
-	err := s.procMgr.GetWorkspaceTracker().CreateFile(scopedPath)
+	_, release, err := s.procMgr.BeginOwnedOperation(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, streams.FileCreateResponse{Path: req.Path, Error: err.Error()})
+		return
+	}
+	defer release()
+	err = s.procMgr.GetWorkspaceTracker().CreateFile(scopedPath)
 	if err != nil {
 		c.JSON(400, streams.FileCreateResponse{
 			Path:    req.Path,
@@ -407,7 +464,13 @@ func (s *Server) handleFileDelete(c *gin.Context) {
 		return
 	}
 
-	err := s.procMgr.GetWorkspaceTracker().DeleteFile(scopedPath)
+	_, release, err := s.procMgr.BeginOwnedOperation(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, streams.FileDeleteResponse{Path: path, Error: err.Error()})
+		return
+	}
+	defer release()
+	err = s.procMgr.GetWorkspaceTracker().DeleteFile(scopedPath)
 	if err != nil {
 		c.JSON(400, streams.FileDeleteResponse{
 			Path:    path,
@@ -454,7 +517,17 @@ func (s *Server) handleFileRename(c *gin.Context) {
 		return
 	}
 
-	err := s.procMgr.GetWorkspaceTracker().RenameFile(scopedOld, scopedNew)
+	_, release, err := s.procMgr.BeginOwnedOperation(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, streams.FileRenameResponse{
+			OldPath: req.OldPath,
+			NewPath: req.NewPath,
+			Error:   err.Error(),
+		})
+		return
+	}
+	defer release()
+	err = s.procMgr.GetWorkspaceTracker().RenameFile(scopedOld, scopedNew)
 	if err != nil {
 		c.JSON(400, streams.FileRenameResponse{
 			OldPath: req.OldPath,

@@ -15,6 +15,7 @@ import {
   type ExecutorProfileSavePayload,
 } from "./use-executor-profile-save-contributor";
 import { useKubernetesProfilePageSaveContributor } from "./use-kubernetes-profile-page-save-contributor";
+import type { AuthModeDraft } from "./use-auth-mode-save-contribution";
 
 export function useKubernetesProfileConnection(executor: Executor, enabled: boolean) {
   const initial = useMemo(
@@ -56,11 +57,14 @@ type ProfileSettingsSaveOptions = {
   executorId: string;
   profileId: string;
   payload: ExecutorProfileSavePayload;
+  authMode?: AuthModeDraft;
   isKubernetes: boolean;
   isRemote: boolean;
   gitIdentityLoaded: boolean;
   canManageKubernetes: boolean;
   invalidReason?: string;
+  invalidFields?: import("../settings-save-provider").SettingsInvalidField[];
+  onInvalid?: () => void;
   connection: ReturnType<typeof useKubernetesProfileConnection>;
   saveProfile: (payload: ExecutorProfileSavePayload) => Promise<void>;
   discardProfile: () => void;
@@ -71,11 +75,14 @@ export function useProfileSettingsSave({
   executorId,
   profileId,
   payload,
+  authMode,
   isKubernetes,
   isRemote,
   gitIdentityLoaded,
   canManageKubernetes,
   invalidReason,
+  invalidFields,
+  onInvalid,
   connection,
   saveProfile,
   discardProfile,
@@ -86,11 +93,14 @@ export function useProfileSettingsSave({
     executorId,
     profileId,
     payload,
+    authMode,
     isRemote,
     gitIdentityLoaded,
     isKubernetes,
     canManageKubernetes,
     invalidReason,
+    invalidFields,
+    onInvalid,
     save: saveProfile,
     discard: discardProfile,
   });
@@ -106,11 +116,14 @@ export function useProfileSettingsSave({
     connectionForm: connection.form,
     connectionBaseline: connection.baseline,
     profilePayload: payload,
+    authMode,
     isRemote,
     gitIdentityLoaded,
     connectionLoaded: connection.ready,
     canManage: canManageKubernetes,
     invalidReason,
+    invalidFields,
+    onInvalid,
     saveConnection: connection.save,
     markConnectionSaved: connection.markSaved,
     saveProfile,

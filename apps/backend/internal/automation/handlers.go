@@ -10,6 +10,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 	ws "github.com/kandev/kandev/pkg/websocket"
 )
 
@@ -37,6 +39,8 @@ func registerWSHandlers(dispatcher *ws.Dispatcher, svc *Service, log *logger.Log
 	dispatcher.RegisterFunc(ws.ActionAutomationTriggerUpdate, wsUpdateTrigger(svc, log))
 	dispatcher.RegisterFunc(ws.ActionAutomationTriggerDelete, wsDeleteTrigger(svc, log))
 	dispatcher.RegisterFunc(ws.ActionAutomationTriggerTypes, wsTriggerTypes(svc))
+	dispatcher.RegisterFunc(ws.ActionAutomationCredentialGrant, wsGrantWorkspaceCredential(svc))
+	dispatcher.RegisterFunc(ws.ActionAutomationCredentialRevoke, wsRevokeWorkspaceCredential(svc))
 	dispatcher.RegisterFunc(ws.ActionAutomationPluginToolOptions, wsPluginToolOptions(svc))
 	dispatcher.RegisterFunc("automation.mcp_options", wsMCPOptions(svc))
 	dispatcher.RegisterFunc(ws.ActionAutomationWebhookRevealSecret, wsRevealWebhookSecret(svc, log))
@@ -89,13 +93,22 @@ func wsGet(svc *Service, log *logger.Logger) func(ctx context.Context, msg *ws.M
 		}
 		a, err := svc.GetAutomation(ctx, id)
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationReadError(msg, err)
 		}
 		if a == nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation not found", nil)
+			return automationReadError(msg, ErrAutomationNotFound)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, a)
 	}
+}
+
+// automationReadError separates a missing automation, which a client must stop
+// reading, from a failure it may retry.
+func automationReadError(msg *ws.Message, err error) (*ws.Message, error) {
+	if errors.Is(err, ErrAutomationNotFound) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation not found", nil)
+	}
+	return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
 }
 
 // wsCreate admits native editor selections and rejects automation-authored configuration changes.
@@ -108,13 +121,16 @@ func wsCreate(svc *Service, _ *logger.Logger) func(ctx context.Context, msg *ws.
 		if raw, present := payload["mcp_selection"]; present && raw == nil {
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "mcp_selection cannot be null", nil)
 		}
+		if raw, present := payload["personal_credential_bindings"]; present && raw == nil {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "personal_credential_bindings cannot be null", nil)
+		}
 		var req CreateAutomationRequest
 		if err := msg.ParsePayload(&req); err != nil {
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "invalid payload: "+err.Error(), nil)
 		}
 		a, err := svc.CreateAutomation(WithNativePluginToolIntent(ctx), &req)
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		// Service.CreateAutomation ends with store.GetAutomation which returns
 		// (nil, nil) if the row vanished between insert and select — guard here
@@ -150,13 +166,16 @@ func wsUpdate(svc *Service, log *logger.Logger) func(ctx context.Context, msg *w
 		if raw, present := payload["mcp_selection"]; present && raw == nil {
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "mcp_selection cannot be null", nil)
 		}
+		if raw, present := payload["personal_credential_bindings"]; present && raw == nil {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "personal_credential_bindings cannot be null", nil)
+		}
 		var req UpdateAutomationRequest
 		if err := msg.ParsePayload(&req); err != nil {
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "invalid payload: "+err.Error(), nil)
 		}
 		a, err := svc.UpdateAutomation(WithNativePluginToolIntent(ctx), id, &req)
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, a)
 	}
@@ -175,7 +194,7 @@ func wsDelete(svc *Service, log *logger.Logger) func(ctx context.Context, msg *w
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "id required", nil)
 		}
 		if err := svc.DeleteAutomation(ctx, id); err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]bool{"deleted": true})
 	}
@@ -203,7 +222,7 @@ func wsToggleEnabled(svc *Service, enable bool) func(ctx context.Context, msg *w
 			err = svc.DisableAutomation(ctx, id)
 		}
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		a, _ := svc.GetAutomation(ctx, id)
 		return ws.NewResponse(msg.ID, msg.Action, a)
@@ -228,9 +247,9 @@ func wsManualTrigger(svc *Service, log *logger.Logger) func(ctx context.Context,
 			requestID = uuid.NewString()
 		}
 		dedupKey := fmt.Sprintf("manual:%s:%s", id, requestID)
-		result, fireErr := svc.FireTrigger(ctx, id, triggerID, TriggerTypeManual, data, DedupKey(dedupKey))
+		result, fireErr := svc.FireManualTrigger(ctx, id, triggerID, data, DedupKey(dedupKey))
 		if fireErr != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, fireErr.Error(), nil)
+			return automationMutationError(msg, fireErr)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]any{
 			"triggered": !result.Skipped,
@@ -270,7 +289,7 @@ func wsListRuns(svc *Service, log *logger.Logger) func(ctx context.Context, msg 
 		}
 		runs, err := svc.ListRuns(ctx, automationID, limit)
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationReadError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, runs)
 	}
@@ -346,7 +365,7 @@ func wsGetAutomationSummary(svc *Service, log *logger.Logger) func(ctx context.C
 		}
 		summary, err := svc.GetAutomationSummary(ctx, automationID)
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationReadError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]any{"summary": summary})
 	}
@@ -360,7 +379,7 @@ func wsAddTrigger(svc *Service, log *logger.Logger) func(ctx context.Context, ms
 		}
 		t, err := svc.AddTrigger(ctx, &req)
 		if err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, t)
 	}
@@ -378,10 +397,51 @@ func wsUpdateTrigger(svc *Service, log *logger.Logger) func(ctx context.Context,
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "invalid payload: "+err.Error(), nil)
 		}
 		if err := svc.UpdateTrigger(ctx, id, &req); err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]bool{"updated": true})
 	}
+}
+
+func automationMutationError(msg *ws.Message, err error) (*ws.Message, error) {
+	if errors.Is(err, taskservice.ErrForbidden) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, "forbidden", nil)
+	}
+	if errors.Is(err, repoerrors.ErrWorkspaceNotFound) || errors.Is(err, ErrAutomationNotFound) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation not found", nil)
+	}
+	if errors.Is(err, ErrCredentialsUnavailable) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, ErrCredentialsUnavailable.Error(), CredentialValidationDetails(err))
+	}
+	if errors.Is(err, ErrCredentialStorageUnavailable) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeUnavailable, ErrCredentialStorageUnavailable.Error(), map[string]interface{}{
+			"credential_error_code": "automation_credential_storage_unavailable",
+		})
+	}
+	if errors.Is(err, ErrCredentialCreatorRequired) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, ErrCredentialCreatorRequired.Error(), nil)
+	}
+	if errors.Is(err, ErrWorkspaceCredentialGrantDenied) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, ErrWorkspaceCredentialGrantDenied.Error(), nil)
+	}
+	if errors.Is(err, ErrCredentialCreatorUnavailable) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, ErrCredentialCreatorUnavailable.Error(), nil)
+	}
+	if errors.Is(err, ErrCredentialSettingsConflict) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, ErrCredentialSettingsConflict.Error(), nil)
+	}
+	if errors.Is(err, ErrAutomationSettingsConflict) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, ErrAutomationSettingsConflict.Error(), nil)
+	}
+	if errors.Is(err, ErrCredentialStorageUnavailable) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeUnavailable, ErrCredentialStorageUnavailable.Error(), map[string]interface{}{
+			"credential_error_code": "automation_credential_storage_unavailable",
+		})
+	}
+	if errors.Is(err, ErrCredentialSettingsUnsupported) || errors.Is(err, ErrCredentialChoiceUnavailable) {
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, err.Error(), nil)
+	}
+	return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
 }
 
 func wsDeleteTrigger(svc *Service, log *logger.Logger) func(ctx context.Context, msg *ws.Message) (*ws.Message, error) {
@@ -462,7 +522,17 @@ func wsRevealWebhookSecret(svc *Service, _ *logger.Logger) func(ctx context.Cont
 		if a == nil || a.WorkspaceID != workspaceID {
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation not found", nil)
 		}
-		return ws.NewResponse(msg.ID, msg.Action, &RevealWebhookSecretResponse{WebhookSecret: a.WebhookSecret})
+		secret, err := svc.GetWebhookSecret(ctx, id)
+		if errors.Is(err, ErrAutomationNotFound) || errors.Is(err, repoerrors.ErrWorkspaceNotFound) {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation not found", nil)
+		}
+		if errors.Is(err, taskservice.ErrForbidden) {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, "forbidden", nil)
+		}
+		if err != nil {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "failed to load webhook secret", nil)
+		}
+		return ws.NewResponse(msg.ID, msg.Action, &RevealWebhookSecretResponse{WebhookSecret: secret})
 	}
 }
 
@@ -497,7 +567,7 @@ func wsDeleteRun(svc *Service, _ *logger.Logger) func(ctx context.Context, msg *
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "run not found", nil)
 		}
 		if err := svc.DeleteRun(ctx, runID); err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]bool{"deleted": true})
 	}
@@ -516,7 +586,7 @@ func wsStopRun(svc *Service, _ *logger.Logger) func(ctx context.Context, msg *ws
 			if errors.Is(err, ErrAutomationNotFound) {
 				return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation run not found", nil)
 			}
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]any{
 			"run_id": run.ID,
@@ -546,7 +616,7 @@ func wsDeleteAllRuns(svc *Service, _ *logger.Logger) func(ctx context.Context, m
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "automation not found", nil)
 		}
 		if err := svc.DeleteAllRuns(ctx, automationID); err != nil {
-			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
+			return automationMutationError(msg, err)
 		}
 		return ws.NewResponse(msg.ID, msg.Action, map[string]bool{"deleted": true})
 	}

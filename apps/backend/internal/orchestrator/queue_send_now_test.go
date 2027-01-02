@@ -377,6 +377,7 @@ func TestPromptSendNowClaimStartsCreatedSessionManually(t *testing.T) {
 		ID: "step-created", WorkflowID: "wf1", Name: "Created step", Position: 0,
 	}
 	stepGetter.workflowAgentProfileID = "profile-created"
+	setWorkflowDefaultProfile(t, repo, "wf1", "profile-created")
 	taskRepo := newMockTaskRepo()
 	seedMockTaskState(taskRepo, "task-created", v1.TaskStateInProgress)
 	agentMgr := &mockAgentManager{repoForExecutionLookup: repo}
@@ -446,6 +447,7 @@ func TestSendQueuedNowConsumesCeilingLaunchAndPreservesWorkflowPrompt(t *testing
 		ID: "queued-step", WorkflowID: "wf1", Name: "Queued workflow step", Position: 0,
 	}
 	stepGetter.workflowAgentProfileID = "profile-queued"
+	setWorkflowDefaultProfile(t, repo, "wf1", "profile-queued")
 	taskRepo := newMockTaskRepo()
 	seedMockTaskState(taskRepo, "queued-created", v1.TaskStateScheduling)
 	agentMgr := &mockAgentManager{repoForExecutionLookup: repo}
@@ -926,7 +928,7 @@ func TestSendQueuedNowCancelsLiveFIFOTurn(t *testing.T) {
 				mockAgentManager: baseAgentMgr,
 				promptEntries:    []<-chan struct{}{firstPromptEntered, secondPromptEntered},
 			}
-			svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), agentMgr)
+			svc := createTestServiceWithAgent(repo, newQueueTestStepGetter("step-1"), newMockTaskRepo(), agentMgr)
 			svc.messageQueue.SetAutoMergeEnabled(false)
 			svc.executor = withTestCapabilities(executor.NewExecutor(agentMgr, repo, testLogger(), executor.ExecutorConfig{}))
 			svc.messageCreator = &mockMessageCreator{}
@@ -1094,7 +1096,7 @@ func TestSendQueuedNowConflictsAfterFIFOHandoffAccepted(t *testing.T) {
 			return "exec-1", nil
 		},
 	}
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), agentMgr)
+	svc := createTestServiceWithAgent(repo, newQueueTestStepGetter("step-1"), newMockTaskRepo(), agentMgr)
 	svc.messageQueue.SetAutoMergeEnabled(false)
 	svc.executor = withTestCapabilities(executor.NewExecutor(agentMgr, repo, testLogger(), executor.ExecutorConfig{}))
 	svc.messageCreator = &mockMessageCreator{}

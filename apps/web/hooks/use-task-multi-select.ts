@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, type RefObject } from "react";
 import { useTaskActions, type TaskActionOptions } from "@/hooks/use-task-actions";
-import { useTaskRemoval, useTaskRemovalSuccessNotifier } from "@/hooks/use-task-removal";
+import { useTaskRemoval } from "@/hooks/use-task-removal";
 import { useTaskWorkflowMove } from "@/hooks/use-task-workflow-move";
 import { getBulkMoveApiError } from "@/lib/api";
 import {
@@ -13,7 +13,7 @@ import { useAppStoreApi } from "@/components/state-provider";
 import type { KanbanState } from "@/lib/state/slices";
 import { sortIdsByDisplayOrder, type DisplayOrderTask } from "@/lib/kanban/task-order";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
-import { getEffectiveView } from "@/lib/kanban/view-registry";
+import { getEffectiveViewId } from "@/lib/kanban/view-modes";
 import { sortWorkflowStepsByPosition } from "@/lib/kanban/workflow-step-order";
 import { taskMatchesPriorityFilter } from "@/lib/kanban/priority-filter-tokens";
 import { selectWorkflowSwimlanes, type WorkflowLike } from "@/lib/kanban/workflow-swimlanes";
@@ -32,11 +32,11 @@ export function buildPipelineStepIndexOf(
   workflows: WorkflowLike[],
   snapshots: Record<string, { steps: Array<{ id: string; position: number }> }>,
   hiddenWorkflowStepIds: Record<string, string[]>,
-  workflowFilter: string | null | undefined = null,
+  workflowFilterIds: readonly string[] = [],
 ): (stepId: string | undefined) => number {
   const indexByStepId = new Map<string, number>();
   let offset = 0;
-  for (const workflow of selectWorkflowSwimlanes(workflowFilter, workflows, snapshots)) {
+  for (const workflow of selectWorkflowSwimlanes(workflowFilterIds, workflows, snapshots)) {
     const snapshot = snapshots[workflow.id];
     if (!snapshot) continue;
     const hidden = new Set(hiddenWorkflowStepIds[workflow.id] ?? []);
@@ -153,13 +153,13 @@ export function useTaskMultiSelectStore() {
       if (!state.userSettings) return ids;
       const sortToken = state.userSettings.kanbanSort ?? "created_desc";
       const isPipelineView =
-        getEffectiveView(state.userSettings.kanbanViewMode ?? "", isMobile).id === "graph2";
+        getEffectiveViewId(state.userSettings.kanbanViewMode ?? "", isMobile) === "graph2";
       const stepIndexOf = isPipelineView
         ? buildPipelineStepIndexOf(
             state.workflows.items,
             state.kanbanMulti.snapshots,
             state.userSettings.hiddenWorkflowStepIds ?? {},
-            state.workflows.activeId,
+            state.workflows.activeId ? [state.workflows.activeId] : [],
           )
         : undefined;
       return sortIdsByDisplayOrder(ids, buildTaskById(state), {
@@ -376,7 +376,11 @@ function useBulkOperations({
   return { bulkDelete, bulkArchive, bulkMove };
 }
 
-export function useTaskMultiSelect(workflowId: string | null) {
+/**
+ * `selectionKey` identifies the workflow lanes on screen. A change clears the
+ * selection, so tasks in a lane that is no longer shown cannot reach a bulk action.
+ */
+export function useTaskMultiSelect(workflowId: string | null, selectionKey = "") {
   const [state, dispatch] = useReducer(multiSelectReducer, INITIAL_STATE);
   const { selectedIds, isMultiSelectEnabled, isDeleting, isArchiving } = state;
   const selectedIdsRef = useRef(selectedIds);
@@ -404,12 +408,11 @@ export function useTaskMultiSelect(workflowId: string | null) {
 
   useEffect(() => {
     dispatch({ type: "reset" });
-  }, [workflowId]);
+  }, [workflowId, selectionKey]);
 
   const { deleteTaskById, archiveTaskById } = useTaskActions();
   const store = useAppStoreApi();
-  const notifySuccess = useTaskRemovalSuccessNotifier();
-  const { runTaskRemovalBatch } = useTaskRemoval({ store, notifySuccess });
+  const { runTaskRemovalBatch } = useTaskRemoval({ store });
   const {
     removeTasksFromStore,
     applyMoveInStore,

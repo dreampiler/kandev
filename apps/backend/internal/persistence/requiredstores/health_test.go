@@ -259,7 +259,7 @@ func TestRuntimeHealthResumesAfterMaintenance(t *testing.T) {
 	successLease()
 }
 
-func TestRuntimeHealthProbeFailureLogsBoundedStageAndRecovers(t *testing.T) {
+func TestRuntimeHealthContentionLogsBoundedStageAndRecovers(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		stage     string
@@ -306,7 +306,7 @@ func TestRuntimeHealthProbeFailureLogsBoundedStageAndRecovers(t *testing.T) {
 			warningObserved := make(chan struct{}, 1)
 			releaseWarning := make(chan struct{})
 			core = zapcore.RegisterHooks(core, func(entry zapcore.Entry) error {
-				if entry.Message == "required persistence probe failed" {
+				if entry.Message == "required persistence probe deadline unconfirmed" {
 					select {
 					case warningObserved <- struct{}{}:
 					default:
@@ -353,9 +353,9 @@ func TestRuntimeHealthProbeFailureLogsBoundedStageAndRecovers(t *testing.T) {
 				t.Fatal("health probe loop did not stop after its context was canceled")
 			}
 
-			entries := observed.FilterMessage("required persistence probe failed").All()
+			entries := observed.FilterMessage("required persistence probe deadline unconfirmed").All()
 			if len(entries) != 1 {
-				t.Fatalf("failure warnings = %d, want one bounded warning: %+v", len(entries), entries)
+				t.Fatalf("contention warnings = %d, want one bounded warning: %+v", len(entries), entries)
 			}
 			fields := entries[0].ContextMap()
 			if got := fields["stage"]; got != test.stage {
@@ -382,8 +382,8 @@ func TestRuntimeHealthProbeFailureLogsBoundedStageAndRecovers(t *testing.T) {
 			if _, ok := fields["error"]; ok {
 				t.Fatalf("failure warning exposed raw error: %#v", fields["error"])
 			}
-			if health.Healthy() {
-				t.Fatal("health remained healthy after a timed-out probe")
+			if !health.Healthy() {
+				t.Fatal("health changed after a short timed-out probe")
 			}
 
 			if err := tx.Rollback(); err != nil {

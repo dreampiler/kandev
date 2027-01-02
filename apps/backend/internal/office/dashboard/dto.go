@@ -1,7 +1,10 @@
 // Package dashboard provides dashboard, inbox, activity, and workspace-level git HTTP handlers.
 package dashboard
 
-import "github.com/kandev/kandev/internal/office/models"
+import (
+	"github.com/kandev/kandev/internal/office/models"
+	"github.com/kandev/kandev/internal/task/statussummary"
+)
 
 // RunActivityDay holds aggregated run outcome counts for a single calendar day.
 type RunActivityDay struct {
@@ -78,6 +81,10 @@ type DashboardResponse struct {
 	// (Stream A + G of office optimization). Always non-nil; empty array
 	// for workspaces with no agents.
 	AgentSummaries []AgentSummary `json:"agent_summaries"`
+	// RoutingMigrationWarnings lists legacy Office routing settings that
+	// could not be migrated losslessly. Always non-nil so clients can render
+	// warnings without a separate request.
+	RoutingMigrationWarnings []models.RoutingMigrationWarning `json:"routing_migration_warnings"`
 }
 
 // NewDashboardResponse maps the internal dashboard model to the public JSON
@@ -87,7 +94,10 @@ func NewDashboardResponse(data *models.DashboardData, summaries []AgentSummary) 
 		summaries = []AgentSummary{}
 	}
 	if data == nil {
-		return DashboardResponse{AgentSummaries: summaries}
+		return DashboardResponse{
+			AgentSummaries:           summaries,
+			RoutingMigrationWarnings: []models.RoutingMigrationWarning{},
+		}
 	}
 
 	runActivity := make([]RunActivityDay, len(data.RunActivity))
@@ -135,6 +145,8 @@ func NewDashboardResponse(data *models.DashboardData, summaries []AgentSummary) 
 		},
 		RecentTasks:    recentTasks,
 		AgentSummaries: summaries,
+		RoutingMigrationWarnings: append(
+			[]models.RoutingMigrationWarning{}, data.RoutingMigrationWarnings...),
 	}
 }
 
@@ -354,6 +366,8 @@ type TaskSearchResultDTO struct {
 	Labels                 string `json:"labels,omitempty"`
 	CreatedAt              string `json:"createdAt"`
 	UpdatedAt              string `json:"updatedAt"`
+
+	StatusSummary *statussummary.TaskStatusSummary `json:"statusSummary,omitempty"`
 }
 
 // TaskSearchResponse wraps search results.
@@ -369,23 +383,27 @@ type LabelDTO struct {
 
 // TaskDTO represents an office task for the frontend.
 type TaskDTO struct {
-	ID                     string         `json:"id"`
-	WorkspaceID            string         `json:"workspaceId"`
-	Identifier             string         `json:"identifier"`
-	Title                  string         `json:"title"`
-	Description            string         `json:"description,omitempty"`
-	Status                 string         `json:"status"`
-	Priority               string         `json:"priority"`
-	ParentID               string         `json:"parentId,omitempty"`
-	ProjectID              string         `json:"projectId,omitempty"`
-	AssigneeAgentProfileID string         `json:"assigneeAgentProfileId,omitempty"`
-	AssigneeUserID         string         `json:"assigneeUserId,omitempty"`
-	Labels                 []LabelDTO     `json:"labels"`
-	Children               []*TaskDTO     `json:"children,omitempty"`
-	BlockedBy              []string       `json:"blockedBy,omitempty"`
-	Reviewers              []string       `json:"reviewers"`
-	Approvers              []string       `json:"approvers"`
-	Decisions              []*DecisionDTO `json:"decisions,omitempty"`
+	ID                     string     `json:"id"`
+	WorkspaceID            string     `json:"workspaceId"`
+	Identifier             string     `json:"identifier"`
+	Title                  string     `json:"title"`
+	Description            string     `json:"description,omitempty"`
+	Status                 string     `json:"status"`
+	Priority               string     `json:"priority"`
+	ParentID               string     `json:"parentId,omitempty"`
+	ProjectID              string     `json:"projectId,omitempty"`
+	AssigneeAgentProfileID string     `json:"assigneeAgentProfileId,omitempty"`
+	AssigneeUserID         string     `json:"assigneeUserId,omitempty"`
+	Labels                 []LabelDTO `json:"labels"`
+	Children               []*TaskDTO `json:"children,omitempty"`
+	BlockedBy              []string   `json:"blockedBy,omitempty"`
+	Reviewers              []string   `json:"reviewers"`
+	Approvers              []string   `json:"approvers"`
+	// RequiresHumanApproval is the create-time snapshot of the workspace
+	// task-completion approval policy. The implicit human approver has no
+	// agent profile, so it is not part of Approvers.
+	RequiresHumanApproval bool           `json:"requiresHumanApproval,omitempty"`
+	Decisions             []*DecisionDTO `json:"decisions,omitempty"`
 	// StartedAt/CompletedAt are derived from the task's status-change
 	// activity log, not a persisted column (there is no started_at /
 	// completed_at on the tasks table). Only the detail handler
@@ -401,6 +419,8 @@ type TaskDTO struct {
 	// The Office Tasks UI hides these by default and surfaces a small
 	// "System" badge when the dev toggle reveals them.
 	IsSystem bool `json:"isSystem,omitempty"`
+
+	StatusSummary *statussummary.TaskStatusSummary `json:"statusSummary,omitempty"`
 }
 
 // TaskListResponse wraps a list of tasks.
@@ -434,11 +454,11 @@ type CommentDTO struct {
 	// Per-comment run lifecycle. Only populated for user comments
 	// whose comment_created subscriber queued a task_comment run. Exact
 	// same-task wakes map by idempotency key; salted fan-out wakes map by
-	// payload.comment_id. The frontend reads these to render a Queued /
-	// Working / Failed badge on the triggering comment.
-	RunID     string `json:"runId,omitempty"`
-	RunStatus string `json:"runStatus,omitempty"`
-	RunError  string `json:"runError,omitempty"`
+	// payload.comment_id.
+	RunID      string `json:"runId,omitempty"`
+	RunAgentID string `json:"runAgentId,omitempty"`
+	RunStatus  string `json:"runStatus,omitempty"`
+	RunError   string `json:"runError,omitempty"`
 }
 
 // CommentListResponse wraps a list of comments.
@@ -455,6 +475,16 @@ type CommentResponse struct {
 type CreateCommentRequest struct {
 	Body       string `json:"body"`
 	AuthorType string `json:"author_type"`
+	// ClientSubmissionID makes a retried submission idempotent. A replay with
+	// the same ID returns the committed comment instead of writing a second
+	// contribution and wake.
+	ClientSubmissionID string `json:"client_submission_id,omitempty"`
+	// ExpectedAssigneeAgentProfileID binds the message to the recipient the
+	// sender saw. A reassignment between render and send is a conflict, never
+	// a silent redirect.
+	ExpectedAssigneeAgentProfileID string `json:"expected_assignee_agent_profile_id,omitempty"`
+	// SessionID identifies the Office session the composer was reading.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // UpdateWorkspaceSettingsRequest is the request body for updating workspace settings.
@@ -560,7 +590,7 @@ type PermissionMeta struct {
 	Key         string `json:"key"`
 	Label       string `json:"label"`
 	Description string `json:"description"`
-	Type        string `json:"type"` // "bool" or "int"
+	Type        string `json:"type"` // "bool", "int" or "task_update"
 }
 
 // MetaResponse contains all office metadata for the frontend.

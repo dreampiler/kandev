@@ -1,4 +1,5 @@
-import { expect, test } from "../fixtures/test-base";
+import { switchMobileTaskView } from "../helpers/mobile-task-views";
+import { expect, resetSeedRepositoryCheckout, test } from "../fixtures/test-base";
 import type { SeedData } from "../fixtures/test-base";
 import type { Locator, Page } from "@playwright/test";
 import type { ApiClient } from "../helpers/api-client";
@@ -158,6 +159,10 @@ async function constrainDockviewPanel(panel: import("@playwright/test").Locator,
 }
 
 test.describe("shared panel toolbars", () => {
+  test.beforeEach(async ({ seedData, backend }) => {
+    resetSeedRepositoryCheckout(seedData, backend.tmpDir);
+  });
+
   test("keeps Review clickable in a narrow Changes panel with diverged history", async ({
     testPage,
     apiClient,
@@ -301,7 +306,10 @@ test.describe("shared panel toolbars", () => {
         session.changes.getByRole("button", { name: "Review", exact: true }),
       ).toBeVisible();
       await expect(session.changes.getByTestId("changes-request-walkthrough")).toBeVisible();
-      await expect(session.changes.getByTestId("panel-header-overflow")).toHaveCount(0);
+      await expect(session.changes.getByTestId("changes-panel-toolbar")).not.toHaveAttribute(
+        "data-panel-overflow",
+        "true",
+      );
       await expectHeaderControlsContained(session.changes, `${width}px Changes`);
     }
     await prCapture.screenshot("changes-inline-actions", {
@@ -309,10 +317,16 @@ test.describe("shared panel toolbars", () => {
     });
     await constrainDockviewPanel(session.changes, 349);
     await expect(session.changes.getByRole("button", { name: "Diff", exact: true })).toBeHidden();
-    await expect(session.changes.getByTestId("panel-header-overflow")).toBeVisible();
+    await expect(session.changes.getByTestId("changes-panel-toolbar")).toHaveAttribute(
+      "data-panel-overflow",
+      "true",
+    );
+    await expect(session.changes.getByTestId("panel-header-overflow")).toHaveCount(0);
+    const viewSettings = session.changes.getByTestId("changes-view-settings");
+    await expect(viewSettings).toBeVisible();
     await constrainDockviewPanel(session.changes, 240);
-    await expect(session.changes.getByTestId("panel-header-overflow").first()).toBeVisible();
-    await session.changes.getByTestId("panel-header-overflow").first().click();
+    await expect(viewSettings).toBeVisible();
+    await viewSettings.click();
     await expect(testPage.getByRole("menuitem", { name: "Diff", exact: true })).toBeVisible();
     await expect(testPage.getByRole("menuitem")).toHaveCount(2);
     await expect(
@@ -535,7 +549,7 @@ test.describe("shared panel toolbars", () => {
     for (const width of [390, 767]) {
       await testPage.setViewportSize({ width, height: 844 });
       await expect(testPage.getByTestId("mobile-task-layout")).toBeVisible();
-      await testPage.getByRole("button", { name: "Files", exact: true }).click();
+      await switchMobileTaskView(testPage, "Files");
       await expect(testPage.getByTestId("file-tree-scroll")).toBeVisible();
       await expectHeadersAtHeight(mobileFiles, 48, `${width}px fine-pointer Files`);
       await expectHeaderControlsContained(mobileFiles, `${width}px fine-pointer Files`);
@@ -545,7 +559,7 @@ test.describe("shared panel toolbars", () => {
       );
       await expectNoDocumentOverflow(testPage, `${width}px fine-pointer Files`);
 
-      await testPage.getByRole("button", { name: /Changes/ }).click();
+      await switchMobileTaskView(testPage, /Changes$/);
       await expect(testPage.getByTestId("mobile-changes-panel")).toBeVisible();
       await expectHeadersAtHeight(mobileChanges, 48, `${width}px fine-pointer Changes`);
       await expectHeaderControlsContained(mobileChanges, `${width}px fine-pointer Changes`);

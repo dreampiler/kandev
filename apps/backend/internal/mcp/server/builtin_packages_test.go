@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,6 +40,94 @@ func TestBuiltinCoreDoesNotExposeOptionalTools(t *testing.T) {
 	require.Contains(t, names, "ask_user_question_kandev")
 	require.NotContains(t, names, "show_rich_output_kandev")
 	require.NotContains(t, names, "show_walkthrough_kandev")
+}
+
+func TestEnvironmentSetupToolsRemainInCoreWithSelectedManifest(t *testing.T) {
+	log := newTestLogger(t)
+	backend := NewChannelBackendClient(log)
+	t.Cleanup(backend.Close)
+	profile := packageTestProfile(mcpprofile.PackageCore).WithCapability(mcpprofile.CapabilityEnvironmentSetup)
+	s := NewWithProfile(backend, "session", "task", 10005, log, "", false, profile)
+	t.Cleanup(func() { require.NoError(t, s.Close(context.Background())) })
+	require.Contains(t, s.BuiltinCatalog()[mcpprofile.PackageCore], "get_environment_setup_kandev")
+	require.Contains(t, s.BuiltinCatalog()[mcpprofile.PackageCore], "propose_environment_setup_kandev")
+}
+
+func TestSubscriptionsPackageRegistersOnlyWhenSelected(t *testing.T) {
+	const subscriptions mcpprofile.PackageID = "subscriptions"
+	log := newTestLogger(t)
+	backend := NewChannelBackendClient(log)
+	t.Cleanup(backend.Close)
+
+	selected := NewWithProfile(
+		backend, "session", "task", 10005, log, "", false,
+		packageTestProfile(mcpprofile.PackageCore, subscriptions),
+	)
+	t.Cleanup(func() { require.NoError(t, selected.Close(context.Background())) })
+	require.ElementsMatch(t, []string{
+		"subscribe_kandev", "unsubscribe_kandev", "list_subscriptions_kandev",
+	}, selected.BuiltinCatalog()[subscriptions])
+	require.NotContains(t, getRegisteredToolNames(selected), "subscribe_kandev")
+	var definitionBytes int
+	for _, registered := range selected.builtinPackages[subscriptions].registry.ListTools() {
+		serialized, err := json.Marshal(registered.Tool)
+		require.NoError(t, err)
+		definitionBytes += len(serialized)
+	}
+	require.LessOrEqual(t, definitionBytes, 1600)
+
+	unselected := NewWithProfile(
+		backend, "session", "task", 10006, log, "", false,
+		packageTestProfile(mcpprofile.PackageCore),
+	)
+	t.Cleanup(func() { require.NoError(t, unselected.Close(context.Background())) })
+	require.NotContains(t, unselected.BuiltinCatalog(), subscriptions)
+}
+
+func TestSubscriptionToolDefinitionsMatchSupportedTargets(t *testing.T) {
+	const subscriptions mcpprofile.PackageID = "subscriptions"
+	log := newTestLogger(t)
+	backend := NewChannelBackendClient(log)
+	t.Cleanup(backend.Close)
+	s := NewWithProfile(
+		backend, "session", "task", 10005, log, "", false,
+		packageTestProfile(mcpprofile.PackageCore, subscriptions),
+	)
+	t.Cleanup(func() { require.NoError(t, s.Close(context.Background())) })
+
+	tools := s.builtinPackages[subscriptions].registry.ListTools()
+	subscribe, ok := tools["subscribe_kandev"]
+	require.True(t, ok)
+	require.Contains(t, subscribe.Tool.Description, "session:<id>")
+	require.Contains(t, subscribe.Tool.Description, "task:<id>")
+	require.NotContains(t, subscribe.Tool.Description, "PR/MR")
+	require.NotContains(t, subscribe.Tool.Description, "plugin")
+
+	subscribeJSON, err := json.Marshal(subscribe.Tool)
+	require.NoError(t, err)
+	var subscribeDefinition struct {
+		InputSchema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"inputSchema"`
+	}
+	require.NoError(t, json.Unmarshal(subscribeJSON, &subscribeDefinition))
+	require.Contains(t, subscribeDefinition.InputSchema.Properties, "target")
+	require.Contains(t, subscribeDefinition.InputSchema.Properties, "events")
+	require.Contains(t, subscribeDefinition.InputSchema.Properties, "mode")
+	require.NotContains(t, subscribeDefinition.InputSchema.Properties, "ref")
+
+	list, ok := tools["list_subscriptions_kandev"]
+	require.True(t, ok)
+	require.NotContains(t, list.Tool.Description, "sources")
+	listJSON, err := json.Marshal(list.Tool)
+	require.NoError(t, err)
+	var listDefinition struct {
+		InputSchema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"inputSchema"`
+	}
+	require.NoError(t, json.Unmarshal(listJSON, &listDefinition))
+	require.NotContains(t, listDefinition.InputSchema.Properties, "sources")
 }
 
 func builtinPackageRequest(t *testing.T, router *gin.Engine, path, body string) *httptest.ResponseRecorder {
@@ -84,6 +173,37 @@ func TestBuiltinPackageRouteIsolation(t *testing.T) {
 	require.Equal(t, "show_rich_output_kandev", reply.Result.Tools[0].Name)
 	denied := builtinPackageRequest(t, router, "/mcp/packages/walkthroughs", `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	require.Equal(t, 404, denied.Code)
+}
+
+func TestRefreshCatalogNotifiesEachSelectedRegistryWithoutReplacingIt(t *testing.T) {
+	log := newTestLogger(t)
+	backend := NewChannelBackendClient(log)
+	t.Cleanup(backend.Close)
+	s := NewWithProfile(backend, "session", "task", 10005, log, "", false,
+		packageTestProfile(mcpprofile.PackageCore, mcpprofile.PackageDiagnostics))
+	t.Cleanup(func() { require.NoError(t, s.Close(context.Background())) })
+
+	coreSession := &providerRefreshTestSession{id: "refresh-core", notifications: make(chan mcplib.JSONRPCNotification, 4)}
+	packageSession := &providerRefreshTestSession{id: "refresh-diagnostics", notifications: make(chan mcplib.JSONRPCNotification, 4)}
+	require.NoError(t, s.mcpServer.RegisterSession(context.Background(), coreSession))
+	diagnostics := s.builtinPackages[mcpprofile.PackageDiagnostics]
+	require.NotNil(t, diagnostics)
+	require.NoError(t, diagnostics.registry.RegisterSession(context.Background(), packageSession))
+	coreRegistry, packageRegistry := s.mcpServer, diagnostics.registry
+
+	s.RefreshCatalog()
+
+	require.Same(t, coreRegistry, s.mcpServer)
+	require.Same(t, packageRegistry, diagnostics.registry)
+	require.Len(t, s.builtinPackages, 1, "refresh must preserve the selected package set")
+	for _, session := range []*providerRefreshTestSession{coreSession, packageSession} {
+		select {
+		case notification := <-session.notifications:
+			require.Equal(t, mcplib.MethodNotificationToolsListChanged, notification.Method)
+		default:
+			t.Fatalf("session %q did not receive tools/list_changed", session.id)
+		}
+	}
 }
 
 // @covers AC-AGENTS-BUILTIN-MCP-002.5
@@ -142,9 +262,10 @@ func TestBuiltinDefaultUnionParity(t *testing.T) {
 				ids = append(ids, mcpprofile.PackageRichOutput)
 				origins[mcpprofile.PackageRichOutput] = "workspace"
 				if surface == mcpprofile.SurfaceKanbanTask {
-					ids = append(ids, mcpprofile.PackageWalkthroughs, mcpprofile.PackageDiagnostics)
+					ids = append(ids, mcpprofile.PackageWalkthroughs, mcpprofile.PackageDiagnostics, mcpprofile.PackageSubscriptions)
 					origins[mcpprofile.PackageWalkthroughs] = "workspace"
 					origins[mcpprofile.PackageDiagnostics] = "workspace"
+					origins[mcpprofile.PackageSubscriptions] = "workspace"
 				}
 			}
 			ctx.BuiltinPackages = &mcpprofile.BuiltinManifest{Version: 1, CatalogVersion: 1, WorkspaceID: "workspace", TaskID: "task", Surface: surface, Packages: ids, Origins: origins}
@@ -207,9 +328,9 @@ func TestBuiltinPackageRejectsForeignTransportSession(t *testing.T) {
 
 // @covers AC-AGENTS-BUILTIN-MCP-002.1
 func TestBuiltinPackageSelectionMatrix(t *testing.T) {
-	optional := []mcpprofile.PackageID{mcpprofile.PackageConfiguration, mcpprofile.PackageRichOutput, mcpprofile.PackageWalkthroughs, mcpprofile.PackageDiagnostics}
-	examples := []string{"create_workflow_kandev", "show_rich_output_kandev", "show_walkthrough_kandev", "get_diagnostic_bundle_kandev"}
-	for mask := 0; mask < 16; mask++ {
+	optional := []mcpprofile.PackageID{mcpprofile.PackageConfiguration, mcpprofile.PackageRichOutput, mcpprofile.PackageWalkthroughs, mcpprofile.PackageDiagnostics, mcpprofile.PackageSubscriptions}
+	examples := []string{"create_workflow_kandev", "show_rich_output_kandev", "show_walkthrough_kandev", "get_diagnostic_bundle_kandev", "subscribe_kandev"}
+	for mask := 0; mask < 32; mask++ {
 		t.Run(fmt.Sprint(mask), func(t *testing.T) {
 			ids := []mcpprofile.PackageID{mcpprofile.PackageCore}
 			for index, id := range optional {
@@ -316,7 +437,7 @@ func TestBuiltinConfigurationMembership(t *testing.T) {
 		"list_tasks_kandev", "move_task_kandev", "delete_task_kandev", "archive_task_kandev", "update_task_state_kandev", "get_task_conversation_kandev",
 		"transfer_task_kandev", "ask_user_question_kandev", "list_task_sessions_kandev", "list_executors_kandev",
 	}, s.BuiltinCatalog()[mcpprofile.PackageCore], "new configuration definitions must have reviewed package ownership")
-	require.Len(t, s.BuiltinCatalog()[mcpprofile.PackageConfiguration], 29)
+	require.Len(t, s.BuiltinCatalog()[mcpprofile.PackageConfiguration], 31)
 }
 
 // @covers AC-AGENTS-BUILTIN-MCP-002.4

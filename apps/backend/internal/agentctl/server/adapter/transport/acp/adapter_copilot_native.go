@@ -22,11 +22,7 @@ func (a *Adapter) enqueueCopilotNativeNotification(method string, params json.Ra
 		return
 	}
 	work := decoded
-	select {
-	case <-a.lifetimeCtx.Done():
-		return
-	case a.notifQueue <- notifWork{native: &work}:
-	}
+	a.admitNotifWork(notifWork{native: &work})
 }
 
 // handleCopilotNativeWork runs on the single update worker. Events that arrive
@@ -41,18 +37,31 @@ func (a *Adapter) handleCopilotNativeWork(event decodedCopilotNativeEvent) {
 		a.mu.Unlock()
 		return
 	}
+	// Only the immediately following provider notification may be the paired
+	// warning echo. This native event is not that ACP notification.
+	a.clearCopilotSkillBudgetWarningEchoLocked()
+	var echo string
+	if event.Type == copilotNativeTypeWarning {
+		// Unqualified warnings never occupy binding slots or mark lost
+		// compaction evidence.
+		event.notice, echo = a.qualifyCopilotNativeWarning(event)
+		if event.notice == nil || a.isLoadingSession {
+			a.mu.Unlock()
+			return
+		}
+		event.Data = nil
+	}
 	if a.sessionID == "" || a.isLoadingSession || a.bindingCopilotNative {
-		if len(a.pendingCopilotNative) < copilotPendingNativeLimit {
-			a.pendingCopilotNative = append(a.pendingCopilotNative, event)
-		} else {
-			a.pendingCopilotNativeDropped = true
-			a.logger.Warn("dropping Copilot native event: pending binding buffer full",
-				zap.String("event_type", event.Type))
+		if a.stageNativeBindingEventLocked(event) {
+			a.armCopilotSkillBudgetWarningEchoLocked(event.SessionID, echo)
 		}
 		a.mu.Unlock()
 		return
 	}
 	active := event.SessionID == a.sessionID
+	if active {
+		a.armCopilotSkillBudgetWarningEchoLocked(event.SessionID, echo)
+	}
 	a.mu.Unlock()
 	if !active {
 		a.logger.Debug("dropping Copilot native event for a stale conversation",
@@ -61,6 +70,18 @@ func (a *Adapter) handleCopilotNativeWork(event decodedCopilotNativeEvent) {
 		return
 	}
 	a.applyCopilotNativeEvent(event)
+}
+
+// stageNativeBindingEventLocked shares the ordered binding buffer between
+// vendor frames and standard ACP notices. Callers hold a.mu.
+func (a *Adapter) stageNativeBindingEventLocked(event decodedCopilotNativeEvent) bool {
+	if len(a.pendingCopilotNative) < copilotPendingNativeLimit {
+		a.pendingCopilotNative = append(a.pendingCopilotNative, event)
+		return true
+	}
+	a.pendingCopilotNativeDropped = a.pendingCopilotNativeDropped || copilotNativeEventAffectsCoverage(event)
+	a.logger.Warn("dropping native event: pending binding buffer full", zap.String("event_type", event.Type))
+	return false
 }
 
 // flushPendingCopilotNative drains buffered events in arrival order. The caller
@@ -81,8 +102,13 @@ func (a *Adapter) flushPendingCopilotNative() {
 		a.pendingCopilotNativeDropped = a.pendingCopilotNativeDropped || dropped
 		pending = append(pending, a.pendingCopilotNative...)
 		if len(pending) > copilotPendingNativeLimit {
+			truncated := pending[copilotPendingNativeLimit:]
 			pending = pending[:copilotPendingNativeLimit]
-			a.pendingCopilotNativeDropped = true
+			for _, event := range truncated {
+				if copilotNativeEventAffectsCoverage(event) {
+					a.pendingCopilotNativeDropped = true
+				}
+			}
 		}
 		a.pendingCopilotNative = pending
 		a.mu.Unlock()
@@ -100,7 +126,22 @@ func (a *Adapter) flushPendingCopilotNative() {
 	}
 }
 
+// copilotNativeEventAffectsCoverage reports whether a lost event carries
+// compaction or usage evidence. Warning losses never reduce coverage.
+func copilotNativeEventAffectsCoverage(event decodedCopilotNativeEvent) bool {
+	switch event.Type {
+	case copilotNativeTypeCompactionStart, copilotNativeTypeCompactionComplete, copilotNativeTypeUsage:
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *Adapter) applyCopilotNativeEvent(event decodedCopilotNativeEvent) {
+	if event.notice != nil {
+		a.sendUpdate(*event.notice)
+		return
+	}
 	switch event.Type {
 	case copilotNativeTypeUsage:
 		used, size, ok := copilotRootUsage(event)
@@ -140,6 +181,25 @@ func (a *Adapter) applyCopilotNativeEvent(event decodedCopilotNativeEvent) {
 				})
 			}
 		}
+	case copilotNativeTypeSystemNotification:
+		a.settleCopilotShellNotification(event)
+	}
+}
+
+func (a *Adapter) settleCopilotShellNotification(event decodedCopilotNativeEvent) {
+	result, ok := copilotNativeShellCompletion(event)
+	if !ok {
+		return
+	}
+	key := copilotShellKey{sessionID: event.SessionID, shellID: result.shellID}
+	a.mu.Lock()
+	launch, tracked := a.copilotShells[key]
+	if tracked {
+		delete(a.copilotShells, key)
+	}
+	a.mu.Unlock()
+	if tracked {
+		a.sendUpdate(*launch.settle(event.SessionID, result))
 	}
 }
 
@@ -266,14 +326,24 @@ func (a *Adapter) installNativeBindingBarrier(
 	clearLoading bool,
 	emitAvailableReporting bool,
 ) bool {
-	var startupWarnings []AgentEvent
+	var startupWarnings, retiredJobs []AgentEvent
 	bind := func() {
 		a.mu.Lock()
 		if a.sessionID != sessionID {
 			a.clearVerifiedClaudeShellBindingsLocked()
+			// The replaced session can report until this point, so its jobs are
+			// retired together with the binding.
+			retiredJobs = a.retireOMPJobsLocked(sessionID)
 		}
 		a.sessionID = sessionID
 		a.bindingCopilotNative = false
+		a.bindingStartupNoticeOrigin = ""
+		if a.contextWindowOwnership != nil {
+			a.contextWindowOwnership.BindSession(sessionID)
+		}
+		if a.pendingCopilotWarningEcho != nil && a.pendingCopilotWarningEcho.SessionID != sessionID {
+			a.clearCopilotSkillBudgetWarningEchoLocked()
+		}
 		if a.sessionCreationPending {
 			for _, event := range a.pendingSessionStartupWarnings {
 				if event.SessionID == sessionID {
@@ -288,6 +358,9 @@ func (a *Adapter) installNativeBindingBarrier(
 			a.loadingSessionID = ""
 		}
 		a.mu.Unlock()
+		for _, event := range retiredJobs {
+			a.sendUpdate(event)
+		}
 		for _, event := range startupWarnings {
 			a.sendUpdate(event)
 		}
@@ -310,6 +383,10 @@ func (a *Adapter) installNativeBindingBarrier(
 	}
 	a.sessionID = sessionID
 	a.bindingCopilotNative = false
+	a.bindingStartupNoticeOrigin = ""
+	if a.contextWindowOwnership != nil {
+		a.contextWindowOwnership.BindSession(sessionID)
+	}
 	if clearLoading {
 		a.isLoadingSession = false
 		a.loadingSessionID = ""
@@ -318,6 +395,7 @@ func (a *Adapter) installNativeBindingBarrier(
 	a.pendingSessionStartupWarnings = nil
 	a.pendingCopilotNative = nil
 	a.pendingCopilotNativeDropped = false
+	a.clearCopilotSkillBudgetWarningEchoLocked()
 	a.mu.Unlock()
 	return false
 }

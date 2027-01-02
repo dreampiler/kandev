@@ -226,6 +226,16 @@ export const noLiteralStringOptions = {
  * the completeness check. See docs/i18n.md.
  */
 export const i18nGuardFiles = [
+  "components/settings/secrets-org-fields.tsx",
+  "components/settings/secret-options-status.tsx",
+  "lib/secrets-metadata.ts",
+  "app/needs-you-inbox/needs-you-inbox-page-client.tsx",
+  "components/needs-you-inbox/inbox-item-frame.tsx",
+  "components/needs-you-inbox/inbox-message.tsx",
+  "components/needs-you-inbox/inbox-pr-row.tsx",
+  "components/needs-you-inbox/inbox-row-layout.tsx",
+  "lib/needs-you-inbox/item-presentation.ts",
+  "components/needs-you-inbox/pr-attention-status-notice.tsx",
   // Dev-server preview control (added with the feature, per the same-PR rule).
   "components/task/dev-server-preview-button.tsx",
   // Task dependencies (added with the feature, per the same-PR rule).
@@ -707,14 +717,20 @@ export const i18nGuardFiles = [
   "components/settings/workflow-export-dialog.tsx",
   "components/settings/workflow-pipeline-editor-helpers.tsx",
   "components/settings/workflow-pipeline-editor-panels.tsx",
-  "components/settings/workflow-pipeline-editor-step-actions.tsx",
-  "components/settings/workflow-pipeline-editor-wip-controls.tsx",
   "components/settings/workflow-pipeline-editor.tsx",
   "components/settings/workflow-section-actions.tsx",
   "components/settings/workflow-session-config-carry-warning.tsx",
   "components/settings/workflow-session-config-editor.tsx",
   "components/settings/workflow-session-config-rule-card.tsx",
+  "components/settings/workflow-step-agent-label.ts",
+  "components/settings/workflow-step-card-details.ts",
+  "components/settings/workflow-step-cards.tsx",
+  "components/settings/workflow-step-flow-lanes.tsx",
   "components/settings/workflow-step-mutations.ts",
+  "components/settings/workflow-step-option-controls.tsx",
+  "components/settings/workflow-step-options-section.tsx",
+  "components/settings/workflow-step-options.ts",
+  "components/settings/workflow-step-overrides.tsx",
   "components/settings/workflow-step-prompt-section.tsx",
   "components/settings/workflow-sync-dialog.tsx",
   "components/settings/workflow-sync-section.tsx",
@@ -999,23 +1015,8 @@ export const i18nGuardFiles = [
   //     `<PromptsSettings />` directly, so the SSR prefetch in that page never
   //     runs. `external-mcp` and `utility-agents`
   //     go through their page, and are live.
-  //   - `app/settings/changelog/page.tsx` is likewise unreferenced; the route
-  //     table has its own `SettingsRedirect` to `/settings/system/updates`.
-  //   - `changelog-settings.tsx` and `changelog-notification-card.tsx` are
-  //     migrated but unreachable: nothing imports `ChangelogSettings`, and it is
-  //     the only importer of `ChangelogNotificationCard`. The pseudo-locale
-  //     therefore cannot verify either from any route — they were read by eye.
-  //
-  // That makes the whole changelog surface — the release-history list and the
-  // topbar-notification card — currently unreachable, which is worth stating
-  // plainly because it is easy to get wrong. `/settings/system/updates` renders
-  // `renderUpdatesRoute` from the route table, which mounts `UpdatesCard` and
-  // nothing else; it has never mounted `ChangelogList`. The
-  // `app/settings/system/updates/page.tsx` that did was itself a dead twin, and
-  // #2219 deleted it along with the other eight. So `changelog-list.tsx`, which
-  // #2202 allowlisted as part of that route, has no live consumer either. It is
-  // left listed here — an allowlist entry on unreachable code costs nothing and
-  // removing one is the thing this file must never do.
+  // The changelog route now renders the combined release timeline through
+  // ChangelogSettings, which also owns its notification controls.
   //
   // Deleting the five is a correctness change, not tidiness, and belongs in its
   // own PR rather than inside a copy-only migration.
@@ -1339,6 +1340,9 @@ export const i18nGuardFiles = [
   "components/settings/ssh-connection-form.tsx",
   "components/settings/ssh-fingerprint-trust-block.tsx",
   "components/settings/ssh-sessions-card.tsx",
+  "components/settings/ssh-workspaces-card.tsx",
+  "components/settings/ssh-workspace-row.tsx",
+  "components/settings/ssh-workspace-remove-dialog.tsx",
   "components/settings/ssh-settings.tsx",
   "components/plugins/**/*.{ts,tsx}",
   "hooks/domains/plugins/*.ts",
@@ -1488,9 +1492,11 @@ export const i18nGuardFiles = [
   "components/sentry/sentry-issue-dialog.tsx",
   "components/task-create-dialog-multi-repo-guard.ts",
   // Stats dashboard.
-  "app/stats/stats-sections.tsx",
   "app/stats/stats-page-client.tsx",
-  "app/stats/stats-charts.tsx",
+  "app/stats/overview-activity.tsx",
+  "app/stats/overview-completed-chart.tsx",
+  "app/stats/overview-tasks-by-time.tsx",
+  "app/stats/overview-totals.tsx",
   // Tasks list view.
   "app/tasks/tasks-list-view.tsx",
   "app/tasks/tasks-list-controls.tsx",
@@ -1606,7 +1612,7 @@ export const i18nGuardFiles = [
   // Task chat surface: the composer, the transcript, the message renderers and
   // the Kandev tool-call renderers. A directory glob rather than a file list —
   // the whole tree is migrated, including the `.ts` helpers that hold copy
-  // (`subagent-meta.ts`, `use-attachment-file-feedback.ts`, `agent-error-label.ts`)
+  // (`use-attachment-file-feedback.ts`, `agent-error-label.ts`)
   // which `mode: "jsx-only"` never inspects; only the pseudo-locale can prove
   // those stay clean.
   //
@@ -1982,11 +1988,6 @@ export const i18nGuardFiles = [
   "hooks/domains/kanban/use-sidebar-archived-tasks.ts",
   "hooks/domains/kanban/use-swimlane-move.ts",
   "hooks/domains/linear/use-linear-issue-watches.ts",
-  "hooks/domains/office/use-agent-route.ts",
-  "hooks/domains/office/use-provider-health.ts",
-  "hooks/domains/office/use-routing-preview.ts",
-  "hooks/domains/office/use-run-attempts.ts",
-  "hooks/domains/office/use-workspace-routing.ts",
   "hooks/domains/session/use-clarification-group.ts",
   "hooks/domains/session/use-cumulative-diff.ts",
   "hooks/domains/session/use-session-launch.ts",
@@ -2041,4 +2042,5 @@ export const i18nGuardFiles = [
   "lib/ws/handlers/notifications.ts",
   "lib/ws/handlers/quick-chat.ts",
   "lib/ws/use-websocket.tsx",
+  "components/task/environment/**",
 ];

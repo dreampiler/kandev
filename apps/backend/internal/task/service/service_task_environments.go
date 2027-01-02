@@ -5,13 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	runtimefacade "github.com/kandev/kandev/internal/agent/runtime"
+	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/authz"
+	"github.com/kandev/kandev/internal/system/metrics"
 	"github.com/kandev/kandev/internal/task/models"
 	"github.com/kandev/kandev/internal/task/recoveryclaim"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 	"github.com/kandev/kandev/internal/worktree"
 )
 
@@ -24,6 +29,9 @@ type EnvironmentDestroyer interface {
 	// environment, not a bare container ID: the ID alone does not say which
 	// daemon owns it, and a remote Docker container lives on another host.
 	DestroyContainer(ctx context.Context, env *models.TaskEnvironment) error
+	// DestroySandbox tears down the environment's sandbox. executionID resolves
+	// a cached provider token; metadata can carry a token secret reference for
+	// callers whose token cache is empty after a restart.
 	DestroySandbox(ctx context.Context, sandboxID, executionID string) error
 	DestroyWorktree(ctx context.Context, worktreeID string) error
 	// PushEnvironmentBranch best-effort pushes the current branch of the environment's
@@ -39,8 +47,74 @@ type pluginExecutorEnvironmentDestroyer interface {
 	DestroyPluginExecutorEnvironment(ctx context.Context, env *models.TaskEnvironment) error
 }
 
+// sandboxMetadataDestroyer is the optional richer sandbox teardown contract.
+// Adapters that know how to pass provider token metadata implement it; older
+// test doubles fall back to DestroySandbox.
+type sandboxMetadataDestroyer interface {
+	DestroySandboxWithMetadata(ctx context.Context, sandboxID, executionID string, metadata map[string]interface{}) error
+}
+
 type pluginExecutorEnvironmentStatusReader interface {
 	GetPluginExecutorEnvironmentStatus(ctx context.Context, record *models.ExecutorRunning) (*models.PluginExecutorEnvironmentStatus, error)
+}
+
+type remoteExecutionMetricsReader interface {
+	GetExecutionMetrics(ctx context.Context, taskID, sessionID, executionID string) (*metrics.ExecutionMetricsSnapshot, bool)
+}
+
+func (s *Service) SetRemoteExecutionMetricsReader(reader remoteExecutionMetricsReader) {
+	s.remoteMetricsMu.Lock()
+	s.remoteMetricsReader = reader
+	s.remoteMetricsMu.Unlock()
+}
+
+// GetTaskRemoteExecutionMetrics returns a recent sample only when the requested
+// session still owns the current remote execution for this task.
+func (s *Service) GetTaskRemoteExecutionMetrics(
+	ctx context.Context,
+	taskID, sessionID string,
+) (*metrics.ExecutionMetricsSnapshot, error) {
+	if taskID == "" || sessionID == "" {
+		return nil, nil
+	}
+	session, err := s.sessions.GetTaskSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, models.ErrTaskSessionNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get task session for remote metrics: %w", err)
+	}
+	if session == nil || session.TaskID != taskID {
+		return nil, nil
+	}
+	running, err := s.executors.GetExecutorRunningBySessionID(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, models.ErrExecutorRunningNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get running execution for remote metrics: %w", err)
+	}
+	if !isCurrentRemoteMetricsIdentity(session, running) {
+		return nil, nil
+	}
+	s.remoteMetricsMu.RLock()
+	reader := s.remoteMetricsReader
+	s.remoteMetricsMu.RUnlock()
+	if reader == nil {
+		return nil, nil
+	}
+	snapshot, _ := reader.GetExecutionMetrics(ctx, taskID, sessionID, running.AgentExecutionID)
+	return snapshot, nil
+}
+
+func isCurrentRemoteMetricsIdentity(session *models.TaskSession, running *models.ExecutorRunning) bool {
+	if session == nil || running == nil || session.TaskID == "" || session.ID == "" ||
+		running.TaskID != session.TaskID || running.SessionID != session.ID ||
+		session.AgentExecutionID == "" || running.AgentExecutionID == "" ||
+		session.AgentExecutionID != running.AgentExecutionID {
+		return false
+	}
+	return running.Runtime.IsContainerized() || running.Runtime == agentruntime.RuntimeSSH
 }
 
 // ContainerLiveStatus mirrors lifecycle.ContainerLiveStatus for the task service
@@ -95,6 +169,9 @@ type SessionRunningChecker interface {
 type taskEnvironmentResetClaimer interface {
 	ClaimTaskEnvironmentReset(ctx context.Context, taskID, environmentID string, expectedGeneration int64, operationID string) (string, error)
 	ReleaseTaskEnvironmentReset(ctx context.Context, jobID string, state models.TaskResourceCleanupState, errStr string) error
+	// ClearTaskEnvironmentLaunchRecords drops the launch records of an
+	// environment that outlives its reset. Call it before the release.
+	ClearTaskEnvironmentLaunchRecords(ctx context.Context, environmentID string) error
 }
 
 // ErrSessionRunning is returned by ResetTaskEnvironment when at least one session
@@ -317,6 +394,21 @@ func (s *Service) GetTaskEnvironmentByTaskID(ctx context.Context, taskID string)
 	return s.taskEnvironments.GetTaskEnvironmentByTaskID(ctx, taskID)
 }
 
+// GetSessionTaskEnvironment returns the environment the session runs in: the
+// task's own, or the one its session inherited from another task, such as an
+// office handoff parent. It returns nil when the session has no environment.
+func (s *Service) GetSessionTaskEnvironment(ctx context.Context, session *models.TaskSession) (*models.TaskEnvironment, error) {
+	env, err := s.taskEnvironments.GetTaskEnvironmentByTaskID(ctx, session.TaskID)
+	if err != nil || env != nil || session.TaskEnvironmentID == "" {
+		return env, err
+	}
+	env, err = s.taskEnvironments.GetTaskEnvironment(ctx, session.TaskEnvironmentID)
+	if errors.Is(err, repoerrors.ErrTaskEnvironmentNotFound) {
+		return nil, nil
+	}
+	return env, err
+}
+
 // ResetTaskEnvironment tears down the task's current environment (container/sandbox/worktree)
 // and deletes the TaskEnvironment row, so the next session launch starts fresh.
 //
@@ -409,6 +501,19 @@ func (s *Service) ResetTaskEnvironment(ctx context.Context, taskID string, opts 
 	if resetJobID != "" {
 		cleanupCtx = recoveryclaim.WithTaskCleanupJob(cleanupCtx, recoveryclaim.TaskCleanupJob{ID: resetJobID, TaskID: taskID})
 	}
+	if retained, err := s.resetRetainedKubernetesSandbox(cleanupCtx, env); err != nil {
+		releaseReset(models.TaskResourceCleanupStateFailed, err)
+		return err
+	} else if retained {
+		if resetClaimer != nil {
+			if err := resetClaimer.ClearTaskEnvironmentLaunchRecords(context.WithoutCancel(ctx), env.ID); err != nil {
+				s.logger.Warn("failed to clear launch records after environment reset",
+					zap.String("task_id", taskID), zap.String("env_id", env.ID), zap.Error(err))
+			}
+		}
+		releaseReset(models.TaskResourceCleanupStateSucceeded, nil)
+		return nil
+	}
 	if err := s.teardownEnvironmentResources(cleanupCtx, env); err != nil {
 		releaseReset(models.TaskResourceCleanupStateFailed, err)
 		return err
@@ -488,8 +593,15 @@ func (s *Service) teardownEnvironmentResourcesWithWorktrees(
 		if err := contextError(); err != nil {
 			return err
 		}
-		if err := s.envDestroyer.DestroySandbox(ctx, env.SandboxID, ""); err != nil {
-			errs = append(errs, fmt.Errorf("destroy sandbox %s: %w", env.SandboxID, err))
+		executionID, metadata := s.sandboxDestroyTarget(ctx, env)
+		var destroyErr error
+		if destroyer, ok := s.envDestroyer.(sandboxMetadataDestroyer); ok {
+			destroyErr = destroyer.DestroySandboxWithMetadata(ctx, env.SandboxID, executionID, metadata)
+		} else {
+			destroyErr = s.envDestroyer.DestroySandbox(ctx, env.SandboxID, executionID)
+		}
+		if destroyErr != nil {
+			errs = append(errs, fmt.Errorf("destroy sandbox %s: %w", env.SandboxID, destroyErr))
 		}
 	}
 	if includeWorktrees {
@@ -503,6 +615,113 @@ func (s *Service) teardownEnvironmentResourcesWithWorktrees(
 		return err
 	}
 	return errors.Join(errs...)
+}
+
+// sandboxDestroyTarget resolves the latest execution ID and token metadata for
+// a sandbox. The task environment carries its launch-time secret reference
+// beyond session cleanup; matching running-row metadata supports older rows.
+// The current profile is only a fallback and cannot prove that a 404 belongs to
+// this sandbox's account.
+func (s *Service) sandboxDestroyTarget(
+	ctx context.Context,
+	env *models.TaskEnvironment,
+) (string, map[string]interface{}) {
+	metadata := map[string]interface{}{}
+	executionID := ""
+	if s.executors == nil || env == nil {
+		return executionID, metadata
+	}
+	if rows, err := s.executors.ListExecutorsRunningByTaskID(ctx, env.TaskID); err == nil {
+		for _, row := range rows {
+			if row == nil {
+				continue
+			}
+			if name, _ := row.Metadata[runtimefacade.MetadataKeySpriteName].(string); name != env.SandboxID {
+				continue
+			}
+			executionID = row.AgentExecutionID
+			copySandboxTokenMetadata(metadata, row.Metadata)
+			break
+		}
+	}
+	if secretID := strings.TrimSpace(env.SpritesTokenSecretID); secretID != "" {
+		metadata[runtimefacade.MetadataKeySpritesTokenSecret] = secretID
+		delete(metadata, runtimefacade.MetadataKeySpritesAPIToken)
+	}
+	profile, err := s.executors.GetExecutorProfile(ctx, env.ExecutorProfileID)
+	if hasSandboxTokenMetadata(metadata) {
+		if err == nil && profile != nil {
+			for key, value := range spritesProfileTokenFallbackMetadata(profile.EnvVars) {
+				metadata[key] = value
+			}
+		}
+		return executionID, metadata
+	}
+	if err != nil || profile == nil {
+		return executionID, metadata
+	}
+	for key, value := range spritesProfileTokenMetadata(profile.EnvVars) {
+		metadata[key] = value
+	}
+	return executionID, metadata
+}
+
+func spritesProfileTokenFallbackMetadata(envVars []models.ProfileEnvVar) map[string]interface{} {
+	for _, envVar := range envVars {
+		if strings.TrimSpace(envVar.Key) != spritesTokenEnvKey {
+			continue
+		}
+		metadata := map[string]interface{}{}
+		switch {
+		case strings.TrimSpace(envVar.SecretID) != "":
+			metadata[runtimefacade.MetadataKeySpritesTokenProfileFallbackSecret] = strings.TrimSpace(envVar.SecretID)
+		case strings.TrimSpace(envVar.Value) != "":
+			metadata[runtimefacade.MetadataKeySpritesTokenProfileFallbackAPIToken] = strings.TrimSpace(envVar.Value)
+		default:
+			return metadata
+		}
+		return metadata
+	}
+	return nil
+}
+
+func spritesProfileTokenMetadata(envVars []models.ProfileEnvVar) map[string]interface{} {
+	for _, envVar := range envVars {
+		if strings.TrimSpace(envVar.Key) != spritesTokenEnvKey {
+			continue
+		}
+		metadata := map[string]interface{}{}
+		switch {
+		case strings.TrimSpace(envVar.SecretID) != "":
+			metadata[runtimefacade.MetadataKeySpritesTokenSecret] = strings.TrimSpace(envVar.SecretID)
+		case strings.TrimSpace(envVar.Value) != "":
+			metadata[runtimefacade.MetadataKeySpritesAPIToken] = strings.TrimSpace(envVar.Value)
+		default:
+			return metadata
+		}
+		metadata[runtimefacade.MetadataKeySpritesTokenProfileFallback] = true
+		return metadata
+	}
+	return nil
+}
+
+// copySandboxTokenMetadata carries only the provider token reference needed for
+// teardown, leaving runtime scripts and other launch metadata behind.
+func copySandboxTokenMetadata(dst, src map[string]interface{}) {
+	for _, key := range []string{runtimefacade.MetadataKeySpritesTokenSecret, runtimefacade.MetadataKeySpritesAPIToken} {
+		if value, ok := src[key].(string); ok && strings.TrimSpace(value) != "" {
+			dst[key] = value
+		}
+	}
+}
+
+func hasSandboxTokenMetadata(metadata map[string]interface{}) bool {
+	for _, key := range []string{runtimefacade.MetadataKeySpritesTokenSecret, runtimefacade.MetadataKeySpritesAPIToken} {
+		if value, ok := metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func environmentHasResources(env *models.TaskEnvironment, includeWorktrees bool, worktreeIDs []string) bool {

@@ -47,7 +47,27 @@ func (s *Service) SendQueuedNowForSession(ctx context.Context, identity messageq
 	return s.sendQueuedNow(ctx, &identity, identity.SessionID, scope, entryID)
 }
 
+// SendQueuedNowForSessionAtTurn replaces only the turn observed by the caller.
+func (s *Service) SendQueuedNowForSessionAtTurn(
+	ctx context.Context,
+	identity messagequeue.QueueSessionIdentity,
+	scope, entryID, expectedTurnID string,
+) (int, error) {
+	if expectedTurnID == "" {
+		return 0, ErrSendNowTurnChanged
+	}
+	return s.sendQueuedNowAtTurn(ctx, &identity, identity.SessionID, scope, entryID, expectedTurnID)
+}
+
 func (s *Service) sendQueuedNow(ctx context.Context, identity *messagequeue.QueueSessionIdentity, sessionID, scope, entryID string) (int, error) {
+	return s.sendQueuedNowAtTurn(ctx, identity, sessionID, scope, entryID, "")
+}
+
+func (s *Service) sendQueuedNowAtTurn(
+	ctx context.Context,
+	identity *messagequeue.QueueSessionIdentity,
+	sessionID, scope, entryID, expectedTurnID string,
+) (int, error) {
 	// Dispatching a queued prompt puts an agent to work: session.prompt.
 	if err := s.authorizeSessionPrompt(ctx, sessionID); err != nil {
 		return 0, err
@@ -65,6 +85,9 @@ func (s *Service) sendQueuedNow(ctx context.Context, identity *messagequeue.Queu
 	turnBefore, err := s.captureSendNowTurn(ctx, sessionID)
 	if err != nil {
 		return 0, err
+	}
+	if expectedTurnID != "" && turnBefore != expectedTurnID {
+		return 0, ErrSendNowTurnChanged
 	}
 	return s.sendQueuedNowAfterCapture(ctx, identity, sessionID, scope, entryID, turnBefore)
 }
@@ -273,6 +296,9 @@ func (s *Service) loadSendNowSelection(
 	if err != nil {
 		return "", "", nil, err
 	}
+	if scope == QueueSendNowScopeAll {
+		entries = s.withoutSupersededWorkflowEntries(ctx, entries)
+	}
 	if err := messagequeue.ValidateSendNowEntries(entries); err != nil {
 		return "", "", nil, err
 	}
@@ -340,6 +366,53 @@ func (s *Service) dispatchSendNowSelection(
 	return len(entries), nil
 }
 
+// withoutSupersededWorkflowEntries keeps prompts from an earlier workflow entry
+// out of a combined send. They stay queued, and normal dispatch discards them.
+// When every entry is superseded, the selection is unchanged so that the send
+// itself discards them.
+func (s *Service) withoutSupersededWorkflowEntries(
+	ctx context.Context,
+	entries []messagequeue.QueuedMessage,
+) []messagequeue.QueuedMessage {
+	current := make([]messagequeue.QueuedMessage, 0, len(entries))
+	for i := range entries {
+		if !s.queuedWorkflowEntryIsSuperseded(ctx, &entries[i]) {
+			current = append(current, entries[i])
+		}
+	}
+	if len(current) == 0 {
+		return entries
+	}
+	return current
+}
+
+// validateSendNowWorkflowEntries checks every source of a claim, because the
+// combined dispatch keeps the metadata of only the oldest one.
+func (s *Service) validateSendNowWorkflowEntries(ctx context.Context, claim *messagequeue.SendNowClaim) error {
+	superseded := 0
+	var supersededErr error
+	for i := range claim.Sources {
+		source := &claim.Sources[i]
+		entry, err := queuedWorkflowStartPromptEntry(source)
+		if err != nil {
+			return err
+		}
+		err = s.validateWorkflowStartPromptEntry(ctx, source.TaskID, entry)
+		if errors.Is(err, errWorkflowStartPromptEntrySuperseded) {
+			superseded++
+			supersededErr = err
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if superseded > 0 && superseded < len(claim.Sources) {
+		return ErrSendNowQueueChanged
+	}
+	return supersededErr
+}
+
 func selectSendNowEntries(status *messagequeue.QueueStatus, scope, entryID string) ([]messagequeue.QueuedMessage, []string, error) {
 	if status == nil || len(status.Entries) == 0 {
 		return nil, nil, ErrSendNowQueueEmpty
@@ -352,7 +425,17 @@ func selectSendNowEntries(status *messagequeue.QueueStatus, scope, entryID strin
 		}
 		return nil, nil, ErrSendNowEntryNotFound
 	}
-	entries := append([]messagequeue.QueuedMessage(nil), status.Entries...)
+	// Each workflow notice needs its own transcript receipt. Keep it queued
+	// when combining other inputs, or dispatch the oldest notice on its own.
+	entries := make([]messagequeue.QueuedMessage, 0, len(status.Entries))
+	for i := range status.Entries {
+		if !isServerWorkflowWaitWake(&status.Entries[i]) {
+			entries = append(entries, status.Entries[i])
+		}
+	}
+	if len(entries) == 0 {
+		entries = append(entries, status.Entries[0])
+	}
 	entryIDs := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		entryIDs = append(entryIDs, entry.ID)
@@ -361,16 +444,36 @@ func selectSendNowEntries(status *messagequeue.QueueStatus, scope, entryID strin
 }
 
 func (s *Service) claimAndDispatchSendNow(ctx context.Context, identity *messagequeue.QueueSessionIdentity, sessionID, scope string, entries []messagequeue.QueuedMessage) (bool, error) {
+	return s.claimAndDispatchSendNowWithPolicy(ctx, identity, sessionID, scope, entries, false, false, nil)
+}
+
+func (s *Service) claimAndDispatchSendNowWithPolicy(
+	ctx context.Context,
+	identity *messagequeue.QueueSessionIdentity,
+	sessionID, scope string,
+	entries []messagequeue.QueuedMessage,
+	capacityBounded, preserveAutoRun bool,
+	requiredSessionStates []string,
+) (bool, error) {
 	var claim *messagequeue.SendNowClaim
 	var err error
 	if identity != nil {
-		claim, err = s.messageQueue.ClaimSendNowForSession(ctx, *identity, entries)
+		if preserveAutoRun {
+			claim, err = s.messageQueue.ClaimSendNowForSessionPreservingAutoRun(ctx, *identity, entries)
+		} else {
+			claim, err = s.messageQueue.ClaimSendNowForSession(ctx, *identity, entries)
+		}
 	} else {
 		claim, err = s.messageQueue.ClaimSendNow(ctx, sessionID, entries)
 	}
 	if err != nil {
 		return false, mapSendNowClaimError(scope, err)
 	}
+	if claim == nil {
+		return false, ErrSendNowQueueChanged
+	}
+	claim.CapacityBounded = capacityBounded
+	claim.RequiredSessionStates = requiredSessionStates
 	s.publishQueueStatusEventForIdentity(ctx, claim.Identity)
 	var reservation *queuedDispatchReservation
 	if claim.Identity.SessionIncarnationID != "" {
@@ -502,14 +605,19 @@ func (s *Service) executeSendNowClaimWithContext(
 	}
 	ctx = s.queuedRecoveryContext(ctx, reservation)
 	allowFollowupDrain := true
+	restoredAfterPromptFailure := false
 	defer func() {
 		s.clearQueuedDispatchInFlightIfCurrent(sessionID, reservation)
+		s.consumeIdleDuringDispatch(sessionID, reservation, allowFollowupDrain)
 		if allowFollowupDrain {
 			s.drainQueuedDispatchIfPending(ctx, sessionID)
 		}
+		if restoredAfterPromptFailure {
+			s.recordSendNowFailedNotice(ctx, claim)
+		}
 	}()
 
-	restore := func() {
+	restore := func() bool {
 		if err := s.restoreSendNowClaimWithRetry(ctx, claim); err != nil {
 			if errors.Is(err, messagequeue.ErrSendNowClaimChanged) {
 				if releaseErr := s.releaseUnrecoverableSendNowClaim(ctx, claim); releaseErr != nil {
@@ -522,14 +630,16 @@ func (s *Service) executeSendNowClaimWithContext(
 				s.logger.Error("failed to restore send-now queue claim",
 					zap.String("session_id", sessionID), zap.Error(err))
 			}
-		} else {
-			// A restore is a delivery trigger: the readiness drain may already
-			// have run while this claim was held, so nothing else would pick
-			// these entries up. The deferred drain below runs after the
-			// dispatch marker clears.
-			s.markQueuedDispatchDrainPending(sessionID)
+			s.publishQueueStatusEventForIdentity(ctx, claim.Identity)
+			return false
 		}
+		// A restore is a delivery trigger: the readiness drain may already
+		// have run while this claim was held, so nothing else would pick
+		// these entries up. The deferred drain below runs after the
+		// dispatch marker clears.
+		s.markQueuedDispatchDrainPending(sessionID)
 		s.publishQueueStatusEventForIdentity(ctx, claim.Identity)
+		return true
 	}
 	if s.isSessionResetInProgress(sessionID) {
 		restore()
@@ -556,6 +666,16 @@ func (s *Service) executeSendNowClaimWithContext(
 		}
 	}
 	deliveryAttempted, err := s.promptSendNowClaim(ctx, claim)
+	stopped := reservation.userStoppedBeforeDispatch(err)
+	if stopped || errors.Is(err, errWorkflowStartPromptEntrySuperseded) {
+		allowFollowupDrain = stopped
+		if ackErr := s.acknowledgeSendNowClaimWithRetry(ctx, claim); ackErr != nil {
+			s.logger.Warn("failed to discard an unsent prompt from Send Now",
+				zap.String("session_id", sessionID), zap.String("queue_id", claim.Dispatch.ID), zap.Error(ackErr))
+		}
+		s.publishQueueStatusEventForIdentity(ctx, claim.Identity)
+		return
+	}
 	if isBuiltinIntentError(err) {
 		allowFollowupDrain = false
 	}
@@ -575,7 +695,7 @@ func (s *Service) executeSendNowClaimWithContext(
 		if deliveryAttempted && !accepted && s.revokeUndispatchedSendNow(ctx, claim, err) {
 			// A persistent failure waits for the next ready signal instead of spinning.
 			allowFollowupDrain = false
-			restore()
+			restoredAfterPromptFailure = restore()
 			return
 		}
 		if deliveryAttempted || accepted {
@@ -584,7 +704,8 @@ func (s *Service) executeSendNowClaimWithContext(
 		}
 		s.logger.Warn("send-now replacement prompt failed; restoring queue claim",
 			zap.String("session_id", sessionID), zap.Error(err))
-		restore()
+		// A capacity refusal is an expected wait, not a failed attempt.
+		restoredAfterPromptFailure = restore() && !IsMessageTurnCapacityRefusal(err)
 		return
 	}
 	if err := s.acknowledgeSendNowClaimWithRetry(ctx, claim); err != nil {
@@ -628,6 +749,18 @@ func (s *Service) claimSendNowExecution(sessionID, dispatchID string) error {
 
 //nolint:nestif // Send Now keeps transcript, ceiling, and created-session ownership in one dispatch boundary.
 func (s *Service) promptSendNowClaim(ctx context.Context, claim *messagequeue.SendNowClaim) (bool, error) {
+	if err := s.validateSendNowWorkflowEntries(ctx, claim); err != nil {
+		return false, err
+	}
+	if isServerWorkflowWaitWake(&claim.Dispatch) {
+		stale, err := s.queuedWorkflowWaitWakeIsStale(ctx, claim.Identity, &claim.Dispatch)
+		if err != nil {
+			return false, err
+		}
+		if stale {
+			return false, errWorkflowStartPromptEntrySuperseded
+		}
+	}
 	var intentErr error
 	ctx, intentErr = s.prepareQueuedBuiltinIntent(ctx, &claim.Dispatch)
 	if intentErr != nil {
@@ -660,6 +793,7 @@ func (s *Service) promptSendNowClaim(ctx context.Context, claim *messagequeue.Se
 		if taskErr != nil {
 			return false, fmt.Errorf("reload task before send now launch: %w", taskErr)
 		}
+		ctx = withCeilingDispatchClaim(ctx, ceilingClaim)
 		originalDeferral := ceilingClaim.deferral
 		boundDeferral, bindErr := s.enrichCeilingDeferralBinding(ctx, currentTask, originalDeferral)
 		if bindErr != nil {
@@ -673,7 +807,6 @@ func (s *Service) promptSendNowClaim(ctx context.Context, claim *messagequeue.Se
 			return false, fmt.Errorf("%w: deferred launch changed before Send Now", ErrCeilingLaunchSuperseded)
 		}
 		ceilingClaim.deferral = boundDeferral
-		ctx = withCeilingDispatchClaim(ctx, ceilingClaim)
 		if disposition, detail, validationErr := s.validateCeilingEntry(ctx, currentTask, ceilingClaim.deferral); validationErr != nil {
 			return false, validationErr
 		} else if disposition != ceilingEntryValid {
@@ -691,6 +824,8 @@ func (s *Service) promptSendNowClaim(ctx context.Context, claim *messagequeue.Se
 
 	if session, err := s.repo.GetTaskSession(ctx, sessionID); err != nil {
 		return false, fmt.Errorf("load session before send now launch: %w", err)
+	} else if session != nil && !sessionStateAllowed(session.State, claim.RequiredSessionStates) {
+		return false, fmt.Errorf("%w: session is in %s state", ErrSessionNotPromptable, session.State)
 	} else if session != nil && session.State == models.TaskSessionStateCreated {
 		startOptions := startCreatedSessionOptions{
 			deliveryProtocol:     deliveryProtocol,
@@ -739,6 +874,7 @@ func (s *Service) promptSendNowClaim(ctx context.Context, claim *messagequeue.Se
 				startOptions.skipTaskDescriptionFallback = input.skipTaskDescriptionFallback
 				startOptions.promptAlreadyComposed = input.promptAlreadyComposed
 				startOptions.retryPrompt = input.retryPrompt
+				startOptions.adHoc = input.adHoc
 				startOptions.preserveDirectPrompt = input.preserveDirectPrompt
 				if input.recordQueueMessage {
 					if err := s.recordQueuedUserMessage(ctx, &claim.Dispatch, attachments); err != nil {
@@ -787,7 +923,7 @@ func (s *Service) promptSendNowClaim(ctx context.Context, claim *messagequeue.Se
 
 	_, err = s.promptTask(ctx, claim.Dispatch.TaskID, sessionID, promptContent, claim.Dispatch.Model,
 		claim.Dispatch.PlanMode, attachments, false, launchOriginManual, promptTaskOptions{
-			capacityIntent:         turnCapacityOverride,
+			capacityIntent:         sendNowCapacityIntent(claim),
 			claimEntryID:           claim.Dispatch.ID,
 			afterClaim:             s.sendNowAfterClaim(ctx, claim, attachments, durablePlanComments),
 			afterDispatchAdmission: s.sendNowDeliveryBoundary(ctx, claim, durablePlanComments, &deliveryAttempted),

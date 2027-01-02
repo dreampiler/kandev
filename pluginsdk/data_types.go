@@ -41,22 +41,25 @@ func pageFromProto(p *pluginv1.Page) Page {
 // PageInfo is the Go-native mirror of kandev.plugin.v1.PageInfo, returned
 // alongside every paginated Host data read.
 type PageInfo struct {
-	NextCursor string
-	HasMore    bool
+	NextCursor           string
+	HasMore              bool
+	ProjectionStatus     string
+	ProjectionGeneration string
+	ProjectionPending    bool
 }
 
 func (p *PageInfo) toProto() *pluginv1.PageInfo {
 	if p == nil {
 		return nil
 	}
-	return &pluginv1.PageInfo{NextCursor: p.NextCursor, HasMore: p.HasMore}
+	return &pluginv1.PageInfo{NextCursor: p.NextCursor, HasMore: p.HasMore, ProjectionStatus: p.ProjectionStatus, ProjectionGeneration: p.ProjectionGeneration, ProjectionPending: p.ProjectionPending}
 }
 
 func pageInfoFromProto(p *pluginv1.PageInfo) *PageInfo {
 	if p == nil {
 		return nil
 	}
-	return &PageInfo{NextCursor: p.GetNextCursor(), HasMore: p.GetHasMore()}
+	return &PageInfo{NextCursor: p.GetNextCursor(), HasMore: p.GetHasMore(), ProjectionStatus: p.GetProjectionStatus(), ProjectionGeneration: p.GetProjectionGeneration(), ProjectionPending: p.GetProjectionPending()}
 }
 
 // TaskRepository is the Go-native mirror of kandev.plugin.v1.TaskRepository.
@@ -678,6 +681,12 @@ type AgentProfile struct {
 	Name        string
 	Model       string
 	Mode        string
+	// FallbackModel is the model a session switches to when Model is unavailable.
+	FallbackModel string
+	// Kind is "concrete" or "dynamic". A dynamic profile has no model of its own.
+	Kind              string
+	Enabled           bool
+	RequireExactModel bool
 }
 
 // ExecutorProfile is the Go-native mirror of kandev.plugin.v1.ExecutorProfile.
@@ -728,6 +737,11 @@ func (a AgentProfile) toProto() *pluginv1.AgentProfile {
 		Name:        a.Name,
 		Model:       a.Model,
 		Mode:        a.Mode,
+
+		FallbackModel:     a.FallbackModel,
+		Kind:              a.Kind,
+		Enabled:           a.Enabled,
+		RequireExactModel: a.RequireExactModel,
 	}
 }
 
@@ -742,6 +756,11 @@ func agentProfileFromProto(p *pluginv1.AgentProfile) AgentProfile {
 		Name:        p.GetName(),
 		Model:       p.GetModel(),
 		Mode:        p.GetMode(),
+
+		FallbackModel:     p.GetFallbackModel(),
+		Kind:              p.GetKind(),
+		Enabled:           p.GetEnabled(),
+		RequireExactModel: p.GetRequireExactModel(),
 	}
 }
 
@@ -847,6 +866,7 @@ type Session struct {
 	ID               string
 	TaskID           string
 	AgentProfileID   string
+	AgentRegistryID  string
 	AgentDisplayName string
 	Model            string
 	ACPSessionID     string
@@ -854,13 +874,18 @@ type Session struct {
 	StartedAt        string
 	EndedAt          *string
 	AgentProfileName string // profile name from the snapshot at run time
+	UpdatedAt        string
 }
+
+// RegistryID lets plugins detect support for launch-time identity across SDK versions.
+func (s Session) RegistryID() string { return s.AgentRegistryID }
 
 func (s Session) toProto() *pluginv1.Session {
 	return &pluginv1.Session{
 		Id:               s.ID,
 		TaskId:           s.TaskID,
 		AgentProfileId:   s.AgentProfileID,
+		AgentRegistryId:  s.AgentRegistryID,
 		AgentDisplayName: s.AgentDisplayName,
 		Model:            s.Model,
 		AcpSessionId:     s.ACPSessionID,
@@ -868,6 +893,7 @@ func (s Session) toProto() *pluginv1.Session {
 		StartedAt:        s.StartedAt,
 		EndedAt:          s.EndedAt,
 		AgentProfileName: s.AgentProfileName,
+		UpdatedAt:        s.UpdatedAt,
 	}
 }
 
@@ -879,6 +905,7 @@ func sessionFromProto(p *pluginv1.Session) Session {
 		ID:               p.GetId(),
 		TaskID:           p.GetTaskId(),
 		AgentProfileID:   p.GetAgentProfileId(),
+		AgentRegistryID:  p.GetAgentRegistryId(),
 		AgentDisplayName: p.GetAgentDisplayName(),
 		Model:            p.GetModel(),
 		ACPSessionID:     p.GetAcpSessionId(),
@@ -886,6 +913,7 @@ func sessionFromProto(p *pluginv1.Session) Session {
 		StartedAt:        p.GetStartedAt(),
 		EndedAt:          p.EndedAt,
 		AgentProfileName: p.GetAgentProfileName(),
+		UpdatedAt:        p.GetUpdatedAt(),
 	}
 }
 
@@ -916,6 +944,8 @@ type SessionFilter struct {
 	TaskIDs      []string
 	WorkspaceIDs []string
 	States       []string
+	SessionIDs   []string
+	UpdatedSince *string
 }
 
 func (f SessionFilter) toProto() *pluginv1.SessionFilter {
@@ -923,6 +953,8 @@ func (f SessionFilter) toProto() *pluginv1.SessionFilter {
 		TaskIds:      f.TaskIDs,
 		WorkspaceIds: f.WorkspaceIDs,
 		States:       f.States,
+		SessionIds:   f.SessionIDs,
+		UpdatedSince: f.UpdatedSince,
 	}
 }
 
@@ -934,6 +966,8 @@ func sessionFilterFromProto(p *pluginv1.SessionFilter) SessionFilter {
 		TaskIDs:      p.GetTaskIds(),
 		WorkspaceIDs: p.GetWorkspaceIds(),
 		States:       p.GetStates(),
+		SessionIDs:   p.GetSessionIds(),
+		UpdatedSince: p.UpdatedSince,
 	}
 }
 
@@ -1127,8 +1161,11 @@ func messageFilterFromProto(p *pluginv1.MessageFilter) MessageFilter {
 // first workflow); the host returns a gRPC InvalidArgument when a default
 // cannot be resolved unambiguously.
 type CreateTaskInput struct {
-	WorkspaceID    string
-	WorkflowID     string
+	WorkspaceID string
+	WorkflowID  string
+	// ProjectID optionally selects an Office project in the task workspace.
+	// Nil omits it; an empty value is explicit and invalid.
+	ProjectID      *string `json:"project_id,omitempty"`
 	WorkflowStepID *string
 	Title          string
 	Description    string
@@ -1152,6 +1189,7 @@ func (in CreateTaskInput) toProto() (*pluginv1.CreateTaskRequest, error) {
 	return &pluginv1.CreateTaskRequest{
 		WorkspaceId:    in.WorkspaceID,
 		WorkflowId:     in.WorkflowID,
+		ProjectId:      in.ProjectID,
 		WorkflowStepId: in.WorkflowStepID,
 		Title:          in.Title,
 		Description:    in.Description,
@@ -1175,6 +1213,7 @@ func createTaskInputFromProto(p *pluginv1.CreateTaskRequest) (CreateTaskInput, e
 	return CreateTaskInput{
 		WorkspaceID:    p.GetWorkspaceId(),
 		WorkflowID:     p.GetWorkflowId(),
+		ProjectID:      p.ProjectId,
 		WorkflowStepID: p.WorkflowStepId,
 		Title:          p.GetTitle(),
 		Description:    p.GetDescription(),

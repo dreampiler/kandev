@@ -31,8 +31,8 @@ func TestExecutorOwnershipNotificationsFailClosedWithoutResolver(t *testing.T) {
 
 func TestExecutorOwnershipNotificationsUseRecipientIdentity(t *testing.T) {
 	hub := newTestHub(t)
-	owner := &Client{ID: "owner", identity: authn.Identity{UserID: "alice"}, send: make(chan []byte, 4), logger: testLogger()}
-	other := &Client{ID: "other", identity: authn.Identity{UserID: "bob"}, send: make(chan []byte, 4), logger: testLogger()}
+	owner := &Client{ID: "owner", identity: authn.Identity{UserID: "alice"}, send: make(chan outboundNotification, 4), logger: testLogger()}
+	other := &Client{ID: "other", identity: authn.Identity{UserID: "bob"}, send: make(chan outboundNotification, 4), logger: testLogger()}
 	hub.clients[owner] = true
 	hub.clients[other] = true
 	hub.setAuthPolicy(AuthPolicy{ExecutorConfiguration: func(ctx context.Context, _, _ string) error {
@@ -50,4 +50,24 @@ func TestExecutorOwnershipNotificationsUseRecipientIdentity(t *testing.T) {
 	hub.sendExecutorConfiguration(models.WithExecutorActor(t.Context(), "alice"), "parent", "private", msg)
 	require.Len(t, owner.send, 1)
 	require.Empty(t, other.send)
+}
+
+func TestEnvironmentSetupProgressDoesNotInvalidateTheExecutorCatalogue(t *testing.T) {
+	hub := newTestHub(t)
+	client := &Client{ID: "client", send: make(chan outboundNotification, 4), logger: testLogger()}
+	hub.clients[client] = true
+	hub.setAuthPolicy(AuthPolicy{ExecutorConfiguration: func(context.Context, string, string) error { return nil }})
+	broadcaster := &TaskEventBroadcaster{hub: hub, logger: testLogger()}
+
+	setup := bus.NewEvent(events.ExecutorEnvironmentSetupUpdated, "test", map[string]any{
+		"executor_profile_id": "profile", "executor_id": "executor",
+	})
+	require.NoError(t, broadcaster.broadcastEvent(t.Context(), setup, ws.ActionExecutorEnvironmentSetupUpdated))
+	require.Len(t, client.send, 1)
+	require.Empty(t, hub.broadcast)
+
+	profile := bus.NewEvent(events.ExecutorProfileUpdated, "test", map[string]any{"id": "profile", "executor_id": "executor"})
+	require.NoError(t, broadcaster.broadcastEvent(t.Context(), profile, ws.ActionExecutorProfileUpdated))
+	require.Len(t, client.send, 2)
+	require.Len(t, hub.broadcast, 1)
 }

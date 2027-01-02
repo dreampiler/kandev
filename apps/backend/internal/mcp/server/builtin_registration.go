@@ -22,6 +22,14 @@ func (s *Server) registerContextTools() {
 	case mcpprofile.SurfaceCoordinator:
 		s.registerCoordinatorTools()
 		s.registerCoreQuestionTools()
+	case mcpprofile.SurfaceProjectCoordinator:
+		s.registerProjectCoordinatorTools()
+		s.registerCoreQuestionTools()
+	case mcpprofile.SurfaceProjectWorker:
+		s.registerProjectWorkerTools()
+		if s.profile.HasCapability(mcpprofile.CapabilityParentQuestion) {
+			s.registerParentQuestionTool()
+		}
 	case mcpprofile.SurfaceExternal:
 		s.registerCoreTools()
 		s.registerConfigurationTools()
@@ -70,6 +78,8 @@ func (s *Server) registerBuiltinPackage(id mcpprofile.PackageID) {
 		s.registerWalkthroughTools()
 	case mcpprofile.PackageDiagnostics:
 		s.registerDiagnosticBundleTool()
+	case mcpprofile.PackageSubscriptions:
+		s.registerSubscriptionTools()
 	}
 }
 

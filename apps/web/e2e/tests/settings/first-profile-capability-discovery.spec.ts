@@ -10,7 +10,7 @@ import {
   expectReadyDiscovery,
   observeProfileDiscoveryRequests,
   openFirstProfileDraft,
-  removeDisposableAmpRows,
+  removeBootstrappedAmpProfile,
   saveSettingsPage,
 } from "../../helpers/first-profile-capability-discovery";
 
@@ -32,13 +32,22 @@ test.describe("First profile capability discovery", () => {
     await expectAmpBaselineAbsent(apiClient);
     await enableAmpMockProvider(backend);
     try {
-      await removeDisposableAmpRows(apiClient);
+      await removeBootstrappedAmpProfile(apiClient);
       await expectAmpAvailableWithoutSavedRow(apiClient);
 
       await openFirstProfileDraft(testPage);
-      // A new draft starts stale: discovery is user-triggered.
-      await testPage.getByTestId("profile-refresh-capabilities").click();
       await expectReadyDiscovery(testPage);
+      const heading = testPage.getByRole("heading", { level: 2 }).first();
+      const form = testPage.locator('[id^="profile-card-"]').first();
+      const headerBox = await heading.locator("..").boundingBox();
+      const formBox = await form.boundingBox();
+      expect(headerBox).not.toBeNull();
+      expect(formBox).not.toBeNull();
+      expect(formBox!.y - (headerBox!.y + headerBox!.height)).toBeLessThanOrEqual(32);
+      await testPage.screenshot({
+        path: test.info().outputPath("profile-creation.png"),
+        fullPage: true,
+      });
 
       const chosenModel = await chooseAdvertisedModel(testPage);
       expect(chosenModel).not.toBe("");

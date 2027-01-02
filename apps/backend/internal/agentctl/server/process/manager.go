@@ -21,18 +21,23 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/kandev/kandev/internal/agent/agents"
 	"github.com/kandev/kandev/internal/agent/antigravityruntime"
 	"github.com/kandev/kandev/internal/agent/managedruntime"
 	"github.com/kandev/kandev/internal/agentctl/acpcompat"
 	"github.com/kandev/kandev/internal/agentctl/journal"
+	llmproxyserver "github.com/kandev/kandev/internal/agentctl/llmproxy"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter"
+	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
 	"github.com/kandev/kandev/internal/agentctl/server/config"
 	"github.com/kandev/kandev/internal/agentctl/server/opencodeplugin"
+	"github.com/kandev/kandev/internal/agentctl/server/process/probe"
 	"github.com/kandev/kandev/internal/agentctl/server/shell"
 	"github.com/kandev/kandev/internal/agentctl/server/utility"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/deliverylimits"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/common/agentlaunch"
 	"github.com/kandev/kandev/internal/common/launchwrapper"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/common/mcpmode"
@@ -40,16 +45,23 @@ import (
 	"github.com/kandev/kandev/internal/common/processidentity"
 	"github.com/kandev/kandev/internal/common/securityutil"
 	"github.com/kandev/kandev/internal/common/startupdiag"
+	"github.com/kandev/kandev/internal/common/taskmemory"
 	"github.com/kandev/kandev/internal/gitconfigenv"
 	"github.com/kandev/kandev/internal/githubauth"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 	systemmetrics "github.com/kandev/kandev/internal/system/metrics"
 	tools "github.com/kandev/kandev/internal/tools/installer"
+	"github.com/kandev/kandev/pkg/agent"
 	"go.uber.org/zap"
 )
 
 // Status represents the agent process status
 type Status string
+
+const (
+	copilotAppGrantEnvKey = "KANDEV_COPILOT_APP_GRANT"
+	copilotTokenEnvKey    = "COPILOT_GITHUB_TOKEN"
+)
 
 const (
 	StatusStopped      Status = "stopped"
@@ -72,6 +84,11 @@ const defaultUpdatesChannelCapacity = 100
 // errorWrapper wraps an error so it can be stored in atomic.Value (which cannot store nil)
 type errorWrapper struct {
 	err error
+}
+
+type taskMemoryRuntime struct {
+	enabled      bool
+	oomKillCount func() (uint64, error)
 }
 
 // PendingPermission represents a permission request waiting for user response
@@ -124,22 +141,42 @@ const processDefaultExitGrace = 5 * time.Second
 
 const processGroupTerminateGrace = 2 * time.Second
 const processGroupPollInterval = 50 * time.Millisecond
+const shutdownObservationInitialBackoff = 50 * time.Millisecond
+const shutdownObservationMaxBackoff = 200 * time.Millisecond
 const processStderrDrainTimeout = time.Second
 
 // Manager manages the agent subprocess
 type Manager struct {
-	filePreviewOnce          sync.Once
-	filePreviews             *filePreviewPool
-	processManagerID         string
-	questionImageWorkDir     string
-	questionImageOnce        sync.Once
-	questionImageSlots       chan struct{}
-	cfg                      *config.InstanceConfig
-	builtinCatalogMu         sync.RWMutex
-	builtinCatalog           func() map[mcpprofile.PackageID][]string
-	logger                   *logger.Logger
-	managedGitTools          installedManagedGitTools
-	materializeGitHelperPath string
+	providerAdmission      providerAdmission
+	providerScoped         atomic.Bool
+	providerScopeOnce      sync.Once
+	providerScopeActivated chan struct{}
+	// postedMessages pairs post_message_kandev calls with committed tool calls.
+	publications              chan publicationRequest
+	postedMessages            postedMessageBarrier
+	postedMessageClaimTimeout time.Duration
+	filePreviewOnce           sync.Once
+	filePreviews              *filePreviewPool
+	processManagerID          string
+	questionImageWorkDir      string
+	questionImageOnce         sync.Once
+	questionImageSlots        chan struct{}
+	cfg                       *config.InstanceConfig
+	llmProxyMu                sync.Mutex
+	llmProxy                  *llmproxyserver.Server
+	llmProxyPendingNonce      string
+	llmProxyNonces            map[uint64]string
+	llmProxyEnv               []string
+	llmProxyDirs              map[string][]string
+	llmProxyOMPStateDir       string
+	antigravityMCPInventoryMu sync.RWMutex
+	antigravityMCPNames       []string
+	antigravityMCPNamesKnown  bool
+	builtinCatalogMu          sync.RWMutex
+	builtinCatalog            func() map[mcpprofile.PackageID][]string
+	logger                    *logger.Logger
+	managedGitTools           installedManagedGitTools
+	materializeGitHelperPath  string
 
 	// deliveryJournal is opened before any agent process starts. A configured
 	// but unreadable journal is an admission error, never a legacy fallback.
@@ -150,6 +187,7 @@ type Manager struct {
 	shellDeliveryMu             sync.Mutex
 	shellDelivery               map[shellDeliveryKey]shellDeliveryBaseline
 	deliveryJournalMu           sync.RWMutex
+	journalReclaim              journalReclaimer
 	deliveryJournalClose        sync.Once
 	deliveryJournalCloseErr     error
 	deliveryWakeOnce            sync.Once
@@ -165,18 +203,39 @@ type Manager struct {
 	deliveryBlocked             bool
 	deliveryPressureCancelledID string
 	deliveryPressureTerminalID  string
+	deliveryPressureCauses      map[string]*streams.DeliveryStorageDiagnostic
+	deliveryUserCancelledID     string
 	deliveryCancellationFailed  bool
 	deliveryPromptMu            sync.Mutex
+	publicationEpoch            uint64
 	deliveryPromptByGeneration  map[uint64]string
 	deliverySubmissionHistory   map[uint64]string
 	deliverySubmissionOrder     []uint64
 
-	openCodePluginMu        sync.Mutex
-	openCodePluginSyncMu    sync.Mutex
-	openCodePluginHost      *opencodeplugin.Host
-	openCodePluginValidator openCodePluginAdmissionValidator
-	openCodePluginGuard     openCodePluginAdmissionGuard
-	openCodePluginRetirer   openCodePluginClaimRetirer
+	// deliveryTerminal orders the terminal decision for a submission with a
+	// user cancellation's commit. Taken before deliveryActiveMu when both are needed.
+	deliveryTerminal deliveryTerminalLock
+	// deliveryCommitHook, when set, runs before the ordered writer commits a
+	// batch. Tests use it to hold a commit at a known point.
+	deliveryCommitHook func([]adapter.AgentEvent)
+
+	openCodePluginMu             sync.Mutex
+	openCodePluginSyncMu         sync.Mutex
+	openCodePluginHost           *opencodeplugin.Host
+	openCodePluginValidator      openCodePluginAdmissionValidator
+	openCodePluginGuard          openCodePluginAdmissionGuard
+	openCodePluginScheduledFence openCodePluginScheduledAdmissionGuard
+	openCodePluginRetirer        openCodePluginClaimRetirer
+	openCodePluginScheduledRaw   string
+	openCodePluginScheduledReady bool
+	openCodePluginContextRaw     string
+	openCodePluginContextReady   bool
+	contextWindowOrderMu         sync.Mutex
+	contextWindowOrderKey        string
+	contextWindowOrderStep       uint64
+	openCodePluginBaseCaptured   bool
+	openCodePluginBasePresent    bool
+	openCodePluginBaseValue      string
 
 	// diskSampler is the process-wide advisory capacity cache shared by every
 	// instance. Nil falls back to a direct bounded read on the advisory route.
@@ -188,19 +247,27 @@ type Manager struct {
 	runtimeStorageCache   *streams.RuntimeStorageSnapshot
 
 	// Process state
-	cmd                *exec.Cmd
-	processLifecycle   processLifecycleHandle
-	processLifecycleMu sync.Mutex
-	stdin              io.WriteCloser
-	stdout             io.ReadCloser
-	stderr             io.ReadCloser
-	stderrPipeMu       sync.Mutex
-	stderrReader       io.ReadCloser
-	stderrWriter       io.WriteCloser
-	status             atomic.Value // Status
-	stopInProgress     atomic.Int32
-	exitCode           atomic.Int32
-	exitErr            atomic.Value // error
+	cmd                         *exec.Cmd
+	processLifecycle            processLifecycleHandle
+	processLifecycleMu          sync.Mutex
+	turnProcessGroupMu          sync.Mutex
+	turnProcessGroups           map[string]turnProcessGroupIdentity
+	turnProcessGroupHandles     map[turnProcessGroupKey]string
+	turnProcessGroupInventoryMu sync.Mutex
+	turnProcessGroupInventory   turnProcessGroupInventoryState
+	stdin                       io.WriteCloser
+	stdout                      io.ReadCloser
+	stderr                      io.ReadCloser
+	stderrPipeMu                sync.Mutex
+	stderrReader                io.ReadCloser
+	stderrWriter                io.WriteCloser
+	status                      atomic.Value // Status
+	stopInProgress              atomic.Int32
+	exitCode                    atomic.Int32
+	exitErr                     atomic.Value // error
+	taskMemory                  taskMemoryRuntime
+	oomKillAtStart              atomic.Uint64
+	oomKillRecorded             atomic.Bool
 
 	// Stderr buffering for error context
 	stderrBuffer            []string
@@ -217,6 +284,8 @@ type Manager struct {
 	workspaceTracker *WorkspaceTracker
 	passthrough      *PassthroughOwner
 	projectMCP       *ProjectMCPFilesOwner
+	providerProject  *providerProjectChange
+	piBaseline       *piProjectBaseline
 	// repoTrackers holds per-repository trackers for multi-repo task roots.
 	// Each tracker stamps RepositoryName onto its emitted events and shares
 	// subscriber channels with the root via the Manager fan-out.
@@ -311,8 +380,9 @@ type Manager struct {
 	// editor-buffer HTML previews. It is closed with the agentctl instance.
 	workspacePreview *WorkspacePreviewManager
 
-	// Embedded shell session (auto-created when agent starts)
-	shell *shell.Session
+	// Embedded shell session (auto-created when agent starts). Keep reads
+	// independent of the teardown mutex and comparison-target admission.
+	shell atomic.Pointer[shell.Session]
 
 	// Per-terminal shell sessions for remote executor support
 	shellMgr *shell.Manager
@@ -368,6 +438,8 @@ type Manager struct {
 	// attach tracks the live backend event-stream connections (see
 	// attachment.go). Zero value correctly starts an instance detached.
 	attach attachTracker
+	// offlineClock is nil in production and injects a controlled clock in tests.
+	offlineClock offlineBudgetClock
 	// turnOutcomeMu guards recorder wiring independently of lifecycle transitions.
 	turnOutcomeMu            sync.RWMutex
 	turnOutcomeRecorder      TurnOutcomeRecorder
@@ -379,12 +451,16 @@ type Manager struct {
 	startOperationMu         sync.Mutex
 	admissionMu              sync.Mutex
 	admissionCount           int
+	agentStreamAdmissions    int
+	reclaiming               bool
+	reclaimDone              chan struct{}
 	admissionDrained         chan struct{}
 	stopping                 bool
 	instanceCleanupHooks     []func() error
 	lifetimeCtx              context.Context
 	lifetimeCancel           context.CancelFunc
 	mainReapPending          atomic.Bool
+	openCodeServers          atomic.Pointer[[]openCodeServer]
 	startupEvidenceMu        sync.Mutex
 	startupGeneration        uint64
 	startupEvidence          *types.ManagedStartupEvidence
@@ -396,6 +472,7 @@ type Manager struct {
 	repairStore              *managedruntime.RepairStore
 	repairPublicationTimer   *time.Timer
 	configRevision           uint64
+	workspaceEnvironment     *providerWorkspaceEnvironment
 	preparedRuntimeRevision  uint64
 	preparedRepairContext    *managedruntime.RepairContext
 	preparedRepairEnv        []string
@@ -421,9 +498,10 @@ type Manager struct {
 	waitGroupExitFn  func(context.Context, int) bool
 	managerWaitFn    func(context.Context, <-chan struct{}, time.Duration) bool
 
-	// agentProcessIdentity is the running agent child's process-group identity,
+	// agentProcessIdentity is the running agent child's birth identity,
 	// reported in the delivery descriptor for per-session termination proof.
 	agentProcessIdentity atomic.Pointer[processidentity.Identity]
+	resourceProofs       resourceProofs
 }
 
 // ErrManagerStopping indicates that process admission is closed for teardown.
@@ -435,27 +513,121 @@ var ErrManagerStopping = errors.New("process manager is stopping")
 var ErrConfigureWhileRunning = errors.New("cannot configure while agent is running")
 
 func (m *Manager) admitStart() (func(), error) {
+	return m.admitOperation(context.Background(), false)
+}
+
+func (m *Manager) admitOperation(ctx context.Context, agentStream bool) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		m.admissionMu.Lock()
+		if m.stopping {
+			m.admissionMu.Unlock()
+			return nil, ErrManagerStopping
+		}
+		if !agentStream && m.reclaiming {
+			done := m.reclaimDone
+			m.admissionMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if m.admissionCount == 0 {
+			m.admissionDrained = make(chan struct{})
+		}
+		m.admissionCount++
+		if agentStream {
+			m.agentStreamAdmissions++
+		}
+		m.admissionMu.Unlock()
+		return m.admissionRelease(agentStream), nil
+	}
+}
+
+func (m *Manager) admissionRelease(agentStream bool) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.admissionMu.Lock()
+			m.admissionCount--
+			if agentStream {
+				m.agentStreamAdmissions--
+			}
+			if m.admissionCount == 0 {
+				close(m.admissionDrained)
+			}
+			m.admissionMu.Unlock()
+		})
+	}
+}
+
+// beginOwnedReclamation atomically admits a journal reclamation only when no
+// foreground operation owns an admission. Foreground admissions wait for the
+// active reclamation through admitOperation.
+func (m *Manager) beginOwnedReclamation(parent context.Context) (context.Context, func(), bool, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	m.admissionMu.Lock()
 	if m.stopping {
 		m.admissionMu.Unlock()
-		return nil, ErrManagerStopping
+		return nil, nil, false, ErrManagerStopping
 	}
+	if m.reclaiming || m.admissionCount > m.agentStreamAdmissions {
+		m.admissionMu.Unlock()
+		return nil, nil, false, nil
+	}
+	m.reclaiming = true
+	m.reclaimDone = make(chan struct{})
+	done := m.reclaimDone
 	if m.admissionCount == 0 {
 		m.admissionDrained = make(chan struct{})
 	}
 	m.admissionCount++
 	m.admissionMu.Unlock()
 	var once sync.Once
-	return func() {
+	releaseAdmission := func() {
 		once.Do(func() {
 			m.admissionMu.Lock()
 			m.admissionCount--
+			m.reclaiming = false
+			close(done)
 			if m.admissionCount == 0 {
 				close(m.admissionDrained)
 			}
 			m.admissionMu.Unlock()
 		})
-	}, nil
+	}
+	operationCtx, release := m.ownedOperationContext(parent, releaseAdmission)
+	return operationCtx, release, true, nil
+}
+
+func (m *Manager) foregroundIdleForReclaim() bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	return m.reclaiming && m.admissionCount == m.agentStreamAdmissions+1
+}
+
+func (m *Manager) ownedOperationContext(parent context.Context, releaseAdmission func()) (context.Context, func()) {
+	operationCtx, cancel := context.WithCancel(parent)
+	lifetimeCtx := m.lifetimeCtx
+	if lifetimeCtx == nil {
+		lifetimeCtx = context.Background()
+	}
+	stopLifetimeCancel := context.AfterFunc(lifetimeCtx, cancel)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			stopLifetimeCancel()
+			cancel()
+			releaseAdmission()
+		})
+	}
+	return operationCtx, release
 }
 
 // CloseAdmission rejects new process owners without waiting for in-flight
@@ -484,28 +656,68 @@ func (m *Manager) CloseAdmission() {
 	}
 }
 
+// CloseAdmissionIfIdle closes starts only when no workspace process owns the instance.
+func (m *Manager) CloseAdmissionIfIdle() bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	activeOperations := m.admissionCount
+	if m.agentStreamAdmissions > 0 && m.Status() == StatusStopped && !m.mainReapPending.Load() {
+		activeOperations -= m.agentStreamAdmissions
+	}
+	if m.stopping || m.stopInProgress.Load() > 0 || activeOperations != 0 || m.passthrough.Live() ||
+		(m.shellMgr != nil && m.shellMgr.HasRunningTerminals()) {
+		return false
+	}
+	if shell := m.Shell(); shell != nil && shell.HasUserWork() {
+		return false
+	}
+	if m.hasWorkspaceEditor() || m.workspacePreview.hasOpenRoots() {
+		return false
+	}
+	for _, process := range m.ListProcesses("") {
+		switch process.Status {
+		case types.ProcessStatusExited, types.ProcessStatusFailed, types.ProcessStatusStopped:
+		default:
+			return false
+		}
+	}
+	m.stopping = true
+	return true
+}
+
+func (m *Manager) hasWorkspaceEditor() bool {
+	m.vscodeMu.Lock()
+	defer m.vscodeMu.Unlock()
+	if m.vscode == nil {
+		return false
+	}
+	switch m.vscode.Info().Status {
+	case VscodeStatusRunning, VscodeStatusStarting, VscodeStatusInstalling:
+		return true
+	default:
+		return m.vscode.HasUnreapedOwnership()
+	}
+}
+
 // BeginOwnedOperation admits instance-scoped work and returns a context that
 // is canceled when either the caller ends or instance teardown begins. The
 // release function must be called so StopForTeardown can finish draining.
 func (m *Manager) BeginOwnedOperation(parent context.Context) (context.Context, func(), error) {
-	releaseAdmission, err := m.admitStart()
+	return m.beginOwnedOperation(parent, false)
+}
+
+// BeginAgentStream tracks the delivery connection for teardown. Requests on
+// that connection hold their own workspace admission while they execute.
+func (m *Manager) BeginAgentStream(parent context.Context) (context.Context, func(), error) {
+	return m.beginOwnedOperation(parent, true)
+}
+
+func (m *Manager) beginOwnedOperation(parent context.Context, agentStream bool) (context.Context, func(), error) {
+	releaseAdmission, err := m.admitOperation(parent, agentStream)
 	if err != nil {
 		return nil, nil, err
 	}
-	operationCtx, cancel := context.WithCancel(parent)
-	lifetimeCtx := m.lifetimeCtx
-	if lifetimeCtx == nil {
-		lifetimeCtx = context.Background()
-	}
-	stopLifetimeCancel := context.AfterFunc(lifetimeCtx, cancel)
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			stopLifetimeCancel()
-			cancel()
-			releaseAdmission()
-		})
-	}
+	operationCtx, release := m.ownedOperationContext(parent, releaseAdmission)
 	return operationCtx, release, nil
 }
 
@@ -543,6 +755,7 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		processManagerID:           uuid.NewString(),
+		providerScopeActivated:     make(chan struct{}),
 		questionImageWorkDir:       imageWorkDir,
 		cfg:                        cfg,
 		logger:                     log.WithFields(zap.String("component", "process-manager")),
@@ -551,13 +764,21 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 		updatesCh:                  make(chan adapter.AgentEvent, updatesChannelCapacity),
 		pendingPermissions:         make(map[string]*PendingPermission),
 		lifetimeCtx:                lifetimeCtx,
+		journalReclaim:             newJournalReclaimer(),
 		lifetimeCancel:             lifetimeCancel,
+		publications:               make(chan publicationRequest),
 		deliveryPromptByGeneration: make(map[uint64]string),
 		deliverySubmissionHistory:  make(map[uint64]string),
+		deliveryPressureCauses:     make(map[string]*streams.DeliveryStorageDiagnostic),
 		workspaceSourceRoots:       canonicalWorkspaceSourceRoots(cfg.WorkspaceSourceRoots),
 		workspaceExcludedRoots:     canonicalWorkspaceSourceRoots(cfg.WorkspaceExcludedRoots),
 		trackerGitEnv:              append([]string(nil), cfg.AgentEnv...),
+		taskMemory: taskMemoryRuntime{
+			enabled:      taskmemory.KillPreferenceEnabled(),
+			oomKillCount: taskmemory.OOMKillCount,
+		},
 	}
+	m.refreshAntigravityMCPInventory()
 	if cfg.HomeDir != "" {
 		exclusions := append([]string{cfg.WorkDir}, cfg.WorkspaceSourceRoots...)
 		store, storeErr := managedruntime.OpenRepairStore(cfg.HomeDir, exclusions...)
@@ -569,16 +790,11 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 			m.repairStore = store
 		}
 	}
+	if cfg.ProviderMCP != nil {
+		m.requireProviderMCPProtocol()
+	}
 	if cfg.DurableJournalPath != "" {
-		m.deliveryJournal, m.deliveryJournalErr = journal.Open(journal.Config{Path: cfg.DurableJournalPath})
-		if m.deliveryJournalErr == nil {
-			m.deliveryLimit = m.deliveryJournal.MaxEventBytes()
-			sessionID, incarnationID, generation := m.DeliverySubmissionIdentity()
-			m.deliveryJournalErr = m.deliveryJournal.ClassifyAbandonedDispatches(lifetimeCtx, sessionID, incarnationID, m.DeliveryStreamID(), generation)
-		}
-		if m.deliveryJournalErr != nil {
-			logDeliveryJournalOpenFailure(m.logger, cfg.InstanceID, cfg.SessionID, cfg.DurableJournalPath, m.deliveryJournalErr)
-		}
+		m.startDeliveryJournal(lifetimeCtx)
 	}
 	// Build the root plus any immediate sibling repositories and recursively
 	// declared initialized submodules. The root remains a real empty-named
@@ -592,6 +808,7 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 		false,
 	)
 	m.processRunner = NewProcessRunner(m.workspaceTracker, log, cfg.ProcessBufferMaxBytes)
+	m.processRunner.SetInstanceID(cfg.InstanceID)
 	m.workspacePreview = NewWorkspacePreviewManager(log)
 	m.shellMgr = shell.NewManager(cfg.WorkDir, log)
 	m.status.Store(StatusStopped)
@@ -679,6 +896,15 @@ func (m *Manager) DeliveryCapability() journal.StorageCapability {
 // identity and bounded retained-work evidence. A configured journal failure is
 // returned to the caller; it must never look like an empty legacy journal.
 func (m *Manager) DeliveryRecoveryDescriptor(ctx context.Context, streamID string) (journal.RecoveryDescriptor, error) {
+	return m.deliveryRecoveryDescriptor(ctx, streamID, false)
+}
+
+// DeliveryCursorDescriptor reads authenticated cursor metadata without scheduled evidence.
+func (m *Manager) DeliveryCursorDescriptor(ctx context.Context, streamID string) (journal.RecoveryDescriptor, error) {
+	return m.deliveryRecoveryDescriptor(ctx, streamID, true)
+}
+
+func (m *Manager) deliveryRecoveryDescriptor(ctx context.Context, streamID string, cursorOnly bool) (journal.RecoveryDescriptor, error) {
 	if m == nil || m.cfg == nil {
 		return journal.RecoveryDescriptor{}, journal.ErrJournalCorrupt
 	}
@@ -708,7 +934,11 @@ func (m *Manager) DeliveryRecoveryDescriptor(ctx context.Context, streamID strin
 	if err != nil {
 		return journal.RecoveryDescriptor{}, err
 	}
-	descriptor, err := deliveryJournal.RecoveryDescriptor(
+	read := deliveryJournal.RecoveryDescriptor
+	if cursorOnly {
+		read = deliveryJournal.RecoveryCursorDescriptor
+	}
+	descriptor, err := read(
 		ctx,
 		m.cfg.SessionID,
 		m.DeliveryIncarnationID(),
@@ -798,7 +1028,16 @@ func (m *Manager) AbandonFailedBootstrapDeliveryStream(ctx context.Context, stre
 // instance IDs identify a process incarnation and may change during executor
 // replacement; the Kandev session owns the retained event stream.
 func (m *Manager) DeliveryStreamID() string {
-	if m == nil || m.cfg == nil {
+	if m == nil {
+		return ""
+	}
+	m.deliveryJournalMu.RLock()
+	defer m.deliveryJournalMu.RUnlock()
+	return m.deliveryStreamIDLocked()
+}
+
+func (m *Manager) deliveryStreamIDLocked() string {
+	if m.cfg == nil {
 		return ""
 	}
 	if m.cfg.DeliveryStreamID != "" {
@@ -808,6 +1047,84 @@ func (m *Manager) DeliveryStreamID() string {
 		return m.cfg.SessionID
 	}
 	return m.cfg.InstanceID
+}
+
+var errDeliveryFenceUncertified = errors.New("delivery fence cannot certify uncommitted updates")
+
+// DeliveryOrigin returns the current delivery stream identity and the exact
+// committed sequence preceding a bridge request. It fences the adapter update
+// queue so later notifications cannot advance the snapshot and earlier events
+// are committed first; unavailable storage or uncommitted earlier updates fail
+// closed.
+//
+// The journal read runs on the caller goroutine while the adapter's sole
+// update consumer waits at the fence. That keeps a slow or canceled journal
+// read off the forwarding loop and bounds the consumer wait by the fence
+// deadline.
+func (m *Manager) DeliveryOrigin(ctx context.Context) (string, uint64, bool) {
+	if m == nil || ctx == nil || ctx.Err() != nil {
+		return "", 0, false
+	}
+	m.mu.RLock()
+	adpt := m.adapter
+	m.mu.RUnlock()
+	fenceCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if fence, ok := adpt.(interface {
+		WithDeliveryFence(context.Context, func()) error
+	}); ok {
+		snapshotReady := make(chan struct{}, 1)
+		releaseCapture := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCapture) }) }
+		fenceDone := make(chan error, 1)
+		go func() {
+			fenceDone <- fence.WithDeliveryFence(fenceCtx, func() {
+				snapshotReady <- struct{}{}
+				select {
+				case <-releaseCapture:
+				case <-fenceCtx.Done():
+				}
+			})
+		}()
+		select {
+		case <-snapshotReady:
+			streamID, sequence, ok := m.deliveryOriginCommitted(fenceCtx)
+			release()
+			if err := <-fenceDone; err != nil || !ok {
+				return "", 0, false
+			}
+			return streamID, sequence, true
+		case <-fenceCtx.Done():
+			release()
+			cancel()
+			<-fenceDone
+			return "", 0, false
+		case <-fenceDone:
+			return "", 0, false
+		}
+	}
+	streamID, sequence, ok := m.deliveryOriginCommitted(fenceCtx)
+	return streamID, sequence, ok
+}
+
+func (m *Manager) deliveryOriginCommitted(ctx context.Context) (string, uint64, bool) {
+	if ctx == nil || ctx.Err() != nil {
+		return "", 0, false
+	}
+	streamID := m.DeliveryStreamID()
+	if streamID == "" {
+		return "", 0, false
+	}
+	deliveryJournal, err := m.DeliveryJournal()
+	if err != nil {
+		return "", 0, false
+	}
+	stream, err := deliveryJournal.GetStream(ctx, streamID)
+	if err != nil || stream.HighWater == 0 || ctx.Err() != nil {
+		return "", 0, false
+	}
+	return streamID, stream.HighWater, true
 }
 
 // RolloverDeliveryStream changes only the retained transport identity after
@@ -844,20 +1161,37 @@ func (m *Manager) RolloverDeliveryStream(ctx context.Context, replacementID stri
 // this agentctl instance. The stream ID fallback preserves legacy test and
 // standalone configurations that do not provide continuity metadata.
 func (m *Manager) DeliveryIncarnationID() string {
-	if m == nil || m.cfg == nil {
+	if m == nil {
+		return ""
+	}
+	m.deliveryJournalMu.RLock()
+	defer m.deliveryJournalMu.RUnlock()
+	return m.deliveryIncarnationIDLocked()
+}
+
+func (m *Manager) deliveryIncarnationIDLocked() string {
+	if m.cfg == nil {
 		return ""
 	}
 	if m.cfg.DeliveryIncarnationID != "" {
 		return m.cfg.DeliveryIncarnationID
 	}
-	return m.DeliveryStreamID()
+	return m.deliveryStreamIDLocked()
 }
 
 // DeliveryHarnessGeneration returns the native conversation generation for
-// durable owner fencing. A missing value is the first generation for legacy
-// configurations and is never treated as an unknown owner.
+// durable owner fencing. Legacy configurations start at generation one.
 func (m *Manager) DeliveryHarnessGeneration() uint64 {
-	if m == nil || m.cfg == nil || m.cfg.DeliveryHarnessGeneration == 0 {
+	if m == nil {
+		return 1
+	}
+	m.deliveryJournalMu.RLock()
+	defer m.deliveryJournalMu.RUnlock()
+	return m.deliveryHarnessGenerationLocked()
+}
+
+func (m *Manager) deliveryHarnessGenerationLocked() uint64 {
+	if m.cfg == nil || m.cfg.DeliveryHarnessGeneration == 0 {
 		return 1
 	}
 	return m.cfg.DeliveryHarnessGeneration
@@ -875,10 +1209,10 @@ func (m *Manager) AdmitDeliverySubmission(ctx context.Context, submission journa
 		return journal.Submission{}, err
 	}
 	m.deliveryActiveMu.RLock()
-	blocked := m.deliveryBlocked
+	blockedErr := m.deliveryBlockedErrorLocked()
 	m.deliveryActiveMu.RUnlock()
-	if blocked {
-		return journal.Submission{}, errDeliveryPressure
+	if blockedErr != nil {
+		return journal.Submission{}, blockedErr
 	}
 	if submission.StreamID == "" {
 		submission.StreamID = m.DeliveryStreamID()
@@ -904,9 +1238,9 @@ func (m *Manager) DispatchDeliverySubmission(
 		return journal.Submission{}, err
 	}
 	m.deliveryActiveMu.Lock()
-	if m.deliveryBlocked {
+	if blockedErr := m.deliveryBlockedErrorLocked(); blockedErr != nil {
 		m.deliveryActiveMu.Unlock()
-		return journal.Submission{}, errDeliveryPressure
+		return journal.Submission{}, blockedErr
 	}
 	m.deliveryActiveID = id
 	m.deliveryActiveMu.Unlock()
@@ -929,10 +1263,9 @@ func (m *Manager) activeDeliverySubmissionID() string {
 	return m.deliveryActiveID
 }
 
-// TrackDeliverySubmission associates a prompt generation with its immutable
-// submission. The ACP prompt call returns before the terminal event is
-// emitted, so the active-dispatch marker cannot be the only source of that
-// association.
+// TrackDeliverySubmission associates the current prompt generation with its
+// immutable submission. Older generations remain attributable through bounded
+// history after a successor is dispatched.
 func (m *Manager) TrackDeliverySubmission(submissionID string, promptGeneration uint64) {
 	if m == nil || submissionID == "" {
 		return
@@ -941,6 +1274,8 @@ func (m *Manager) TrackDeliverySubmission(submissionID string, promptGeneration 
 	if m.deliveryPromptByGeneration == nil {
 		m.deliveryPromptByGeneration = make(map[uint64]string)
 	}
+	m.publicationEpoch++
+	clear(m.deliveryPromptByGeneration)
 	m.deliveryPromptByGeneration[promptGeneration] = submissionID
 	m.recordDeliverySubmissionHistoryLocked(promptGeneration, submissionID)
 	m.deliveryPromptMu.Unlock()
@@ -974,14 +1309,23 @@ func (m *Manager) submissionForGeneration(generation uint64) string {
 }
 
 func (m *Manager) deliverySubmissionIDForEvent(update adapter.AgentEvent) string {
-	if update.Type == streams.EventTypeMCPStartupWarning {
+	if update.Type == streams.EventTypeMCPStartupWarning || streams.IsSessionNoticeEvent(update.Type) {
 		return ""
 	}
 	active := m.activeDeliverySubmissionID()
 	m.deliveryPromptMu.Lock()
 	defer m.deliveryPromptMu.Unlock()
 	mapped := m.deliveryPromptByGeneration[update.PromptGeneration]
-	if update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError {
+	if mapped == "" && update.PromptGeneration != 0 {
+		mapped = m.deliverySubmissionHistory[update.PromptGeneration]
+	}
+	if isTerminalDeliveryEvent(update) {
+		m.publicationEpoch++
+		switch update.Data[streams.AgentEventDataSyntheticReason] {
+		case streams.SyntheticReasonScheduleWakeup, streams.SyntheticReasonAsyncTurnIdle,
+			streams.SyntheticReasonCancelledPromptEnd:
+			return ""
+		}
 		delete(m.deliveryPromptByGeneration, update.PromptGeneration)
 	}
 	if update.DeliverySubmissionID != "" {
@@ -1003,7 +1347,9 @@ func (m *Manager) DeliverySubmissionIdentity() (sessionID, incarnationID string,
 	if m == nil || m.cfg == nil {
 		return "", "", 0
 	}
-	return m.cfg.SessionID, m.DeliveryIncarnationID(), m.DeliveryHarnessGeneration()
+	m.deliveryJournalMu.RLock()
+	defer m.deliveryJournalMu.RUnlock()
+	return m.cfg.SessionID, m.deliveryIncarnationIDLocked(), m.deliveryHarnessGenerationLocked()
 }
 
 // RetireDeliverySubmission seals explicitly recovered work. A native resume
@@ -1023,11 +1369,10 @@ func (m *Manager) RetireDeliverySubmission(ctx context.Context, id string, recov
 	}
 	sessionID, incarnationID, generation := m.DeliverySubmissionIdentity()
 	if submission.SessionID != sessionID || submission.IncarnationID != incarnationID ||
-		generation != recoveryGeneration || submission.HarnessGeneration > generation ||
-		(submission.HarnessGeneration == generation && !journal.HasUnprovenOutcome(submission)) {
+		generation != recoveryGeneration || submission.HarnessGeneration > generation {
 		return journal.ErrOwnerMismatch
 	}
-	_, err = deliveryJournal.RetireSubmission(ctx, id, recoveryGeneration)
+	_, err = deliveryJournal.RetireStaleSubmission(ctx, id, recoveryGeneration)
 	return err
 }
 
@@ -1107,6 +1452,10 @@ func sameMissingUnknownSubmissionIdentity(existing, requested journal.Submission
 // Unlike retirement, cancellation is valid in the current harness generation
 // and preserves the record as an auditable terminal outcome.
 func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error {
+	if err := m.deliveryTerminal.acquire(ctx); err != nil {
+		return err
+	}
+	defer m.deliveryTerminal.release()
 	deliveryJournal, err := m.DeliveryJournal()
 	if err != nil {
 		return err
@@ -1115,6 +1464,10 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 	if err != nil {
 		return err
 	}
+	m.deliveryActiveMu.Lock()
+	m.deliveryUserCancelledID = id
+	delete(m.deliveryPressureCauses, id)
+	m.deliveryActiveMu.Unlock()
 	payload, err := json.Marshal(adapter.AgentEvent{
 		Type:                 adapter.EventTypeComplete,
 		SessionID:            submission.SessionID,
@@ -1743,20 +2096,29 @@ func (m *Manager) StopProcess(ctx context.Context, req StopProcessRequest) error
 	return m.processRunner.Stop(ctx, req)
 }
 
-// GetProcess returns a process by ID.
+// GetProcess returns an active or retained terminal process by ID.
 func (m *Manager) GetProcess(id string, includeOutput bool) (*ProcessInfo, bool) {
 	if m.processRunner == nil {
 		return nil, false
 	}
-	return m.processRunner.Get(id, includeOutput)
+	return m.processRunner.Observe(id, includeOutput)
 }
 
-// ListProcesses returns processes for a session (or all if sessionID empty).
+// ListProcesses returns active processes for a session (or all if sessionID empty).
 func (m *Manager) ListProcesses(sessionID string) []ProcessInfo {
 	if m.processRunner == nil {
 		return nil
 	}
 	return m.processRunner.List(sessionID)
+}
+
+// ListProcessObservations returns active and retained terminal processes for
+// session-scoped observation.
+func (m *Manager) ListProcessObservations(sessionID string) []ProcessInfo {
+	if m.processRunner == nil {
+		return nil
+	}
+	return m.processRunner.ListObservations(sessionID)
 }
 
 // RepoSubpaths returns the subpath name (relative to cfg.WorkDir) for every
@@ -1927,6 +2289,7 @@ func (m *Manager) GitOperator() *GitOperator {
 	if m.gitOperator == nil {
 		m.gitOperator = NewGitOperator(m.cfg.WorkDir, m.logger, m.GetWorkspaceTracker())
 		m.gitOperator.setEnvironmentProvider(m.gitEnvironment)
+		m.gitOperator.setWorkspaceStreamHandoffLock(&m.streamSubscribersMu)
 		if binding, ok := m.cfg.RemoteContributions[""]; ok {
 			m.gitOperator.setRemoteContribution(&binding)
 		}
@@ -1994,6 +2357,7 @@ func (m *Manager) GitOperatorFor(subpath string) (*GitOperator, error) {
 	}
 	op := NewGitOperatorForRepo(full, cleaned, m.logger, tracker)
 	op.setEnvironmentProvider(m.gitEnvironment)
+	op.setWorkspaceStreamHandoffLock(&m.streamSubscribersMu)
 	if binding, ok := m.cfg.RemoteContributions[cleaned]; ok {
 		op.setRemoteContribution(&binding)
 	}
@@ -2004,11 +2368,7 @@ func (m *Manager) GitOperatorFor(subpath string) (*GitOperator, error) {
 	return op, nil
 }
 
-func (m *Manager) gitEnvironment() []string {
-	m.startMu.Lock()
-	defer m.startMu.Unlock()
-	return append([]string(nil), m.cfg.AgentEnv...)
-}
+func (m *Manager) gitEnvironment() []string { return m.workspaceEnvSnapshot() }
 
 func (m *Manager) trackerGitEnvironment() []string {
 	m.trackerGitEnvMu.RLock()
@@ -2132,6 +2492,11 @@ func (m *Manager) PublishWorkspacePreview(req WorkspacePreviewRequest) (Workspac
 	if m.workspacePreview == nil {
 		return WorkspacePreviewResponse{}, ErrWorkspacePreviewUnavailable
 	}
+	release, err := m.admitStart()
+	if err != nil {
+		return WorkspacePreviewResponse{}, ErrWorkspacePreviewUnavailable
+	}
+	defer release()
 	root, err := m.resolveWorkspacePreviewRoot(req.Repo)
 	if err != nil {
 		return WorkspacePreviewResponse{}, err
@@ -2189,6 +2554,94 @@ func (m *Manager) JoinRepoPath(subpath, path string) (string, error) {
 	return filepath.Join(cleaned, path), nil
 }
 
+// SetLLMProxy attaches the per-instance loopback credential proxy that
+// authenticates this manager's agent subprocess.
+func (m *Manager) SetLLMProxy(proxy *llmproxyserver.Server) {
+	m.llmProxyMu.Lock()
+	defer m.llmProxyMu.Unlock()
+	m.llmProxy = proxy
+}
+
+// LLMProxy returns the attached proxy, if any.
+func (m *Manager) LLMProxy() *llmproxyserver.Server {
+	m.llmProxyMu.Lock()
+	defer m.llmProxyMu.Unlock()
+	return m.llmProxy
+}
+
+func (m *Manager) attachLLMProxyEnvironment() error {
+	if m.cfg.LLMProxy == nil {
+		m.llmProxyMu.Lock()
+		m.llmProxyEnv = nil
+		m.llmProxyMu.Unlock()
+		return nil
+	}
+	m.llmProxyMu.Lock()
+	proxy := m.llmProxy
+	m.llmProxyMu.Unlock()
+	if proxy == nil {
+		return errors.New("llm proxy is required but not wired")
+	}
+	env, err := proxy.BeginProcess()
+	if err != nil {
+		return err
+	}
+	nonce := env[llmproxyserver.EnvToken]
+	m.llmProxyMu.Lock()
+	m.llmProxyPendingNonce = nonce
+	m.llmProxyMu.Unlock()
+	if m.cfg.LLMProxyNonceObserved != nil && nonce != "" {
+		m.cfg.LLMProxyNonceObserved(nonce)
+	}
+	m.llmProxyMu.Lock()
+	m.llmProxyEnv = m.llmProxyEnv[:0]
+	for key, value := range env {
+		m.llmProxyEnv = append(m.llmProxyEnv, key+"="+value)
+	}
+	m.llmProxyMu.Unlock()
+	return nil
+}
+
+func (m *Manager) bindLLMProxyGeneration(generation uint64) {
+	m.llmProxyMu.Lock()
+	defer m.llmProxyMu.Unlock()
+	if m.llmProxyPendingNonce == "" {
+		return
+	}
+	if m.llmProxyNonces == nil {
+		m.llmProxyNonces = make(map[uint64]string)
+	}
+	m.llmProxyNonces[generation] = m.llmProxyPendingNonce
+}
+
+func (m *Manager) clearPendingLLMProxyNonce() {
+	m.llmProxyMu.Lock()
+	nonce := m.llmProxyPendingNonce
+	m.llmProxyPendingNonce = ""
+	m.llmProxyEnv = nil
+	m.llmProxyMu.Unlock()
+	if nonce != "" && m.llmProxy != nil {
+		m.llmProxy.EndProcess(nonce)
+	}
+	m.cleanupLLMProxyDirs(nonce)
+}
+
+func (m *Manager) endLLMProxyGeneration(generation uint64) {
+	m.llmProxyMu.Lock()
+	nonce := m.llmProxyNonces[generation]
+	delete(m.llmProxyNonces, generation)
+	if m.llmProxyPendingNonce == nonce {
+		m.llmProxyPendingNonce = ""
+		m.llmProxyEnv = nil
+	}
+	proxy := m.llmProxy
+	m.llmProxyMu.Unlock()
+	if nonce != "" && proxy != nil {
+		proxy.EndProcess(nonce)
+	}
+	m.cleanupLLMProxyDirs(nonce)
+}
+
 // Start starts the agent process
 func (m *Manager) Start(ctx context.Context) error {
 	_, err := m.StartWithGeneration(ctx)
@@ -2199,6 +2652,27 @@ func (m *Manager) Start(ctx context.Context) error {
 // created by this call while startup remains serialized against replacement.
 // A compatible published repair is selected before the first attempt.
 func (m *Manager) StartWithGeneration(ctx context.Context) (uint64, error) {
+	return m.startSelectedGeneration(ctx, types.StartOptions{})
+}
+
+// StartWithOptions starts with one-shot start secrets that must stay out of
+// instance configuration and persisted metadata.
+func (m *Manager) StartWithOptions(ctx context.Context, options types.StartOptions) (uint64, error) {
+	if options.CopilotAppToken == "" {
+		return m.StartWithGeneration(ctx)
+	}
+	return m.startSelectedGeneration(ctx, options)
+}
+
+func (m *Manager) startSelectedGeneration(
+	ctx context.Context,
+	options types.StartOptions,
+) (uint64, error) {
+	providerRelease, err := m.BeginProviderOperation("")
+	if err != nil {
+		return 0, err
+	}
+	defer providerRelease()
 	operationCtx, release, err := m.BeginOwnedOperation(ctx)
 	if err != nil {
 		return 0, err
@@ -2222,7 +2696,7 @@ func (m *Manager) StartWithGeneration(ctx context.Context) (uint64, error) {
 	if contextOK {
 		expectedRepairContext = &repairContext
 	}
-	generation, startErr := m.startWithGeneration(ctx, nil, prepared, &revision, &stopGeneration, expectedRepairContext)
+	generation, startErr := m.startWithGeneration(ctx, nil, prepared, &revision, &stopGeneration, expectedRepairContext, &options)
 	if prepared != nil && !m.ownsPreparedRuntime(prepared) {
 		if closeErr := prepared.Close(); closeErr != nil {
 			m.retainPreparedRuntime(prepared)
@@ -2238,6 +2712,29 @@ func (m *Manager) StartWithManagedRuntimePreparation(
 	ctx context.Context,
 	directive types.ManagedRuntimePreparationDirective,
 ) (uint64, error) {
+	return m.startWithManagedRuntimePreparation(ctx, directive, types.StartOptions{})
+}
+
+// StartWithManagedRuntimePreparationAndOptions adds one-shot start secrets to
+// a prepared-runtime start.
+func (m *Manager) StartWithManagedRuntimePreparationAndOptions(
+	ctx context.Context,
+	directive types.ManagedRuntimePreparationDirective,
+	options types.StartOptions,
+) (uint64, error) {
+	return m.startWithManagedRuntimePreparation(ctx, directive, options)
+}
+
+func (m *Manager) startWithManagedRuntimePreparation(
+	ctx context.Context,
+	directive types.ManagedRuntimePreparationDirective,
+	options types.StartOptions,
+) (uint64, error) {
+	providerRelease, err := m.BeginProviderOperation("")
+	if err != nil {
+		return 0, err
+	}
+	defer providerRelease()
 	if directive.RemainingBudgetSeconds < 0 {
 		return 0, errors.New("managed runtime preparation budget is invalid")
 	}
@@ -2258,62 +2755,94 @@ func (m *Manager) StartWithManagedRuntimePreparation(
 
 	prepareCtx, cancelPrepare := context.WithDeadline(ctx, deadline)
 	defer cancelPrepare()
+	plan, err := m.prepareManagedRuntimeStart(prepareCtx, deadline, directive)
+	if err != nil {
+		return 0, err
+	}
+	var expectedRepairContext *managedruntime.RepairContext
+	if plan.contextOK {
+		expectedRepairContext = &plan.repairContext
+	}
+	generation, startErr := m.startWithGeneration(
+		ctx, &directive, plan.prepared, &plan.revision, &plan.stopGeneration, expectedRepairContext, &options,
+	)
+	m.finalizeManagedRuntimeStart(plan, deadline, &startErr)
+	return generation, startErr
+}
+
+type managedRuntimeStartPlan struct {
+	prepared       *managedruntime.PreparedRuntime
+	revision       uint64
+	stopGeneration uint64
+	repairContext  managedruntime.RepairContext
+	snapshotEnv    []string
+	contextOK      bool
+}
+
+func (m *Manager) prepareManagedRuntimeStart(
+	prepareCtx context.Context,
+	deadline time.Time,
+	directive types.ManagedRuntimePreparationDirective,
+) (*managedRuntimeStartPlan, error) {
 	m.startMu.Lock()
 	snapshot, err := m.validateManagedRuntimePreparationDirective(directive)
-	revision := m.configRevision
-	stopGeneration := m.stopGeneration
+	plan := &managedRuntimeStartPlan{
+		revision: m.configRevision, stopGeneration: m.stopGeneration,
+		snapshotEnv: append([]string(nil), snapshot.Env...),
+	}
 	repairInput, contextOK := m.repairContextInputLocked()
 	m.startMu.Unlock()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	repairContext := managedruntime.RepairContext{}
+	plan.contextOK = contextOK
 	if contextOK {
-		repairContext, err = m.repairStore.Context(prepareCtx, repairInput)
+		plan.repairContext, err = m.repairStore.Context(prepareCtx, repairInput)
 		if err != nil {
 			if prepareCtx.Err() != nil {
-				return 0, prepareCtx.Err()
+				return nil, prepareCtx.Err()
 			}
 			m.logger.Warn("managed runtime repair context is unavailable", zap.Error(err))
-			contextOK = false
-			repairContext = managedruntime.RepairContext{}
+			plan.contextOK = false
+			plan.repairContext = managedruntime.RepairContext{}
 		}
 	}
-	prepared, outcome, err := m.prepareManagedRuntimeRepair(prepareCtx, directive, snapshot, repairContext, contextOK)
+	var outcome string
+	plan.prepared, outcome, err = m.prepareManagedRuntimeRepair(prepareCtx, directive, snapshot, plan.repairContext, plan.contextOK)
 	if err != nil {
-		if prepared != nil {
-			m.retainPreparedRuntime(prepared)
+		if plan.prepared != nil {
+			m.retainPreparedRuntime(plan.prepared)
 		}
-		return 0, err
+		return nil, err
 	}
-	m.logger.Info("managed runtime repair recovery selected",
-		zap.String("outcome", outcome))
-	if prepared != nil && !time.Now().Before(deadline) {
-		_ = prepared.Close()
-		return 0, errors.New("managed runtime recovery deadline expired before start")
+	m.logger.Info("managed runtime repair recovery selected", zap.String("outcome", outcome))
+	if plan.prepared != nil && !time.Now().Before(deadline) {
+		_ = plan.prepared.Close()
+		return nil, errors.New("managed runtime recovery deadline expired before start")
 	}
+	return plan, nil
+}
 
-	var expectedRepairContext *managedruntime.RepairContext
-	if contextOK {
-		expectedRepairContext = &repairContext
-	}
-	generation, startErr := m.startWithGeneration(ctx, &directive, prepared, &revision, &stopGeneration, expectedRepairContext)
-	if contextOK && startErr == nil && prepared != nil && !prepared.RepairPublished() {
+func (m *Manager) finalizeManagedRuntimeStart(
+	plan *managedRuntimeStartPlan,
+	deadline time.Time,
+	startErr *error,
+) {
+	if plan.contextOK && *startErr == nil && plan.prepared != nil && !plan.prepared.RepairPublished() {
 		m.startMu.Lock()
-		snapshotContext := repairContext
+		snapshotContext := plan.repairContext
 		m.preparedRepairContext = &snapshotContext
-		m.preparedRepairEnv = append([]string(nil), snapshot.Env...)
+		m.preparedRepairEnv = append([]string(nil), plan.snapshotEnv...)
 		m.preparedRepairInherited = os.Environ()
 		m.startMu.Unlock()
-		m.scheduleManagedRuntimePublicationExpiry(prepared, deadline, revision)
+		m.scheduleManagedRuntimePublicationExpiry(plan.prepared, deadline, plan.revision)
 	}
-	if prepared != nil && !m.ownsPreparedRuntime(prepared) {
-		if closeErr := prepared.Close(); closeErr != nil {
-			m.retainPreparedRuntime(prepared)
-			startErr = errors.Join(startErr, closeErr)
+	if plan.prepared != nil && !m.ownsPreparedRuntime(plan.prepared) {
+		if closeErr := plan.prepared.Close(); closeErr != nil {
+			m.retainPreparedRuntime(plan.prepared)
+			*startErr = errors.Join(*startErr, closeErr)
 		}
 	}
-	return generation, startErr
 }
 
 func (m *Manager) startWithGeneration(
@@ -2323,124 +2852,95 @@ func (m *Manager) startWithGeneration(
 	expectedRevision *uint64,
 	expectedStopGeneration *uint64,
 	expectedRepairContext *managedruntime.RepairContext,
+	optionValues ...*types.StartOptions,
 ) (uint64, error) {
-	m.startMu.Lock()
-	defer m.startMu.Unlock()
-	if m.credentialImport {
-		return 0, errors.New("OpenCode credential import is in progress")
+	var options *types.StartOptions
+	if len(optionValues) > 0 {
+		options = optionValues[0]
 	}
-	release, err := m.admitStart()
-	if err != nil {
-		return 0, err
-	}
-	defer release()
-	if m.passthrough.Live() {
-		return 0, fmt.Errorf("passthrough agent is already running")
-	}
-
-	if m.Status() == StatusRunning || m.Status() == StatusStarting {
-		return 0, fmt.Errorf("agent is already running")
-	}
-	if expectedRevision != nil && m.configRevision != *expectedRevision {
-		if prepared != nil {
-			_ = prepared.Close()
-		}
-		return 0, errors.New("managed runtime configuration changed during recovery")
-	}
-	if expectedStopGeneration != nil && m.stopGeneration != *expectedStopGeneration {
-		if prepared != nil {
-			_ = prepared.Close()
-		}
-		return 0, errors.New("managed runtime start was retired by a concurrent stop")
-	}
-	if prepared != nil && preparation == nil {
-		if expectedRepairContext == nil || m.repairStore == nil ||
-			!m.repairStore.MatchesRepairContext(prepared, *expectedRepairContext) {
-			if err := prepared.Close(); err != nil {
-				m.retainPreparedRuntime(prepared)
-			}
-			m.detachPreparedRuntimeLocked()
-			prepared = nil
-		}
-	}
-	if m.cfg.DurableJournalPath != "" && m.deliveryJournalErr != nil {
-		m.status.Store(StatusError)
-		return 0, fmt.Errorf("durable delivery journal unavailable: %w", m.deliveryJournalErr)
-	}
-	// Only an admitted stopped-process start may release an incompatible
-	// selected or pending handle. Every earlier rejection keeps the current
-	// process, publication ticket, deadline, and ledger ownership intact.
-	if prepared == nil && preparation == nil {
-		m.detachPreparedRuntimeLocked()
-	}
-
-	// A previous lifecycle may still be live: an agent that exited on its own
-	// never ran teardown, and Start is reachable without an intervening Stop.
-	m.finishPreviousLifecycle(ctx)
-	if prepared != nil {
-		if preparation != nil {
-			if _, err := m.validateManagedRuntimePreparationDirective(*preparation); err != nil {
-				return 0, err
-			}
-		}
-		if err := m.installPreparedRuntime(prepared); err != nil {
-			return 0, err
-		}
-	}
-	// Stop leaves every workspace tracker terminal. A retained manager that
-	// starts a replacement agent must replace them before the process reads or
-	// streams workspace state again.
-	m.renewWorkspaceTrackersForStart(ctx)
-
-	m.logger.Info("starting agent process",
-		zap.String("protocol", string(m.cfg.Protocol)),
-		zap.Strings("args", m.cfg.AgentArgs),
-		zap.String("workdir", m.cfg.WorkDir),
-		zap.Int("mcp_servers", len(m.cfg.McpServers)))
-
-	m.status.Store(StatusStarting)
-	m.exitCode.Store(-1)
-	m.exitErr.Store(errorWrapper{err: nil})
-
-	if err := config.ValidateCommandArgs(m.cfg.AgentArgs); err != nil {
-		m.status.Store(StatusError)
-		return 0, err
-	}
-
-	// Build adapter config and create protocol adapter
-	if err := m.buildAdapterConfig(); err != nil {
-		m.status.Store(StatusError)
-		return 0, err
-	}
-
-	return m.startConfiguredProcess()
+	return m.startGeneration(ctx, preparation, prepared, expectedRevision, expectedStopGeneration, expectedRepairContext, true, options)
 }
 
-func (m *Manager) startConfiguredProcess() (uint64, error) {
+func (m *Manager) startConfiguredProcess(workspace bool, reservedGeneration uint64, options *types.StartOptions) (uint64, error) {
 	// One-shot adapters manage their own subprocess per prompt.
 	// Skip process creation — the adapter spawns processes in Prompt().
 	if oneShotAdapter, ok := m.adapter.(adapter.OneShotAdapter); ok && oneShotAdapter.IsOneShot() {
-		if err := m.startOneShot(); err != nil {
+		if options != nil && options.CopilotAppToken != "" {
+			m.clearPendingLLMProxyNonce()
+			return 0, errors.New("copilot App credential delivery requires a persistent ACP process")
+		}
+		if err := m.startOneShotWithWorkspace(workspace); err != nil {
 			return 0, err
 		}
 		return m.ProcessGeneration(), nil
 	}
 
 	// Assemble final command (does not start the process yet)
-	if err := m.buildFinalCommand(); err != nil {
+	if err := m.prepareFinalCommand(); err != nil {
+		m.clearPendingLLMProxyNonce()
 		m.status.Store(StatusError)
 		m.closeOpenCodePlugin(context.Background())
 		return 0, err
 	}
-	generation, err := m.startManagedProcess()
+	injectCopilotAppToken(m.cmd, options)
+	generation, err := m.startManagedProcessWithWorkspace(workspace, reservedGeneration)
+	scrubCopilotAppToken(m.cmd)
 	if err != nil {
 		m.closeOpenCodePlugin(context.Background())
 	}
 	return generation, err
 }
 
+// prepareFinalCommand verifies the provider runtime on this executor before
+// assembling its command.
+func (m *Manager) prepareFinalCommand() error {
+	if len(m.cfg.AgentArgs) > 0 {
+		if err := agents.VerifyExecutorLaunch(context.Background(), m.cfg.AgentType, m.cfg.AgentArgs[0]); err != nil {
+			return err
+		}
+	}
+	return m.buildFinalCommand()
+}
+
+// injectCopilotAppToken adds the one-shot credential to the final child
+// environment only. The value never enters the instance configuration,
+// configure request, installer environment, journal, or logs.
+func injectCopilotAppToken(cmd *exec.Cmd, options *types.StartOptions) {
+	if cmd == nil {
+		return
+	}
+	cmd.Env = removeEnvEntry(cmd.Env, copilotAppGrantEnvKey)
+	if options == nil || options.CopilotAppToken == "" {
+		return
+	}
+	cmd.Env = append(removeEnvEntry(cmd.Env, copilotTokenEnvKey),
+		copilotTokenEnvKey+"="+options.CopilotAppToken)
+}
+
+func scrubCopilotAppToken(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Env == nil {
+		return
+	}
+	cmd.Env = removeEnvEntry(cmd.Env, copilotTokenEnvKey)
+	cmd.Env = removeEnvEntry(cmd.Env, copilotAppGrantEnvKey)
+}
+
+func removeEnvEntry(env []string, key string) []string {
+	if len(env) == 0 {
+		return env
+	}
+	filtered := env[:0]
+	for _, entry := range env {
+		if name, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(name, key) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
 func (m *Manager) installPreparedRuntime(prepared *managedruntime.PreparedRuntime) error {
-	if m.mainReapPending.Load() {
+	if m.providerCleanupPending() {
 		return errors.New("previous managed runtime descendants are still owned")
 	}
 	if m.preparedRuntime != nil {
@@ -2487,123 +2987,13 @@ func (m *Manager) detachPreparedRuntimeLocked() {
 }
 
 func (m *Manager) startManagedProcess() (uint64, error) {
-	// Set up stdin/stdout/stderr pipes (must happen before process starts)
-	if err := m.startProcessPipes(); err != nil {
-		m.status.Store(StatusError)
-		return 0, err
-	}
-
-	m.ClearStderrBuffer()
-	// Start the subprocess now that pipes are connected
-	if err := m.cmd.Start(); err != nil {
-		_ = m.closeStderrPipe()
-		m.status.Store(StatusError)
-		if !m.cfg.LaunchWrapper.IsZero() {
-			return 0, errors.New("wrapped agent process failed to start")
-		}
-		return 0, formatAgentStartError(err, m.cfg.AgentEnv)
-	}
-	processGeneration := m.beginManagedStartupGeneration()
-	m.watchOpenCodePluginReadiness()
-	if err := m.closeStderrWriter(); err != nil {
-		m.logger.Debug("failed to close parent stderr pipe", zap.Error(err))
-	}
-	processLifecycle, err := installProcessLifecycle(m.cmd)
-	if err != nil {
-		reapErr := killAndWaitStartedCommand(m.cmd)
-		_ = m.closeStderrReader()
-		m.status.Store(StatusError)
-		return 0, errors.Join(fmt.Errorf("failed to install agent process lifecycle: %w", err), reapErr)
-	}
-	m.processLifecycle = processLifecycle
-
-	m.stopCh = make(chan struct{})
-	m.stopChSnapshot.Store(m.stopCh)
-	m.doneCh = make(chan struct{})
-	m.stopChClosed.Store(false)
-	m.shutdownIntent.Store(&atomic.Bool{})
-
-	// Connect adapter to the process stdin/stdout pipes
-	if err := m.adapter.Connect(m.stdin, m.stdout); err != nil {
-		reapErr, owned := m.reapMainProcessLifecycle()
-		switch {
-		case !owned:
-			reapErr = killAndWaitStartedCommand(m.cmd)
-		case reapErr != nil:
-			fallbackErr := killAndWaitStartedCommand(m.cmd)
-			reapErr = errors.Join(reapErr, fallbackErr)
-		default:
-			reapErr = killAndWaitStartedCommand(m.cmd)
-		}
-		_ = m.closeStderrReader()
-		m.status.Store(StatusError)
-		return 0, errors.Join(fmt.Errorf("failed to connect adapter: %w", err), reapErr)
-	}
-
-	m.recordAgentProcessIdentity(m.cmd.Process.Pid)
-
-	// Start stderr reader and exit waiter. Keep the completion channel local to
-	// this process generation so a delayed reader cannot signal a replacement.
-	stderrDone := make(chan stderrReadResult, 1)
-	m.wg.Add(2)
-	go m.readStderr(stderrDone)
-	go m.waitForExitGeneration(stderrDone, processGeneration)
-
-	// Forward adapter updates to our channel
-	m.wg.Add(1)
-	go m.forwardUpdates(m.adapter, m.stopCh)
-
-	// Start workspace tracker with background context (not tied to HTTP request)
-	root, trackers := m.snapshotTrackers()
-	root.Start(context.Background())
-	for _, t := range trackers {
-		t.Start(context.Background())
-	}
-
-	// Auto-create shell session if enabled
-	m.startAgentShell()
-
-	m.status.Store(StatusRunning)
-	m.logger.Info("agent process started", zap.Int("pid", m.cmd.Process.Pid))
-
-	return processGeneration, nil
+	return m.startManagedProcessWithWorkspace(true, 0)
 }
 
 // startOneShot initialises a one-shot adapter without spawning a long-lived subprocess.
 // The adapter manages its own per-prompt subprocess lifecycle internally.
 func (m *Manager) startOneShot() error {
-	m.cfg.AgentEnv = launchwrapper.StripControlCredentials(m.cfg.AgentEnv)
-	if err := m.prepareOneShotArgs(); err != nil {
-		m.status.Store(StatusError)
-		return err
-	}
-	if m.adapterCfg != nil && m.adapterCfg.OneShotConfig != nil {
-		m.adapterCfg.OneShotConfig.Env = m.cfg.AgentEnv
-	}
-
-	m.stopCh = make(chan struct{})
-	m.stopChSnapshot.Store(m.stopCh)
-	m.doneCh = make(chan struct{})
-	m.stopChClosed.Store(false)
-	m.shutdownIntent.Store(&atomic.Bool{})
-
-	// Forward adapter updates to our channel
-	m.wg.Add(1)
-	go m.forwardUpdates(m.adapter, m.stopCh)
-
-	// Start workspace tracker with background context (not tied to HTTP request)
-	root, trackers := m.snapshotTrackers()
-	root.Start(context.Background())
-	for _, t := range trackers {
-		t.Start(context.Background())
-	}
-
-	// Auto-create shell session if enabled
-	m.startAgentShell()
-
-	m.status.Store(StatusRunning)
-	m.logger.Info("one-shot adapter started (no persistent subprocess)")
-	return nil
+	return m.startOneShotWithWorkspace(true)
 }
 
 // buildAdapterConfig constructs the adapter configuration and initialises the
@@ -2617,11 +3007,15 @@ func (m *Manager) buildAdapterConfig() error {
 	if err != nil {
 		return fmt.Errorf("resolve MCP servers for agent session: %w", err)
 	}
+	usageAccountID, usageCounterEpoch := shared.DeriveUsageIdentity(
+		m.cfg.HomeDir, m.cfg.WorkspaceID, m.cfg.AgentType, m.cfg.AgentEnv,
+	)
 	m.adapterCfg = &adapter.Config{
 		ACPProtocolVersion:         m.requestedACPProtocolVersion(),
 		WorkDir:                    m.cfg.WorkDir,
 		ClaudeConfigDir:            claudeConfigDirFromLaunch(m.cfg.AgentType, m.cfg.AgentEnv, m.cfg.StripEnv),
 		AutoApprove:                m.adapterAutoApprove(),
+		PermissionTimeout:          m.cfg.PermissionTimeout,
 		McpServers:                 mcpServers,
 		ProjectMCPDelivery:         projectDelivery.Clone(),
 		AgentID:                    m.cfg.AgentType, // From registry (e.g., "auggie", "amp", "claude-code")
@@ -2635,6 +3029,9 @@ func (m *Manager) buildAdapterConfig() error {
 		AuthPolicy:                 m.cfg.AuthPolicy,
 		PromptSuggestions:          m.cfg.PromptSuggestions,
 		CopilotNativeSessionEvents: m.cfg.CopilotNativeSessionEvents,
+		UsageAccountID:             usageAccountID,
+		UsageCounterEpoch:          usageCounterEpoch,
+		SessionNotices:             m.cfg.SessionNotices,
 	}
 
 	if m.cfg.AuthPolicy != nil && acpcompat.IsAntigravity(m.cfg.AgentType) {
@@ -2697,6 +3094,8 @@ func (m *Manager) buildAdapterConfig() error {
 		m.cfg.AgentEnv = append(m.cfg.AgentEnv, fmt.Sprintf("%s=%s", k, v))
 	}
 
+	m.cfg.AgentEnv = acpcompat.PrepareZCodeEnv(m.cfg.AgentType, m.cfg.AgentEnv)
+
 	// Strip agent-declared environment variables from the final child process
 	// environment entirely (not just set to empty). Applied after adapter env
 	// merge so that adapter-injected values are also stripped. Some programs
@@ -2707,7 +3106,7 @@ func (m *Manager) buildAdapterConfig() error {
 	if m.adapterCfg.OneShotConfig != nil {
 		m.adapterCfg.OneShotConfig.Env = m.cfg.AgentEnv
 	}
-	m.setTrackerGitEnvironment(m.cfg.AgentEnv)
+	m.publishWorkspaceEnvironmentLocked()
 	// The adapter owns the immutable copy from here; a replacement process
 	// must be configured with fresh evidence.
 	m.cfg.ProjectMCPDelivery = nil
@@ -2755,20 +3154,21 @@ func (m *Manager) buildFinalCommand() error {
 	cmdArgs = append(cmdArgs, extraArgs...)
 
 	m.cfg.AgentEnv = launchwrapper.StripControlCredentials(m.cfg.AgentEnv)
+	m.cfg.AgentEnv = removeEnvEntry(m.cfg.AgentEnv, copilotAppGrantEnvKey)
 	logicalCommand := append([]string{m.cfg.AgentArgs[0]}, cmdArgs...)
 	m.managedRuntimeCommand = append([]string(nil), logicalCommand...)
 	commandArgs, err := m.prepareManagedRuntimeCommand(logicalCommand)
 	if err != nil {
 		return err
 	}
-	finalArgs, err := m.prepareSessionArgs(commandArgs)
+	finalArgs, err := m.prepareSessionArgs(m.isolateAgentNode(commandArgs))
 	if err != nil {
 		return err
 	}
 	if err := m.prepareOneShotArgs(); err != nil {
 		return err
 	}
-	m.finalCommand = strings.Join(finalArgs, " ")
+	m.finalCommand = strings.Join(agentlaunch.Unwrap(finalArgs), " ")
 	if !m.cfg.LaunchWrapper.IsZero() {
 		m.finalCommand = "[wrapped agent]"
 	}
@@ -2776,11 +3176,26 @@ func (m *Manager) buildFinalCommand() error {
 
 	m.prepareOpenCodePlugin()
 
+	// Compose the child environment after plugin preparation so the final
+	// OPENCODE_CONFIG_CONTENT reaches the process.
+	childEnv := m.cfg.AgentEnv
+	m.llmProxyMu.Lock()
+	if len(m.llmProxyEnv) > 0 {
+		childEnv = append(append([]string(nil), m.cfg.AgentEnv...), m.llmProxyEnv...)
+	}
+	m.llmProxyMu.Unlock()
+
 	// NOTE: We intentionally don't use exec.CommandContext here because we don't want
 	// the HTTP request context to kill the agent process when the request completes.
 	m.cmd = exec.Command(finalArgs[0], cmdArgs...)
 	m.cmd.Dir = m.cfg.WorkDir
-	m.cmd.Env = m.cfg.AgentEnv
+	m.cmd.Env = childEnv
+	if auth := m.cfg.ProviderMCP; auth != nil && projectProvider(m.cfg.AgentType) {
+		m.cmd.Env = upsertEnvValue(m.cmd.Env, projectCredentialName(auth), auth.Credential)
+	}
+	if m.cfg.Protocol == agent.ProtocolCodexAppServer || m.cfg.Protocol == agent.ProtocolACP {
+		m.cmd.Env = upsertEnvValue(m.cmd.Env, probe.ProviderWorkloadEnvKey, m.ProcessManagerID())
+	}
 	// Create a new process group so we can kill all child processes together.
 	// This is important for agents like OpenCode that spawn child processes
 	// (npx -> sh -> node -> opencode binary).
@@ -2944,12 +3359,12 @@ func (m *Manager) closeStderrPipe() error {
 // startAgentShell auto-creates a shell session when ShellEnabled is configured.
 // Failure is non-fatal: the agent can still work without a shell session.
 func (m *Manager) startAgentShell() {
-	if !m.cfg.ShellEnabled || m.shell != nil {
+	if !m.cfg.ShellEnabled || m.shell.Load() != nil {
 		return
 	}
 	// Start calls this while holding startMu. Copy AgentEnv directly instead of
 	// calling agentEnvSnapshot, which would attempt to acquire the same mutex.
-	shellCfg, err := m.buildShellConfigWithAgentEnv(append([]string(nil), m.cfg.AgentEnv...))
+	shellCfg, err := m.buildShellConfigWithAgentEnv(m.workspaceEnvLocked())
 	if err != nil {
 		m.logger.Warn("failed to prepare shell environment", zap.Error(err))
 		return
@@ -2959,7 +3374,7 @@ func (m *Manager) startAgentShell() {
 		m.logger.Warn("failed to create shell session", zap.Error(err))
 		return
 	}
-	m.shell = shellSession
+	m.shell.Store(shellSession)
 	m.logger.Info("shell session auto-created")
 }
 
@@ -2978,13 +3393,13 @@ func (m *Manager) buildShellConfigWithAgentEnv(agentEnv []string) (shell.Config,
 // process request. Explicit request values remain authoritative.
 func (m *Manager) buildProcessRequest(req StartProcessRequest) (StartProcessRequest, error) {
 	var err error
-	req.Env, err = mergeAgentEnvIntoShellConfigWithError(m.agentEnvSnapshot(), req.Env)
+	req.Env, err = mergeAgentEnvIntoShellConfigWithError(m.workspaceEnvSnapshot(), req.Env)
 	return req, err
 }
 
 func (m *Manager) buildPipedProcessRequest(req PipedStartRequest) (PipedStartRequest, error) {
 	var err error
-	req.Env, err = mergeAgentEnvIntoShellConfigWithError(m.agentEnvSnapshot(), req.Env)
+	req.Env, err = mergeAgentEnvIntoShellConfigWithError(m.workspaceEnvSnapshot(), req.Env)
 	if err != nil {
 		return req, err
 	}
@@ -3059,8 +3474,181 @@ func (m *Manager) ConfigureRuntime(command string, agentArgs []string, agentArgs
 }
 
 func (m *Manager) configure(command string, agentArgs []string, agentArgsPresent bool, env map[string]string, continueCommand string, continueArgs []string, continueArgsPresent, replaceEnv, preferACPV2 bool, delivery *types.ProjectMCPDelivery, installContext *types.ManagedRuntimeInstallContext, runtime opencode.Runtime, wrapper ...launchwrapper.Spec) error {
+	return m.configureWithAuthPolicy(command, agentArgs, agentArgsPresent, env, continueCommand, continueArgs,
+		continueArgsPresent, replaceEnv, preferACPV2, delivery, installContext, runtime, wrapper, "", false, nil, nil)
+}
+
+// ConfigureRuntimeWithAuthPolicy applies the resolved child authentication
+// policy atomically with the configuration change.
+func (m *Manager) ConfigureRuntimeWithAuthPolicy(
+	command string,
+	agentArgs []string,
+	agentArgsPresent bool,
+	env map[string]string,
+	continueCommand string,
+	continueArgs []string,
+	continueArgsPresent, replaceEnv, preferACPV2 bool,
+	delivery *types.ProjectMCPDelivery,
+	installContext *types.ManagedRuntimeInstallContext,
+	runtime opencode.Runtime,
+	wrapper launchwrapper.Spec,
+	authMode string,
+	authModeExplicit bool,
+	providerEnvKeys []string,
+	providerEnvKeyPrefixes []string,
+) error {
+	return m.configureWithAuthPolicy(command, agentArgs, agentArgsPresent, env, continueCommand, continueArgs,
+		continueArgsPresent, replaceEnv, preferACPV2, delivery, installContext, runtime, []launchwrapper.Spec{wrapper},
+		authMode, authModeExplicit, providerEnvKeys, providerEnvKeyPrefixes)
+}
+
+func configuredAgentArgs(command string, agentArgs []string, present bool) ([]string, error) {
+	args := agentArgs
+	if !present {
+		args = config.ParseCommand(command)
+	}
+	if err := config.ValidateCommandArgs(args); err != nil {
+		return nil, err
+	}
+	return args, nil
+}
+
+type agentAuthPolicySnapshot struct {
+	mode     string
+	explicit bool
+	keys     []string
+	prefixes []string
+	copilot  bool
+}
+
+func snapshotAgentAuthPolicy(cfg *config.InstanceConfig) agentAuthPolicySnapshot {
+	return agentAuthPolicySnapshot{
+		mode:     cfg.AgentAuthMode,
+		explicit: cfg.AgentAuthModeExplicit,
+		keys:     append([]string(nil), cfg.AgentProviderEnvKeys...),
+		prefixes: append([]string(nil), cfg.AgentProviderEnvKeyPrefixes...),
+		copilot:  cfg.CopilotGitIsolated,
+	}
+}
+
+func restoreAgentAuthPolicy(cfg *config.InstanceConfig, policy agentAuthPolicySnapshot) {
+	cfg.AgentAuthMode = policy.mode
+	cfg.AgentAuthModeExplicit = policy.explicit
+	cfg.AgentProviderEnvKeys = policy.keys
+	cfg.AgentProviderEnvKeyPrefixes = policy.prefixes
+	cfg.CopilotGitIsolated = policy.copilot
+}
+
+type configuredAgentState struct {
+	command             string
+	args                []string
+	openCodeRuntime     opencode.Runtime
+	preferACPV2         bool
+	spec                launchwrapper.Spec
+	acceptedDelivery    *types.ProjectMCPDelivery
+	continueCommand     string
+	continueArgs        []string
+	continueArgsPresent bool
+	mergedEnv           []string
+	installContext      *types.ManagedRuntimeInstallContext
+}
+
+func (m *Manager) commitConfiguredAgentState(state configuredAgentState) {
+	if !sameManagedCommand(m.cfg.AgentArgs, state.args) || !sameManagedCommand(m.cfg.LaunchWrapper.Argv, state.spec.Argv) {
+		m.invalidateManagedStartupEvidence()
+		m.managedRuntimeCommand = nil
+	}
+	m.cfg.AgentCommand = state.command
+	m.cfg.AgentCommandConfigured = true
+	m.cfg.AgentArgs = state.args
+	m.cfg.OpenCodeRuntime = state.openCodeRuntime
+	m.cfg.PreferACPV2 = state.preferACPV2
+	m.cfg.LaunchWrapper = launchwrapper.Profile(state.spec.Argv)
+	m.cfg.LaunchWrapperRequired = !state.spec.IsZero()
+	m.cfg.ProjectMCPDelivery = state.acceptedDelivery
+	if state.continueArgsPresent || state.continueCommand != "" {
+		m.cfg.ContinueCommand = state.continueCommand
+		m.cfg.ContinueArgs = state.continueArgs
+	}
+	m.cfg.AgentEnv = state.mergedEnv
+	m.cfg.ManagedRuntimeInstallContext = state.installContext.Clone()
+	if m.adapterCfg != nil && m.adapterCfg.OneShotConfig != nil {
+		m.adapterCfg.OneShotConfig.Env = append([]string(nil), m.cfg.AgentEnv...)
+	}
+	m.publishWorkspaceEnvironmentLocked()
+}
+
+func (m *Manager) applyAgentAuthPolicy(authMode string, authModeExplicit bool, providerEnvKeys, providerEnvKeyPrefixes []string) {
+	if authMode == "" {
+		return
+	}
+	m.cfg.AgentAuthMode = authMode
+	m.cfg.AgentAuthModeExplicit = authModeExplicit
+	m.cfg.CopilotGitIsolated = authMode == agentAuthModeExecutor && m.cfg.AgentType == "copilot-acp"
+	m.cfg.AgentProviderEnvKeys = append([]string(nil), providerEnvKeys...)
+	if len(providerEnvKeyPrefixes) == 0 && m.cfg.AgentType == "antigravity-acp" {
+		providerEnvKeyPrefixes = []string{"GOOGLE_CLOUD_"}
+	}
+	m.cfg.AgentProviderEnvKeyPrefixes = append([]string(nil), providerEnvKeyPrefixes...)
+}
+
+func (m *Manager) configureWithAuthPolicy(
+	command string,
+	agentArgs []string,
+	agentArgsPresent bool,
+	env map[string]string,
+	continueCommand string,
+	continueArgs []string,
+	continueArgsPresent, replaceEnv, preferACPV2 bool,
+	delivery *types.ProjectMCPDelivery,
+	installContext *types.ManagedRuntimeInstallContext,
+	runtime opencode.Runtime,
+	wrapper []launchwrapper.Spec,
+	authMode string,
+	authModeExplicit bool,
+	providerEnvKeys []string,
+	providerEnvKeyPrefixes []string,
+) error {
+	providerRelease, err := m.BeginProviderOperation("")
+	if err != nil {
+		return err
+	}
+	defer providerRelease()
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
+	return m.configureLocked(command, agentArgs, agentArgsPresent, env, continueCommand, continueArgs,
+		continueArgsPresent, replaceEnv, preferACPV2, delivery, installContext, runtime, wrapper,
+		authMode, authModeExplicit, providerEnvKeys, providerEnvKeyPrefixes)
+}
+
+func (m *Manager) configureLocked(
+	command string,
+	agentArgs []string,
+	agentArgsPresent bool,
+	env map[string]string,
+	continueCommand string,
+	continueArgs []string,
+	continueArgsPresent, replaceEnv, preferACPV2 bool,
+	delivery *types.ProjectMCPDelivery,
+	installContext *types.ManagedRuntimeInstallContext,
+	runtime opencode.Runtime,
+	wrapper []launchwrapper.Spec,
+	authMode string,
+	authModeExplicit bool,
+	providerEnvKeys []string,
+	providerEnvKeyPrefixes []string,
+) error {
+	previousPolicy := snapshotAgentAuthPolicy(m.cfg)
+	policyCommitted := false
+	defer func() {
+		if !policyCommitted {
+			restoreAgentAuthPolicy(m.cfg, previousPolicy)
+		}
+	}()
+	if authMode != "" && authMode != agentAuthModeManaged && authMode != agentAuthModeExecutor {
+		return errors.New("invalid agent auth mode")
+	}
+	m.applyAgentAuthPolicy(authMode, authModeExplicit, providerEnvKeys, providerEnvKeyPrefixes)
 	if m.credentialImport {
 		return errors.New("OpenCode credential import is in progress")
 	}
@@ -3073,11 +3661,8 @@ func (m *Manager) configure(command string, agentArgs []string, agentArgsPresent
 	if err != nil {
 		return err
 	}
-	args := agentArgs
-	if !agentArgsPresent {
-		args = config.ParseCommand(command)
-	}
-	if err := config.ValidateCommandArgs(args); err != nil {
+	args, err := configuredAgentArgs(command, agentArgs, agentArgsPresent)
+	if err != nil {
 		return err
 	}
 	continueArgs, err = configuredContinueArgs(continueArgs, continueArgsPresent, continueCommand)
@@ -3087,10 +3672,12 @@ func (m *Manager) configure(command string, agentArgs []string, agentArgsPresent
 
 	// Compose the environment before changing any other configuration so a
 	// malformed indexed Git block leaves the instance fully unchanged.
-	mergedEnv, err := composeConfiguredAgentEnvironmentWithManagedGitTools(m.cfg.AgentEnv, env, replaceEnv, m.managedGitTools)
+	env = filterConfiguredAgentAuthOverlay(env, m.cfg)
+	mergedEnv, err := composeConfiguredAgentEnvironmentWithManagedGitTools(configuredAgentAuthBase(m.cfg, previousPolicy.mode), env, replaceEnv, m.managedGitTools)
 	if err != nil {
 		return fmt.Errorf("compose configured agent environment: %w", err)
 	}
+	mergedEnv = isolateConfiguredAgentGitPolicy(mergedEnv, m.cfg)
 	// Delivery evidence is validated before any accepted state changes. An
 	// invalid explicit record fails configuration instead of replacing it.
 	acceptedDelivery, err := m.acceptProjectMCPDelivery(delivery)
@@ -3098,35 +3685,24 @@ func (m *Manager) configure(command string, agentArgs []string, agentArgsPresent
 		return err
 	}
 
-	if !sameManagedCommand(m.cfg.AgentArgs, args) || !sameManagedCommand(m.cfg.LaunchWrapper.Argv, spec.Argv) {
-		m.invalidateManagedStartupEvidence()
-		m.managedRuntimeCommand = nil
-	}
-	m.cfg.AgentCommand = command
-	m.cfg.AgentCommandConfigured = true
-	m.cfg.AgentArgs = args
-	m.cfg.OpenCodeRuntime = runtime
-	m.cfg.PreferACPV2 = preferACPV2
-	m.cfg.LaunchWrapper = launchwrapper.Profile(spec.Argv)
-	m.cfg.LaunchWrapperRequired = !spec.IsZero()
-	m.cfg.ProjectMCPDelivery = acceptedDelivery
-
-	// Store continue command for one-shot adapters
-	if continueArgsPresent || continueCommand != "" {
-		m.cfg.ContinueCommand = continueCommand
-		m.cfg.ContinueArgs = continueArgs
-	}
-
-	m.cfg.AgentEnv = mergedEnv
-	m.cfg.ManagedRuntimeInstallContext = installContext.Clone()
-	if m.adapterCfg != nil && m.adapterCfg.OneShotConfig != nil {
-		m.adapterCfg.OneShotConfig.Env = append([]string(nil), m.cfg.AgentEnv...)
-	}
-	m.setTrackerGitEnvironment(m.cfg.AgentEnv)
+	m.commitConfiguredAgentState(configuredAgentState{
+		command:             command,
+		args:                args,
+		openCodeRuntime:     runtime,
+		preferACPV2:         preferACPV2,
+		spec:                spec,
+		acceptedDelivery:    acceptedDelivery,
+		continueCommand:     continueCommand,
+		continueArgs:        continueArgs,
+		continueArgsPresent: continueArgsPresent,
+		mergedEnv:           mergedEnv,
+		installContext:      installContext,
+	})
 
 	m.configRevision++
 	m.logger.Info("agent configured", zap.Int("env_count", len(env)), zap.Bool("wrapped", !spec.IsZero()))
 
+	policyCommitted = true
 	return nil
 }
 
@@ -3202,6 +3778,9 @@ func composeConfiguredAgentEnvironmentWithManagedGitTools(current []string, over
 		return nil, err
 	}
 	activateManagedGitToolsForCurrentAuthorization(merged, tools)
+	if merged[githubauth.CredentialCLIShimDirEnv] == "" && (merged[githubauth.CredentialScratchDeniedEnv] == "1" || githubauth.HasScratchCLIScope(merged)) {
+		return nil, fmt.Errorf("managed workspace GitHub CLI is unavailable: restart agentctl")
+	}
 	keys := make([]string, 0, len(merged))
 	for key := range merged {
 		keys = append(keys, key)
@@ -3215,7 +3794,7 @@ func composeConfiguredAgentEnvironmentWithManagedGitTools(current []string, over
 }
 
 func activateManagedGitToolsForCurrentAuthorization(env map[string]string, tools installedManagedGitTools) {
-	if env[githubauth.CredentialBrokerURLEnv] == "" || env[githubauth.CredentialLeaseEnv] == "" {
+	if env[githubauth.CredentialScratchDeniedEnv] != "1" && (env[githubauth.CredentialBrokerURLEnv] == "" || env[githubauth.CredentialLeaseEnv] == "") {
 		return
 	}
 	if env[githubauth.CredentialHelperPathEnv] == "" {
@@ -3263,6 +3842,13 @@ func (m *Manager) createAdapter() error {
 	if setter, ok := adpt.(adapter.MCPAttachmentEventPersisterSetter); ok {
 		setter.SetMCPAttachmentEventPersister(m.persistDeliveryEvent)
 	}
+	if setter, ok := adpt.(adapter.OpenCodePluginContextObserverSetter); ok {
+		setter.SetOpenCodePluginContextObserver(func() {
+			if m.GetAdapter() == adpt {
+				m.syncOpenCodePluginClaims(adpt)
+			}
+		})
+	}
 
 	// Set stderr provider if the adapter implements the optional StderrProviderSetter interface
 	if setter, ok := adpt.(adapter.StderrProviderSetter); ok {
@@ -3282,7 +3868,7 @@ func (m *Manager) createAdapter() error {
 	// Set the permission handler
 	adpt.SetPermissionHandler(m.handlePermissionRequest)
 	if setter, ok := adpt.(adapter.UserInputRequestHandlerSetter); ok {
-		setter.SetUserInputRequestHandler(m.userInputRequestHandler)
+		setter.SetUserInputRequestHandler(m.providerUserInputHandler())
 	}
 
 	m.mu.Lock()
@@ -3299,28 +3885,65 @@ func (m *Manager) forwardUpdates(agentAdapter adapter.AgentAdapter, stopCh <-cha
 	updatesCh := agentAdapter.Updates()
 	var suppressedSubmissionID string
 	suppressOrdinaryOutput := false
+	fenceUncertifiable := false
 	var pending *adapter.AgentEvent
+	var request *publicationRequest
+	var segments publicationSegments
+	var remaining int
 	for {
 		var update adapter.AgentEvent
 		var ok bool
 		if pending != nil {
 			update, ok = *pending, true
 			pending = nil
+		} else if request != nil {
+			if remaining == 0 {
+				if m.commitPublication(*request, suppressOrdinaryOutput) {
+					segments.split(request.event)
+				}
+				request = nil
+				continue
+			}
+			remaining--
+			update, ok = <-updatesCh
+			if ok {
+				m.recordAdapterStage()
+			}
 		} else {
 			select {
+			case req := <-m.publications:
+				request = &req
+				remaining = len(updatesCh)
+				continue
 			case update, ok = <-updatesCh:
 				if ok {
 					m.recordAdapterStage()
 				}
 			case <-stopCh:
-				m.drainDeliveryUpdates(updatesCh)
+				var fenceErr error
+				if fenceUncertifiable || suppressOrdinaryOutput {
+					fenceErr = errDeliveryFenceUncertified
+				}
+				m.drainSegmentedUpdates(updatesCh, fenceErr, &segments)
 				return
 			}
 		}
 		if !ok {
 			return
 		}
+		if update.DeliveryFence != nil {
+			var certifyErr error
+			if fenceUncertifiable || suppressOrdinaryOutput {
+				certifyErr = errDeliveryFenceUncertified
+			}
+			update.DeliveryFence(certifyErr)
+			continue
+		}
+		m.prepareProviderEvent(&update)
 		update.DeliverySubmissionID = m.deliverySubmissionIDForEvent(update)
+		if m.RichOutputEnabled() {
+			segments.apply(&update)
+		}
 		m.syncOpenCodePluginClaims(agentAdapter)
 		if suppressOrdinaryOutput && !isTerminalDeliveryEvent(update) {
 			if update.DeliverySubmissionID == "" || update.DeliverySubmissionID == suppressedSubmissionID {
@@ -3339,7 +3962,11 @@ func (m *Manager) forwardUpdates(agentAdapter adapter.AgentAdapter, stopCh <-cha
 			// terminal can still settle the retained submission.
 			suppressedSubmissionID = update.DeliverySubmissionID
 			suppressOrdinaryOutput = true
-			m.cancelDeliveryAfterStorageFailure(update.DeliverySubmissionID)
+			fenceUncertifiable = true
+			m.cancelDeliveryAfterStorageFailure(
+				update.DeliverySubmissionID, streams.DeliveryStorageDiagnosticFromError(err),
+			)
+			rejectPendingPublication(&request, &remaining)
 			cont, terminalCommitted, carried := m.drainAfterDeliveryFailure(updatesCh, stopCh, suppressedSubmissionID)
 			if !cont {
 				return
@@ -3351,8 +3978,9 @@ func (m *Manager) forwardUpdates(agentAdapter adapter.AgentAdapter, stopCh <-cha
 			pending = carried
 			continue
 		}
-		if suppressOrdinaryOutput && (isTerminalDeliveryEvent(persisted) ||
-			(persisted.DeliverySubmissionID != "" && persisted.DeliverySubmissionID != suppressedSubmissionID)) {
+		if suppressOrdinaryOutput && (isTerminalDeliveryEvent(persisted) &&
+			persisted.DeliverySubmissionID == suppressedSubmissionID ||
+			persisted.DeliverySubmissionID != "" && persisted.DeliverySubmissionID != suppressedSubmissionID) {
 			suppressedSubmissionID = ""
 			suppressOrdinaryOutput = false
 		}
@@ -3360,6 +3988,7 @@ func (m *Manager) forwardUpdates(agentAdapter adapter.AgentAdapter, stopCh <-cha
 		if update.Type == "" {
 			continue
 		}
+		m.postedMessages.observe(update)
 		m.recordTerminalOutcome(&update)
 		if update.DeliverySequence > 0 && m.deliveryJournalAvailable() {
 			m.signalDeliveryWakeup()
@@ -3373,7 +4002,11 @@ func (m *Manager) forwardUpdates(agentAdapter adapter.AgentAdapter, stopCh <-cha
 	}
 }
 
-func (m *Manager) drainDeliveryUpdates(updates <-chan adapter.AgentEvent) {
+func (m *Manager) drainDeliveryUpdates(updates <-chan adapter.AgentEvent, fenceErr error) {
+	m.drainSegmentedUpdates(updates, fenceErr, &publicationSegments{})
+}
+
+func (m *Manager) drainSegmentedUpdates(updates <-chan adapter.AgentEvent, fenceErr error, segments *publicationSegments) {
 	for {
 		select {
 		case update, ok := <-updates:
@@ -3381,7 +4014,13 @@ func (m *Manager) drainDeliveryUpdates(updates <-chan adapter.AgentEvent) {
 				return
 			}
 			m.recordAdapterStage()
+			if update.DeliveryFence != nil {
+				update.DeliveryFence(fenceErr)
+				continue
+			}
+			m.prepareProviderEvent(&update)
 			update.DeliverySubmissionID = m.deliverySubmissionIDForEvent(update)
+			segments.apply(&update)
 			persisted, err := m.persistDeliveryEvent(update)
 			if err != nil {
 				return
@@ -3417,10 +4056,14 @@ func (m *Manager) persistDeliveryEventContext(ctx context.Context, update adapte
 	if connectionScopedStartupControlEvent(update) {
 		return update, nil
 	}
+	if m.suppressProviderReplacementTerminal(update) {
+		return adapter.AgentEvent{}, nil
+	}
 	deliveryJournal, eventLimit, configured, writer := m.deliveryWriteState()
 	if eventLimit <= 0 {
 		eventLimit = deliverylimits.MaxEventBytes
 	}
+	update = prepareImageMessage(update, eventLimit)
 	update = streams.PrepareToolEventWithLimit(update, deliverylimits.DisplayBudgetFor(eventLimit))
 	if !configured {
 		return update, nil
@@ -3431,6 +4074,19 @@ func (m *Manager) persistDeliveryEventContext(ctx context.Context, update adapte
 			m.recordDeliveryWriteFailure(err, update, eventLimit)
 		}
 		return update, err
+	}
+	if isTerminalDeliveryEvent(update) {
+		// Classification and the commit that follows must not interleave with a
+		// user cancellation. Otherwise a terminal classified as dispatching can
+		// fail its sequence check after the cancellation commits its own terminal.
+		if err := m.deliveryTerminal.acquire(ctx); err != nil {
+			return update, err
+		}
+		defer m.deliveryTerminal.release()
+	}
+	update, drop := m.resolveCancelledPromptEnd(ctx, deliveryJournal, update)
+	if drop {
+		return adapter.AgentEvent{}, nil
 	}
 	if writer != nil {
 		persisted, err := writer.persist(ctx, update)
@@ -3519,6 +4175,7 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 			StreamID:          streamID,
 			SubmissionID:      submissionID,
 			Identity:          update.DeliveryEventID,
+			OperationID:       update.OperationID,
 			Type:              update.Type,
 			Payload:           payload,
 			Terminal:          update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError,
@@ -3580,11 +4237,28 @@ func (m *Manager) SendErrorEventWithProviderError(
 	providerError *streams.ProviderError,
 	storage ...*streams.DeliveryStorageDiagnostic,
 ) {
+	m.SendErrorEventWithUsage(errorMessage, promptGeneration, providerError, nil, storage...)
+}
+
+// SendErrorEventWithUsage sends a prompt failure with optional provider usage.
+// The usage payload is persisted with the failure so it keeps the same ordered
+// delivery guarantees as the terminal event.
+func (m *Manager) SendErrorEventWithUsage(
+	errorMessage string,
+	promptGeneration uint64,
+	providerError *streams.ProviderError,
+	usage *streams.PromptUsage,
+	storage ...*streams.DeliveryStorageDiagnostic,
+) {
+	if adpt := m.GetAdapter(); adpt != nil {
+		m.syncOpenCodePluginClaims(adpt)
+	}
 	event := adapter.AgentEvent{
 		Type:             adapter.EventTypeError,
 		Error:            errorMessage,
 		PromptGeneration: promptGeneration,
 		ProviderError:    providerError,
+		Usage:            usage,
 	}
 	if len(storage) > 0 && storage[0] != nil {
 		event.Storage = storage[0]
@@ -3718,9 +4392,22 @@ func (m *Manager) Stop(ctx context.Context) error {
 	return m.stop(ctx)
 }
 
+// StopAgentProcess stops only the agent subprocess. Workspace shells, VS Code,
+// terminal sessions, and workspace processes remain owned by this manager.
+func (m *Manager) StopAgentProcess(ctx context.Context) error {
+	m.retireManagedRuntimeRepair()
+	m.stopInProgress.Add(1)
+	defer m.stopInProgress.Add(-1)
+	defer m.closeOpenCodePlugin(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopAgentProcessLocked(ctx, nil, false, m.processExitGrace(ctx))
+}
+
 // StopForTeardown permanently closes process admission and drains prior owners
 // before stopping every process owned by the manager.
 func (m *Manager) StopForTeardown(ctx context.Context) error {
+	stages := newTeardownStages()
 	m.StopOfflineBudget()
 	m.CloseAdmission()
 	passthroughErr := m.passthrough.StopAll(ctx)
@@ -3732,10 +4419,22 @@ func (m *Manager) StopForTeardown(ctx context.Context) error {
 		// mistake shutdown for an empty successful replay.
 		return errors.Join(previewErr, fmt.Errorf("wait for process admission to drain: %w", err), m.closeDeliveryJournal())
 	}
+	m.journalReclaim.wg.Wait()
+	stages.mark("admission_drain")
 	stopErr := m.stop(ctx)
+	stages.mark("runtime_stop")
+	if stopErr == nil {
+		m.restorePiProject(ctx)
+	}
+	stages.mark("project_restore")
 	preparedErr := m.closePreparedRuntimeOwnersAfterTeardown()
+	stages.mark("prepared_owner_cleanup")
 	instanceCleanupErr := m.closeInstanceCleanupHooks()
-	return errors.Join(passthroughErr, previewErr, stopErr, preparedErr, instanceCleanupErr, m.closeDeliveryJournal())
+	stages.mark("instance_hooks")
+	journalErr := m.closeDeliveryJournal()
+	stages.mark("journal_close")
+	stages.report(m.logger, "instance teardown stages")
+	return errors.Join(passthroughErr, previewErr, stopErr, preparedErr, instanceCleanupErr, journalErr)
 }
 
 // RegisterInstanceCleanupHook attaches resources whose lifetime is bounded by
@@ -3775,7 +4474,7 @@ func (m *Manager) closeInstanceCleanupHooks() error {
 }
 
 func (m *Manager) closePreparedRuntimeOwnersAfterTeardown() error {
-	if m.mainReapPending.Load() {
+	if m.providerCleanupPending() {
 		return errors.New("retain private managed runtime while process descendants remain owned")
 	}
 	if m.cmd != nil && m.cmd.Process != nil && m.processGroupAlive(m.cmd.Process.Pid) {
@@ -3835,81 +4534,7 @@ func (m *Manager) closeDeliveryJournal() error {
 
 func (m *Manager) stop(ctx context.Context) error {
 	m.retireManagedRuntimeRepair()
-	m.stopInProgress.Add(1)
-	defer m.stopInProgress.Add(-1)
-	if err := m.passthrough.StopAll(ctx); err != nil {
-		return err
-	}
-	defer m.closeOpenCodePlugin(ctx)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Stop intentionally serializes the full teardown under m.mu. The shutdown
-	// path closes adapters, stdin, shell sessions, and process groups as one
-	// lifecycle transition; concurrent readers may briefly block while process
-	// group reaping finishes.
-
-	// Stop trackers before the status guard: passthrough never calls Start() so the early return below would otherwise leak them.
-	m.stopWorkspaceTrackers()
-	comparisonStopErr, comparisonTargetsDrained := m.stopComparisonTargetOperations(ctx)
-	if comparisonTargetsDrained {
-		defer m.reopenComparisonTargetOperations()
-	}
-
-	status := m.Status()
-	if status == StatusStopped || status == StatusStopping {
-		m.logger.Info("Stop called but already stopped/stopping",
-			zap.String("status", string(status)),
-			zap.Int("pid", m.agentPID()))
-		if status == StatusStopped {
-			// The agent process reaches StatusStopped on its own whenever the
-			// child exits without an explicit Stop (waitForExit stores it). The
-			// adapter and stopCh were never torn down in that case, so do it
-			// here — otherwise the adapter's update worker and forwardUpdates
-			// stay alive for the lifetime of the manager. The call is a no-op
-			// after a normal stop, in which case behaviour is unchanged.
-			tornDown := m.closeAdapterAndStdin()
-			if err := m.stopShellAndProcesses(ctx); err != nil {
-				return errors.Join(comparisonStopErr, err)
-			}
-			switch {
-			case m.mainReapPending.Load():
-				if err := m.waitForProcessExit(ctx); err != nil {
-					return errors.Join(comparisonStopErr, err)
-				}
-				m.mainReapPending.Store(false)
-			case tornDown:
-				m.drainAfterLateTeardown(ctx)
-			}
-			return comparisonStopErr
-		}
-		return nil
-	}
-
-	m.logger.Info("stopping agent process - START",
-		zap.Int("pid", m.agentPID()),
-		zap.String("protocol", m.agentProtocol()))
-	m.logger.Debug("agent process stop requested",
-		zap.Int("pid", m.agentPID()),
-		zap.String("protocol", m.agentProtocol()))
-	m.status.Store(StatusStopping)
-	if stopping := m.shutdownIntent.Load(); stopping != nil {
-		stopping.Store(true)
-	}
-
-	auxiliaryStopErr := errors.Join(comparisonStopErr, m.stopShellAndProcesses(ctx))
-	m.closeAdapterAndStdin()
-	m.killProcessGroupIfRequired()
-	mainStopErr := m.waitForProcessExit(ctx)
-
-	m.status.Store(StatusStopped)
-	m.logger.Info("stopping agent process - COMPLETE")
-	if stopErr := errors.Join(auxiliaryStopErr, mainStopErr); stopErr != nil {
-		m.mainReapPending.Store(mainStopErr != nil)
-		return stopErr
-	}
-	m.mainReapPending.Store(false)
-	return nil
+	return m.stopWithWorkspace(ctx, true)
 }
 
 func (m *Manager) agentPID() int {
@@ -3946,12 +4571,12 @@ func (m *Manager) stopShellAndProcesses(ctx context.Context) error {
 	m.logger.Debug("vscode server stopped")
 
 	m.logger.Debug("stopping shell session")
-	if m.shell != nil {
-		if err := m.shell.Stop(); err != nil {
+	if session := m.shell.Load(); session != nil {
+		if err := session.Stop(); err != nil {
 			m.logger.Debug("failed to stop shell session", zap.Error(err))
 			errs = append(errs, err)
 		} else {
-			m.shell = nil
+			m.shell.CompareAndSwap(session, nil)
 		}
 	}
 	m.logger.Debug("shell session stopped")
@@ -4088,6 +4713,10 @@ func (m *Manager) killProcessGroupIfRequired() {
 // process group before reporting shutdown complete. Falls back to a
 // single-process kill only if the process-group call fails.
 func (m *Manager) waitForProcessExit(ctx context.Context) error {
+	return m.waitForProcessExitWithGrace(ctx, m.processExitGrace(ctx))
+}
+
+func (m *Manager) waitForProcessExitWithGrace(ctx context.Context, exitGrace time.Duration) error {
 	m.logger.Debug("waiting for process to exit")
 	done := make(chan struct{})
 	go func() {
@@ -4100,7 +4729,6 @@ func (m *Manager) waitForProcessExit(ctx context.Context) error {
 		pid = m.cmd.Process.Pid
 	}
 
-	exitGrace := m.processExitGrace(ctx)
 	if m.waitForManagerDone(ctx, done, exitGrace) {
 		m.logger.Info("agent process stopped gracefully")
 		return m.reapRemainingProcessGroup(ctx, pid)
@@ -4127,7 +4755,7 @@ func (m *Manager) waitForProcessExit(ctx context.Context) error {
 				zap.Error(err))
 			return m.forceKillProcessGroupAndWait(done, pid)
 		}
-		return m.verifyMainReaped(done, pid)
+		return m.waitForMissingGroupCleanup(ctx, done, pid)
 	}
 	if m.waitForManagerDone(ctx, done, processGroupTerminateGrace) {
 		m.logger.Info("agent process stopped after process group termination",
@@ -4264,18 +4892,86 @@ func (m *Manager) forceKillProcessGroupAndWait(done <-chan struct{}, pid int) er
 	return errors.Join(errs...)
 }
 
-func (m *Manager) verifyMainReaped(done <-chan struct{}, pid int) error {
+// waitForMissingGroupCleanup waits within the shared process-group termination
+// grace for already-pending local cleanup observations after termination
+// reported the group missing. It never signals the vanished group again.
+func (m *Manager) waitForMissingGroupCleanup(ctx context.Context, done <-chan struct{}, pid int) error {
+	if m.mainCleanupObservationsComplete(done, pid) {
+		return m.finishMissingGroupCleanup()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, processGroupTerminateGrace)
+	defer cancel()
+	backoff := shutdownObservationInitialBackoff
+	for {
+		notified := waitForShutdownObservation(waitCtx, done, backoff)
+		if m.mainCleanupObservationsComplete(done, pid) {
+			return m.finishMissingGroupCleanup()
+		}
+		if waitCtx.Err() != nil {
+			return m.mainCleanupObservationError(done, pid)
+		}
+		if !notified {
+			backoff = min(backoff*2, shutdownObservationMaxBackoff)
+		}
+	}
+}
+
+func (m *Manager) finishMissingGroupCleanup() error {
+	if err, owned := m.reapMainProcessLifecycle(); owned {
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) mainCleanupObservationsComplete(done <-chan struct{}, pid int) bool {
+	workersDone := true
 	if done != nil {
 		select {
 		case <-done:
 		default:
-			return fmt.Errorf("agent process goroutines were not reaped")
+			workersDone = false
+		}
+	}
+	groupGone := pid == 0 || !m.processGroupAlive(pid)
+	return workersDone && groupGone
+}
+
+func (m *Manager) mainCleanupObservationError(done <-chan struct{}, pid int) error {
+	var errs []error
+	if done != nil {
+		select {
+		case <-done:
+		default:
+			errs = append(errs, fmt.Errorf("agent process goroutines were not reaped"))
 		}
 	}
 	if pid != 0 && m.processGroupAlive(pid) {
-		return fmt.Errorf("agent process group %d remains alive", pid)
+		errs = append(errs, fmt.Errorf("agent process group %d remains alive", pid))
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// waitForShutdownObservation waits for the next completion notification or
+// poll interval. The boolean reports whether the completion channel fired.
+func waitForShutdownObservation(ctx context.Context, done <-chan struct{}, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	var pendingDone <-chan struct{}
+	if done != nil {
+		select {
+		case <-done:
+		default:
+			pendingDone = done
+		}
+	}
+	select {
+	case <-pendingDone:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (m *Manager) processGroupAlive(pid int) bool {
@@ -4491,6 +5187,30 @@ func (m *Manager) ClearStderrBuffer() {
 	m.managedNPMRawOverflow = false
 }
 
+func (m *Manager) recordTaskMemoryStart() {
+	m.oomKillRecorded.Store(false)
+	if !m.taskMemory.enabled || m.taskMemory.oomKillCount == nil {
+		return
+	}
+	count, err := m.taskMemory.oomKillCount()
+	if err != nil {
+		return
+	}
+	m.oomKillAtStart.Store(count)
+	m.oomKillRecorded.Store(true)
+}
+
+func (m *Manager) taskMemoryOOMKilled(err error) bool {
+	if !m.taskMemory.enabled || m.taskMemory.oomKillCount == nil || !m.oomKillRecorded.Load() {
+		return false
+	}
+	if !processExitedByKillSignal(err) {
+		return false
+	}
+	count, err := m.taskMemory.oomKillCount()
+	return err == nil && count > m.oomKillAtStart.Load()
+}
+
 // waitForExit waits for the process to exit
 func (m *Manager) waitForExit(stderrDone <-chan stderrReadResult) {
 	m.waitForExitGeneration(stderrDone, m.ProcessGeneration())
@@ -4499,12 +5219,14 @@ func (m *Manager) waitForExit(stderrDone <-chan stderrReadResult) {
 func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, generation uint64) {
 	defer m.wg.Done()
 	defer close(m.doneCh)
+	defer m.endLLMProxyGeneration(generation)
 
 	pid := m.agentPID()
 	// The manager owns stderr's read/write pipe, so Wait can reap the process
 	// without closing the reader. The reader drains the pipe concurrently.
 	err := m.cmd.Wait()
 	m.clearAgentProcessIdentity(pid)
+	m.discardTurnProcessGroupTrackingAfterUnexpectedExit(generation)
 	// Wait has observed process exit; now bound the reader drain in case a child
 	// process inherited the stderr writer and kept the pipe open.
 	stderrComplete, stderrPresent := m.waitForStderrDrain(stderrDone)
@@ -4523,7 +5245,12 @@ func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, gene
 			zap.String("exit_disposition", string(evidence.ExitDisposition)),
 			zap.Uint64("process_generation", generation))
 	case err != nil:
-		m.exitErr.Store(errorWrapper{err: err})
+		oomKilled := m.taskMemoryOOMKilled(err)
+		if oomKilled {
+			m.exitErr.Store(errorWrapper{err: fmt.Errorf("tasks ran out of memory: %w", err)})
+		} else {
+			m.exitErr.Store(errorWrapper{err: err})
+		}
 		exitCode := -1
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
@@ -4547,21 +5274,28 @@ func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, gene
 		// waiting on this same waitForExit goroutine to finish, so reading
 		// stopCh under m.mu here would deadlock against it.
 		errorMsg := fmt.Sprintf("Agent process exited with code %d", exitCode)
+		if oomKilled {
+			errorMsg = fmt.Sprintf("Agent process exited with code %d: tasks ran out of memory", exitCode)
+		}
 		if len(recentStderr) > 0 {
 			errorMsg = fmt.Sprintf("%s: %s", errorMsg, strings.Join(recentStderr, "; "))
+		}
+		data := map[string]any{
+			"exit_code":          exitCode,
+			"recent_stderr":      recentStderr,
+			"process_generation": generation,
+			"process_manager_id": m.ProcessManagerID(),
+			"startup_evidence":   evidence,
+		}
+		if oomKilled {
+			data["reason"] = "out_of_memory"
 		}
 		event := adapter.AgentEvent{
 			Type:  adapter.EventTypeError,
 			Error: errorMsg,
-			Data: map[string]any{
-				"exit_code":          exitCode,
-				"recent_stderr":      recentStderr,
-				"process_generation": generation,
-				"process_manager_id": m.ProcessManagerID(),
-				"startup_evidence":   evidence,
-			},
+			Data:  data,
 		}
-		m.publishProcessExitError(event)
+		m.publishProviderExitError(event)
 	default:
 		m.exitCode.Store(0)
 		m.logger.Info("agent process exited successfully",
@@ -4627,6 +5361,19 @@ func (m *Manager) handlePermissionRequest(ctx context.Context, req *adapter.Perm
 		zap.Bool("human_input", req.HumanInput),
 		zap.Bool("auto_approve", m.cfg.AutoApprovePermissions))
 
+	if m.requiresProjectDelegationEnforcement() {
+		if response, approved := m.autoApproveProjectDelegationPermission(req); approved {
+			return response, nil
+		}
+		toolName := ""
+		if req != nil && req.ToolName != nil {
+			toolName = *req.ToolName
+		}
+		m.logger.Warn("enforced project delegation denied a permission request",
+			zap.String("reason", "project_delegation_tool_denied"),
+			zap.String("tool_name", toolName))
+		return &adapter.PermissionResponse{Cancelled: true}, nil
+	}
 	// A native human question is classified before every automatic policy
 	// branch. Coordinator, managed-MCP, and blanket auto-approval would
 	// otherwise select an offered allow option, which is the user's answer.
@@ -4815,16 +5562,18 @@ func (m *Manager) permissionRequestEvent(pending *PendingPermission) adapter.Age
 		}
 	}
 	event := adapter.AgentEvent{
-		Type:                 adapter.EventTypePermissionRequest,
-		SessionID:            m.permissionSessionID(pending),
-		ToolCallID:           pending.Request.ToolCallID,
-		RequestID:            pending.RequestID,
-		PendingID:            pending.ID,
-		PermissionTitle:      pending.Snapshot.Title,
-		PermissionOptions:    options,
-		PermissionHumanInput: pending.HumanInput,
-		ActionType:           pending.Snapshot.Action.Type,
-		ActionDetails:        permissionActionDetailsForEvent(pending.Snapshot.Action),
+		Type:                       adapter.EventTypePermissionRequest,
+		SessionID:                  m.permissionSessionID(pending),
+		ToolCallID:                 pending.Request.ToolCallID,
+		RequestID:                  pending.RequestID,
+		PendingID:                  pending.ID,
+		PermissionTitle:            pending.Snapshot.Title,
+		PermissionOptions:          options,
+		PermissionHumanInput:       pending.HumanInput,
+		PermissionBackground:       pending.Request.Background,
+		PermissionParentToolCallID: pending.Request.ParentToolCallID,
+		ActionType:                 pending.Snapshot.Action.Type,
+		ActionDetails:              permissionActionDetailsForEvent(pending.Snapshot.Action),
 	}
 	if pending.AutoApproveOption != nil {
 		event.AutoApprovedOptionID = pending.AutoApproveOption.OptionID
@@ -4951,6 +5700,7 @@ func (m *Manager) permissionSnapshot(pending *PendingPermission) streams.Pending
 		},
 		Options:    options,
 		HumanInput: pending.HumanInput,
+		Background: pending.Request.Background,
 		CreatedAt:  pending.CreatedAt,
 		Status:     streams.PermissionStatusPending,
 	}
@@ -5149,17 +5899,29 @@ func permissionOffersOption(pending *PendingPermission, optionID string) bool {
 }
 
 // CancelPendingPermissions cancels all pending permission requests.
-// Called before sending a new prompt so the agent isn't blocked waiting for responses.
 func (m *Manager) CancelPendingPermissions() {
+	m.cancelPermissions(func(*PendingPermission) bool { return true })
+}
+
+// CancelForegroundPermissions cancels the requests that belong to the previous
+// foreground turn before a new prompt. Requests from background subagents
+// outlive that turn.
+func (m *Manager) CancelForegroundPermissions() {
+	m.cancelPermissions(func(p *PendingPermission) bool { return !p.Request.Background })
+}
+
+func (m *Manager) cancelPermissions(include func(*PendingPermission) bool) {
 	m.permissionMu.RLock()
 	pending := make([]*PendingPermission, 0, len(m.pendingPermissions))
 	for _, p := range m.pendingPermissions {
-		pending = append(pending, p)
+		if include(p) {
+			pending = append(pending, p)
+		}
 	}
 	m.permissionMu.RUnlock()
 
 	for _, p := range pending {
-		m.logger.Info("cancelling pending permission before new prompt",
+		m.logger.Info("cancelling pending permission",
 			zap.String("pending_id", p.ID))
 		// Best-effort: another terminal path may have already consumed this
 		// exact generation between the snapshot above and this call.
@@ -5170,9 +5932,21 @@ func (m *Manager) CancelPendingPermissions() {
 
 // Shell returns the embedded shell session, or nil if not available
 func (m *Manager) Shell() *shell.Session {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.shell
+	return m.shell.Load()
+}
+
+// WriteWorkspaceShellInput serializes user input with idle instance reclaim.
+func (m *Manager) WriteWorkspaceShellInput(data []byte) (int, error) {
+	release, err := m.admitStart()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	session := m.Shell()
+	if session == nil {
+		return 0, errors.New("shell not available")
+	}
+	return session.Write(data)
 }
 
 // ShellManager returns the per-terminal shell session manager.
@@ -5196,7 +5970,7 @@ func (m *Manager) StartShell() error {
 	defer m.mu.Unlock()
 
 	// Already running
-	if m.shell != nil {
+	if m.shell.Load() != nil {
 		return nil
 	}
 
@@ -5204,7 +5978,7 @@ func (m *Manager) StartShell() error {
 	if !m.cfg.ShellEnabled {
 		return nil
 	}
-	shellCfg, err := m.buildShellConfigWithAgentEnv(m.cfg.AgentEnv)
+	shellCfg, err := m.buildShellConfigWithAgentEnv(m.workspaceEnvLocked())
 	if err != nil {
 		return fmt.Errorf("prepare shell environment: %w", err)
 	}
@@ -5213,7 +5987,7 @@ func (m *Manager) StartShell() error {
 		return fmt.Errorf("failed to create shell session: %w", err)
 	}
 
-	m.shell = shellSession
+	m.shell.Store(shellSession)
 	m.logger.Info("shell session started independently")
 	return nil
 }
@@ -5222,17 +5996,18 @@ func (m *Manager) StartShell() error {
 // instance's agent environment (executor-profile env vars, credentials, KANDEV_*
 // metadata) so a terminal opened on a remote workspace sees the same variables
 // the agent subprocess does. Caller-supplied cfg.Env still wins.
-func (m *Manager) StartTerminalShell(terminalID string, cfg shell.Config) (*shell.Session, error) {
+func (m *Manager) StartTerminalShell(cfg shell.Config, req types.ShellTerminalStartRequest) (types.ShellTerminalStartResult, error) {
 	release, err := m.admitStart()
 	if err != nil {
-		return nil, err
+		return types.ShellTerminalStartResult{}, err
 	}
 	defer release()
-	cfg.Env, err = mergeAgentEnvIntoShellConfigWithError(m.agentEnvSnapshot(), cfg.Env)
+	cfg.Env, err = mergeAgentEnvIntoShellConfigWithError(m.workspaceEnvSnapshot(), cfg.Env)
 	if err != nil {
-		return nil, fmt.Errorf("prepare terminal shell environment: %w", err)
+		return types.ShellTerminalStartResult{}, fmt.Errorf("prepare terminal shell environment: %w", err)
 	}
-	return m.shellMgr.Start(terminalID, cfg)
+	cfg.WorkDir = m.terminalWorkingDirectory(req.WorkingDir)
+	return m.shellMgr.Start(cfg, req)
 }
 
 // agentEnvSnapshot returns a copy of the instance agent environment under the

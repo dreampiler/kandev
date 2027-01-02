@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -15,13 +16,19 @@ import (
 	"github.com/kandev/kandev/internal/events/bus"
 )
 
+var errInboxObservationSuperseded = errors.New("PR observation superseded")
+
 func (s *Service) applyPRWatchStatusResult(
 	ctx context.Context, watch *PRWatch, status *PRStatus, checkedAt time.Time, publishFeedback bool,
 ) (bool, bool, error) {
 	if watch == nil || status == nil || status.PR == nil || watch.PRNumber == 0 {
 		return false, false, nil
 	}
-	unlock := s.lockPRWatchLifecycle(watch.ID)
+	ctx = withInboxEvidenceFingerprint(ctx)
+	ctx, unlock, err := s.lockPRWatchApplication(ctx, watch)
+	if err != nil {
+		return false, false, err
+	}
 	defer unlock()
 	effectiveTaskID := s.resolveEffectiveAssociationTaskIDForSession(
 		ctx, watch.SessionID, watch.TaskID, watch.RepositoryID,
@@ -41,7 +48,6 @@ func (s *Service) applyPRWatchStatusResult(
 	terminal := status.PR.State == prStateMerged || status.PR.State == prStateClosed
 	holdTerminal := false
 	if terminal {
-		var err error
 		holdTerminal, err = s.ShouldHoldTerminalPRWatch(
 			ctx, effectiveTaskID, watch.RepositoryID, watch.PRNumber, status.PR.State,
 		)
@@ -56,6 +62,9 @@ func (s *Service) applyPRWatchStatusResult(
 			checkedAt, terminal, holdTerminal, publishFeedback, application,
 		)
 	})
+	if errors.Is(applyErr, errInboxObservationSuperseded) {
+		return false, false, nil
+	}
 	if applyErr != nil {
 		return false, false, applyErr
 	}
@@ -65,7 +74,12 @@ func (s *Service) applyPRWatchStatusResult(
 	s.publishPRWatchResultEvents(ctx, application.events)
 	if application.taskPR != nil {
 		s.propagateTaskRepositoryBaseBranch(ctx, application.taskPR, application.baseBranchChanged)
-		s.reconcileComparisonTargetFromSync(ctx, effectiveTaskID, status.PR)
+		if !IsObservationTaskPR(application.taskPR) {
+			s.reconcileComparisonTargetFromSync(ctx, effectiveTaskID, status.PR)
+		}
+	}
+	if err := s.syncInboxWatchConsumers(ctx, watch, effectiveTaskID, &preparedStatus); err != nil {
+		return true, application.changed, err
 	}
 	return true, application.changed, nil
 }
@@ -76,6 +90,25 @@ type prWatchStatusResultApplication struct {
 	baseBranchChanged bool
 	taskPR            *TaskPR
 	events            []*bus.Event
+}
+
+// lockPRWatchApplication takes the workspace mutation lock and then the watch
+// lifecycle lock. Every path that applies a watch result uses this order.
+// Required-review lookups stay inside both locks so that an older result cannot
+// commit after a newer one. Event subscribers run under both locks and must not
+// wait on any other lock.
+func (s *Service) lockPRWatchApplication(
+	ctx context.Context, watch *PRWatch,
+) (context.Context, func(), error) {
+	ctx, unlockWorkspace, err := s.lockResourceMutation(ctx, watch.WorkspaceID)
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	unlockWatch := s.lockPRWatchLifecycle(watch.ID)
+	return ctx, func() {
+		unlockWatch()
+		unlockWorkspace()
+	}, nil
 }
 
 func (s *Service) applyPRWatchStatusResultTx(
@@ -95,14 +128,21 @@ func (s *Service) applyPRWatchStatusResultTx(
 	if err != nil || retiredBranch {
 		return err
 	}
+	if err := s.reconcilePRWatchResultTaskOwnershipTx(ctx, tx, current, effectiveTaskID, current.PRNumber); err != nil {
+		return err
+	}
+	existing, err := getTaskPRByRepoAndNumberTx(ctx, tx, effectiveTaskID, current.RepositoryID, current.PRNumber)
+	if err != nil {
+		return err
+	}
+	if inboxEvidenceRejectsStatus(existing, status) {
+		return errInboxObservationSuperseded
+	}
 	feedbackChanged := prWatchFeedbackUpdatedSinceWatch(current, status)
 	if err := updatePRWatchTimestampsTx(
 		ctx, tx, current.ID, checkedAt, prWatchFeedbackWatermark(current, status),
 		status.ChecksState, status.ReviewState,
 	); err != nil {
-		return err
-	}
-	if err := s.reconcilePRWatchResultTaskOwnershipTx(ctx, tx, current, effectiveTaskID, current.PRNumber); err != nil {
 		return err
 	}
 	row, created, err := s.ensureTaskPRForWatchResultTx(
@@ -137,7 +177,11 @@ func (s *Service) ensureTaskPRForWatchResultTx(
 ) (*TaskPR, bool, error) {
 	row, err := getTaskPRByRepoAndNumberTx(ctx, tx, taskID, watch.RepositoryID, pr.Number)
 	if err != nil || row != nil {
-		return row, false, err
+		if err != nil || row == nil {
+			return row, false, err
+		}
+		adopted, changed, adoptErr := adoptTaskPRObservationForWatchTx(ctx, tx, row)
+		return adopted, changed, adoptErr
 	}
 	row, err = taskPRFromWatch(watch, taskID, pr)
 	if err != nil {
@@ -205,7 +249,10 @@ func (s *Service) applyPRWatchDiscoveryResult(
 	if pr.Number <= 0 {
 		return false, false, nil
 	}
-	unlock := s.lockPRWatchLifecycle(watch.ID)
+	ctx, unlock, err := s.lockPRWatchApplication(ctx, watch)
+	if err != nil {
+		return false, false, err
+	}
 	defer unlock()
 	effectiveTaskID := s.resolveEffectiveAssociationTaskIDForSession(
 		ctx, watch.SessionID, watch.TaskID, watch.RepositoryID,
@@ -224,7 +271,9 @@ func (s *Service) applyPRWatchDiscoveryResult(
 	}
 	if application.applied && accepted {
 		s.publishPRWatchResultEvents(ctx, application.events)
-		s.reconcileComparisonTarget(ctx, effectiveTaskID, pr)
+		if !application.preserveComparison {
+			s.reconcileComparisonTarget(ctx, effectiveTaskID, pr)
+		}
 	}
 	if application.promoted {
 		watch.Owner, watch.Repo, watch.PRNumber = application.owner, application.repo, pr.Number
@@ -233,17 +282,21 @@ func (s *Service) applyPRWatchDiscoveryResult(
 }
 
 type prWatchDiscoveryResultApplication struct {
-	applied  bool
-	promoted bool
-	owner    string
-	repo     string
-	events   []*bus.Event
+	applied            bool
+	promoted           bool
+	preserveComparison bool
+	owner              string
+	repo               string
+	events             []*bus.Event
 }
 
 func (s *Service) applyEmptyPRWatchDiscoveryResult(
 	ctx context.Context, watch *PRWatch, checkedAt time.Time,
 ) (bool, bool, error) {
-	unlock := s.lockPRWatchLifecycle(watch.ID)
+	ctx, unlock, err := s.lockPRWatchApplication(ctx, watch)
+	if err != nil {
+		return false, false, err
+	}
 	defer unlock()
 	effectiveTaskID := s.resolveEffectiveAssociationTaskIDForSession(
 		ctx, watch.SessionID, watch.TaskID, watch.RepositoryID,
@@ -292,6 +345,9 @@ func (s *Service) applyPRWatchDiscoveryResultTx(
 	}
 	if created {
 		application.events = append(application.events, newTaskPRUpdatedEvent(row))
+	}
+	if IsObservationTaskPR(row) {
+		application.preserveComparison = true
 	}
 	application.applied = true
 	return nil
@@ -490,6 +546,9 @@ func cloneTaskPRSnapshot(row *TaskPR) *TaskPR {
 		return nil
 	}
 	snapshot := *row
+	if row.InboxEvidence != nil {
+		snapshot.InboxEvidence = cloneInboxEvidence(row.InboxEvidence)
+	}
 	snapshot.HasMergeConflicts = clonePointer(row.HasMergeConflicts)
 	snapshot.MergeQueuePosition = clonePointer(row.MergeQueuePosition)
 	snapshot.MergeQueueEstimatedTimeToMergeSeconds = clonePointer(row.MergeQueueEstimatedTimeToMergeSeconds)

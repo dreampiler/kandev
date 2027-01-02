@@ -183,7 +183,7 @@ const agentDeliveryPromptRetentionCandidateSQL = `
 				  AND wf.session_id = source.session_id AND wf.incarnation_id = source.incarnation_id
 				  AND wf.harness_generation = source.harness_generation AND wf.submission_id = source.id
 				  AND wf.turn_id = source.terminal_turn_id
-				  AND wf.outcome IN ('applied', 'no_automatic_transition', 'not_required')
+				  AND wf.outcome IN (` + agentDeliverySettledWorkflowOutcomesSQL + `)
 			  )
 			  AND NOT EXISTS (
 				SELECT 1 FROM agent_delivery_effects newer
@@ -197,7 +197,8 @@ const agentDeliveryPromptRetentionCandidateSQL = `
 				  AND blk.expected_generation = source.harness_generation
 				  AND blk.consumer_reference = 'agent_delivery' AND blk.delivery_submission_id = source.id
 				  AND (source.terminal_stream_id = '' OR blk.delivery_stream_id = '' OR blk.delivery_stream_id = source.terminal_stream_id)
-				  AND blk.state = 'open'
+				  AND (blk.state = 'open' OR blk.authorized_action = 'task_archived')
+
 			  ) THEN 1 ELSE 0 END AS proven
 		FROM source
 	), budgeted AS (
@@ -232,6 +233,14 @@ func (r *Repository) pruneAgentDeliveryPromptPayloads(
 			continue
 		}
 		if candidate.payloadBytes != 0 && candidate.payloadBytes != candidate.payloadLength {
+			continue
+		}
+		proven, proofErr := r.agentDeliveryPromptAccountingProven(ctx, tx, candidate)
+		if proofErr != nil {
+			return proofErr
+		}
+		if !proven {
+			result.ProtectedAccountingSkips++
 			continue
 		}
 		if err := r.failAgentDeliveryRetention("before_prompt_payload"); err != nil {
@@ -339,7 +348,7 @@ const agentDeliveryPromptRetentionUpdateSQL = `
 				  AND workflow.harness_generation = agent_delivery_submissions.harness_generation
 				  AND workflow.submission_id = agent_delivery_submissions.id
 				  AND workflow.turn_id = agent_delivery_submissions.terminal_turn_id
-				  AND workflow.outcome IN ('applied', 'no_automatic_transition', 'not_required')
+				  AND workflow.outcome IN (` + agentDeliverySettledWorkflowOutcomesSQL + `)
 			  )
 			  AND NOT EXISTS (
 				SELECT 1 FROM agent_delivery_effects newer
@@ -356,5 +365,6 @@ const agentDeliveryPromptRetentionUpdateSQL = `
 				  AND block.consumer_reference = 'agent_delivery'
 				  AND block.delivery_submission_id = agent_delivery_submissions.id
 				  AND (agent_delivery_submissions.terminal_stream_id = '' OR block.delivery_stream_id = '' OR block.delivery_stream_id = agent_delivery_submissions.terminal_stream_id)
-				  AND block.state = 'open'
+				  AND (block.state = 'open' OR block.authorized_action = 'task_archived')
+
 			  )`

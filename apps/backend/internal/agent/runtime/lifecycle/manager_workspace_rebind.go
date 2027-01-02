@@ -14,9 +14,8 @@ import (
 const agentctlProcessStatusRunning = "running"
 
 var (
-	workspaceRebindReadyTimeout  = 10 * time.Second
-	workspaceRebindReadyPoll     = 500 * time.Millisecond
-	workspaceRebindStreamTimeout = 10 * time.Second
+	workspaceRebindReadyTimeout = 10 * time.Second
+	workspaceRebindReadyPoll    = 500 * time.Millisecond
 )
 
 // RebindWorkspaceForSession moves an idle native host execution to a prepared
@@ -50,7 +49,7 @@ func (m *Manager) RebindWorkspaceForSession(ctx context.Context, sessionID, work
 	if execution.Status != v1.AgentStatusReady {
 		return fmt.Errorf("workspace rebind requires an idle ready execution")
 	}
-	oldPath, acpID := execution.WorkspacePath, execution.ACPSessionID
+	oldPath, acpID := execution.WorkspacePath, execution.ACPSessionID()
 	oldRoots := append([]string(nil), execution.WorkspaceSourceRoots...)
 	newRoots := optionalWorkspaceSourceRoots(oldRoots, sourceRoots)
 	originalPath := execution.OriginalWorkspacePath
@@ -213,9 +212,7 @@ func (m *Manager) restoreReboundACPSession(ctx context.Context, execution *Agent
 	if err := waitForReboundAgentReady(ctx, execution); err != nil {
 		return err
 	}
-	updatesReady := make(chan struct{})
-	m.streamManager.ConnectAll(execution, updatesReady)
-	if err := waitForReboundUpdatesStream(ctx, updatesReady); err != nil {
+	if err := m.streamManager.ConnectAllAndWait(ctx, execution); err != nil {
 		return err
 	}
 	operation := &preparedMCPOperation{}
@@ -238,7 +235,7 @@ func (m *Manager) restoreReboundACPSession(ctx context.Context, execution *Agent
 	if _, err := client.Initialize(ctx, "kandev", "1.0.0"); err != nil {
 		return fmt.Errorf("initialize restarted ACP adapter: %w", err)
 	}
-	attemptID, err := client.LoadSessionWithResult(operation.context(ctx), acpID, operation.servers, streams.SessionSettingsPolicyStrict)
+	attemptID, err := client.LoadSessionWithResultAndAdditionalDirectories(operation.context(ctx), acpID, operation.servers, streams.SessionSettingsPolicyStrict, execution.ProjectWritableRoots)
 	if err != nil {
 		return err
 	}
@@ -341,18 +338,5 @@ func waitForReboundAgentReady(ctx context.Context, execution *AgentExecution) er
 			return fmt.Errorf("wait for restarted agent readiness: %w", lastErr)
 		case <-ticker.C:
 		}
-	}
-}
-
-func waitForReboundUpdatesStream(ctx context.Context, updatesReady <-chan struct{}) error {
-	timer := time.NewTimer(workspaceRebindStreamTimeout)
-	defer timer.Stop()
-	select {
-	case <-updatesReady:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return fmt.Errorf("timeout waiting for agent stream after workspace rebind")
 	}
 }

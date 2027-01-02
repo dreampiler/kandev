@@ -79,6 +79,9 @@ func (s *stubClient) FindPRByBranch(context.Context, string, string, string) (*P
 func (s *stubClient) ListAuthoredPRs(context.Context, string, string) ([]*PR, error) {
 	return nil, nil
 }
+func (s *stubClient) ListOpenPRs(context.Context, string, string) ([]*PR, bool, error) {
+	return nil, true, nil
+}
 func (s *stubClient) SearchPRs(context.Context, string, string) ([]*PR, error) {
 	return nil, nil
 }
@@ -95,7 +98,10 @@ func (s *stubClient) SearchOrgRepos(context.Context, string, string, int) ([]Git
 func (s *stubClient) ListUserRepos(context.Context, string, int) ([]GitHubRepo, error) {
 	return nil, nil
 }
-func (s *stubClient) ListAccessibleRepos(context.Context, string, int) ([]GitHubRepo, error) {
+func (s *stubClient) ListAccessibleRepos(context.Context, int) ([]GitHubRepo, error) {
+	return nil, nil
+}
+func (s *stubClient) ListAccessibleReposPage(context.Context, int) ([]GitHubRepo, error) {
 	return nil, nil
 }
 func (s *stubClient) HasRepositoryAccess(context.Context, string, string) (bool, error) {
@@ -2424,8 +2430,12 @@ type listAccessibleReposClient struct {
 	repos []GitHubRepo
 }
 
-func (c *listAccessibleReposClient) ListAccessibleRepos(_ context.Context, query string, _ int) ([]GitHubRepo, error) {
-	return filterReposByQuery(c.repos, query), nil
+func (c *listAccessibleReposClient) ListAccessibleRepos(_ context.Context, _ int) ([]GitHubRepo, error) {
+	return c.repos, nil
+}
+
+func (c *listAccessibleReposClient) ListAccessibleReposPage(_ context.Context, page int) ([]GitHubRepo, error) {
+	return pageOfRepos(c.repos, page), nil
 }
 
 func TestHandleListAccessibleRepos_OK(t *testing.T) {
@@ -2564,7 +2574,11 @@ type listAccessibleReposErrClient struct {
 	reposErr error
 }
 
-func (c *listAccessibleReposErrClient) ListAccessibleRepos(context.Context, string, int) ([]GitHubRepo, error) {
+func (c *listAccessibleReposErrClient) ListAccessibleRepos(context.Context, int) ([]GitHubRepo, error) {
+	return nil, c.reposErr
+}
+
+func (c *listAccessibleReposErrClient) ListAccessibleReposPage(context.Context, int) ([]GitHubRepo, error) {
 	return nil, c.reposErr
 }
 

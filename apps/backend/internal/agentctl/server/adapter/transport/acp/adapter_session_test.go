@@ -2,9 +2,12 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +32,13 @@ type sessionRequestCaptureAgent struct {
 	releaseClose  chan struct{}
 	closeCalls    chan struct{}
 	loadStarted   chan struct{}
+	resumeStarted chan struct{}
+
+	conn               *acpsdk.AgentSideConnection
+	rawWriter          io.Writer
+	notifyBeforeLoad   func() error
+	notifyBeforeResume func() error
+	rawMu              sync.Mutex
 
 	mu                      sync.Mutex
 	closeStartedOnce        sync.Once
@@ -59,8 +69,8 @@ func (*sessionRequestCaptureAgent) Authenticate(context.Context, acpsdk.Authenti
 	return acpsdk.AuthenticateResponse{}, nil
 }
 
-func (*sessionRequestCaptureAgent) Initialize(context.Context, acpsdk.InitializeRequest) (acpsdk.InitializeResponse, error) {
-	return acpsdk.InitializeResponse{}, nil
+func (*sessionRequestCaptureAgent) Initialize(_ context.Context, req acpsdk.InitializeRequest) (acpsdk.InitializeResponse, error) {
+	return acpsdk.InitializeResponse{ProtocolVersion: req.ProtocolVersion}, nil
 }
 
 func (*sessionRequestCaptureAgent) Logout(context.Context, acpsdk.LogoutRequest) (acpsdk.LogoutResponse, error) {
@@ -264,6 +274,14 @@ func (*sessionRequestCaptureAgent) Prompt(context.Context, acpsdk.PromptRequest)
 
 func (a *sessionRequestCaptureAgent) ResumeSession(_ context.Context, request acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error) {
 	a.resumeRequest = request
+	if a.resumeStarted != nil {
+		close(a.resumeStarted)
+	}
+	if a.notifyBeforeResume != nil {
+		if err := a.notifyBeforeResume(); err != nil {
+			return acpsdk.ResumeSessionResponse{}, err
+		}
+	}
 	return acpsdk.ResumeSessionResponse{}, a.resumeErr
 }
 
@@ -279,6 +297,11 @@ func (a *sessionRequestCaptureAgent) LoadSession(_ context.Context, request acps
 	a.loadRequest = request
 	if a.loadStarted != nil {
 		close(a.loadStarted)
+	}
+	if a.notifyBeforeLoad != nil {
+		if err := a.notifyBeforeLoad(); err != nil {
+			return acpsdk.LoadSessionResponse{}, err
+		}
 	}
 	if a.loadErr != nil {
 		return acpsdk.LoadSessionResponse{}, a.loadErr
@@ -339,15 +362,60 @@ func TestMCPSessionResumeUsesAdvertisedCapabilityAndMCPList(t *testing.T) {
 	}
 }
 
+func TestProjectWorkspaceDirectoriesReachACPSessionTransitions(t *testing.T) {
+	adapter, capture := newSessionRequestCaptureAdapter(t, acpsdk.McpCapabilities{})
+	adapter.capabilities.SessionCapabilities.AdditionalDirectories = &acpsdk.SessionAdditionalDirectoriesCapabilities{}
+	directories := []string{"/projects/123/context", "/repos/api", "/repos/web"}
+
+	if _, err := adapter.NewSessionWithAdditionalDirectories(context.Background(), nil, directories); err != nil {
+		t.Fatalf("NewSessionWithAdditionalDirectories: %v", err)
+	}
+	if !reflect.DeepEqual(capture.newRequest.AdditionalDirectories, directories) {
+		t.Fatalf("session/new additionalDirectories = %v, want %v", capture.newRequest.AdditionalDirectories, directories)
+	}
+
+	if err := adapter.LoadSessionWithAdditionalDirectories(context.Background(), "session-1", nil, directories); err != nil {
+		t.Fatalf("LoadSessionWithAdditionalDirectories: %v", err)
+	}
+	if !reflect.DeepEqual(capture.loadRequest.AdditionalDirectories, directories) {
+		t.Fatalf("session/load additionalDirectories = %v, want %v", capture.loadRequest.AdditionalDirectories, directories)
+	}
+
+	adapter.capabilities.SessionCapabilities.Resume = &acpsdk.SessionResumeCapabilities{}
+	if err := adapter.LoadSessionWithAdditionalDirectories(context.Background(), "session-2", nil, directories); err != nil {
+		t.Fatalf("LoadSessionWithAdditionalDirectories using session/resume: %v", err)
+	}
+	if !reflect.DeepEqual(capture.resumeRequest.AdditionalDirectories, directories) {
+		t.Fatalf("session/resume additionalDirectories = %v, want %v", capture.resumeRequest.AdditionalDirectories, directories)
+	}
+}
+
+func TestProjectWorkspaceDirectoriesRequireAdvertisedCapability(t *testing.T) {
+	adapter, capture := newSessionRequestCaptureAdapter(t, acpsdk.McpCapabilities{})
+	directories := []string{"/projects/123/context"}
+	if _, err := adapter.NewSessionWithAdditionalDirectories(context.Background(), nil, directories); err == nil || !strings.Contains(err.Error(), "does not advertise additionalDirectories") {
+		t.Fatalf("NewSessionWithAdditionalDirectories error = %v, want missing capability error", err)
+	}
+	capture.mu.Lock()
+	calls := capture.sessionCounter
+	capture.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("session/new reached agent without advertised capability (%d sessions)", calls)
+	}
+}
+
 func TestResetSessionInvalidatesPromptOwnership(t *testing.T) {
 	adapter, _ := newSessionRequestCaptureAdapter(t, acpsdk.McpCapabilities{})
 
-	_, owner := newPromptTurnState(context.Background(), 1, false)
-	if err := adapter.acquirePromptTurn(context.Background(), owner, true); err != nil {
+	_, owner := newPromptTurnState(
+		context.Background(), 1,
+	)
+	if err := adapter.acquirePromptTurn(
+		context.Background(), owner,
+	); err != nil {
 		t.Fatalf("acquire original prompt: %v", err)
 	}
 	adapter.toolCallParents["child-1"] = "parent-1"
-	adapter.handoffProtectedToolCalls["parent-1"] = struct{}{}
 
 	type acquireResult struct {
 		turn *promptTurnState
@@ -355,8 +423,12 @@ func TestResetSessionInvalidatesPromptOwnership(t *testing.T) {
 	}
 	waiterDone := make(chan acquireResult, 1)
 	go func() {
-		_, waiter := newPromptTurnState(context.Background(), 0, false)
-		err := adapter.acquirePromptTurn(context.Background(), waiter, false)
+		_, waiter := newPromptTurnState(
+			context.Background(), 0,
+		)
+		err := adapter.acquirePromptTurn(
+			context.Background(), waiter,
+		)
 		waiterDone <- acquireResult{turn: waiter, err: err}
 	}()
 
@@ -380,57 +452,9 @@ func TestResetSessionInvalidatesPromptOwnership(t *testing.T) {
 		t.Fatal("stale pre-reset prompt retained response ownership")
 	}
 	adapter.finishPromptTurn(owner)
-	if len(adapter.toolCallParents) != 0 || len(adapter.handoffProtectedToolCalls) != 0 {
-		t.Fatal("reset retained stale prompt handoff tool ownership")
+	if len(adapter.toolCallParents) != 0 {
+		t.Fatal("reset retained stale tool lineage")
 	}
-}
-
-func TestResetSessionCannotInvalidateInheritedPromptOwnership(t *testing.T) {
-	adapter, capture := newSessionRequestCaptureAdapter(t, acpsdk.McpCapabilities{})
-	capture.newStarted = make(chan struct{})
-	capture.releaseNew = make(chan struct{})
-
-	_, owner := newPromptTurnState(context.Background(), 1, true)
-	if err := adapter.acquirePromptTurn(context.Background(), owner, true); err != nil {
-		t.Fatalf("acquire original prompt: %v", err)
-	}
-	if !adapter.markPromptHandoff("session-1", 1) {
-		t.Fatal("original prompt did not accept handoff")
-	}
-
-	resetDone := make(chan error, 1)
-	go func() {
-		_, err := adapter.ResetSession(context.Background(), nil)
-		resetDone <- err
-	}()
-	select {
-	case <-capture.newStarted:
-	case <-time.After(time.Second):
-		t.Fatal("reset did not reach provider session creation")
-	}
-
-	_, successor := newPromptTurnState(context.Background(), 2, true)
-	if err := adapter.acquirePromptTurn(context.Background(), successor, true); err != nil {
-		t.Fatalf("successor did not inherit prompt ownership: %v", err)
-	}
-	close(capture.releaseNew)
-	select {
-	case err := <-resetDone:
-		if err != nil {
-			t.Fatalf("ResetSession: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("reset did not complete")
-	}
-
-	if !adapter.claimPromptTurnCompletion(successor) {
-		t.Fatal("reset invalidated the inherited successor prompt")
-	}
-	if adapter.claimPromptTurnCompletion(owner) {
-		t.Fatal("transferred predecessor reclaimed completion ownership")
-	}
-	adapter.finishPromptTurn(owner)
-	adapter.finishPromptTurn(successor)
 }
 
 func TestResetSessionClosesSupersededSessionWhenAdvertised(t *testing.T) {
@@ -768,9 +792,9 @@ func newSessionRequestCaptureAdapter(t *testing.T, capabilities acpsdk.McpCapabi
 	t.Helper()
 	clientToAgentReader, clientToAgentWriter := io.Pipe()
 	agentToClientReader, agentToClientWriter := io.Pipe()
-	capture := &sessionRequestCaptureAgent{}
+	capture := &sessionRequestCaptureAgent{rawWriter: agentToClientWriter}
 	clientConnection := acpsdk.NewClientSideConnection(acpclient.NewClient(), clientToAgentWriter, agentToClientReader)
-	_ = acpsdk.NewAgentSideConnection(capture, agentToClientWriter, clientToAgentReader)
+	capture.conn = acpsdk.NewAgentSideConnection(capture, agentToClientWriter, clientToAgentReader)
 
 	t.Cleanup(func() {
 		_ = clientToAgentWriter.Close()
@@ -806,4 +830,38 @@ func assertCapturedKandevTransport(t *testing.T, servers []acpsdk.McpServer, wan
 	default:
 		t.Fatalf("unknown transport %q", wantType)
 	}
+}
+
+// sendNativeWarning writes one vendor session.warning frame through the same
+// agent-side connection before the pending session RPC response.
+func (a *sessionRequestCaptureAgent) sendNativeWarning(sessionID, message string) error {
+	encoded, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  copilotSessionEventMethod,
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"type":      copilotNativeTypeWarning,
+			"data": map[string]any{
+				"warningType": copilotWarningTypeSkillBudget,
+				"message":     message,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	a.rawMu.Lock()
+	defer a.rawMu.Unlock()
+	_, err = a.rawWriter.Write(append(encoded, '\n'))
+	return err
+}
+
+func (a *sessionRequestCaptureAgent) sendWarningPair(sessionID, message string) error {
+	if err := a.sendNativeWarning(sessionID, message); err != nil {
+		return err
+	}
+	return a.conn.SessionUpdate(context.Background(), acpsdk.SessionNotification{
+		SessionId: acpsdk.SessionId(sessionID),
+		Update:    acpsdk.UpdateAgentMessageText("Warning: " + message),
+	})
 }

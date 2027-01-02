@@ -1,9 +1,11 @@
 import { devices, expect } from "@playwright/test";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { backendFixture as test } from "../../fixtures/backend";
 import { login, setupAdmin } from "../../helpers/auth";
 import {
   createMember,
+  BACKUPS_ROUTE,
   createSnapshotAsAdmin,
   DATA_STORAGE_ROUTE,
   expectMemberApiGating,
@@ -24,6 +26,7 @@ import {
  */
 test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
   let snapshotName = "";
+  let automaticSnapshotPath = "";
 
   test.beforeAll(async ({ backend, browser }) => {
     await backend.restart({
@@ -37,11 +40,28 @@ test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
     await setupAdmin(adminContext, backend.baseUrl, GATING_ADMIN);
     await login(adminContext, backend.baseUrl, GATING_ADMIN);
     await createMember(adminContext, backend.baseUrl);
-    snapshotName = await createSnapshotAsAdmin(adminContext, backend.baseUrl);
+    const manualSnapshotName = await createSnapshotAsAdmin(adminContext, backend.baseUrl);
+    const databaseResponse = await adminContext.request.get(
+      `${backend.baseUrl}/api/v1/system/database`,
+    );
+    expect(databaseResponse.ok()).toBe(true);
+    const database = (await databaseResponse.json()) as { path?: string };
+    expect(database.path).toBeTruthy();
+    const backupDir = path.resolve(path.dirname(database.path!), "backups");
+    snapshotName = `kandev-v0.1.0-${new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace(/\.\d{3}Z$/, "Z")}.db`;
+    automaticSnapshotPath = path.join(backupDir, snapshotName);
+    await fs.rename(path.join(backupDir, manualSnapshotName), automaticSnapshotPath);
     await adminContext.close();
   });
 
   test.afterAll(async ({ backend }) => {
+    if (automaticSnapshotPath) {
+      await fs.rm(automaticSnapshotPath, { force: true });
+      automaticSnapshotPath = "";
+    }
     await backend.restart();
   });
 
@@ -62,20 +82,21 @@ test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
     expect((await page.viewportSize())?.width).toBe(393);
     await page.goto(DATA_STORAGE_ROUTE);
 
+    await expect(page.getByTestId("database-cleanup-card")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("database-cleanup-member-note")).toBeVisible();
+    for (const id of [
+      "database-cleanup-analyze",
+      "database-cleanup-review",
+      "cleanup-schedule-open",
+    ]) {
+      await expect(page.getByTestId(id)).toHaveCount(0);
+    }
+
+    await page.goto(BACKUPS_ROUTE);
     await expect(page.getByTestId("system-backups-name").first()).toHaveText(snapshotName, {
       timeout: 15_000,
     });
     await expect(page.getByTestId("system-backups-admin-only")).toBeVisible();
-    await expect(page.getByTestId("tool-payload-retention-card")).toBeVisible();
-    for (const id of [
-      "tool-payload-enabled",
-      "tool-payload-age",
-      "tool-payload-unit",
-      "tool-payload-analyze",
-      "tool-payload-run",
-    ]) {
-      await expect(page.getByTestId(id)).toBeDisabled();
-    }
     await expect(page.getByTestId("system-backups-create")).toHaveCount(0);
     await expect(page.getByTestId("system-backups-download")).toHaveCount(0);
     await expect(page.getByTestId("system-backups-restore")).toHaveCount(0);
@@ -84,7 +105,7 @@ test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
     await page.goto(STORAGE_ROUTE);
     const analyze = page.getByTestId("storage-analyze");
     await expect(analyze).toBeDisabled();
-    await expect(page.getByTestId("storage-run-now")).toBeDisabled();
+    await expect(page.getByTestId("storage-review-open")).toBeDisabled();
 
     // The reason must stay reachable by touch rather than hover-only: the
     // disabled control keeps a touch-sized target so its tooltip trigger is
@@ -105,6 +126,7 @@ test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
     await ctx.close();
   });
 
+  // @covers AC-PLATFORM-SQLITE-SNAPSHOT-001.6
   test("an admin still gets every control across both pages on a phone", async ({
     browser,
     backend,
@@ -118,9 +140,18 @@ test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
     const page = await ctx.newPage();
     expect((await page.viewportSize())?.width).toBe(393);
     await page.goto(DATA_STORAGE_ROUTE);
+    await expect(page.getByTestId("database-cleanup-analyze")).toBeEnabled({ timeout: 15_000 });
+    await expect(page.getByTestId("cleanup-schedule-open")).toBeEnabled();
 
+    await page.goto(BACKUPS_ROUTE);
     await expect(page.getByTestId("system-backups-create")).toBeVisible({ timeout: 15_000 });
     const row = page.getByTestId("system-backups-row").first();
+    const tableViewport = page.getByTestId("system-backups-table").locator("xpath=..");
+    const tableWidth = await tableViewport.evaluate((element) => ({
+      client: element.clientWidth,
+      scroll: element.scrollWidth,
+    }));
+    expect(tableWidth.scroll).toBeLessThanOrEqual(tableWidth.client * 2);
     await expect(row.getByTestId("system-backups-delete")).toBeVisible();
     for (const testId of [
       "system-backups-download",
@@ -128,15 +159,30 @@ test.describe.serial("Data & Logs and Storage member gating (mobile)", () => {
       "system-backups-delete",
     ]) {
       const action = row.getByTestId(testId);
+      await action.scrollIntoViewIfNeeded();
       await expect(action).toBeVisible();
       const box = await action.boundingBox();
       expect(box).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(393);
       expect(box!.width).toBeGreaterThanOrEqual(44);
       expect(box!.height).toBeGreaterThanOrEqual(44);
+      const hit = await page.evaluate(
+        ({ testId: targetId, x, y }) => {
+          const element = document.elementFromPoint(x, y);
+          return Boolean(element?.closest(`[data-testid="${targetId}"]`));
+        },
+        { testId, x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 },
+      );
+      expect(hit).toBe(true);
     }
+    await row.getByTestId("system-backups-restore").tap();
+    await expect(page.getByTestId("system-restore-dialog")).toBeVisible();
+    await page.getByTestId("system-restore-cancel").tap();
+    await expect(page.getByTestId("system-restore-dialog")).not.toBeVisible();
     await expect(page.getByTestId("system-backups-admin-only")).toHaveCount(0);
-    await expect(page.getByTestId("tool-payload-analyze")).toBeEnabled();
-    await expect(page.getByTestId("tool-payload-enabled")).toBeEnabled();
+    const proofPath = process.env.KANDEV_BACKUP_CAPTURE_PATH;
+    if (proofPath) await page.screenshot({ path: proofPath });
     await page.goto(STORAGE_ROUTE);
     await expect(page.getByTestId("storage-analyze")).toBeEnabled();
 

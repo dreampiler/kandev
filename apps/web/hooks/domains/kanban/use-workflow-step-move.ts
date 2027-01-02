@@ -81,6 +81,7 @@ type UseWorkflowStepMoveResult = {
   handleMove: (
     stepId: string,
     entryOptions?: WorkflowMoveEntryOptions,
+    stepAgentProfileId?: string,
     completionOverride?: TaskCompletionMoveOverride,
   ) => Promise<boolean>;
 };
@@ -155,6 +156,7 @@ function useWorkflowStepMoveFocus({
           updatedAt: response.task?.updated_at,
           workflowStepId: response.task?.workflow_step_id,
           entryIdentity: response.workflow_entry_identity,
+          focusDisposition: response.workflow_focus_disposition,
         });
       } finally {
         if (activeFocusRequestIdRef.current === requestId) {
@@ -255,6 +257,7 @@ export function useWorkflowStepMove({
     async (
       stepId: string,
       entryOptions?: WorkflowMoveEntryOptions,
+      stepAgentProfileId?: string,
       completionOverride?: TaskCompletionMoveOverride,
     ): Promise<boolean> => {
       if (!taskId || !workflowId) return false;
@@ -281,6 +284,9 @@ export function useWorkflowStepMove({
           workflow_step_id: stepId,
           position: 0,
           entry_options: entryOptions,
+          ...(stepAgentProfileId !== undefined
+            ? { step_agent_profile_id: stepAgentProfileId }
+            : {}),
           completion_override: completionOverride,
         });
         if (requestId === moveRequestRef.current) focus.commitFocus(focusRequestId, response);
@@ -296,7 +302,7 @@ export function useWorkflowStepMove({
         } else {
           priorMoveTargetsRef.current.delete(requestId);
         }
-        return false;
+        throw err;
       } finally {
         if (requestId === moveRequestRef.current) setMovingToStepId(null);
       }

@@ -32,6 +32,8 @@ import { MonitorMessage } from "@/components/task/chat/messages/monitor-message"
 import { ContextCompactionMessage } from "@/components/task/chat/messages/context-compaction-message";
 import { AgentPlanMessage } from "@/components/task/chat/messages/agent-plan-message";
 import { ActionMessage } from "@/components/task/chat/messages/action-message";
+import { AutomaticHandoffRow } from "@/components/task/chat/messages/automatic-handoff-row";
+import { readAutomaticHandoff } from "@/lib/automatic-handoff";
 import { SessionRecoveryNotice } from "@/components/task/chat/messages/session-recovery-notice";
 import {
   KandevToolMessage,
@@ -52,6 +54,8 @@ type AdapterContext = {
   onScrollToMessage?: (messageId: string) => void;
   isTurnActive?: boolean;
   isContainingTurnActive?: boolean;
+  activityOutcomeStatus?: string;
+  pairedExecutionMessage?: Message;
 };
 
 /**
@@ -230,14 +234,16 @@ function ClarificationRequestMessageAdapter({
   const lateAnswer = useLateClarificationMessage(comment);
   const sessionMessages = useAppStore(
     useCallback(
-      (state) => state.messages.bySession[comment.session_id] ?? [],
+      (state) =>
+        state.messages.timelineBySession?.[comment.session_id]?.readerMessages ??
+        state.messages.bySession[comment.session_id],
       [comment.session_id],
     ),
   );
   const bundle = useMemo(() => {
     const pendingId = (comment.metadata as { pending_id?: string } | undefined)?.pending_id;
     if (!pendingId) return [comment];
-    const matching = sessionMessages.filter(
+    const matching = (sessionMessages ?? []).filter(
       (message) =>
         message.type === "clarification_request" &&
         (message.metadata as { pending_id?: string } | undefined)?.pending_id === pendingId,
@@ -264,6 +270,13 @@ const adapters: MessageAdapter[] = [
       (comment.metadata as { kind?: unknown } | undefined)?.kind ===
         "session_restored_after_interruption",
     render: () => <SessionRecoveryNotice />,
+  },
+  {
+    matches: (comment) =>
+      comment.type === "status" &&
+      (comment.metadata as { kind?: unknown } | undefined)?.kind ===
+        "session_restored_delivery_record_replaced",
+    render: () => <SessionRecoveryNotice messageKey="task:sessionRestoredDeliveryRecordReplaced" />,
   },
   {
     matches: (comment) =>
@@ -319,7 +332,12 @@ const adapters: MessageAdapter[] = [
   {
     matches: (comment) => comment.type === "tool_execute",
     render: (comment, ctx) => (
-      <ToolExecuteMessage comment={comment} worktreePath={ctx.worktreePath} />
+      <ToolExecuteMessage
+        comment={comment}
+        worktreePath={ctx.worktreePath}
+        activityOutcomeStatus={ctx.activityOutcomeStatus}
+        pairedExecutionMessage={ctx.pairedExecutionMessage}
+      />
     ),
   },
   {
@@ -371,24 +389,11 @@ const adapters: MessageAdapter[] = [
       const childMessages = toolCallId
         ? (ctx.childrenByParentToolCallId?.get(toolCallId) ?? [])
         : [];
-
-      // Create a render function for child messages
-      const renderChild = (child: Message) => {
-        // Recursively use MessageRenderer for children (without subagent nesting)
-        const childCtx = { ...ctx, childrenByParentToolCallId: undefined };
-        const adapter =
-          adapters.find((entry) => entry.matches(child, childCtx)) ?? adapters[adapters.length - 1];
-        return adapter.render(child, childCtx);
-      };
-
       return (
         <ToolSubagentMessage
           comment={comment}
           childMessages={childMessages}
           isContainingTurnActive={ctx.isContainingTurnActive}
-          worktreePath={ctx.worktreePath}
-          onOpenFile={ctx.onOpenFile}
-          renderChild={renderChild}
         />
       );
     },
@@ -431,6 +436,10 @@ const adapters: MessageAdapter[] = [
     },
   },
   {
+    matches: (comment) => readAutomaticHandoff(comment.metadata) !== null,
+    render: (comment) => <AutomaticHandoffRow comment={comment} />,
+  },
+  {
     matches: (comment) => {
       const meta = comment.metadata as Record<string, unknown> | undefined;
       const hasActions = Array.isArray(meta?.actions) && meta.actions.length > 0;
@@ -445,7 +454,9 @@ const adapters: MessageAdapter[] = [
   {
     matches: (comment) =>
       comment.type === "error" || comment.type === "status" || comment.type === "progress",
-    render: (comment) => <StatusMessage comment={comment} />,
+    render: (comment, ctx) => (
+      <StatusMessage comment={comment} onScrollToMessage={ctx.onScrollToMessage} />
+    ),
   },
   {
     // Standalone permission requests (no matching tool call)
@@ -534,6 +545,8 @@ type MessageRendererProps = {
   onScrollToMessage?: (messageId: string) => void;
   isTurnActive?: boolean;
   isContainingTurnActive?: boolean;
+  activityOutcomeStatus?: string;
+  pairedExecutionMessage?: Message;
 };
 
 export const MessageRenderer = memo(function MessageRenderer({
@@ -548,6 +561,8 @@ export const MessageRenderer = memo(function MessageRenderer({
   onScrollToMessage,
   isTurnActive = false,
   isContainingTurnActive = false,
+  activityOutcomeStatus,
+  pairedExecutionMessage,
 }: MessageRendererProps) {
   if (isDismissedGitPushErrorMessage(comment)) return null;
 
@@ -562,6 +577,8 @@ export const MessageRenderer = memo(function MessageRenderer({
     onScrollToMessage,
     isTurnActive,
     isContainingTurnActive,
+    activityOutcomeStatus,
+    pairedExecutionMessage,
   };
   const adapter =
     adapters.find((entry) => entry.matches(comment, ctx)) ?? adapters[adapters.length - 1];

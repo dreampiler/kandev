@@ -2,6 +2,7 @@ package models
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -220,7 +221,9 @@ type StepDefinition struct {
 	// this step's ordinary on_turn_complete actions.
 	CancelTriggersTurnComplete bool `json:"cancel_triggers_turn_complete,omitempty" yaml:"cancel_triggers_turn_complete,omitempty"`
 	// CompleteTaskOnEnter marks the final step as completing its task on entry.
-	CompleteTaskOnEnter bool `json:"complete_task_on_enter" yaml:"complete_task_on_enter"`
+	CompleteTaskOnEnter  bool                  `json:"complete_task_on_enter" yaml:"complete_task_on_enter"`
+	CompletionConditions *CompletionConditions `json:"completion_conditions,omitempty" yaml:"completion_conditions,omitempty"`
+	EarlyStop            *EarlyStopPolicy      `json:"early_stop,omitempty" yaml:"early_stop,omitempty"`
 }
 
 // WorkflowStep represents a step in a workflow
@@ -259,7 +262,11 @@ type WorkflowStep struct {
 	// this step's ordinary on_turn_complete actions.
 	CancelTriggersTurnComplete bool `json:"cancel_triggers_turn_complete"`
 	// CompleteTaskOnEnter marks the final step as completing its task on entry.
-	CompleteTaskOnEnter bool `json:"complete_task_on_enter"`
+	CompleteTaskOnEnter     bool                  `json:"complete_task_on_enter"`
+	CompletionConditions    *CompletionConditions `json:"completion_conditions,omitempty"`
+	CompletionConditionsSet bool                  `json:"-"`
+	EarlyStop               *EarlyStopPolicy      `json:"early_stop,omitempty"`
+	EarlyStopSet            bool                  `json:"-"`
 	// OrderRevision is bumped by ReorderStepTasks (AC-TASKS-KANBAN-TASK-
 	// REORDERING-001.25/.37) each time this step's task order changes. A
 	// consumer that records the value it last saw can reject a WS event
@@ -480,12 +487,8 @@ func CollectStepEventReferences(events StepEvents) StepEventReferences {
 			refs.addStep(a.Config)
 		}
 	}
-	for _, actions := range [][]GenericAction{
-		events.OnComment, events.OnBlockerResolved, events.OnChildrenCompleted,
-		events.OnApprovalResolved, events.OnHeartbeat, events.OnBudgetAlert, events.OnAgentError,
-		events.OnPRMerged, events.OnPRClosed,
-	} {
-		for _, a := range actions {
+	for _, actions := range events.genericActionLists() {
+		for _, a := range *actions {
 			switch a.Type {
 			case GenericActionMoveToStep:
 				refs.addStep(a.Config)
@@ -495,6 +498,31 @@ func CollectStepEventReferences(events StepEvents) StepEventReferences {
 		}
 	}
 	return refs
+}
+
+func (events *StepEvents) genericActionLists() []*[]GenericAction {
+	return []*[]GenericAction{
+		&events.OnComment, &events.OnBlockerResolved, &events.OnChildrenCompleted,
+		&events.OnApprovalResolved, &events.OnHeartbeat, &events.OnBudgetAlert, &events.OnAgentError,
+		&events.OnPRMerged, &events.OnPRClosed,
+	}
+}
+
+// OmitStepEventTaskTargets copies events without queue actions targeting the given tasks.
+func OmitStepEventTaskTargets(events StepEvents, omittedIDs map[string]struct{}) StepEvents {
+	omit := func(config map[string]any) bool {
+		_, found := omittedIDs[configID(config, "task_id")]
+		return found
+	}
+	events.OnEnter = slices.DeleteFunc(slices.Clone(events.OnEnter), func(action OnEnterAction) bool {
+		return action.Type == OnEnterQueueRun && omit(action.Config)
+	})
+	for _, actions := range events.genericActionLists() {
+		*actions = slices.DeleteFunc(slices.Clone(*actions), func(action GenericAction) bool {
+			return action.Type == GenericActionQueueRun && omit(action.Config)
+		})
+	}
+	return events
 }
 
 func (r *StepEventReferences) addStep(config map[string]any) {

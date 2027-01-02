@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import type { Page, Response } from "@playwright/test";
 import { expect } from "@playwright/test";
 import { test } from "../../fixtures/test-base";
@@ -152,6 +153,15 @@ test("ignores brief crossings of sidebar PR icons", async ({ testPage, apiClient
       mergeable_state: "clean",
     });
   }
+
+  // Keep the compact sidebar projections but start both tooltips without full PR records.
+  await testPage.route("**/api/v1/github/task-prs?workspace_id=*", async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    delete snapshot.task_prs[crossedTask.task_id];
+    delete snapshot.task_prs[deliberateTask.task_id];
+    await route.fulfill({ response, json: snapshot });
+  });
 
   const requests = new Map<string, number>([
     [crossedTask.task_id, 0],
@@ -435,13 +445,17 @@ test.describe("inactive task PR summary hydration", () => {
     await expect(icon).toBeFocused();
 
     await testPage.setViewportSize({ width: 767, height: 600 });
-    await testPage.getByTestId("mobile-task-picker-trigger").click();
+    await openPhoneTaskSwitcher(testPage, "click");
     const picker = testPage.getByRole("dialog", { name: "Tasks" });
     const narrowRow = picker.locator(`[data-task-row-id="${targetTask.task_id}"]`);
     const narrowIcon = narrowRow.getByTestId(`pr-task-icon-${targetTask.task_id}`);
     await waitForFiniteAnimations(picker);
     await narrowIcon.hover();
     await expectVisibleTooltipInsideViewport(testPage);
+    await testPage.locator('[data-slot="drawer-overlay"]:visible').click({
+      position: { x: 12, y: 12 },
+    });
+    await expect(picker).toBeHidden();
     await testPage.setViewportSize({ width: 768, height: 600 });
     await testPage.reload();
     await session.waitForLoad();
@@ -523,7 +537,7 @@ test.describe("inactive task PR summary hydration", () => {
     await expect(targetRow).toBeVisible({ timeout: 15_000 });
     const icon = targetRow.getByTestId(`pr-task-icon-${targetTask.task_id}`);
     await expect(icon).toBeVisible({ timeout: 15_000 });
-    await expect(icon).toHaveAttribute("data-pr-state", "Open");
+    await expect(icon).toHaveAttribute("data-pr-state", "open");
     await expect(icon).toHaveAttribute("data-pr-count", "1");
     await expect(icon).not.toHaveAttribute("data-pr-ready-to-merge");
     await expect(icon).toHaveClass(/text-yellow-500/);

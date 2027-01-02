@@ -1,5 +1,6 @@
 import { buildSessionModelsState } from "@/lib/state/slices/session-runtime/model-hydration";
 import { resolveTaskRoute } from "@/lib/routing/resolve-task-route";
+import { resolveEntrySessionId } from "@/lib/session/entry-session";
 import {
   listWorkflowSteps,
   fetchTask,
@@ -101,6 +102,7 @@ type BuildSessionPageStateParams = {
   workflowSteps?: Awaited<ReturnType<typeof listWorkflowSteps>>;
   agents?: Awaited<ReturnType<typeof listAgents>>;
   repositories?: Awaited<ReturnType<typeof listRepositories>>["repositories"];
+  repositoryInventoryRevision?: number;
   allSessions: TaskSession[];
   // Full session payload (with agent_profile_snapshot) for the active sessionId,
   // when available. The list endpoint returns lightweight summaries without the
@@ -139,7 +141,7 @@ function buildSessionPageState(p: BuildSessionPageStateParams) {
       kanban: {
         workflowId: task.workflow_id ?? "",
         steps: value.steps.map(workflowStepToState),
-        tasks: [toKanbanTask(task)],
+        tasks: [toKanbanTask(task, { defaultProjection: "full" })],
         isLoading: false,
         taskCoverage: {
           workspace_id: task.workspace_id,
@@ -188,6 +190,9 @@ function buildResourceState(p: BuildSessionPageStateParams) {
         itemsByWorkspaceId: { [task.workspace_id]: value },
         loadingByWorkspaceId: { [task.workspace_id]: false },
         loadedByWorkspaceId: { [task.workspace_id]: true },
+        ...(p.repositoryInventoryRevision === undefined
+          ? {}
+          : { revisionByWorkspaceId: { [task.workspace_id]: p.repositoryInventoryRevision } }),
       },
     })),
     ...(repositories
@@ -380,22 +385,26 @@ function resolveTaskSessionId(
   task: Task,
   allSessionsResponse: Awaited<ReturnType<typeof listTaskSessions>>,
   requestedSessionId?: string,
+  lastFocusedSessionId?: string,
 ) {
   const sessions = allSessionsResponse.sessions ?? [];
   const ownedSessions = sessions.filter((session) => session.task_id === task.id);
-  const requestedSession = requestedSessionId
-    ? ownedSessions.find((session) => session.id === requestedSessionId)
-    : undefined;
-  const primarySession = task.primary_session_id
-    ? ownedSessions.find((session) => session.id === task.primary_session_id)
-    : undefined;
-  return requestedSession?.id ?? primarySession?.id ?? ownedSessions[0]?.id ?? null;
+  return resolveEntrySessionId(ownedSessions, {
+    taskId: task.id,
+    explicitSessionId: requestedSessionId,
+    rememberedSessionId: lastFocusedSessionId,
+    primarySessionId: task.primary_session_id,
+  });
 }
 
-/** Builds task identity and lightweight session state before optional resources settle. */
+/**
+ * Builds task identity and lightweight session state before optional resources settle.
+ * `lastFocusedSessionId` is only a preference, so an unavailable list cannot admit it.
+ */
 export function buildTaskNavigationShellData(
   identity: TaskNavigationIdentity,
   requestedSessionId?: string,
+  lastFocusedSessionId?: string,
 ): FetchedSessionData {
   const { task, allSessionsResponse } = identity;
   const allSessions = (allSessionsResponse.sessions ?? []).filter(
@@ -403,7 +412,7 @@ export function buildTaskNavigationShellData(
   );
   const sessionId = identity.sessionListUnavailable
     ? (requestedSessionId ?? task.primary_session_id ?? null)
-    : resolveTaskSessionId(task, allSessionsResponse, requestedSessionId);
+    : resolveTaskSessionId(task, allSessionsResponse, requestedSessionId, lastFocusedSessionId);
   return {
     task,
     sessionId,
@@ -518,7 +527,7 @@ async function fetchTaskDataOnly(
   const allSessions = allSessionsResponse.sessions ?? [];
   const workflowStepsValue = optionalValue(workflowSteps);
   const agentsValue = optionalValue(agents);
-  const repositories = optionalValue(repositoriesResponse)?.repositories;
+  const { repositories, revision } = optionalValue(repositoriesResponse) ?? {};
   const workspaces = optionalValue(workspacesResponse)?.workspaces;
   const workflows = optionalValue(workflowsResponse)?.workflows;
 
@@ -528,6 +537,7 @@ async function fetchTaskDataOnly(
     workflowSteps: workflowStepsValue,
     agents: agentsValue,
     repositories,
+    repositoryInventoryRevision: store ? revision : undefined,
     allSessions,
     activeSession: null,
     workspaces,
@@ -583,13 +593,15 @@ async function fetchSessionDataFromTask(
     optionalHydration.load("terminals", () =>
       sessionEnvId ? fetchTerminals(task.id, sessionEnvId) : Promise.resolve([]),
     ),
-    optionalHydration.load("messages", () =>
-      listTaskSessionMessages(
-        sessionId,
-        { limit: 50, sort: "desc", include_turns: true },
-        { cache: "no-store" },
-      ),
-    ),
+    store
+      ? undefined
+      : optionalHydration.load("messages", () =>
+          listTaskSessionMessages(
+            sessionId,
+            { limit: 50, sort: "desc", include_turns: true },
+            { cache: "no-store" },
+          ),
+        ),
     activeSessionResponse,
   ]);
   const [
@@ -607,17 +619,12 @@ async function fetchSessionDataFromTask(
   const allSessions = allSessionsResponse.sessions ?? [];
   const workflowStepsValue = optionalValue(workflowSteps);
   const agentsValue = optionalValue(agents);
-  const repositories = optionalValue(repositoriesResponse)?.repositories;
+  const { repositories, revision } = optionalValue(repositoriesResponse) ?? {};
   const workspaces = optionalValue(workspacesResponse)?.workspaces;
   const workflows = optionalValue(workflowsResponse)?.workflows;
   const terminals = optionalValue(terminalsResponse) ?? [];
-  const messages = optionalValue(messagesResponse);
+  const history = await resolveBootHistory(sessionId, messagesResponse, optionalHydration);
   const activeSession = optionalValue(activeSessionResult)?.session ?? null;
-  const { turns, turnCoverage } = await resolveMessageTurnWindow(
-    sessionId,
-    messages,
-    optionalHydration,
-  );
   optionalHydration.complete();
 
   const initialTerminals: Terminal[] = hydrateSessionTerminals(terminals);
@@ -628,34 +635,37 @@ async function fetchSessionDataFromTask(
     workflowSteps: workflowStepsValue,
     agents: agentsValue,
     repositories,
+    repositoryInventoryRevision: store ? revision : undefined,
     allSessions,
     activeSession,
     workspaces,
     workflows,
-    turns,
-    turnCoverage,
+    ...history,
     userSettingsResponse: optionalValue(userSettingsResponse),
-    messagesResponse: messages,
   });
 
   return { task, sessionId, initialState, initialTerminals };
 }
 
-async function resolveMessageTurnWindow(
+async function resolveBootHistory(
   sessionId: string,
-  messages: ListMessagesResponse | undefined,
+  response: OptionalHydrationResult<ListMessagesResponse> | undefined,
   optionalHydration: ReturnType<typeof beginOptionalHydration>,
-): Promise<{
-  turns?: ListMessagesResponse["turns"];
-  turnCoverage?: MessageTurnCoverage;
-}> {
+): Promise<Pick<BuildSessionPageStateParams, "messagesResponse" | "turns" | "turnCoverage">> {
+  if (!response) return {};
+  const messages = optionalValue(response);
+  if (messages?.has_more) return {};
   if (messages?.turn_coverage) {
-    return { turns: messages.turns, turnCoverage: messages.turn_coverage };
+    return {
+      messagesResponse: messages,
+      turns: messages.turns,
+      turnCoverage: messages.turn_coverage,
+    };
   }
   const turnsResponse = await optionalHydration.load("session turns", () =>
     listSessionTurns(sessionId, { cache: "no-store" }),
   );
-  return { turns: optionalValue(turnsResponse)?.turns };
+  return { messagesResponse: messages, turns: optionalValue(turnsResponse)?.turns };
 }
 
 /** Returns the repositories seeded for a task's workspace, or [] when absent. */

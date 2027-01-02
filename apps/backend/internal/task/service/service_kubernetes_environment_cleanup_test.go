@@ -60,3 +60,33 @@ func TestKubernetesRetainedEnvironmentBlocksExecutorDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, retained)
 }
+
+type sandboxResetDestroyer struct {
+	kubernetesEnvironmentDestroyer
+	reset bool
+}
+
+func (d *sandboxResetDestroyer) ResetKubernetesSandbox(context.Context, *models.TaskEnvironment) error {
+	d.reset = true
+	return d.err
+}
+
+func TestResetKubernetesSandboxPreservesEnvironment(t *testing.T) {
+	env := &models.TaskEnvironment{ID: "env", TaskID: "task", ExecutorType: "k8s"}
+	repo := &kubernetesInventoryEnvRepo{stubEnvRepo: stubEnvRepo{env: env}, inventory: &models.KubernetesEnvironment{EnvironmentID: "env", TaskID: "task", Metadata: map[string]any{"kubernetes_sandbox_root_kind": "Sandbox"}}}
+	svc := newResetTestService(t, &repo.stubEnvRepo)
+	svc.taskEnvironments = repo
+	destroyer := &sandboxResetDestroyer{}
+	svc.SetEnvironmentDestroyer(destroyer)
+	svc.SetSessionRunningChecker(&stubRunningChecker{})
+	require.NoError(t, svc.ResetTaskEnvironment(context.Background(), "task", ResetOptions{}))
+	require.True(t, destroyer.reset)
+	require.Empty(t, destroyer.deleted)
+	require.False(t, repo.deleted)
+	require.Equal(t, []string{"env"}, repo.recordsCleared, "the kept environment no longer matches its launch records")
+
+	repo.recordsCleared, repo.resetReleased = nil, ""
+	destroyer.err = errors.New("suspend timed out")
+	require.Error(t, svc.ResetTaskEnvironment(context.Background(), "task", ResetOptions{}))
+	require.Empty(t, repo.recordsCleared, "a failed reset keeps its launch records")
+}

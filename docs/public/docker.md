@@ -15,7 +15,8 @@ For Kubernetes, see [Kubernetes](k8s.md). For executor profiles, see [Executors]
 
 ## Quick start
 
-Bind to host loopback unless an authenticated reverse proxy protects the service:
+The official image listens on `0.0.0.0` inside the container by default. Publish
+the port on the host loopback address for local access.
 
 ```bash
 docker volume create kandev-data
@@ -361,13 +362,13 @@ Mounting `/var/run/docker.sock` into the Kandev service container is **not by it
 - per-execution directories under the control plane's Kandev home;
 - a local clone source in the filesystem-URL case.
 
-The Docker daemon resolves those paths on the daemon host, not inside the Kandev container. A named `/data` volume and the image's `/app/...` helper therefore do not automatically exist at matching host paths. The current Docker executor also selects a Linux/amd64 helper unconditionally, so the agent container must be Linux/amd64-compatible (native or correctly emulated).
+The Docker daemon resolves those paths on the daemon host, not inside the Kandev container. A named `/data` volume and the image's `/app/...` helper therefore do not automatically exist at matching host paths. The Docker executor selects the Linux/arm64 helper for an ARM64 agent image and the Linux/amd64 helper otherwise, so the daemon must be able to run the image (natively or with correct emulation).
 
 For reliable Local Docker execution, run the Kandev control plane on the Docker host. Alternatively, build a custom deployment that mirrors every required source at identical absolute host/container paths and test cleanup, architecture, permissions, and upgrades. This advanced layout has no supplied Compose or Kubernetes manifest. Use SSH or Sprites when the control plane itself must remain containerized.
 
 Giving Kandev a Docker socket or daemon API grants near-root control of that host. Protect the endpoint, never expose an unauthenticated TCP daemon, and do not give untrusted Kandev users profile-build access.
 
-Remote Docker profiles are not a workaround: that executor runtime is currently unimplemented.
+Remote Docker profiles are supported: they use an SSH connection to a daemon host and deliver agent credentials through the Docker Engine API instead of bind-mounting a controller directory. The controller login, the daemon's SSH login, and the task container's agent login are different identities. Choose **Kandev managed** under [Remote Credentials](executors.md#remote-credentials) to copy selected agent credentials into the container, or **Use remote host credentials** to reuse the container image's existing login. Keep the Docker socket and daemon API restricted; see the [Remote Docker executor](executors.md#remote-docker) for transport and trust details.
 
 ## Health and observability
 

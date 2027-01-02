@@ -26,6 +26,7 @@ The task carries the outcome through the workflow. The repository and session pr
 
 **Create and start tasks**
 
+- [Create an Agent Project](#create-an-agent-project)
 - [Prepare a workspace](#prepare-a-workspace)
 - [Clone a workspace](#clone-a-workspace)
 - [Create a task](#create-a-task)
@@ -51,7 +52,7 @@ The task carries the outcome through the workflow. The repository and session pr
 
 ## Manage forwarded ports
 
-On a phone, open **Panels** in the session's bottom dock and choose **Port
+On a phone, open **Views** in the task header and choose **Port
 forwarding**. The port manager opens in a bottom drawer without changing your
 selected session panel. On desktop, enable **Port forwarding** from the task's
 `+` menu, then use the network control in the task header. Tablets retain the
@@ -59,7 +60,7 @@ Port forwarding action in the task switcher.
 
 The phone drawer's **Show in task header** switch controls an optional network
 shortcut shared by everyone viewing that task. You can always reopen the port
-manager through **Panels**, with the shortcut on or off. Changing the shortcut
+manager through **Views**, with the shortcut on or off. Changing the shortcut
 does not start or stop tunnels.
 
 **Forwarded ports** appears first with the number of active tunnels. Each row
@@ -112,8 +113,8 @@ Workflow position and runtime state differ. Moving a task changes its step. It d
 
 **Before a move:**
 
-- The preview shows the session, effective model, context reset, and prompt options for the destination.
-- Use the info button or expand the step row for full transition details. The condensed top bar shows **Move here** beside each eligible step.
+- The preview shows one outcome line for the session behavior and effective agent. Open the info control for session, profile, model, and dispatch details; expanding move options does not open those details.
+- The condensed top bar shows **Move here** beside each eligible step. Open its options for the task-only agent choice and one-time entry details.
 - The preview can change while a turn runs or another session becomes available. **Move here** checks routing, permissions, WIP, and session state again.
 
 **After a move:**
@@ -132,18 +133,47 @@ Normal **Move here** and next-step actions use the destination step's saved defa
 
 | Option               | Effect                                                                                                                         |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Agent**            | Chooses another compatible agent for this task's destination step. This choice stays with the task.                            |
 | **Reset context**    | Adds a reset. It cannot remove a reset required by the destination step.                                                       |
 | **Instructions**     | Adds one instruction block after the destination prompt.                                                                       |
 | **Skip step prompt** | Suppresses the destination prompt and task-description fallback. Without instructions, the task moves without starting a turn. |
 
-For a keyboard move, press `Cmd/Ctrl+K`, search for **Move to**, and select a destination. Press `Cmd/Ctrl+Enter` to move with defaults, or `Enter` to open options. A failed move keeps your instructions so you can retry. On touch devices, move options open in a bottom drawer.
+The **Agent** picker appears for a step that selects its own agent or uses the workflow default. It lists **Workflow default** first with the task's baseline profile, then compatible profiles; incompatible profiles are omitted. Choosing another profile marks it **Only for this task**. The first item resets a saved choice; an untouched picker keeps one. A step that continues another session has no picker because its session target is authoritative. **Instructions** sits below the picker. **Reset context** and **Skip step prompt** open under **More options**. These three apply only to that entry.
+
+### Pinned workflow agents
+
+At a task's first admitted agent start, Kandev records the workflow default profile and the profile of each fixed-profile step. Later edits to agent profiles in workflow settings do not change the agents of tasks that already started. Prompt edits, step order, automation, session targets, and step start or end behavior still reach those tasks; a step added later uses its current profile, then the pinned default.
+
+Tasks that have not started an agent keep following current workflow settings. This includes backlog tasks, tasks waiting for capacity, and tasks that started before profile pinning was installed. Office tasks also follow current settings.
+
+When a pinned profile is deleted, disabled, or incompatible with the task's executor, Kandev reports a profile error instead of silently using another agent. Choose a compatible **Agent** for that destination step while moving, or change the task's workflow. Choosing a new profile creates a task-only choice, and later steps that continue that session reuse the chosen profile. On a pinned task, changing workflows records the destination workflow's current profiles.
+
+For a keyboard move, press `Cmd/Ctrl+K`, search for **Move to**, choose **Workflow step**, and select a destination. Press `Cmd/Ctrl+Enter` to move with defaults, or `Enter` to open options. A failed move keeps the form open with your choices and shows the reason, so you can retry. On touch devices, move options open in a bottom drawer.
 
 Moves keep the normal reachability, authorization, WIP, archive, workspace, and active-session rules. A move waits for a running agent to finish, and its options survive queueing and backend restarts. Instructions require an active target session or a destination that auto-starts an agent. Pull-request draft and review status use the PR step's automation. For the agent tool contract, see [Automation and MCP](automation-and-mcp.md#task-mcp).
 
+Moving an all-ended task into a step without agent auto-start does not select a
+new conversation. A conversation search you opened while that move was pending
+can finish after the move succeeds. A move with an actual session recipient
+keeps its explicit destination-focus behavior.
+
+## Move a task to a step, workflow, or workspace
+
+A single task's card, sidebar, task actions, preview, Threads, and command-palette
+menus group movement under **Move to**:
+
+- **Workflow step** moves the task within its current workflow, with the step's
+  normal entry options.
+- **Different workflow...** opens the workflow change form described below.
+- **Different workspace...** moves the task to another workspace you own.
+
+A multi-task selection keeps its plural step and workflow actions; it cannot move
+tasks to another workspace.
+
 ## Change a task's workflow
 
-Choose **Change workflow...** from a single task's card, sidebar, task actions,
-or command-palette menu. Select a destination workflow and the step where this
+Choose **Move to** > **Different workflow...** from a single task's card, sidebar,
+task actions, or command-palette menu. Select a destination workflow and the step where this
 task will enter. The form previews the destination's session and settings before
 you submit. The task keeps its identity, description, repositories, and existing
 conversations.
@@ -179,6 +209,49 @@ The response lists the task's recorded moves oldest first. Each item has `id`, t
 
 The read needs the same workspace access as opening the task; an unknown or inaccessible task returns `404`. History starts when Kandev began recording step transitions and is never reconstructed for older moves.
 
+## Move a task to another workspace
+
+Choose **Move to** > **Different workspace...** for one task. The form shows the
+task's current workspace, workflow, and step. Choose a destination workspace,
+then a workflow, then a step; changing a workspace clears the workflow and step,
+and changing a workflow clears the step. Steps whose settings differ from the
+current step are greyed out, and so are workflows with no such step. A list
+left with only one option you can pick is filled in for you, so with a single
+other workspace the form opens with it selected. Browsing destinations does
+not switch your active workspace. On a phone, the form opens in a bottom
+drawer.
+
+The same task moves with its history, plan, sessions, repositories, and pull
+requests, including an agent turn that is still running. A workspace move does
+not enter the step as a new move, so the step's entry actions do not run.
+
+Kandev accepts a workspace move only when it is safe to keep everything intact:
+
+- You need permission to edit tasks in both workspaces, and both workspaces must
+  have the same owner.
+- The destination step must have the same saved settings as the current step,
+  including its prompt, events, agent profile, and limits. Its name can differ,
+  and it can be in a different workflow. Steps that move tasks to other steps
+  match when the target steps have the same names.
+- Workspace-owned associations such as labels, a project, or a workspace group,
+  workspace-specific agent profiles, and a queued move without a matching
+  destination step block the move until you resolve them.
+
+If the move is rejected, the form explains why and keeps your choices. After a
+successful move from a board or list, the listing stays where it is and offers
+**Open task**. A task that is already open stays open with its selected session
+and follows its new workspace.
+
+If the result of a move is not confirmed, for example after a network error,
+the form keeps the submitted choices and offers **Check result**. Checking
+repeats the same request and never creates a second move. If your current access
+cannot check the result, the same request is kept until you can check again.
+When the check reports that the move did not happen, refresh the task and review
+its placement before moving it again.
+
+Agents and integrations use the same audited transfer through the
+[MCP transfer tool](automation-and-mcp.md#task-mcp).
+
 ## Find a task from its conversation
 
 Open `Cmd/Ctrl+K` and enter a phrase from a user message or an assistant reply.
@@ -201,9 +274,23 @@ description search remain available if conversation search is unavailable.
 
 ## Task actions from the command palette
 
-While a task is open, `Cmd/Ctrl+K` offers the task actions available from its sidebar
+On desktop, use the **Command Panel** shortcut to find a task in **Commands** or **Tasks**.
+Right-click the result, select **Actions** in the footer, or highlight the result and use the **Task actions in the command palette** shortcut.
+Both shortcuts default to `Cmd/Ctrl+K`. With the defaults, press it once to open the palette and again on a task result to open Actions.
+
+Type in the search field at the top to filter actions for that result.
+For example, type `priority`, press Enter, choose **High**, and press Enter again.
+The task you were viewing stays open. Choose **Open task** to switch to the result.
+
+Press Escape to go back one level. Press the Actions shortcut again to return
+directly to your search. To change or clear this shortcut, open **Settings** >
+**Preferences** > **Keyboard Shortcuts** and find **Task actions in the command palette**.
+This setting is separate from **Command Panel**.
+
+While a task is open, `Cmd/Ctrl+K` also offers the task actions available from its sidebar
 menu, including Pin/Unpin, Color, Priority, Edit, Rename, Create subtask, Nest under,
-Link, Move to, Change workflow..., Archive, and Delete. Detach and plugin actions
+Link, Move to (a workflow step, a different workflow, or a different workspace),
+Archive, and Delete. Detach and plugin actions
 appear when applicable. These commands target the open task, even when the search
 also shows other tasks. Duplicate remains disabled.
 
@@ -221,12 +308,10 @@ leaves your new draft open, and failures still appear as notifications.
 A new workspace created from **Settings → Workspaces** automatically receives a **Kanban** workflow
 with the built-in Kanban steps, so it can accept tasks immediately.
 
-1. Open **Settings → Workspaces** and select **Add Workspace**.
+1. Open **Settings → Workspaces** and select **Add Workspace**. When Office is enabled,
+   **New kanban workspace** in the workspace picker opens the same form directly.
 2. Enter the required workspace name.
-3. Open the workspace's **Repositories** page and add its local repositories.
-   - Create an empty local repository from **New Task** when needed.
-   - Add remote URLs through **New Task → Remote**.
-   - Use [Repository sets](#repository-sets) to select groups of repositories together.
+3. Open the workspace's **Repositories** page and add the existing local repositories the workspace needs. Create an empty local repository from **New Task** when needed. Remote URLs are not registered on this page; add them through the repository picker in **New Task**. Use [Repository sets](#repository-sets) to select groups of repositories together.
 4. Open its **Workflows** page to review the default **Kanban** workflow. Create, import, or synchronize another workflow when the workspace needs a different process.
 5. On **Workspace Settings**, optionally choose a **Default Executor** and **Default Agent Profile**. Both default to **No default** unless configured.
 
@@ -258,9 +343,46 @@ Cloning requires workspace management and credential permissions. Office and
 Improve Kandev workspaces cannot be cloned. If the request is interrupted, check
 the workspace list before trying again because the copy may already exist.
 
+## Create an Agent Project
+
+An Agent Project keeps one coordinator conversation, its worker tasks, and shared context together. Project tasks do not use a workflow.
+
+An administrator must enable **Agent Projects** in **Settings → System → Feature Toggles**. The workspace must have an active local worktree executor and compatible agent profiles. You can choose an eligible repository already in the workspace or add one from a connected provider in the project form.
+
+In a standard workspace, the sidebar places **Integrations**, **Projects**, and **Tasks** in that order. An empty Projects section starts collapsed, and its plus button stays available in the header.
+
+1. Open **Projects** in the sidebar and select **Add project**.
+2. Enter a name, choose one or more repositories, and select the primary repository. You can search the connected provider list or paste a supported repository URL.
+3. Choose a coordinator profile. Economy and frontier worker profiles use the coordinator by default; open **Advanced settings** to choose separate profiles.
+4. Optionally enter an initial prompt. Select **Create and start** to save the project and send that prompt to its coordinator. Leave the prompt blank and select **Create project** to create an idle project without starting a session.
+5. Open the project row to view its coordinator. Ask it to create an economy or frontier worker when you need separate work.
+
+Expand the project row to open its worker tasks. Each worker has its own repository checkout and status. A worker can submit a report or ask its coordinator for a decision while other workers continue. When automatic queue processing is off, open the coordinator queue to handle pending messages. Ending a worker turn alone does not wake the coordinator.
+
+### Review a worker report
+
+Open the project menu, choose **Workers and history**, then select **Reports**. Request changes to continue with the same worker and conversation. Accept the latest successful report to save its summary and artifact references. If a newer revision has started, review its report before accepting.
+
+To revisit an accepted revision, select **Project history** and choose **Open report**. The report opens alongside the worker conversation.
+
+Workers stay available by default. Choose **Archive automatically after acceptance** when creating a worker to retire it after review. Publish the work and preserve any files you need outside its checkout first. If Kandev cannot verify safe cleanup, the worker stays available with a reason. Retry after resolving the problem or cancel cleanup to request further changes. Manual archive follows the usual worktree removal rules.
+
+Coordinator delegation is advisory by default. Enforced delegation requires a verified provider configuration. If it is unavailable, the coordinator can still use its provider's native tools in advisory mode.
+
+Use **Edit project** to change the name or agent profiles. Coordinator profile changes apply to new sessions. Existing sessions and workers keep their assigned profiles.
+
+The coordinator's **Files** panel starts at **Context**. The context folder includes an `index.md` entry point and `notes.md` starter. Keep the index links current as you add documents. New knowledge concepts use Markdown with a YAML `type` field; existing text and Markdown remain editable as-is. The editor reports format issues as advice and still lets you save the draft. Select **Workspace** to browse repository files. A worker's Files panel starts at its workspace and also gives access to project context. Context files are shared by project tasks and do not appear in **Changes**.
+
+The project menu lets you archive or delete a project. Archive keeps shared context and removes the project from the active sidebar. Archived projects are hidden from sidebar navigation in this release; the existing project API still supports restore. Delete removes its coordinator and worker tasks. You can keep or remove shared context files. If a task worktree has local changes, select **Permanently discard tracked and untracked changes** to continue.
+
+Project context lives on the Kandev host under `<home>/agent-projects/`. Database backups do not include these files. Copy this directory separately when you back up Kandev.
+
 ## Create a task
 
 Use **New Task** in the sidebar. In an open task, the **Task** split button also opens task creation.
+
+From a task in a regular workspace, press `Cmd/Ctrl+K` and select **Create New Task**.
+On a phone, open the navigation menu, tap **Search tasks**, then select **Commands** and **Create New Task**.
 
 IME composition confirmation keeps your text in the creation dialog. When ready,
 use a separate `Cmd/Ctrl+Enter` shortcut or the visible submit action.
@@ -275,13 +397,24 @@ use a separate `Cmd/Ctrl+Enter` shortcut or the visible submit action.
 
 1. **Set a title.** If the title field appears, enter up to 60 characters. With **Agent-generated task titles** enabled, Kandev uses the prompt's first six words as a provisional title. See [advanced task creation](#let-the-agent-name-new-tasks).
 2. **Choose a workspace and workflow.** Kandev can infer them from the current view. A regular task must belong to a workflow. Use the arrow between the workflow and step names to see where each start action places the task. Open the workflow selector to compare the ordered steps in each available workflow. If a preview fails, select **Retry** on that row. Your workflow selection and task draft stay unchanged.
-3. **Choose a source:**
+3. **Add workspace contents.** Mix local repositories, remote repositories, and folders in the order you need.
+   - On a phone, tap **Add repository or folder** above the prompt. If you already selected a source, tap its name to edit the selection or add another source. A count such as **+2** means you selected two more items.
+   - On desktop, select **+ Add Repository/Folder** for the first source. Use **+ Add** for each additional source.
+   - **Repositories** opens first. Search local checkouts and remote repositories together. Use **All sources** to narrow the list to **Local** or a connected provider such as GitHub, GitLab, or a repository plugin. You can also create a repository on `main` with an empty initial commit. Choose a base branch or a [branch policy](#branch-policies) for each repository.
+   - **Folders** lets you browse or enter a host folder path. The agent uses the existing folder without Git branch controls.
+   - **Sets** lets you search saved sets by name and append missing members while keeping current selections and branches.
 
-   | Source     | Use it for                                        | Notes                                                                                                                                                                                                                                        |
-   | ---------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | **Repo**   | A configured, discovered, or new local repository | Choose a branch or [branch policy](#branch-policies). Add more rows for a multi-repository task.                                                                                                                                             |
-   | **Remote** | A remote repository                               | Search GitHub, GitLab, or a connected plugin provider, or paste a supported URL. Public GitHub reads and public `gitlab.com` branch discovery work without credentials. Private access and authenticated browse/write actions require provider credentials. |
-   | **None**   | Planning, research, or work outside Git           | Use a scratch workspace or an optional folder on the Kandev host. Git worktree and repository-aware Changes, branch, and pull-request features are unavailable.                                                                              |
+   By default, **Most recently used** puts the repositories you last added to saved tasks first. To change the default order for lists and search results, go to **Settings → Preferences → Task Behavior → Tasks → Repository order**. Choose **Most used** to rank by the number of your saved tasks in this workspace, or **Alphabetical** to sort by name. Each task counts once per repository, even if you add several branches.
+
+   When you search across sources, exact name matches appear before partial names and path matches. Your order applies within each group.
+
+   To change the order temporarily, select **Repository order** next to **Refresh**. A check marks the current order. **Default** marks your saved choice. The temporary order stays active while you search, filter, or refresh. Close the picker to restore your default.
+
+   Typing searches GitHub and GitLab for any repository you can access, not only the most recently active ones. While the search runs, the picker shows a loading row and keeps matches it already has. If a provider's search fails, its error appears with **Retry**, and matches from the other sources stay available. The "No repositories found" message appears only when every search finished without a match or an error.
+
+   To add a supported URL, paste it into the picker and press Enter. Public GitHub repository branches, pull requests, and issues, plus public `gitlab.com` branches, are available without credentials. Private access and authenticated provider actions require a working connection.
+
+   On a phone, the contents button opens a sheet with the same source choices. Use **Back** to return to the list and **Done** to close the sheet. Leave the selection empty to start in a scratch workspace. Files persist across sessions for that task.
 
    In-app directory browsers list directories on the Kandev host. By default,
    they hide names that start with a dot, such as `.config` or `.local`. Select
@@ -289,9 +422,9 @@ use a separate `Cmd/Ctrl+Enter` shortcut or the visible submit action.
    and Kandev remembers your choice across in-app browsers. The desktop app's
    native folder picker uses the operating system's control for hidden entries.
 
-For a Worktree task with one initial repository, **Advanced settings** includes **Start in a parent workspace folder**. It is off by default. Enable it when later repositories should be siblings and the agent should start in the task folder above the first repository. A task with multiple initial repositories uses that parent layout automatically. The setting is available only when the selected executor and source set support the layout.
+   For a Worktree task with one initial repository, **Advanced settings** includes **Start in a parent workspace folder**. It is off by default. Enable it when later repositories should be siblings and the agent should start in the task folder above the first repository. A task with multiple initial repositories uses that parent layout automatically. The setting is available only when the selected executor and source set support the layout.
 
-4. **Choose an executor and agent profile.** Both profiles must be compatible. A workflow default agent profile locks the task-level selector.
+4. **Choose an executor and agent profile.** Both profiles must be compatible. A plugin executor also needs an executor profile. A workflow default agent profile locks the task-level selector. For a repository-free Quick Chat, Kandev selects the only executor profile you can use for the selected executor, including a Docker executor, asks you to add one when a plugin executor has none, and asks you to use New Task when more than one profile is usable.
 5. **Add a description when needed.** Use the eye button beside **Enhance prompt with AI** to preview a step's prompt template. The preview does not resolve task IDs or saved-prompt references until the task exists.
 6. **Choose how to start:**
    | Action | Result |
@@ -322,6 +455,8 @@ When the dialog reports that creation is unconfirmed:
 2. If the task exists, select **Open task**. Review the task and its conversation.
 3. If no task exists and **Retry submission** is available, select it. Kandev sends the earlier values and keeps newer edits in the draft.
 4. Select **Close** to keep the unconfirmed submission for later. Closing does not cancel the agent or delete a task.
+
+If the earlier submission is no longer needed, select **Discard submission** and confirm the warning. Discard forgets only the saved browser receipt. It does not delete a task that may already exist. The draft stays editable, and the next submission uses the visible draft with a new identity. Attachments stay with the earlier task and are uploaded again for the new submission.
 
 An unconfirmed submission keeps its earlier values and start mode. A later error or an empty status check does not create a second task. After you open a recovered task, a new submission creates a new task.
 
@@ -373,16 +508,20 @@ When you create a task, Kandev saves the selected policy values on the task repo
 or deletion of the policy do not change the task. Kandev's pull-request dialog uses the saved target
 by default. You can change it before creation. Kandev also adds the saved target to the agent's task
 context. The instruction tells the agent to pass the target explicitly to its provider CLI.
-Policies are not offered in **Quick Chat**, **Remote**, **Add Sources**, or **Add Branch** flows.
+Policies are not offered in **Quick Chat**, **Add Sources**, or **Add Branch** flows.
 
 Kandev remembers draft or recently used repository, branch, executor, and profile choices. Review the restored values before submitting, especially after changing workspace.
 
-When the selected profile is dynamic, the task keeps one logical profile and one
-session tab while Kandev chooses a concrete candidate in the configured order.
-Provider errors before a result may move execution to the next configured
-candidate. Kandev does not switch candidates after an ambiguous started turn.
-If the route has no eligible candidate, wait for the current turn to settle and
-use the session's **Retry current agent** or **Try next agent** recovery action.
+When the selected profile is dynamic, the task, workflow step, utility call, or
+Office identity keeps one logical profile and one visible session tab while
+Kandev chooses a concrete candidate in the configured order. Provider errors
+before a result may move execution to the next configured candidate. Kandev
+does not switch candidates after an ambiguous started turn. If the route has no
+eligible candidate, wait for the current turn to settle and use the session's
+**Retry current agent** or **Try next agent** recovery action. When dynamic
+routing is enabled, fixed profiles also observe the shared resource wait even
+without a dynamic profile; on a fixed profile use **Try now** after a timed wait,
+or release an account hold from **Settings > Agents**.
 
 Every editable local repository row in **New Task** offers **Refresh repositories** and **Create new repository**, including populated lists and empty search results. Refresh updates the available repositories without changing your selections. It stays visible but disabled during the request.
 
@@ -390,7 +529,7 @@ Kandev rejects an existing target path and creates one empty initial commit with
 
 ### Work with an empty remote repository
 
-An existing local checkout or a repository selected from **Remote** can point to a remote with no refs. Kandev creates a local empty baseline so a normal **Worktree** task can start. The baseline contains no README, license, `.gitignore`, or other project files.
+An existing local checkout or a repository selected from an eligible provider can point to a remote with no refs. Kandev creates a local empty baseline so a normal **Worktree** task can start. The baseline contains no README, license, `.gitignore`, or other project files.
 
 Task launch, resume, and worktree recovery do not write to the remote. When the work is ready, use the existing **Changes** action to **Push** or **Create pull request**. Kandev publishes the selected base branch first, then the task branch, with the task runtime's Git credentials. Read or clone access alone is not enough to publish.
 
@@ -432,17 +571,16 @@ External MCP calls have no verified creating session. With **Creating session pr
 
 ### Choose task-specific workflow profiles
 
-When a workflow has fixed agent profiles on its steps, expand **Advanced
-settings** while creating a task to replace one or more of them for that task.
-Kandev groups steps that use the same fixed profile into one row and lists the
-affected steps. Select an enabled profile from the replacement picker, or
-choose **Use workflow profile** to keep the workflow choice.
+When you create a task, open **Advanced settings** to find **Workflow agents**.
+Each row lists the steps that share a fixed profile. The picker shows the
+workflow's default profile until you choose a replacement.
 
-These replacements belong to the task only. They do not change the workflow,
-the profile definitions, or another task in the same workflow. Kandev also
-keeps the choices out of recently used task settings. Use **Reset** to remove
-all replacements. Closing and reopening **Advanced settings** keeps the current
-choices, while changing the workflow or starting a new task clears them.
+Select an enabled profile to use for those steps. To restore the profile for
+one row, select **Use default** beside its picker. If several rows have
+replacements, select **Reset** to restore all defaults.
+
+Replacements apply only to this task. Kandev keeps them out of recently used task settings.
+Closing **Advanced settings** keeps your choices. Changing the workflow or opening a new task clears them.
 
 Explicit **Initial agent session** and earlier-step session targets keep their
 existing conversation selection. A replacement applies when a fixed step
@@ -466,7 +604,6 @@ Use Back to return to the source task.
 The title written in the message stays unchanged after a task rename. The link
 still opens the same task. Missing or inaccessible tasks use the usual task
 error page. Raw view and copied Markdown retain the original link.
-
 
 Type `@` in the chat composer and select a task from the suggestions. After
 sending, its mention appears as a task chip with an icon. Click the chip, focus
@@ -509,7 +646,9 @@ progress.
 
 ### Multiple repositories
 
-A task can include several local or remote repository rows. Multi-repository creation supports **Worktree**, **Local Docker**, **Kubernetes**, **SSH**, and **Sprites**. Local/Local PC creation remains unavailable until its initial-launch path can materialize sibling repositories, and Remote Docker is not implemented. Public GitHub and GitLab repositories can be cloned and fetched anonymously. Private repositories and authenticated browse/write features need credentials that can access the selected base branch.
+A task can include several local or remote repository rows and live local folders. Repository-only multi-repository creation supports **Worktree**, **Local Docker**, **Remote Docker**, **Kubernetes**, **SSH**, and **Sprites**. Live host folders are supported by **Local** and **Worktree** executors. One folder is the working directory; multiple contents use a task-owned root with named siblings. Host-folder transfer is not implemented. Public GitHub and GitLab repositories can be cloned and fetched anonymously. Private repositories and authenticated browse/write features need credentials that can access the selected base branch.
+
+When a container or remote executor is selected, **Folders** is disabled. A local checkout can be selected only after Kandev verifies a usable remote origin, and Kandev clones that origin for the executor. Local uncommitted changes and unpushed commits are not included. Branch choices come from the remote; if a saved local-only branch is unavailable, the row stays selected and task creation remains blocked until you choose a remote branch or remove the row.
 
 If Kandev cannot resolve a pasted remote URL or its branch, the repository row keeps the URL and shows the provider error. Use **Retry** after correcting the URL or when a transient provider failure has cleared.
 
@@ -587,9 +726,11 @@ The same five operations exist as
 Sets are workspace-scoped and shared: everyone who can see the workspace sees and can apply its sets.
 A set name is unique within its workspace, compared case-insensitively. Deleting a set removes the
 grouping only, never a repository; deleting a repository removes it from every set and leaves the sets
-themselves in place. Sets are not offered in **Remote** or **None** source mode. On an executor that
-cannot run a multi-repository task the control still works; the executor picker marks that profile
-unavailable once several repositories are selected, exactly as when you add the rows by hand.
+themselves in place. Sets are available while editing a task repository draft and append registered
+workspace members without changing existing rows. Unregistered local paths and pasted URLs are not
+saved as set members. On an executor that cannot run a multi-repository task the control still
+works; the executor picker marks that profile unavailable once several repositories are selected,
+exactly as when you add the rows by hand.
 
 </details>
 
@@ -599,6 +740,8 @@ unavailable once several repositories are selected, exactly as when you add the 
 <summary>Adding sources details</summary>
 
 For an idle, non-archived task with a prepared workspace, open the **Files** panel and choose **+ > Add repositories or folders**. This works for repository-backed tasks, Local folder tasks, and scratch tasks when the executor supports the selected source kind. Use **Add repository** to choose a workspace repository, an existing local Git checkout, or a provider-backed/pasted remote URL. The workspace option shares task creation's saved/discovered selector, refresh, and create-repository actions. Use **Add folder** for an arbitrary local folder on **Worktree** or **Local/Local PC**. Add one or more rows in a single submission. Repository rows choose a base branch once; the flow does not ask for a second checkout branch. Local/Local PC uses the user-owned repository's current checkout and never switches it. The whole mixed batch succeeds or fails together.
+
+The list and search results use the same **Repository order** as New Task. Adding a repository to one of your tasks updates your history when you save.
 
 The task must be idle: Kandev disables the action while a turn or tool call is active, and rejects a race without changing the task. Desktop opens a dialog; phones open the same flow in a full-height drawer. On success, repositories appear in Files and repository-aware Changes, branch, editor, and pull-request surfaces; folders are Files-only.
 
@@ -676,23 +819,31 @@ Kandev keeps the file counts and names after history compaction expires the diff
 
 Saved files stay available while the remaining content is preserved. A selected file whose content is still pending shows the usual loading state. If preservation stops, the missing files report an explicit unavailable reason.
 
-By default, a running session keeps the coarse **Generating** state and queues
-another message even if Kandev detects background work. Operators can opt into
-the high-risk **Claude background prompt handoff** feature toggle for controlled
-testing. With that experiment enabled, a Claude Code session shows **Working in
-background** after its foreground yields while a recognized async subagent,
-`run_in_background` shell, or Monitor remains active. A follow-up is then sent
-immediately and the child may continue streaming. Other providers and
-foreground-generating Claude turns retain the coarse queueing behavior.
+A running session keeps the coarse **Generating** state and queues another
+message in submission order, including after a foreground yield or when an
+agent advertises `promptQueueing`. Detached background work remains available
+under **Background** for inspection without opening a second concurrent send.
+After the running turn settles, queued input drains once and the session accepts
+ordinary input normally.
 
 ### Inspect background work
 
-When an agent reports a background shell command, subagent, or monitor that is
-still running, Kandev adds a content-width chip directly above the message box.
-The chip counts only running jobs. Select it to open a running-only summary.
-Selecting a job opens its own tab in the central area on desktop, or a
-full-height detail view on a phone. **View all work** opens the Background Work
-overview. Closing a tab or view does not stop the job.
+A chip above the message box shows what is running in the session, for example
+**2 agents · 2 background**. Agents are subagents that the main agent or another
+subagent started. Background jobs are other work, such as shells and monitors.
+Failures do not add to the chip; find agent failures in the agent row or Agents
+list, and job failures in Background Work history. The chip is absent when
+nothing runs and no command wait is present. A command wait keeps its result in
+the chip until the wait clears.
+
+Select the chip to see an **Agents** section and a **Background jobs** section
+without leaving your draft. Each section appears only when it has entries. The
+list shows elapsed time when the agent supplies a valid start time.
+
+Select a job to open a central tab on desktop or a full-height view on a
+phone. Choose **View all** in the Background jobs section to open the
+Background Work overview. Closing the list, tab, or detail view leaves the job
+running.
 
 Cursor shell watches also appear as Monitor entries. An explicit ACP failure
 appears as Failed. A cancelled prompt interrupts only its watches that are still
@@ -702,34 +853,33 @@ shell output, controls, or an exit status in this view.
 
 The overview has two tabs. **Active** lists running and waiting jobs. **History**
 lists completed, failed, interrupted, ended, and unknown jobs. Each tab shows its
-count before you search, and search filters the selected tab. Long commands
-truncate in the list, while the detail view shows the complete command and wraps
-it inside the available width.
+count before you search, and search filters the selected tab. Select anywhere
+in a job row to open its details. The row says **No output** when there is no
+output to show, or **Output unavailable** when the source provides no readable
+output. Long commands truncate in the list. Desktop detail starts with a
+one-line command preview. Select **Show command** to expand the full command,
+or **Copy command** to copy it with its original spacing and line breaks. On a
+phone, the full command wraps inside the detail view and **Copy command** stays
+beside it.
 
-Background Work stays reachable without the chip. On desktop, open it from the
-**+** panel menu. On a phone in a managed session, open it from **Panels**;
-passthrough terminal sessions do not expose it. A job with unknown activity
+A failed job's history row shows its nonzero exit code, such as **Exit 2**. If
+the exit code is missing or zero, the row shows **Failed**. Details keep the
+Failed state and reported exit code.
+
+Background Work stays reachable when no jobs are running. On desktop, open it from the
+**+** panel menu. On a phone in a managed session, choose **Views > Background Work**. A job with unknown activity
 appears in History with its actual **Unknown** status and never implies
 completion. Unknown work can return to Active when new evidence arrives.
 
-Background inspection is standard behavior in the shipped profiles. Operators
-can disable it with the `features.agentBackgroundWork` runtime toggle
-(`KANDEV_FEATURES_AGENT_BACKGROUND_WORK`); when it is off, the chip, entries,
-reads, and job controls are unavailable, and existing chat behavior is
-unchanged. The toggle is separate from the Claude background prompt handoff
-experiment.
+Background Work is available in all managed sessions. Each provider determines
+which jobs and controls are available. Observation-only jobs have no controls.
+Background work informs accounting and inspection only; it never relaxes prompt
+admission while a session is running.
 
 The chip never changes how a prompt is admitted. A foreground that is still
 generating keeps its normal **Queue** behavior. An idle foreground accepts an
 ordinary new prompt while earlier jobs continue, and those jobs keep their
 identity and history across the new turn.
-
-Subagent launches also stay visible as cards in chat. Copilot cards show the
-reported type, name, and description, with the prompt, result, and child tool
-calls in the expanded card. Other providers keep their existing result and
-child-call presentation. When Claude sends another message to a child, the card
-shows how many times it has resumed. A final report appears when the runtime
-permits Kandev to read the child's matching output file.
 
 What a job row can show depends on the agent runtime:
 
@@ -746,12 +896,12 @@ When Kandev verifies that the owning agent process has ended, its jobs stop
 contributing to the active count. Their history stays reachable when you
 restart the session.
 
-For OpenCode v2 2.2.0, the optional **OpenCode integration plugin** can settle a
-detached shell job from the native exit event. A job can therefore move from
-unknown to completed, failed, or interrupted after the foreground prompt ends.
-The plugin is off by default; see
+For a stable OpenCode v2 release at or above 2.2.0, the optional **OpenCode
+integration plugin** can settle a detached shell job from the native exit event.
+A job can therefore move from unknown to completed, failed, or interrupted
+after the foreground prompt ends. The plugin is off by default; see
 [Agents and profiles](agents-and-profiles.md#opencode-terminal-outcomes) for
-activation and compatibility. Without the plugin, or on an unsupported runtime,
+activation and compatibility. Without the plugin, or on an ineligible runtime,
 the job keeps the unknown fallback.
 
 Controls appear only when the runtime advertises them and the job is currently
@@ -760,6 +910,38 @@ shell launch without the integration plugin, show no Stop, Interrupt, or input
 controls, and their output is labeled unavailable rather than shown as live
 logs. The launch banner in the original tool message is not live command
 output.
+
+### Follow subagents
+
+Each subagent has one line in the chat where it was launched. The line shows
+its state, title, and latest known step or result. Select the line, or select
+the agent from the chip, to read its work in its own tab on desktop or in a
+full-height view on a phone.
+
+The agent view shows the prompt, messages, tool calls, and result that the
+provider shares, and the reported model, usage, and resume count. New messages
+appear while the agent runs. Select **Load earlier** for older messages, or
+**Show in chat** to return to the launch position. **Stop** appears only while
+the agent runs and its provider supports stopping it. Closing the view leaves
+the agent running. Permission requests from a subagent stay in the main chat,
+below its line.
+
+On desktop, an **Agents** tab appears in the right panel when a subagent starts,
+without changing your selected tab. It lists the session's agents, with nested
+agents under the agent that started them. If you close the tab, it stays closed
+for that session. Reopen it from the **+** panel menu or with **View all** in
+the chip's Agents section. On a phone, choose **Views > Agents**.
+
+Two states need explanation:
+
+- **Started** means the provider confirmed a background launch but does not
+  report progress or an outcome.
+- **Unknown** means the main agent or its connection ended before the provider
+  reported an outcome. It does not mean that the agent completed.
+
+Subagents appear in the Agents list, not in Background Work. See
+[provider support](agents-and-profiles.md#inspect-agent-background-work) for what
+each agent shares.
 
 ### Prevent auto-start on open
 
@@ -780,7 +962,10 @@ three situations:
 - **Opening or refocusing a session paused by the workspace ACP idle policy.**
   When this preference is on, the session stays suspended and the composer
   shows the start hint. Sending a message resumes the same conversation once.
-  With the preference off, opening or refocusing the task resumes the session.
+  With the preference off, opening or refocusing the task resumes the session,
+  except for [Agent Sandbox conversations](executors.md#run-tasks-with-agent-sandbox),
+  which stay parked on focus. Send a message to continue a waiting conversation;
+  an actionable workflow event can also wake it. **Resume** remains available for eligible stopped or failed sessions.
   A completed session keeps its terminal recovery actions instead of the
   composer hint.
 
@@ -808,9 +993,10 @@ Choosing **Start agent** (or a workflow step transition) always starts the
 agent as usual, and a failed or interrupted session still shows its recovery
 actions. Other clients and direct API calls do not enforce this web preference.
 
-An interrupted task keeps a warning indicator until the agent confirms
-recovery. Opening the task or starting a recovery attempt does not clear the
-indicator; a failed attempt keeps it visible with the existing retry actions.
+An interrupted task keeps its warning until the affected session accepts a new
+prompt. Restoring the conversation does not clear the warning. A prompt that is
+rejected, remains queued, or has an unknown delivery result also keeps it. If
+another session on the task is still interrupted, the task keeps the warning.
 
 ## Use agent commands in the composer
 
@@ -864,20 +1050,23 @@ or a backend restart stops pending automatic recovery.
 ### Prompt errors on a usable runtime
 
 When an ACP agent returns a prompt error while its process and ACP connection
-are still usable, Kandev ends that turn with a sanitized error entry and keeps
-the same native conversation. This includes generic internal, database,
+are still usable, Kandev ends that turn with a quiet error row and keeps the
+same native conversation. This includes generic internal, database,
 authentication, quota, and invalid-model errors. The composer stays available,
 so your next message runs on the existing runtime instead of starting a new
 conversation.
 
 Retention is not a retry. Kandev does not replay the failed prompt and does not
-start automatic recovery for an error class that has no existing policy. The
-task row keeps an error badge until you select **Dismiss turn error**, use the
-task menu dismissal, send a new prompt after the error appears, or select
-**Dismiss and continue**. **Dismiss and continue** sends one visible `continue`
-message to the same conversation, then acknowledges the error after the message
-is accepted. It keeps your composer draft and attachments, and it is unavailable
-while another turn or automatic recovery owns the session.
+start automatic recovery for an error class that has no existing policy. Chat
+shows one quiet row saying **The agent couldn't finish this turn.**, with the
+original failure behind **Show details** and no red text or warning surface.
+The task row keeps an error badge until you select **Dismiss** in the current
+failed-turn row, use the task menu **Dismiss turn error** action, send a new
+prompt after the error appears, or select **Continue**. **Continue** sends one
+visible `continue` message to the same conversation, then acknowledges the error
+after the message is accepted. It keeps your composer draft and attachments, and
+it is unavailable while another turn or automatic recovery owns the session.
+Older failed turns keep the sentence and **Show details** without live actions.
 A real process exit, transport loss, or recovery failure still uses the normal
 runtime recovery controls.
 
@@ -927,6 +1116,12 @@ fails, the form keeps your answer so you can retry. **Close question** removes
 the answer surface without sending anything, while the question stays in the
 conversation history.
 
+A new message from you ends the agent's wait for an unanswered question, but it
+does not answer the question. If the agent still finishes without a reply, the
+notice under your message offers **Show question**, which scrolls to the
+question. The button appears only when that question is in the loaded history;
+content-filtered notices do not show it.
+
 Unfinished answers stay with their question when you switch tasks or sessions
 and come back. This includes text you have typed but not sent, selected options,
 and your position in a multi-question bundle. Drafts last for the current
@@ -966,6 +1161,15 @@ While a task is blocked, no automated path starts it. That covers workflow
 **On Enter** auto-start, promotion out of a WIP queue, integration watchers,
 and dependency resolution itself. You can still press **Start agent**
 yourself; a manual start is an explicit override, not an error.
+
+A blocked task does not take a WIP slot on its own. When a step with a WIP limit
+pulls work, it skips blocked tasks and takes the next task that can start.
+Skipped tasks keep their place and are pulled once their dependencies complete.
+If you move a blocked task into the step yourself, it takes a slot if one is free.
+
+When a dependency resolves, Kandev leaves other blocked tasks in their current
+steps. A task with a saved start intent in an auto-start feeder runs there
+before a pull can move it to another step.
 
 ### Chains that run themselves
 
@@ -1066,28 +1270,33 @@ selection.
 
 In **List** view, compact and detailed task rows show critical, high, and low
 priority indicators after the task title on desktop and phones. Medium priority
-remains unmarked.
+remains unmarked unless you turn on **Show icon for medium priority** in
+**Settings > Preferences > Task Behavior > Conversation**. That setting also
+applies to the board and the task sidebar.
 
 Press **Cmd/Ctrl+K** and choose **Go to archived tasks** to open the current
 workspace archive. The shortcut starts with an empty search, all workflows,
 and all repositories. It keeps your saved board filters.
 
-In **List**, choose **Active**, **Archived**, or **All** above the task rows.
-Active includes completed tasks that you did not archive. Search combines with
-the workflow and repository filters. The result count and pages use that same scope.
+In desktop **List**, use the archive, workflow, and repository controls above
+the task rows. Search and filters use the same scope as the result count and
+pages. Choose **Clear filters** to remove them. This keeps the sort, grouping,
+and task-row settings.
 
-On desktop, the workflow and repository selectors sit beside **Clear filters**.
-On a phone, search stays visible. Tap **Filters** to select a workflow or
-repository in a bottom drawer. Selections apply immediately. **Done** closes
-the drawer. Sort and grouping remain in **View options**.
+On a phone, the tabs below the header show the saved views for the current
+workspace. They use the same filters and sort rules as **Tasks** in the desktop
+sidebar. Tap the **List** control to change the layout or edit the selected
+saved view. The editor includes filters, ordered sort rules, grouping, task-row
+settings, and automatic colors. Save or discard view changes in the editor.
 
-Remove a selected filter with its clear button, or choose **Clear filters** to
-clear search, workflow, and repository together. Clearing keeps the archive
-mode, sort, grouping, and row details. Opening an explicit list link keeps its
-scope through reload and browser history without changing your saved filters.
-Links to another workspace select that workspace before loading tasks. If the
-workspace lookup fails, select **Retry**. If the workspace no longer exists or
-is unavailable, select **Home** to return to your task overview.
+Tap the search icon to show the search field and **Filters** button. These
+controls temporarily narrow the selected saved view. They do not change its
+saved filters. Choose **Clear filters** to remove the temporary search and
+result filters. Opening an explicit list link keeps its scope through reload
+and browser history without changing your saved view. Links to another
+workspace select that workspace before loading tasks. If the workspace lookup
+fails, select **Retry**. If the workspace no longer exists or is unavailable,
+select **Home** to return to your task overview.
 
 On desktop and tablet, the header switches between **Kanban**, **Pipeline**,
 **Graph**, **Threads**, and **List**. Kanban and Pipeline show the same workflow
@@ -1096,16 +1305,17 @@ see [See the dependency graph](#see-the-dependency-graph). Threads shows agent c
 remembers the last selected view in that browser on the current device. Phones
 offer **Kanban**, **Threads**, and **List** under **View options**, with a native
 Threads deck showing one conversation at a time. A saved desktop Pipeline or
-Graph preference is kept but shown as Kanban on the phone.
+Graph preference is kept but shown as Kanban on the phone. The standalone desktop **List** keeps its
+own sort and grouping preferences.
 
 Kanban and List share a compact phone header showing the workspace and current
-mode. Tap the **Kanban**, **Threads**, or **List** title dropdown to open view options and change display settings, or tap the
-Kanban/List context to open the same controls. The hamburger opens app
-navigation, including the workspace picker and **Home**. In Threads, tap the
-view name to choose a saved Threads view. In Kanban, phone **Search tasks** lives
-under **View options**. Selecting it reveals and focuses the search field below
-the header. Selecting it again hides the field and clears the query. In List,
-the search field stays visible.
+mode. Tap the **Kanban**, **Threads**, or **List** control to open view options.
+The hamburger opens app navigation, including the workspace picker and
+**Home**. In Threads, tap the view name to choose a saved Threads view. In
+Kanban, **Search tasks** lives under **View options**. Selecting it reveals and
+focuses the search field below the header. Selecting it again hides the field
+and clears the query. In List, the search icon reveals the hidden search and
+temporary-filter row.
 
 Under **Settings → Preferences → Appearance → Startup Page**, choose a destination, then select **Save changes**:
 
@@ -1123,19 +1333,30 @@ In **Settings → Preferences → Appearance → Sidebar**, turn **Show sidebar 
 
 The **TASKS** list in the left sidebar can combine up to ten sort rules. Each later rule breaks ties from the rules above it. This is separate from sorting in the task **List** view. For example, **Running first → Red first → Last activity newest first** puts running red tasks first, running tasks with other colors next, non-running red tasks next, then the remaining non-running tasks. Newest activity orders tasks within each set. Move a rule to change its priority or remove it to stop using it.
 
-| Sort rule         | Meaning                                                                                                                                                                                                                  |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Running**       | Tasks with a running session, primary or secondary, rank first or last. A running included subtask also promotes its parent. Workflow placement alone does not mean that an agent is running. |
-| **Color**         | A chosen named color ranks first or last by the marker shown on each task. An automatic color rule takes precedence over a manual color. The marker is personal and does not change shared task priority.                  |
-| **Updated**       | The last task summary refresh. Background events, such as pull-request status changes, can change this time.                                                                                                              |
-| **Last activity** | The last real user or agent action. Opening or focusing a task and background provider polling do not change this time. When a view includes this rule, each row shows its own activity time, while included subtasks help order parents. |
-| **Created, Title, Status** | These fields can also order tasks in either direction. Manual order remains available as a standalone choice.                                                                                                    |
+| Sort rule                  | Meaning                                                                                                                                                                                                                                   |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Running**                | Tasks with a running session, primary or secondary, rank first or last. A running included subtask also promotes its parent. Workflow placement alone does not mean that an agent is running.                                             |
+| **Color**                  | A chosen named color ranks first or last by the marker shown on each task. An automatic color rule takes precedence over a manual color. The marker is personal and does not change shared task priority.                                 |
+| **Priority**               | Critical, high, medium, then low tasks, or the reverse. The rule uses each task's own priority, so a subtask does not move its parent.                                                                                                    |
+| **Updated**                | The last task summary refresh. Background events, such as pull-request status changes, can change this time.                                                                                                                              |
+| **Last activity**          | The last real user or agent action. Opening or focusing a task and background provider polling do not change this time. When a view includes this rule, each row shows its own activity time, while included subtasks help order parents. |
+| **Created, Title, Status** | These fields can also order tasks in either direction. Manual order remains available as a standalone choice.                                                                                                                             |
 
 On desktop, open **Sort** from the sidebar filter button. On a phone, open **Tasks**, tap **Sidebar filters**, then expand **Sort**. Each field can be set to its first or last order. Drag a rule by its grip to change its priority, or open **More** and choose **Move up** or **Move down**. The saved view keeps the rule sequence. With no later rule, the sidebar's usual tie order applies. Automatic color rules and task-row details use the same grip and **More** menu. Color-rule changes apply immediately; sort and task-row changes follow the view's save or discard controls.
 
 When tasks are grouped, expand **Group by** and use **Indent grouped tasks** to align the rows with the normal sidebar inset. It is enabled by default. Turning it off removes only the group inset; headings, counts, collapse controls, and subtask nesting remain.
 
 Expand **Task row** in sidebar filters to choose the details shown below each title and the value on the right. Choose **Nothing** on the right to hide change-request status icons; pull request numbers remain available as a separate detail. The task actions menu remains available.
+
+When a task has several repositories, its row shows the first name and the number of the others, for example `cloud-app +2`. Hover over the name to list them all. On a phone or tablet, open **Task actions** to see the list.
+
+On a phone, tap the three-dot **Task actions** button beside a sidebar task. The sheet shows the task title. Swipe up in the action list to reach actions such as **Archive**. Choose **Priority**, **Link**, or **Move to** to see its choices. Use **Back** to return to the action list or **Close** to dismiss the sheet.
+
+To flag a task, right-click its sidebar row and choose **Add flag**. Enter a note and choose **Save**. A red flag appears beside the title. Anyone who can see the task can read the note. The limit is 1,024 UTF-16 code units. Most characters count as one unit, and many emoji count as two or more.
+
+To read a saved note, hover over the flag or focus it with the keyboard on desktop. On a phone, tap the flag. Both previews are read-only.
+
+To edit a note, right-click the row on desktop or open **Task actions** on a phone. Choose **Change flag** → **Edit flag**, then **Save** or **Cancel**. To clear the flag immediately, choose **Change flag** → **Remove flag**. For an unflagged task, the phone’s **Task actions** menu offers **Add flag**.
 
 Each sidebar view shows up to 100 task rows at a time. Views with more than 100 matching rows show **Previous** and **Next** controls. Filters, grouping, and collapsed groups are applied before paging, so headings do not use task slots. Paging keeps the open task and conversation in place. This applies to active and archived tasks in built-in, saved, and draft views.
 
@@ -1193,7 +1414,7 @@ limits apply to each selected value, not to the combined selection.
 
 - Search matches tasks without changing their state.
 - On Kanban and Pipeline boards, selecting a repository includes tasks linked to it, including tasks whose primary repository is different.
-- The display menu groups its controls into collapsible sections. Board **Filters** cover **Workflow**, **Repository**, and **Priority**. List has its own workflow and repository controls above the rows. Registered plugin filters remain in display settings when available. **Sort**, **Preview panel**, and **List rows** appear where applicable. Each section shows its current values while collapsed.
+- The display menu groups its controls into collapsible sections. Board **Filters** cover **Workflow**, **Repository**, and **Priority**. Workflow and Repository accept any number of selections; selecting none means all, and the collapsed summary lists the selections. With two or more workflows selected the board shows only those swimlanes. List has its own workflow and repository controls above the rows, and the same multiple selections apply to them. Registered plugin filters remain in display settings when available. **Sort**, **Preview panel**, and **List rows** appear where applicable. Each section shows its current values while collapsed.
 - In Kanban/Pipeline, each workflow lane has a **Columns** menu to hide individual steps. Unticking a step hides its column and tasks on that board, scoped to its own workflow. Tick it again to show it.
 - The optional **Auto-hide empty columns** setting collapses unoccupied steps without changing manual choices. Auto-hidden steps return as move destinations while a task is being moved. Manually hidden steps remain unavailable for pointer and bulk moves.
 - On phones, tap the listing-title dropdown to open **View options**. Change display settings or columns for the focused workflow there.
@@ -1207,7 +1428,7 @@ limits apply to each selected value, not to the combined selection.
 
 On desktop and tablet, drag a card up or down within its column to reorder it relative to the other cards in that step. You can also focus a card and press **Space** or **Enter** to pick it up, **Arrow Up**/**Arrow Down** to move it, **Space**/**Enter** again to drop it, or **Escape** to cancel. The new order is saved immediately and shown to other viewers of the same board.
 
-On phones, Kanban focuses one workflow and one step at a time. The board navigator always names both; open it to choose either level, or use the previous/next controls and horizontal swipe to move between steps. Choosing a workflow makes it the active workflow for board actions and task creation. Tap a card to open that task directly. Its **More options** menu opens as a touch-sized bottom surface; **Move to** changes the task's workflow or step. **Edit** can still rename a task after work starts, while its original prompt remains locked.
+On phones, Kanban focuses one workflow and one step at a time. The board navigator always names both; open it to choose either level, or use the previous/next controls and horizontal swipe to move between steps. Choosing a workflow makes it the active workflow for board actions and task creation. Tap a card to open that task directly. Its **More options** menu opens as a touch-sized bottom surface; **Move to** changes the task's step, workflow, or workspace. **Edit** can still rename a task after work starts, while its original prompt remains locked.
 
 ### Color several tasks
 
@@ -1232,16 +1453,67 @@ A workflow sets task steps, prompts, agent profiles, session rules, and automati
 - Choose **Custom** to set step prompts, agent profiles, session behavior, auto-start actions, transitions, and WIP limits.
 - Keep a **Review** or **Do nothing** step when a person must approve the work.
 
-[Workflow Tips](workflow-tips.md#build-a-custom-workflow) explains templates, step settings, transitions, and safe authoring. For reset recovery, see [Workflow Tips](workflow-tips.md#recover-from-a-context-reset-failure). Use [Workflow import and export](workflow-import-export.md) to copy definitions, or [Workflow sync](workflow-sync.md) to keep them in a GitHub repository.
+[Workflow Tips](workflow-tips.md#build-a-custom-workflow) explains templates,
+step settings, transitions, and safe authoring, including [pull-request
+completion conditions and blocked-step
+recovery](workflow-tips.md#gate-step-completion-with-pull-request-evidence).
+For reset recovery, see [Workflow Tips](workflow-tips.md#recover-from-a-context-reset-failure).
+Use [Workflow import and export](workflow-import-export.md) to copy definitions,
+or [Workflow sync](workflow-sync.md) to keep them in a GitHub repository.
+
+### Choose a reviewer based on the initial agent
+
+Open the review step and select **Add agent rule** below the agent selector.
+Choose the family that started the task, then the profile to use for review.
+For example, send tasks started by any Codex profile to Claude. Add a second
+rule for Claude to send those tasks to Codex.
+
+A matching rule takes priority over a replacement chosen when creating the task.
+Without a match, the usual replacement or step default applies. An **Agent**
+picked while moving the task takes priority over the rule. Choose **Workflow
+default** to return to the rule.
+
+Tasks keep the rules that were in place when their first agent started. Later
+edits affect tasks that have not started an agent.
+
+The initial agent is the first one that runs on the task. Opening a task without
+running its agent does not count. The step where that agent first ran always uses
+its normal agent, even on return. Tasks started before Kandev recorded the
+initial family ignore rules. Dynamic counts as its own family.
+
+Choose an agent instead of a conversation, and remove agent overrides, before
+adding rules. If a selected profile is unavailable, edit or remove the rule. A
+disabled profile can still resume an existing session. Import skips unmatched
+rules with a warning. Repository sync leaves the affected workflow unchanged.
+
+### Read and edit steps at a glance
+
+Each step card shows its agent, whether it starts automatically, and its changed
+settings. Arrows show where tasks move and what triggers each move. On a phone,
+the cards are stacked and list other moves as text.
+
+- Select a card to edit its step.
+- Select the step name to rename it.
+- Select **Start step** beside the name to create new tasks in that step.
+- Select **Add option** under **Step settings** to change a default. The list
+  shows only options that the step uses. Remove an option to restore its default.
+- Agent overrides appear below the agent selector. Select **Edit** to change them.
+
+### Continue the conversation of an earlier step
+
+Open the agent selector and choose a step under **Continue a conversation**. You
+can choose any earlier step that starts its own conversation, including one that
+uses the default agent or agent rules. For example, let **Review** use a rule to
+pick another agent, then let **Fix** continue **In Progress**.
 
 ### Queue and session limits
 
 Workflow WIP limits and the instance-wide session limit control different things:
 
-| Limit             | Scope and effect                                                                                                                                                                                                  |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **WIP limit**     | Caps active, non-archived, non-ephemeral tasks in one step. Kandev keeps overflow visible and queued. See [Workflow Tips](workflow-tips.md#build-a-custom-workflow) for feeder behavior.                          |
-| **Session limit** | Caps automatic agent starts and new message turns across the instance. When reached, Kandev keeps the selected destination or pending message and retries later.                                                  |
+| Limit             | Scope and effect                                                                                                                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **WIP limit**     | Caps active, non-archived, non-ephemeral tasks in one step. Kandev keeps overflow visible and queued. See [Workflow Tips](workflow-tips.md#build-a-custom-workflow) for feeder behavior. |
+| **Session limit** | Caps automatic agent starts and new message turns across the instance. When reached, Kandev keeps the selected destination or pending message and retries later.                         |
 
 The session limit is off by default. Explicit **Start**, **Resume**, and
 **Send Now** can override it. Ordinary messages, including chat and
@@ -1265,11 +1537,37 @@ resuming a session while another session is active.
 
 When a workflow keeps the same conversation across steps, it can change that session's model and provider options:
 
-- Add one rule for each agent family that needs an override. Kandev ignores rules for other families.
-- Use **Set**, **Keep**, or **Restore original** to select each step's behavior.
-- Kandev applies the rule before the step's automatic prompt. A rejected field shows a warning; accepted fields remain active.
-- A fixed agent profile creates a separate session and cannot use these rules.
+- Add one rule for each agent family that needs an override. Kandev applies only the rule for the active conversation's matching agent family.
+- Use **Set**, **Keep**, **Restore original**, or **Restore user settings** to select each step's behavior.
+- **Set** changes only the fields named by the rule; those changes remain active in later steps until another action changes them. **Keep** leaves the current values unchanged. **Restore original** reapplies the conversation's starting model and selectable options. **Restore user settings** uses your latest manual choice for each field and falls back to the conversation's starting value for fields you have not chosen.
+- Each conversation keeps its own starting configuration and latest manual choices. Chat edits and workflow rules share the same effective session settings without erasing those choices. A start-step **Set** is excluded from the starting values.
+- Kandev applies the rule before the step's automatic prompt. A rejected field shows one warning with the failed fields while accepted fields remain active and the step continues. An existing session without a trustworthy starting configuration skips both restoration actions and warns instead of guessing.
+- A fixed agent profile creates a separate session and cannot use these rules. Explicit session targets also remain mutually exclusive with conditional session options.
 - Synced workflows show the rules but cannot edit them.
+
+A conditional rule is stored in the step's `on_enter` action. For example:
+
+```json
+{
+  "type": "configure_session",
+  "config": {
+    "rules": [
+      {
+        "agent_name": "codex",
+        "operation": "set",
+        "model": "gpt-5.6-luna",
+        "config_options": { "reasoning_effort": "max" }
+      },
+      {
+        "agent_name": "claude",
+        "operation": "restore_user_settings"
+      }
+    ]
+  }
+}
+```
+
+Existing `restore_original` rules retain their meaning and now also apply to later reused conversations of the matching agent family. Upgraded sessions that predate per-session starting snapshots do not infer starting values from older overrides; they warn that restoration is unavailable.
 
 For event actions, completion signals, and human gates, see [Workflow Tips](workflow-tips.md#events-and-actions).
 
@@ -1295,12 +1593,13 @@ Regular tasks have one shared Markdown plan, not a collection of named documents
    - **Send** includes visible comments in a message to the selected session.
    - **Run** sends only that comment in plan mode to the task's primary session.
    - After Kandev accepts either action, it removes the delivered comments from the plan and every composer.
-6. Choose **Implement** for the current session or **Implement in fresh agent**. Kandev saves the draft and marks it as sent for implementation. The action stays disabled while a composer attachment is uploading or failed. After implementation starts, the button is disabled for that plan.
+6. Choose **Implement** in chat or the Plan panel. In **Plan & Build**, this moves the task from **Plan** to **Implementation**. The Plan panel saves your edits first.
 
-If you add a composer instruction when starting implementation, Kandev clears
-that draft only after acceptance and while its text and attachments still match.
-Edits made while implementation starts remain available when you return to that
-session. Starting from the Plan panel leaves an unsent composer draft intact.
+On a planning step, **Implement** uses the next step if it starts an agent automatically with plan mode off. The workflow chooses the session and prompt. Unsent chat text stays in the composer. If workflow details are unavailable or the move fails, check the error and retry.
+
+Without an eligible next step, **Implement** sends the plan to the current session. Use **Implement in fresh agent** to start with a clean context. When sending from chat, wait for attachments to finish uploading. Kandev clears only the text and attachments accepted for delivery. Edits made while the request is in progress stay in the composer.
+
+After the plan is sent, its Plan panel button stays disabled across reloads.
 
 To attach evidence, open the paperclip in the plan comment and choose **Add files**. Wait for the upload to finish before saving. The files stay with the saved comment when you switch sessions. When you send or run the comment, the receiving agent gets a readable path for each file.
 
@@ -1367,9 +1666,10 @@ separate right pane to hide. Kandev does not create a default sidebar in this
 state. Selecting a preset, applying a custom layout, or resetting the layout
 clears the previous hidden-pane target.
 
-On phones, use the bottom navigation to open **Chat**, **Files**, or
-**Terminal** as a full-screen surface. Phone navigation keeps its existing
-layout and does not change the wider task-panel choice.
+On a phone, tap **Views** in the task header and select **Chat**, **Plan**,
+**Terminal**, or another available view. The sheet marks the view you are
+using. A task canvas also has **Views** in its header, so you can switch
+back to the task directly.
 
 When switching tasks, available task details and cached conversations appear
 while the selected task refreshes. Loading settings or another panel does not
@@ -1407,7 +1707,7 @@ to review an action and return to your list.
 **Archive**
 
 - Kandev removes archived tasks from active views. Saved views that include archived tasks still show them.
-- While the request is pending, the task stays visible with a spinner and an **Archiving in progress** toast. On failure, it returns to its normal state.
+- On the sidebar and phone picker, the task shows a spinner in its row while pending without a progress toast. The desktop Tasks list keeps the row visible without a busy state until the archive settles. A successful archive updates the active views without a success notification. If the archive fails, the task returns to its normal state and Kandev reports the error, including inline in an open phone picker.
 - Several archives can be pending at once. Each row keeps its own spinner and ignores repeated archive requests until its own request settles, and Kandev does not switch you to a task that is also being archived.
 - Runtime stop and cleanup run in the background with a 60-second timeout. Cleanup failure does not undo the archive. Kandev preserves a runtime or environment when it cannot stop a nonterminal session, or while another active task uses a shared environment or worktree.
 
@@ -1431,31 +1731,34 @@ use, Kandev also removes the enclosing task folder and everything inside it,
 including files or nested folders created beside the worktrees. A retained
 worktree keeps that task folder until reclamation can finish.
 
-| Executor      | Archive cleanup                                                                                                                                                                                                       |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Local         | Attempts to stop the agent runtime; leaves the local folder, files, and branch untouched.                                                                                                                             |
-| Git worktree  | Removes Kandev-owned worktrees and all local changes during archive cleanup. Kandev removes a managed local branch only when its exact head is integrated; unpublished, external, ambiguous, shared, or borrowed work remains. Remote branches are untouched. |
-| Local Docker  | Attempts to stop and remove the container; the host repository remains.                                                                                                                                               |
-| Kubernetes    | Deletes only the recorded Pod and Kandev-managed PVC after exact UID and ownership checks. An existing claim is retained.                                                                                             |
-| Remote Docker | Runtime create and stop are not implemented. This executor is in progress and cannot currently start a task, so it has no supported archive-cleanup flow.                                                             |
-| Sprites       | Attempts to destroy the sandbox; if cleanup succeeds, uncommitted sandbox work is lost.                                                                                                                               |
+| Executor      | Archive cleanup                                                                                                                                                                                                                                                                |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Local         | Attempts to stop the agent runtime; leaves the local folder, files, and branch untouched.                                                                                                                                                                                      |
+| Git worktree  | Removes Kandev-owned worktrees and all local changes during archive cleanup. Kandev removes a managed local branch only when its exact head is integrated; unpublished, external, ambiguous, shared, or borrowed work remains. Remote branches are untouched.                  |
+| Local Docker  | Attempts to stop and remove the container; the host repository remains.                                                                                                                                                                                                        |
+| Kubernetes    | Deletes only the recorded Pod and Kandev-managed PVC after exact UID and ownership checks. An existing claim is retained.                                                                                                                                                      |
+| Remote Docker | Attempts to stop and remove the remote container; the host checkout remains untouched, and uncommitted work inside the container is lost.                                                                                                                                      |
+| Sprites       | Attempts to destroy the sandbox; if cleanup succeeds, uncommitted sandbox work is lost.                                                                                                                                                                                        |
 | SSH           | Attempts to stop the remote session runtime. The task directory stays by default; an enabled profile can reclaim it after terminal archive or delete. Reclamation can remove ignored files, including secrets. See [SSH cleanup](executors.md#repository-sources-and-cleanup). |
 
 The archive confirmation is on by default in **Settings → Preferences → Task Behavior → Tasks → Archiving**.
 
-- **Also archive _N_ subtasks** is off by default. Without it, the children remain active.
+- The confirmation checks task worktrees without delaying the archive action. It lists each affected worktree by repository and, when a repository has multiple task branches, by branch. It shows a changed-file count or says when a worktree could not be checked; it does not show file paths. Unstarted subtasks that use the parent workspace are also listed because they cannot start while the parent is archived.
+- For a Git worktree, expand **What happens to branches?** to see which branches Kandev keeps or may remove. Archiving deletes local changes in the worktree.
+- When you archive one parent task, **Also archive all subtasks** is off by default. Choose **Archive task** to leave subtasks active. Select the checkbox and choose **Archive all** to include every subtask, including nested ones.
 - Task MCP archive and delete actions affect only the selected task. They do not offer the cascade option.
 - MCP delete does not reparent a parent's children. Use the UI to delete a parent that still has children.
 
 **Restore**
 
-1. Open **List**, select **Archived**, and choose **Unarchive**. Cmd/Ctrl+K also offers **Go to archived tasks**. You can unarchive an open task on desktop or phone.
+1. Open **List**, select **Archived**, and choose **Unarchive**. Cmd/Ctrl+K also offers **Go to archived tasks**. You can unarchive an open task on desktop or phone. Archived task rows have **Unarchive** in their action menu, before **Delete**; the open task's action menu offers it too.
 2. If the parent was archived with its children, Kandev restores those children too.
-3. After unarchive, Kandev checks the existing session once and follows the normal start preference. It can resume that session or restore the worktree while keeping the session and environment identity.
+3. Kandev waits for archive cleanup already in progress before it restores the task, for up to 20 seconds. If cleanup is still running after that, wait briefly and choose **Unarchive** again. A retry is safe if the first response was lost.
+4. After unarchive, Kandev checks each recorded repository branch and follows the normal start preference. It keeps an available local branch or restores one from its recorded commit. A branch found only in the last fetched remote state is checked again when the next session prepares its worktree. If a branch is missing, the next session checks the remote. If it cannot restore the branch, the task offers a recovery action to continue on a new branch from its recorded base; it does not switch branches automatically. Kandev reports changed or unchecked branches in the result without blocking the task restore.
 
 If **Prevent auto-start on open** is on, select **Start agent** to begin recovery.
 
-While archived, a task keeps its history. Kandev does not start its agent or restore its workspace. If unarchive fails, the task stays archived.
+While archived, a task keeps its history. Kandev does not start its agent or restore its workspace. The result can also report stored workspace files that could not be restored; it does not include their paths. If unarchive fails before the task is active, it stays archived.
 
 Select an archived task to read its saved conversation in the current page. Archived conversations are read-only. Kandev does not launch, prepare, or resume an agent while you browse them. Unarchive the task to use its normal start or resume actions.
 
@@ -1470,15 +1773,15 @@ After a reload, Quick Chat checks the saved creation status but does not submit 
 <details>
 <summary>Worktree recovery after archive</summary>
 
-For worktree tasks, Kandev keeps the environment identity and either retains the local branch or records its exact integrated head before safe compaction. A later session restores a missing managed branch from that head, then tries `origin`. If neither source has the branch, it starts from the base branch. Recovery does not rewrite ambiguous multi-row repository attachments. Kandev recreates removed worktree directories, containers, and sandboxes on a later launch.
+For worktree tasks, Kandev keeps the environment identity and either retains the local branch or records its exact integrated head before safe compaction. A later session restores a missing managed branch from that head, then checks `origin`. If neither source has the branch, Kandev reports it as unavailable and offers an explicit recovery action to continue on a new branch from the recorded base; it does not switch branches automatically. Recovery does not rewrite ambiguous multi-row repository attachments. Kandev recreates removed worktree directories, containers, and sandboxes on a later launch.
 
-Unarchiving a task cancels a pending worktree recheck. If the recheck is already running, Kandev rejects the unarchive because removal is active; retry once cleanup stops.
+Unarchiving a task cancels a pending worktree recheck. If cleanup has already claimed the worktree, unarchive waits for it to stop before restoring the task. If the wait times out, the task stays archived and you can retry after cleanup settles.
 
 </details>
 
 **Delete**
 
-- While deletion is pending, the task stays dimmed with a spinner in the sidebar and phone task picker. It disappears when deletion succeeds. If deletion fails and the task is still available, the row returns to its normal state.
+- While deletion is pending, the task stays dimmed with a spinner in the sidebar and phone task picker. It disappears when deletion succeeds without a generic success toast. If deletion fails and the task is still available, the row returns to its normal state and the failure remains visible. Retained-file and pending-cleanup notices still appear when applicable.
 - Delete is permanent. If **Also delete _N_ subtasks** is off, direct children become root tasks. If it is on, Kandev deletes the descendants. If a new child arrives before deletion finishes, Kandev keeps the parent and reports a conflict. Refresh the deletion preview before retrying. Ephemeral and automation-created children may be excluded from the cascade preview, so refreshing alone may return the same conflict while one retains its parent relationship.
 - Executor cleanup follows the same asynchronous retry and restart-reconciliation rules as archive.
 - If normal verified deletion cannot confirm that the agent stopped, the task remains available and deletion reports an error. Retry after resolving the reported problem.
@@ -1531,7 +1834,7 @@ retained resources exist. Older cleanup code cannot enforce that protection.
 - **A task moves unexpectedly:** inspect **On Turn Start**, **On Turn Complete**, child completion, entry actions, and the destination step's entry actions.
 - **A task stays after a cancel:** check for a pending clarification, the cancelled-turn completion policy, an absent or blocked transition, a queued WIP card, or an invalid target left by an older definition.
 - **Move rejected:** check the target WIP limit and whether the task is already counted there.
-- **Pull does nothing:** configure a nonzero WIP limit, remove cycles, and confirm feeder candidates are not running or starting.
+- **Pull does nothing:** configure a nonzero WIP limit, remove cycles, and confirm feeder candidates are not running, starting, or blocked by a dependency.
 - **Child completion does not move the parent:** confirm every active direct child is terminal and the parent still has a session in `CREATED`, `STARTING`, `RUNNING`, or `WAITING_FOR_INPUT`.
 - **Completion signal appears ignored:** it is asynchronous; also check whether a user message canceled it or whether the task already left the step.
 - **Remote source cannot clone or fetch:** verify provider credentials and access to every repository and base branch.

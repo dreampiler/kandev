@@ -23,6 +23,7 @@ type sendNowCreatedLaunchDetails struct {
 	skipTaskDescriptionFallback bool
 	promptAlreadyComposed       bool
 	retryPrompt                 string
+	adHoc                       bool
 	preserveDirectPrompt        bool
 	recordQueueMessage          bool
 }
@@ -51,7 +52,8 @@ func sendNowCreatedLaunchInput(
 
 	payload := deferral.Payload
 	input.skipMessageRecord = boolField(payload, "skip_message_record")
-	input.skipTaskDescriptionFallback = boolField(payload, "skip_task_description_fallback")
+	input.adHoc = boolField(payload, "ad_hoc")
+	input.skipTaskDescriptionFallback = input.adHoc || boolField(payload, "skip_task_description_fallback")
 	input.promptAlreadyComposed = boolField(payload, "prompt_already_composed")
 	input.preserveDirectPrompt = boolField(payload, "preserve_direct_prompt")
 	input.planMode = input.planMode || boolField(payload, metaKeyPlanMode)
@@ -124,6 +126,29 @@ func markSendNowSourcesRecorded(claim *messagequeue.SendNowClaim) {
 	}
 }
 
+// Send Now wraps even a single entry in a new dispatch envelope. A workflow
+// delivery must use the original server row for its transcript and receipt.
+func sendNowWaitSource(claim *messagequeue.SendNowClaim) *messagequeue.QueuedMessage {
+	if len(claim.Sources) == 1 && isServerWorkflowWaitWake(&claim.Sources[0]) {
+		return &claim.Sources[0]
+	}
+	return nil
+}
+
+func (s *Service) recordSendNowWait(ctx context.Context, identity messagequeue.QueueSessionIdentity, source *messagequeue.QueuedMessage, attachments []v1.MessageAttachment) error {
+	stale, err := s.queuedWorkflowWaitWakeIsStale(ctx, identity, source)
+	if err != nil {
+		return err
+	}
+	if stale {
+		return errLifecyclePromptReservationSuperseded
+	}
+	if err := s.recordQueuedUserMessage(ctx, source, attachments); err != nil {
+		return fmt.Errorf("%w: %v", errLifecyclePromptMessagePersistence, err)
+	}
+	return nil
+}
+
 func (s *Service) sendNowAfterClaim(
 	ctx context.Context,
 	claim *messagequeue.SendNowClaim,
@@ -137,7 +162,11 @@ func (s *Service) sendNowAfterClaim(
 		if durablePlanComments {
 			return nil
 		}
-		if err := s.recordQueuedUserMessage(ctx, &claim.Dispatch, attachments); err != nil {
+		if source := sendNowWaitSource(claim); source != nil {
+			if err := s.recordSendNowWait(ctx, claim.Identity, source, attachments); err != nil {
+				return err
+			}
+		} else if err := s.recordQueuedUserMessage(ctx, &claim.Dispatch, attachments); err != nil {
 			s.logger.Warn("failed to record send-now user message after prompt claim",
 				zap.String("session_id", claim.Dispatch.SessionID), zap.Error(err))
 		} else if s.messageCreator != nil {
@@ -331,9 +360,8 @@ func (s *Service) markSendNowClaimNotDelivered(
 }
 
 // sendNowClaimTranscriptMessageID reproduces the identity used when the claim's
-// replacement prompt records its user message. A durable plan comment records
-// one message for the whole source set; every other dispatch records one for
-// the dispatch envelope itself.
+// replacement prompt records its user message. Workflow waits and durable
+// plan comments retain source identities across dispatch attempts.
 func sendNowClaimTranscriptMessageID(claim *messagequeue.SendNowClaim) string {
 	if claim == nil {
 		return ""
@@ -345,7 +373,7 @@ func sendNowClaimTranscriptSourceIDs(claim *messagequeue.SendNowClaim) []string 
 	if claim == nil {
 		return nil
 	}
-	if !claim.HasDurablePlanComment() {
+	if !claim.HasDurablePlanComment() && sendNowWaitSource(claim) == nil {
 		return []string{claim.Dispatch.ID}
 	}
 	sourceIDs := make([]string, 0, len(claim.Sources))
@@ -355,12 +383,23 @@ func sendNowClaimTranscriptSourceIDs(claim *messagequeue.SendNowClaim) []string 
 	return sourceIDs
 }
 
+func (s *Service) acknowledgeSendNowClaim(ctx context.Context, claim *messagequeue.SendNowClaim) error {
+	if err := s.messageQueue.AcknowledgeSendNowClaim(ctx, claim); err != nil {
+		return err
+	}
+	// A combined dispatch can include several independently tracked project events.
+	for i := range claim.Sources {
+		s.recordProjectQueueConsumed(ctx, &claim.Sources[i])
+	}
+	return nil
+}
+
 func (s *Service) acknowledgeSendNowClaimWithRetry(
 	ctx context.Context,
 	claim *messagequeue.SendNowClaim,
 ) error {
 	return s.retrySendNowClaimMutation(ctx, func(recoveryCtx context.Context) error {
-		return s.messageQueue.AcknowledgeSendNowClaim(recoveryCtx, claim)
+		return s.acknowledgeSendNowClaim(recoveryCtx, claim)
 	})
 }
 
@@ -471,6 +510,18 @@ func (s *Service) restorePendingSendNowClaimsForRecovery(ctx context.Context, se
 		return fmt.Errorf("list pending Send Now claims for recovery: %w", err)
 	}
 	for i := range claims {
+		if claims[i].Claim.Dispatch.SessionID == sessionID {
+			unsupportedOpenBlock, err := s.hasUnsupportedOpenSessionRecoveryBlock(ctx, sessionID)
+			if err != nil {
+				return err
+			}
+			if unsupportedOpenBlock {
+				return nil
+			}
+			break
+		}
+	}
+	for i := range claims {
 		pending := &claims[i]
 		claim := &pending.Claim
 		if claim.Dispatch.SessionID != sessionID {
@@ -499,4 +550,124 @@ func (s *Service) restorePendingSendNowClaimsForRecovery(ctx context.Context, se
 		}
 	}
 	return nil
+}
+
+const (
+	sendNowFailedNoticeKind    = "send_now_failed"
+	sendNowFailedNoticeContent = "Your queued message was not sent. Something went wrong while starting the agent. The message is back in the queue, so you can try again."
+)
+
+// recordSendNowFailedNotice persists one warning when a restored Send Now
+// attempt left its message in the queue and no FIFO dispatch took ownership.
+// The session dispatch guard keeps FIFO admission from starting between the
+// ownership check and the notice write.
+func (s *Service) recordSendNowFailedNotice(ctx context.Context, claim *messagequeue.SendNowClaim) {
+	if s == nil || claim == nil || s.messageCreator == nil || s.messageQueue == nil {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	sessionID := claim.Dispatch.SessionID
+	taskID := claim.Dispatch.TaskID
+	if taskID == "" {
+		taskID = claim.Identity.TaskID
+	}
+	if sessionID == "" || taskID == "" {
+		return
+	}
+	lock, release := s.acquireCancelInFlightGuard(sessionID)
+	defer release()
+	if err := lock.LockContext(ctx); err != nil {
+		return
+	}
+	defer lock.Unlock()
+	if !s.sendNowClaimSessionIdentityCurrent(ctx, claim) {
+		return
+	}
+	if s.queuedDispatchInFlightForSendNowSources(sessionID, claim.Sources) {
+		return
+	}
+	if !queueStatusContainsAnySendNowSource(s.messageQueue.GetStatus(ctx, sessionID), claim.Sources) {
+		return
+	}
+	if err := s.messageCreator.CreateLifecycleSessionMessage(
+		ctx,
+		taskID,
+		sendNowFailedNoticeContent,
+		sessionID,
+		string(v1.MessageTypeStatus),
+		map[string]interface{}{
+			"variant": "warning",
+			"kind":    sendNowFailedNoticeKind,
+		},
+	); err != nil {
+		s.logger.Warn("failed to persist failed Send Now notice",
+			zap.String("task_id", taskID),
+			zap.String("session_id", sessionID),
+			zap.String("claim_id", claim.ClaimID),
+			zap.Error(err))
+	}
+}
+
+func (s *Service) sendNowClaimSessionIdentityCurrent(
+	ctx context.Context,
+	claim *messagequeue.SendNowClaim,
+) bool {
+	if claim.Identity.SessionIncarnationID == "" {
+		return true
+	}
+	current, err := s.messageQueue.ResolveSessionIdentity(
+		ctx, claim.Identity.TaskID, claim.Identity.SessionID,
+	)
+	return err == nil && current == claim.Identity
+}
+
+func (s *Service) queuedDispatchInFlightForSendNowSources(
+	sessionID string,
+	sources []messagequeue.QueuedMessage,
+) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	sourceIDs := make(map[string]struct{}, len(sources))
+	for i := range sources {
+		sourceIDs[sources[i].ID] = struct{}{}
+	}
+	for _, reservation := range []*queuedDispatchReservation{
+		s.pendingQueuedDispatch(sessionID),
+		s.acceptedQueuedDispatchForSession(sessionID),
+	} {
+		if reservation == nil {
+			continue
+		}
+		if _, ok := sourceIDs[reservation.entryID]; ok {
+			return true
+		}
+		if reservation.source != nil {
+			if _, ok := sourceIDs[reservation.source.ID]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func queueStatusContainsAnySendNowSource(
+	status *messagequeue.QueueStatus,
+	sources []messagequeue.QueuedMessage,
+) bool {
+	if status == nil || len(sources) == 0 {
+		return false
+	}
+	queued := make(map[string]struct{}, len(status.Entries))
+	for i := range status.Entries {
+		queued[status.Entries[i].ID] = struct{}{}
+	}
+	for i := range sources {
+		if _, ok := queued[sources[i].ID]; ok {
+			return true
+		}
+	}
+	return false
 }

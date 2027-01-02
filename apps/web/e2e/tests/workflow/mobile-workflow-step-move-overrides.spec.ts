@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { expectPreviewFooter } from "./workflow-move-preview-assertions";
 import { expect, test } from "../../fixtures/test-base";
 import type { Locator, Page } from "@playwright/test";
@@ -67,7 +68,7 @@ async function expectTargetStep(
 }
 
 /**
- * Verifies phone progression leads the utility row, stays contained when crowded, and moves the task.
+ * Verifies the trailing phone workflow action stays contained and moves the task.
  * @covers AC-UI-COMPOSER-ACTION-WRAP-001.2, .3, .4
  */
 test("keeps the mobile workflow action inline with the utilities and moves the task", async ({
@@ -251,7 +252,7 @@ test("opens move options from the mobile task-switcher context menu", async ({
     seedData,
     "Mobile Task Switcher Move",
   );
-  await testPage.getByTestId("mobile-task-picker-trigger").tap();
+  await openPhoneTaskSwitcher(testPage);
 
   const taskSheet = testPage.getByRole("dialog", { name: "Tasks" });
   const taskRow = taskSheet
@@ -262,15 +263,14 @@ test("opens move options from the mobile task-switcher context menu", async ({
 
   await testPage.getByTestId("task-context-move-to").tap();
 
+  await testPage.getByTestId("task-context-move-step").tap();
+
   const targetStep = testPage.getByTestId(`task-context-step-${fixture.targetStepId}`);
   await expect(targetStep).toBeVisible();
-  const targetStepBox = await targetStep.boundingBox();
-  if (!targetStepBox) throw new Error("target step menu item is not measurable");
-  // The step label remains the direct move action on touch. Tap its trailing chevron to open
-  // the nested options menu instead.
-  await targetStep.tap({
-    position: { x: Math.max(1, targetStepBox.width - 12), y: targetStepBox.height / 2 },
-  });
+  const options = targetStep.locator("..").getByRole("button", { name: "Move with options" });
+  await expect(options).toBeVisible();
+  expect((await options.boundingBox())?.width).toBeGreaterThanOrEqual(44);
+  await options.tap();
   const moveWithOptions = testPage.getByTestId(`task-context-step-options-${fixture.targetStepId}`);
   await expect(moveWithOptions).toBeVisible();
   await moveWithOptions.tap();

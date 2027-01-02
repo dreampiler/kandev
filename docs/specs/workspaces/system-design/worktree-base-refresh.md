@@ -17,7 +17,7 @@ The task system owns session launch state and error presentation. The
 integration system owns provider credentials. Executors own their Git transport
 and remote workspace preparation.
 
-This design does not refresh a valid worktree that Kandev reuses. It does not
+Only [first start](worktree-first-start-refresh.md) refreshes reused worktrees. It does not
 change Git commands that an agent runs after launch.
 
 ## Requirement mapping
@@ -36,6 +36,7 @@ change Git commands that an agent runs after launch.
 | `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.10` | [Failure and recovery](#failure-and-recovery) |
 | `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.11` | [Pull-request base reconciliation](#pull-request-base-reconciliation) |
 | `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.12` | [Pull-request base reconciliation](#pull-request-base-reconciliation) |
+| `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.35` | [Base-ref selection](#base-ref-selection) |
 | `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.13` | [Missing-base fallback](#missing-base-fallback) |
 | `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.14` | [Safe refresh diagnostics](#safe-refresh-diagnostics) |
 | `AC-WORKSPACES-WORKTREE-BASE-REFRESH-001.24` | [Required refresh verification cause](#required-refresh-verification-cause) |
@@ -430,7 +431,7 @@ remote base `R`:
 | --- | --- | --- |
 | `R` contains `L` | `R` | The worktree includes current remote commits. |
 | `L` contains `R` | `L` | The worktree preserves local-only commits. |
-| Refs diverge | `L` | The worktree preserves the selected local history and shows a warning. |
+| Refs diverge | `L`; `R` for a PR | The worktree uses the selected ref and shows a warning. |
 | Ancestry is unknown | `L` | The worktree preserves the selected local history and shows a warning. |
 
 The manager never resets, rebases, merges, removes, or hides either ref during

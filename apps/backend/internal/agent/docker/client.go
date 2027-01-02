@@ -88,26 +88,42 @@ type PortBindingConfig struct {
 	HostPort      string
 }
 
-// MountConfig holds mount configuration.
+// MountConfig holds mount configuration. Volume mounts name a daemon-owned
+// volume instead of a host path. NoCopy keeps image content out of the volume
+// and is ignored unless Volume is set.
 type MountConfig struct {
-	Source   string // Host path
+	Source   string // Host path or Docker volume name
 	Target   string // Container path
 	ReadOnly bool
+	Volume   bool
+	NoCopy   bool
+}
+
+// MountInfo is the inspected mount identity of a running container. Source is
+// the host path or volume mountpoint; Name is the Docker volume name.
+type MountInfo struct {
+	Type        string
+	Name        string
+	Source      string
+	Destination string
+	Driver      string
+	ReadWrite   bool
 }
 
 // ContainerInfo holds information about a running container.
 type ContainerInfo struct {
-	ID         string
-	Name       string
-	Image      string
-	State      string // created, running, paused, restarting, removing, exited, dead
-	Status     string // Human-readable status
-	StartedAt  time.Time
-	FinishedAt time.Time
-	ExitCode   int
-	Health     string
-	Labels     map[string]string
-	Mounts     []string
+	ID           string
+	Name         string
+	Image        string
+	State        string // created, running, paused, restarting, removing, exited, dead
+	Status       string // Human-readable status
+	StartedAt    time.Time
+	FinishedAt   time.Time
+	ExitCode     int
+	Health       string
+	Labels       map[string]string
+	Mounts       []string
+	MountDetails []MountInfo
 }
 
 // Client wraps the Docker client.
@@ -342,12 +358,19 @@ func (c *Client) CreateContainer(ctx context.Context, cfg ContainerConfig) (stri
 func buildDockerMounts(configs []MountConfig) []mount.Mount {
 	mounts := make([]mount.Mount, 0, len(configs))
 	for _, m := range configs {
-		mounts = append(mounts, mount.Mount{
+		item := mount.Mount{
 			Type:     mount.TypeBind,
 			Source:   m.Source,
 			Target:   m.Target,
 			ReadOnly: m.ReadOnly,
-		})
+		}
+		if m.Volume {
+			item.Type = mount.TypeVolume
+			if m.NoCopy {
+				item.VolumeOptions = &mount.VolumeOptions{NoCopy: true}
+			}
+		}
+		mounts = append(mounts, item)
 	}
 	return mounts
 }
@@ -355,7 +378,11 @@ func buildDockerMounts(configs []MountConfig) []mount.Mount {
 // buildHostConfig constructs a container.HostConfig from a ContainerConfig,
 // pre-built mounts, and port bindings.
 func buildHostConfig(cfg ContainerConfig, mounts []mount.Mount, portBindings network.PortMap) *container.HostConfig {
+	// The main process is not written to reap processes it did not start. Without
+	// an init, every orphan stays a zombie until the container hits its PID limit.
+	useInit := true
 	hc := &container.HostConfig{
+		Init:         &useInit,
 		Mounts:       mounts,
 		NetworkMode:  container.NetworkMode(cfg.NetworkMode),
 		AutoRemove:   cfg.AutoRemove,
@@ -557,6 +584,33 @@ func (c *Client) inspectContainer(ctx context.Context, containerID string) (cont
 	return result.Container, nil
 }
 
+// ImageArchitecture returns the CPU architecture of a local image, such as
+// "amd64" or "arm64".
+func (c *Client) ImageArchitecture(ctx context.Context, imageName string) (string, error) {
+	image, err := c.cli.ImageInspect(ctx, imageName)
+	if err != nil {
+		return "", fmt.Errorf("failed to inspect image %s: %w", imageName, err)
+	}
+	return image.Architecture, nil
+}
+
+// ContainerPathExists reports whether path exists in the container. The
+// container does not have to run.
+func (c *Client) ContainerPathExists(ctx context.Context, containerID, path string) (bool, error) {
+	_, err := c.cli.ContainerStatPath(ctx, containerID, client.ContainerStatPathOptions{Path: path})
+	if errdefs.IsNotFound(err) {
+		// The archive endpoint also returns 404 when the container disappeared.
+		if _, inspectErr := c.GetContainerInfo(ctx, containerID); inspectErr != nil {
+			return false, fmt.Errorf("verify container after missing journal path: %w", inspectErr)
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %s in container %s: %w", path, containerID, err)
+	}
+	return true, nil
+}
+
 // GetContainerInfo returns information about a container.
 func (c *Client) GetContainerInfo(ctx context.Context, containerID string) (*ContainerInfo, error) {
 	c.logger.Debug("Getting container info", zap.String("container_id", containerID))
@@ -577,6 +631,11 @@ func (c *Client) GetContainerInfo(ctx context.Context, containerID string) (*Con
 	}
 	for _, containerMount := range inspect.Mounts {
 		info.Mounts = append(info.Mounts, containerMount.Source)
+		info.MountDetails = append(info.MountDetails, MountInfo{
+			Type: string(containerMount.Type), Name: containerMount.Name,
+			Source: containerMount.Source, Destination: containerMount.Destination,
+			Driver: containerMount.Driver, ReadWrite: containerMount.RW,
+		})
 	}
 	applyContainerState(info, inspect.State)
 
@@ -864,6 +923,11 @@ func (c *Client) ListContainers(ctx context.Context, labels map[string]string) (
 		}
 		for _, containerMount := range ctr.Mounts {
 			info.Mounts = append(info.Mounts, containerMount.Source)
+			info.MountDetails = append(info.MountDetails, MountInfo{
+				Type: string(containerMount.Type), Name: containerMount.Name,
+				Source: containerMount.Source, Destination: containerMount.Destination,
+				Driver: containerMount.Driver, ReadWrite: containerMount.RW,
+			})
 		}
 		infos = append(infos, info)
 	}

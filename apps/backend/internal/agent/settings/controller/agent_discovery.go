@@ -10,16 +10,22 @@ import (
 	"runtime"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/kandev/kandev/internal/agent/agents"
 	"github.com/kandev/kandev/internal/agent/discovery"
 	"github.com/kandev/kandev/internal/agent/hostutility"
 	"github.com/kandev/kandev/internal/agent/managedruntime"
 	"github.com/kandev/kandev/internal/agent/settings/dto"
 	"github.com/kandev/kandev/internal/agent/settings/models"
+	"github.com/kandev/kandev/internal/executors/policy"
 	"github.com/kandev/kandev/pkg/agent"
 )
 
 func (c *Controller) ListDiscovery(ctx context.Context) (*dto.ListDiscoveryResponse, error) {
+	if err := c.executionPolicy.Check("local"); err != nil {
+		return nil, err
+	}
 	results, err := c.detectAgents(ctx)
 	if err != nil {
 		return nil, err
@@ -49,7 +55,9 @@ func (c *Controller) ListDiscovery(ctx context.Context) (*dto.ListDiscoveryRespo
 }
 
 func (c *Controller) ListAvailableAgents(ctx context.Context) (*dto.ListAvailableAgentsResponse, error) {
-	results, err := c.detectAgents(ctx)
+	started := time.Now()
+	results, err := c.hostAvailabilityForCatalog(ctx)
+	enumerated := time.Now()
 	if err != nil {
 		return nil, err
 	}
@@ -69,12 +77,19 @@ func (c *Controller) ListAvailableAgents(ctx context.Context) (*dto.ListAvailabl
 		}
 		payload = append(payload, c.buildAvailableAgentDTO(ctx, ag, availability, now))
 	}
+	enriched := time.Now()
 	tools := c.detectTools()
+	if c.logger != nil {
+		c.logger.Debug("agent catalog timings", zap.Duration("discovery", enumerated.Sub(started)), zap.Duration("enrichment", enriched.Sub(enumerated)), zap.Duration("tools", time.Since(enriched)))
+	}
 	return &dto.ListAvailableAgentsResponse{Agents: payload, Tools: tools, Total: len(payload)}, nil
 }
 
 // HasAvailableAgents returns true if at least one agent is detected as installed.
 func (c *Controller) HasAvailableAgents(ctx context.Context) (bool, error) {
+	if err := c.executionPolicy.Check("local"); err != nil {
+		return false, err
+	}
 	results, err := c.detectAgents(ctx)
 	if err != nil {
 		return false, err
@@ -88,7 +103,7 @@ func (c *Controller) HasAvailableAgents(ctx context.Context) (bool, error) {
 }
 
 func (c *Controller) InvalidateDiscoveryCache() {
-	if c.discovery != nil {
+	if c != nil && c.discovery != nil {
 		c.discovery.InvalidateCache()
 	}
 }
@@ -158,12 +173,41 @@ func (c *Controller) buildAvailableAgentDTO(ctx context.Context, ag agents.Agent
 		MatchedPath:          availability.MatchedPath,
 		Capabilities:         capabilities,
 		ModelConfig:          modelConfig,
+		HostSetup:            c.buildHostSetupDTO(ag.ID()),
 		PermissionSettings:   permissionSettings,
 		PassthroughConfig:    passthroughConfig,
 		LoginCommand:         loginCommand,
 		RuntimeUpdate:        runtimeUpdate,
 		UpdatedAt:            now,
 	}
+}
+
+func (c *Controller) buildHostSetupDTO(agentType string) *dto.HostSetupDTO {
+	if !hostutility.SupportsHostSetup(agentType) {
+		return nil
+	}
+	result := &dto.HostSetupDTO{
+		State:      string(hostutility.HostSetupUnverified),
+		ReasonCode: "evidence_unavailable",
+		Scope:      hostutility.HostSetupScopeKandevServer,
+	}
+	if c.hostUtility == nil {
+		return result
+	}
+	caps, found := c.hostUtility.Get(agentType)
+	if !found || caps.HostSetup == nil {
+		return result
+	}
+	result.State = string(caps.HostSetup.State)
+	result.ReasonCode = caps.HostSetup.ReasonCode
+	result.Scope = caps.HostSetup.Scope
+	result.RuntimeRevision = caps.HostSetup.RuntimeRevision
+	if !caps.HostSetup.CheckedAt.IsZero() {
+		checkedAt := caps.HostSetup.CheckedAt
+		result.CheckedAt = &checkedAt
+	}
+	result.DurationMs = caps.HostSetup.DurationMs
+	return result
 }
 
 func supportsLocalInstall(ag agents.Agent) bool {
@@ -367,6 +411,11 @@ func (c *Controller) buildModelConfigFromHostUtility(ctx context.Context, agentI
 }
 
 func (c *Controller) localRuntimeVariant(ctx context.Context, agentID string) string {
+	ctx, release, err := c.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return ""
+	}
+	defer release()
 	if c.agentRegistry == nil {
 		return ""
 	}
@@ -431,6 +480,14 @@ func configOptionDTOs(options []hostutility.ConfigOption) []dto.ConfigOptionDTO 
 
 func (c *Controller) EnsureInitialAgentProfiles(ctx context.Context) error {
 	results, err := c.detectAgents(ctx)
+	if errors.Is(err, policy.ErrHostDisabled) {
+		return nil
+	}
+	if errors.Is(err, discovery.ErrDiscoveryFailed) {
+		// Seeding runs only at startup, so missing profiles wait for the next one.
+		c.logger.Warn("initial agent profiles skipped until next startup", zap.Error(err))
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -685,6 +742,22 @@ func (c *Controller) detectTools() []dto.ToolStatusDTO {
 	return []dto.ToolStatusDTO{ghTool}
 }
 
+// Catalogs can use registered agents and saved profiles without host discovery.
+func (c *Controller) hostAvailabilityForCatalog(ctx context.Context) ([]discovery.Availability, error) {
+	return c.hostAvailability(ctx, true)
+}
+
+// hostAvailability reports host availability. Only display callers may use the
+// bounded stale snapshot; decisions such as lookups need current eligibility.
+func (c *Controller) hostAvailability(ctx context.Context, display bool) ([]discovery.Availability, error) {
+	results, err := c.detectHostAgents(ctx, display)
+	// A failed sweep lists agents as unavailable, like a disabled host.
+	if errors.Is(err, policy.ErrHostDisabled) || errors.Is(err, discovery.ErrDiscoveryFailed) {
+		return nil, nil
+	}
+	return results, err
+}
+
 // detectAgents runs discovery and forces mock-agent available when enabled.
 //
 // In E2E mock mode (KANDEV_E2E_MOCK=true) the filesystem discovery walk is
@@ -692,10 +765,22 @@ func (c *Controller) detectTools() []dto.ToolStatusDTO {
 // avoids the 15-second detectAll timeout under CPU contention and prevents
 // the "seedData fixture timeout: listAgents returned 0 agents" flake.
 func (c *Controller) detectAgents(ctx context.Context) ([]discovery.Availability, error) {
+	return c.detectHostAgents(ctx, false)
+}
+
+func (c *Controller) detectHostAgents(ctx context.Context, display bool) ([]discovery.Availability, error) {
+	ctx, release, err := c.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if os.Getenv("KANDEV_E2E_MOCK") == "true" {
 		return c.synthAvailabilityFromRegistry(ctx), ctx.Err()
 	}
-	results, err := c.discovery.Detect(ctx)
+	results, err := c.discovery.DetectForHost(ctx, display, c.executionPolicy.AdmitLocalJob)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, err
 	}

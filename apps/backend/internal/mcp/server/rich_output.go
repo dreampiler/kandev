@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"time"
 
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	ws "github.com/kandev/kandev/pkg/websocket"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -22,6 +25,8 @@ const (
 	richOutputComponentFile       = "FilePreview"
 	richOutputComponentTable      = "Table"
 	richOutputStaleAuthoringError = "Rich output requires version 2 and catalog_version 1. Refresh tool discovery and send spec.root/spec.elements instead of blocks."
+	richOutputCapabilityTimeout   = 2 * time.Second
+	richOutputReceiptTimeout      = 20 * time.Second
 )
 
 //go:embed rich_output_catalog_v1.guidance.txt
@@ -51,25 +56,85 @@ type richOutputChartProperties struct {
 
 func (s *Server) registerRichOutputTool() {
 	tool := mcplib.NewToolWithRawSchema(richOutputToolName, strings.TrimSpace(richOutputDiscoveryDescription), richOutputInputSchema)
-	tool.Annotations.ReadOnlyHint = mcplib.ToBoolPtr(true)
+	tool.Annotations.ReadOnlyHint = mcplib.ToBoolPtr(false)
+	tool.Annotations.IdempotentHint = mcplib.ToBoolPtr(false)
 	tool.Annotations.DestructiveHint = mcplib.ToBoolPtr(false)
 	s.mcpServer.AddTool(tool, s.wrapHandler(richOutputToolName, s.showRichOutputHandler()))
 }
+
+type richOutputPublisher interface {
+	RichOutputEnabled() bool
+	RichOutputBinding() (uint64, string, error)
+	PublishRichOutput(context.Context, uint64, string, *streams.RichOutput) (string, error)
+}
+
 func (s *Server) showRichOutputHandler() server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		if err := validateRichOutput(req.GetArguments()); err != nil {
 			return mcplib.NewToolResultError(err.Error()), nil
 		}
+		publisher, ok := s.postedMessagePublisher.(richOutputPublisher)
+		enabled := ok && publisher.RichOutputEnabled()
+		var generation uint64
+		var submission string
+		if enabled {
+			var err error
+			generation, submission, err = publisher.RichOutputBinding()
+			if err != nil {
+				return mcplib.NewToolResultError(err.Error()), nil
+			}
+		}
+		if missing := s.richOutputMissingFileError(req.GetArguments()); missing != "" {
+			return mcplib.NewToolResultError(missing), nil
+		}
 		snapshot, err := s.resolveRichOutputCSV(ctx, req.GetArguments())
 		if err != nil {
 			return mcplib.NewToolResultError(err.Error()), nil
 		}
-		if snapshot != nil {
-			return mcplib.NewToolResultStructuredOnly(snapshot), nil
+		if enabled && !s.richOutputBackendSupportsPublication(ctx) {
+			return mcplib.NewToolResultError("Rich output publication is unavailable with the connected backend. Check backend support before retrying."), nil
 		}
-		return mcplib.NewToolResultText("Rich output accepted."), nil
+		result := mcplib.NewToolResultText("Rich output accepted.")
+		if snapshot != nil {
+			result = mcplib.NewToolResultStructuredOnly(snapshot)
+		}
+		if enabled {
+			card := &streams.RichOutput{Input: req.GetArguments(), Result: result}
+			id, err := publisher.PublishRichOutput(ctx, generation, submission, card)
+			if err != nil {
+				return mcplib.NewToolResultError(err.Error()), nil
+			}
+			payload := map[string]any{"task_id": s.taskID, "session_id": s.sessionID, "message_id": id, "workflow_invocation_id": workflowInvocationIDFromContext(ctx)}
+			if !s.richOutputPublicationConfirmed(ctx, payload) {
+				return mcplib.NewToolResultError("Publication unconfirmed. Check chat history before retrying."), nil
+			}
+		}
+		return result, nil
 	}
 }
+
+func (s *Server) richOutputBackendSupportsPublication(ctx context.Context) bool {
+	requestCtx, cancel := context.WithTimeout(ctx, richOutputCapabilityTimeout)
+	defer cancel()
+	var response struct {
+		Supported bool `json:"supported"`
+	}
+	err := s.backend.RequestPayload(requestCtx, ws.ActionMCPRichOutputReceipt, map[string]any{
+		"task_id": s.taskID, "session_id": s.sessionID, "capability_probe": true,
+	}, &response)
+	return err == nil && response.Supported
+}
+
+func (s *Server) richOutputPublicationConfirmed(ctx context.Context, payload map[string]any) bool {
+	requestCtx, cancel := context.WithTimeout(ctx, richOutputReceiptTimeout)
+	defer cancel()
+	var response struct {
+		Published bool `json:"published"`
+	}
+	err := s.backend.RequestPayload(requestCtx, ws.ActionMCPRichOutputReceipt, payload, &response)
+	return err == nil && response.Published
+}
+
 func validateRichOutput(args map[string]interface{}) error {
 	encoded, err := encodeRichOutputPayload(args)
 	if err != nil {
@@ -139,13 +204,17 @@ func validateRichOutputContent(element richOutputElement) error {
 	}
 	if element.Type == richOutputComponentFile {
 		var file struct {
-			Path string `json:"path"`
+			Path       string `json:"path"`
+			SandboxURI string `json:"sandboxUri"`
 		}
 		if err := json.Unmarshal(element.Props, &file); err != nil {
 			return err
 		}
 		if !isWorkspaceRelativeRichOutputPath(file.Path) {
 			return fmt.Errorf("file path must be workspace relative")
+		}
+		if file.SandboxURI != "" && !isCanonicalSandboxURI(file.SandboxURI) {
+			return fmt.Errorf("%s", sandboxURICanonicalErr)
 		}
 	}
 	if element.Type != richOutputComponentChart {
@@ -176,11 +245,7 @@ func isWorkspaceRelativeRichOutputPath(value string) bool {
 		return false
 	}
 	normalized := strings.ReplaceAll(value, `\`, "/")
-	lower := strings.ToLower(normalized)
-	if strings.HasPrefix(normalized, "/") || strings.Contains(lower, "://") || strings.HasPrefix(lower, "data:") {
-		return false
-	}
-	if len(normalized) >= 2 && isASCIILetter(normalized[0]) && normalized[1] == ':' {
+	if strings.HasPrefix(normalized, "/") || hasURISchemePrefix(normalized) {
 		return false
 	}
 	meaningful := false
@@ -196,6 +261,23 @@ func isWorkspaceRelativeRichOutputPath(value string) bool {
 }
 func isASCIILetter(value byte) bool {
 	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
+}
+
+func hasURISchemePrefix(value string) bool {
+	if value == "" || !isASCIILetter(value[0]) {
+		return false
+	}
+	for index := 1; index < len(value); index++ {
+		character := value[index]
+		if character == ':' {
+			return true
+		}
+		if !isASCIILetter(character) && (character < '0' || character > '9') &&
+			character != '+' && character != '-' && character != '.' {
+			return false
+		}
+	}
+	return false
 }
 
 // Payload limits measure JSON data without optional HTML escaping.

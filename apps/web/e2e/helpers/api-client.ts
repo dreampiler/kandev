@@ -13,6 +13,7 @@ import type {
   WorkflowProfileSessionStartPolicy,
   WorkflowProfileSessionEndPolicy,
   WorkflowSessionTarget,
+  WorkflowEarlyStopPolicy,
   TaskPriority,
   SidebarTaskColorPatchApi,
   WorkflowAgentOverrides,
@@ -39,6 +40,10 @@ import type {
   TaskPR,
 } from "../../lib/types/github";
 import type { TaskStatusSummary } from "../../lib/types/task-status-summary";
+import type {
+  TurnProcessGroupListResponse,
+  WorkloadCapabilities,
+} from "../../lib/types/background-work";
 import type { SecretListItem, SecretScope } from "../../lib/types/http-secrets";
 import type {
   MCPDefinitionInput,
@@ -68,6 +73,7 @@ import type {
   SSHProbeShellsResponse,
   SSHSession,
   SSHTestRequest,
+  RemoteDockerSSHTestRequest,
   SSHTestResult,
 } from "../../lib/types/http-ssh";
 import type {
@@ -77,6 +83,8 @@ import type {
 } from "../../lib/types/http-kubernetes";
 import { loadInterimSettingsInterlockToken } from "./interim-settings-interlock";
 import { dwell } from "./causal-waits";
+
+export type ExecutorProfileEnvVar = { key: string; value?: string; secret_id?: string };
 
 export type QueueSessionIdentityInput = {
   taskId: string;
@@ -92,6 +100,7 @@ export type MockPR = {
   state: string;
   head_branch: string;
   head_sha?: string;
+  base_sha?: string;
   base_branch: string;
   author_login: string;
   repo_owner: string;
@@ -147,6 +156,17 @@ export type MockRepo = {
   owner: string;
   name: string;
   private?: boolean;
+  /** RFC 3339 time of the last push; the recent list orders by it. */
+  pushed_at?: string;
+};
+
+export type MockGitHubRepositoryDetails = {
+  full_name: string;
+  owner: string;
+  name: string;
+  clone_url: string;
+  html_url: string;
+  default_branch: string;
 };
 
 export type MockReview = {
@@ -228,12 +248,26 @@ export type MockGitLabMRSeed = Pick<MockGitLabMR, "iid" | "title"> &
   };
 export type MockGitLabIssueSeed = Pick<MockGitLabIssue, "iid" | "title"> & Partial<MockGitLabIssue>;
 
+/** A GitLab project seeded into the mock. Seeds are ordered most recently active first. */
+export type MockGitLabProjectSeed = {
+  id: number;
+  path_with_namespace: string;
+  namespace: string;
+  path: string;
+  name: string;
+  web_url: string;
+  default_branch: string;
+  visibility?: string;
+  last_activity_at?: string;
+};
+
 function setIf(body: Record<string, unknown>, key: string, value: unknown) {
   if (value !== undefined && value !== null) body[key] = value;
 }
 
 type WorkflowStepCreateOpts = {
   is_start_step?: boolean;
+  allow_manual_move?: boolean;
   agent_profile_id?: string;
   session_target?: WorkflowSessionTarget | null;
   disable_unclassified_fallback?: boolean;
@@ -262,6 +296,7 @@ function buildWorkflowStepCreateBody(
 function setWorkflowStepCreateFields(body: Record<string, unknown>, opts?: WorkflowStepCreateOpts) {
   if (!opts) return;
   if (opts?.is_start_step !== undefined) body.is_start_step = opts.is_start_step;
+  if (opts?.allow_manual_move !== undefined) body.allow_manual_move = opts.allow_manual_move;
   setIf(body, "agent_profile_id", opts?.agent_profile_id);
   if (opts?.session_target !== undefined) body.session_target = opts.session_target;
   if (opts?.disable_unclassified_fallback !== undefined) {
@@ -890,49 +925,13 @@ export class ApiClient {
     }
   }
 
-  /**
-   * Remove a test-created profile while preserving the production guard that
-   * rejects deleting profiles selected by workspace routing. A preceding
-   * routing E2E spec can leave a test profile selected in another workspace;
-   * clear that test state, then retry the ordinary guarded delete.
-   */
   private async deleteTestProfile(profileId: string): Promise<void> {
     const res = await this.rawRequest("DELETE", `/api/v1/agent-profiles/${profileId}?force=true`);
-    if (res.ok) return;
-
+    if (res.ok || res.status === 404) return;
     const body = await res.text();
-    const routingWorkspaces = routingWorkspaceIDs(body);
-    if (res.status !== 409 || routingWorkspaces.length === 0) {
-      throw new Error(
-        `API DELETE /api/v1/agent-profiles/${profileId}?force=true failed (${res.status}): ${body}`,
-      );
-    }
-
-    const clearedRouting = await this.clearRoutingReferences(profileId, routingWorkspaces);
-    if (!clearedRouting) {
-      throw new Error(
-        `API DELETE /api/v1/agent-profiles/${profileId}?force=true failed (${res.status}): ${body}`,
-      );
-    }
-    await this.deleteAgentProfile(profileId, true);
-  }
-
-  private async clearRoutingReferences(
-    profileId: string,
-    workspaceIds: string[],
-  ): Promise<boolean> {
-    let clearedRouting = false;
-    for (const workspaceId of workspaceIds) {
-      const routing = await this.request<WorkspaceRoutingResponse>(
-        "GET",
-        `/api/v1/office/workspaces/${workspaceId}/routing`,
-      );
-      const updatedConfig = removeRoutingProfileReferences(routing.config, profileId);
-      if (!updatedConfig) continue;
-      await this.request("PUT", `/api/v1/office/workspaces/${workspaceId}/routing`, updatedConfig);
-      clearedRouting = true;
-    }
-    return clearedRouting;
+    throw new Error(
+      `API DELETE /api/v1/agent-profiles/${profileId}?force=true failed (${res.status}): ${body}`,
+    );
   }
 
   async createAgentProfile(
@@ -978,6 +977,7 @@ export class ApiClient {
       enabled: boolean;
       unclassifiedEnabled: boolean;
       consecutiveFailureThreshold: number;
+      transientOnExhausted?: "skip" | "stop";
     }>,
   ): Promise<AgentProfile> {
     const errorPolicy = {
@@ -996,7 +996,10 @@ export class ApiClient {
           enabled: candidate.enabled,
           policies: {
             version: 1,
-            transient: errorPolicy,
+            transient: {
+              ...errorPolicy,
+              on_exhausted: candidate.transientOnExhausted ?? "stop",
+            },
             hard: errorPolicy,
             unclassified: {
               enabled: candidate.unclassifiedEnabled,
@@ -1035,6 +1038,7 @@ export class ApiClient {
       require_exact_model?: boolean;
       mode?: string;
       config_options?: Record<string, string>;
+      auto_approve?: boolean;
       cli_passthrough?: boolean;
       enabled?: boolean;
       cli_flags?: Array<{ description: string; flag: string; enabled: boolean }>;
@@ -1291,6 +1295,11 @@ export class ApiClient {
     });
   }
 
+  async updateSecretValue(secretId: string, value: string, workspaceId?: string): Promise<void> {
+    const suffix = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+    await this.request("PUT", `/api/v1/secrets/${secretId}${suffix}`, { value });
+  }
+
   async listSecrets(options?: {
     scope?: SecretScope;
     workspaceId?: string;
@@ -1454,6 +1463,16 @@ export class ApiClient {
     await this.request("PATCH", `/api/v1/executors/${executorId}/profiles/${profileId}`, updates);
   }
 
+  async updateExecutorProfileEnvVars(
+    executorId: string,
+    profileId: string,
+    envVars: ExecutorProfileEnvVar[],
+  ): Promise<void> {
+    await this.request("PATCH", `/api/v1/executors/${executorId}/profiles/${profileId}`, {
+      env_vars: envVars,
+    });
+  }
+
   async deleteExecutorProfile(profileId: string): Promise<void> {
     await this.request("DELETE", `/api/v1/executor-profiles/${profileId}`);
   }
@@ -1465,6 +1484,7 @@ export class ApiClient {
     id: string;
     name: string;
     config?: Record<string, string>;
+    env_vars?: ExecutorProfileEnvVar[];
     prepare_script?: string;
     cleanup_script?: string;
   }> {
@@ -1513,6 +1533,7 @@ export class ApiClient {
 
   async getUserSettings(): Promise<{
     settings: {
+      repository_picker_sort?: "recent" | "frequent" | "alphabetical";
       sidebar_views_by_workspace: Record<string, SidebarWorkspaceStateApi>;
       sidebar_task_prefs?: UserSettingsResponse["settings"]["sidebar_task_prefs"];
       workspace_id?: string;
@@ -1535,6 +1556,7 @@ export class ApiClient {
       show_todo_list_panel?: boolean;
       show_todo_list_panel_only_when_not_empty?: boolean;
       agent_generated_task_titles?: boolean;
+      quick_chat_last_used_by_workspace?: UserSettingsResponse["settings"]["quick_chat_last_used_by_workspace"];
       [key: string]: unknown;
     };
   }> {
@@ -1542,6 +1564,8 @@ export class ApiClient {
   }
 
   async saveUserSettings(settings: {
+    chat_submit_key?: "enter" | "cmd_enter";
+    repository_picker_sort?: "recent" | "frequent" | "alphabetical";
     escape_cancels_agent?: boolean;
     enable_preview_on_click?: boolean;
     confirm_task_archive?: boolean;
@@ -1549,6 +1573,7 @@ export class ApiClient {
     auto_focus_new_tasks?: boolean;
     unread_divider?: boolean;
     unread_task_dot?: boolean;
+    show_medium_priority_icon?: boolean;
     unread_task_dot_hide_delay_seconds?: number;
     agent_generated_task_titles?: boolean;
     message_time_display?: "relative" | "absolute_short" | "absolute_long";
@@ -1610,6 +1635,7 @@ export class ApiClient {
     tasks_list_sort?: string;
     tasks_list_group?: string;
     task_create_last_used?: TaskCreateLastUsedApi;
+    quick_chat_last_used_by_workspace?: UserSettingsResponse["settings"]["quick_chat_last_used_by_workspace"];
     kanban_hidden_step_ids?: Record<string, string[]>;
     workflow_ids_with_auto_hide_empty_steps?: string[];
     sidebar_task_color_automation?: SidebarTaskColorAutomation;
@@ -1681,6 +1707,7 @@ export class ApiClient {
       profile_session_end_policy?: WorkflowProfileSessionEndPolicy;
       session_target?: WorkflowSessionTarget | null;
       disable_unclassified_fallback?: boolean;
+      early_stop?: WorkflowEarlyStopPolicy | null;
     },
   ): Promise<void> {
     await this.request("PUT", `/api/v1/workflow/steps/${stepId}`, { id: stepId, ...updates });
@@ -1855,9 +1882,23 @@ export class ApiClient {
     return this.request("POST", "/api/v1/e2e/agent-runtime/kill-child", {});
   }
 
-  async disconnectSessionAgentUpdatesStream(sessionId: string): Promise<{ disconnected: boolean }> {
+  async disconnectSessionAgentUpdatesStream(
+    sessionId: string,
+    opts?: { hold?: boolean },
+  ): Promise<{ disconnected: boolean; held?: boolean }> {
     return this.request("POST", "/api/v1/e2e/agent-runtime/disconnect-session-stream", {
       session_id: sessionId,
+      ...(opts?.hold ? { hold: true } : {}),
+    });
+  }
+
+  async releaseSessionAgentUpdatesStream(
+    sessionId: string,
+    opts?: { waitForCatchUp?: boolean },
+  ): Promise<{ released: boolean }> {
+    return this.request("POST", "/api/v1/e2e/agent-runtime/release-session-stream", {
+      session_id: sessionId,
+      ...(opts?.waitForCatchUp ? { wait_for_catch_up: true } : {}),
     });
   }
 
@@ -1936,9 +1977,11 @@ export class ApiClient {
       run_id?: string;
       kind: string;
       title: string;
+      command?: string;
       state: string;
       exit_code?: number;
       output?: string;
+      capabilities?: WorkloadCapabilities;
       revision?: number;
     },
   ): Promise<void> {
@@ -1993,8 +2036,12 @@ export class ApiClient {
     return { messageId: result.message_id, turnId: result.turn_id ?? null };
   }
 
-  async updateSessionMessage(messageId: string, content: string): Promise<void> {
-    await this.request("PATCH", `/api/v1/_test/messages/${messageId}`, { content });
+  async updateSessionMessage(
+    messageId: string,
+    update: string | { content?: string; metadata?: Record<string, unknown> },
+  ): Promise<void> {
+    const body = typeof update === "string" ? { content: update } : update;
+    await this.request("PATCH", `/api/v1/_test/messages/${messageId}`, body);
   }
 
   async deleteSessionMessage(messageId: string): Promise<void> {
@@ -2338,6 +2385,10 @@ export class ApiClient {
     });
   }
 
+  async mockGitHubAddRepositoryDetails(repositories: MockGitHubRepositoryDetails[]): Promise<void> {
+    await this.request("POST", "/api/v1/github/mock/repository-details", { repositories });
+  }
+
   private async seedMockGitHubRepositoryAccess(
     items: Array<{ repo_owner: string; repo_name: string }>,
   ): Promise<void> {
@@ -2383,6 +2434,14 @@ export class ApiClient {
       ref,
       checks,
     });
+  }
+
+  async mockGitHubAddRepoFiles(
+    owner: string,
+    repo: string,
+    files: { path: string; content: string }[],
+  ): Promise<void> {
+    await this.request("POST", "/api/v1/github/mock/repo-files", { owner, repo, files });
   }
 
   async mockGitHubAddPRFiles(
@@ -2543,6 +2602,29 @@ export class ApiClient {
     );
   }
 
+  async mockGitHubRefreshTaskPRBatch(data: {
+    task_id: string;
+    owner: string;
+    repo: string;
+    pr_number: number;
+    pr_url: string;
+    pr_title: string;
+    head_branch: string;
+    base_branch: string;
+    head_sha: string;
+    rollup_state: "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED";
+    check_run_counts: Array<{
+      state: string;
+      count: number;
+    }>;
+    status_context_counts?: Array<{
+      state: string;
+      count: number;
+    }>;
+  }): Promise<{ checks_state?: string; display_state?: string }> {
+    return this.request("POST", "/api/v1/github/mock/task-prs/batch-refresh", data);
+  }
+
   async associateGitHubTaskPR(data: {
     workspace_id: string;
     task_id: string;
@@ -2624,6 +2706,7 @@ export class ApiClient {
       body?: string;
       created_at?: string;
     }>;
+    requested_reviewers?: Array<{ login: string; type: string }>;
     comments?: Array<{
       id: number;
       author: string;
@@ -2744,6 +2827,18 @@ export class ApiClient {
     await this.request("PUT", this.gitLabWorkspacePath("/api/v1/gitlab/mock/user", workspaceId), {
       username,
     });
+  }
+
+  /** Seeds projects for the recent list and search. Configure GitLab first: that rebuilds the mock client. */
+  async mockGitLabAddProjects(
+    workspaceId: string,
+    projects: MockGitLabProjectSeed[],
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      this.gitLabWorkspacePath("/api/v1/gitlab/mock/projects", workspaceId),
+      { projects },
+    );
   }
 
   async mockGitLabAddMRs(
@@ -2918,6 +3013,7 @@ export class ApiClient {
     workflow_step_id: string;
     agent_profile_id: string;
     executor_profile_id: string;
+    repository_id?: string;
     projects?: Array<{ path: string }>;
     prompt?: string;
     enabled?: boolean;
@@ -2968,6 +3064,7 @@ export class ApiClient {
 
   /** Reads the authoritative background-work projection for a session. */
   async listBackgroundWorkloads(sessionId: string): Promise<{
+    turn_process_groups?: TurnProcessGroupListResponse;
     workloads: Array<{
       work_id: string;
       title: string;
@@ -2976,6 +3073,7 @@ export class ApiClient {
       exit_code?: number | null;
       source_call_id?: string;
       origin_turn_id?: string;
+      finished_at?: string | null;
       revision?: number;
     }>;
   }> {
@@ -3037,6 +3135,8 @@ export class ApiClient {
   async listSessionTurns(sessionId: string): Promise<{
     turns: Array<{
       id: string;
+      execution_profile_id?: string;
+      route_generation?: number;
       started_at?: string;
       completed_at?: string | null;
       metadata?: Record<string, unknown>;
@@ -3233,6 +3333,8 @@ export class ApiClient {
     primary_session_id?: string | null;
     primary_executor_type?: string | null;
     state?: string;
+    interrupted?: boolean;
+    archived_at?: string | null;
     workflow_step_id?: string;
     workflow_agent_overrides?: WorkflowAgentOverrides;
     wip_admitted?: boolean;
@@ -3241,6 +3343,7 @@ export class ApiClient {
     parent_id?: string;
     position?: number;
     metadata?: Record<string, unknown> | null;
+    updated_at?: string;
     repositories?: Array<{
       id: string;
       task_id: string;
@@ -3255,10 +3358,28 @@ export class ApiClient {
       task_id: string;
       local_path: string;
       display_name: string;
+      workspace_relative_path?: string;
       position: number;
     }>;
   }> {
     return this.request("GET", `/api/v1/tasks/${taskId}`);
+  }
+
+  /** Moves a task to another workspace through the human transfer route. */
+  async transferTask(
+    taskId: string,
+    body: {
+      expected_source_workspace_id: string;
+      expected_source_workflow_id: string;
+      expected_source_workflow_step_id: string;
+      expected_task_updated_at: string;
+      destination_workspace_id: string;
+      destination_workflow_id: string;
+      destination_workflow_step_id: string;
+      idempotency_key: string;
+    },
+  ): Promise<{ receipt: { operation_id: string; task_id: string } }> {
+    return this.request("POST", `/api/v1/tasks/${taskId}/transfer`, body);
   }
 
   async getTaskPlan(taskId: string): Promise<{
@@ -3320,6 +3441,62 @@ export class ApiClient {
       ws.addEventListener("error", (event) => {
         clearTimeout(timer);
         reject(new Error(`wsRequest("${action}") socket error: ${String(event)}`));
+      });
+    });
+  }
+
+  /** Send a WS request and retain an error reply instead of rejecting it. */
+  async wsRequestResult<T = unknown>(
+    action: string,
+    payload: unknown,
+    timeoutMs = 30_000,
+  ): Promise<
+    | { ok: true; payload: T }
+    | {
+        ok: false;
+        code?: string;
+        message: string;
+        details?: Record<string, unknown>;
+      }
+  > {
+    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws";
+    const id = `e2e-result-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ws = new WebSocket(wsUrl);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`wsRequestResult("${action}") timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      ws.addEventListener("open", () => {
+        ws.send(
+          JSON.stringify({
+            id,
+            type: "request",
+            action,
+            payload,
+            timestamp: new Date().toISOString(),
+          }),
+        );
+      });
+      ws.addEventListener("message", (event) => {
+        const msg = JSON.parse(String(event.data));
+        if (msg.id !== id) return;
+        clearTimeout(timer);
+        ws.close();
+        if (msg.type === "error") {
+          resolve({
+            ok: false,
+            code: msg.payload?.code,
+            message: msg.payload?.message ?? msg.action,
+            details: msg.payload?.details,
+          });
+          return;
+        }
+        resolve({ ok: true, payload: msg.payload as T });
+      });
+      ws.addEventListener("error", (event) => {
+        clearTimeout(timer);
+        reject(new Error(`wsRequestResult("${action}") socket error: ${String(event)}`));
       });
     });
   }
@@ -3540,11 +3717,30 @@ export class ApiClient {
     auto_run: boolean;
     auto_merge_enabled: boolean;
   }> {
-    return this.wsRequest("message.queue.get", {
+    const payload = {
       task_id: identity.taskId,
       session_id: identity.sessionId,
       session_incarnation_id: identity.sessionIncarnationId,
-    });
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.wsRequest("message.queue.get", payload);
+      } catch (error) {
+        // A workflow step move can briefly hold the queue transfer guard.
+        if (
+          attempt >= 2 ||
+          !(error instanceof Error) ||
+          !error.message.includes("Failed to read queue status")
+        ) {
+          throw error;
+        }
+        await dwell(
+          250,
+          "poll-interval",
+          "waiting for a transient workflow queue transfer to settle before rereading queue status",
+        );
+      }
+    }
   }
 
   async setQueueAutoRun(
@@ -4115,6 +4311,7 @@ export class ApiClient {
     taskId?: string;
     sessionId?: string;
     capabilities?: string;
+    deriveScope?: boolean;
   }): Promise<{ token: string }> {
     const payload: Record<string, unknown> = {
       agent_profile_id: opts.agentProfileId,
@@ -4124,6 +4321,7 @@ export class ApiClient {
     if (opts.taskId !== undefined) payload.task_id = opts.taskId;
     if (opts.sessionId !== undefined) payload.session_id = opts.sessionId;
     if (opts.capabilities !== undefined) payload.capabilities = opts.capabilities;
+    if (opts.deriveScope !== undefined) payload.derive_scope = opts.deriveScope;
     return this.request("POST", "/api/v1/_test/runtime-token", payload);
   }
 
@@ -4208,13 +4406,7 @@ export class ApiClient {
 
   // --- SSH executor helpers ---
 
-  /**
-   * Create an SSH executor. The `config` map carries the fields the SSH
-   * runtime reads at launch time: ssh_host / ssh_port / ssh_user /
-   * ssh_host_fingerprint / ssh_identity_source / ssh_identity_file /
-   * ssh_proxy_jump. Pre-trusting a fingerprint here lets tests skip the UI
-   * test-then-trust flow.
-   */
+  /** Binds an SSH executor to a tested shared connection. */
   async createSSHExecutor(
     name: string,
     config: Record<string, string>,
@@ -4243,7 +4435,7 @@ export class ApiClient {
   }
 
   /** Remote Docker connection test: SSH reachability plus the daemon steps. */
-  async testRemoteDockerConnection(req: SSHTestRequest): Promise<SSHTestResult> {
+  async testRemoteDockerConnection(req: RemoteDockerSSHTestRequest): Promise<SSHTestResult> {
     return this.request("POST", "/api/v1/remote-docker/test", req);
   }
 
@@ -4434,115 +4626,6 @@ export class ApiClient {
       is_passthrough: options?.isPassthrough,
     });
   }
-}
-
-type WorkspaceRoutingResponse = {
-  config: WorkspaceRoutingConfig;
-};
-
-type WorkspaceRoutingConfig = {
-  enabled: boolean;
-  provider_order: string[];
-  default_tier: string;
-  provider_profiles: Record<string, RoutingProviderProfile>;
-  role_tiers?: Record<string, string>;
-  [key: string]: unknown;
-};
-
-type RoutingProviderProfile = {
-  tier_map?: Record<string, string | undefined>;
-  execution_profile_ids?: Record<string, string | undefined>;
-  [key: string]: unknown;
-};
-
-function routingWorkspaceIDs(body: string): string[] {
-  try {
-    const parsed = JSON.parse(body) as { routing_tiers?: Array<{ workspace_id?: unknown }> };
-    return [
-      ...new Set(
-        (parsed.routing_tiers ?? [])
-          .map((tier) => tier.workspace_id)
-          .filter((workspaceId): workspaceId is string => typeof workspaceId === "string"),
-      ),
-    ];
-  } catch {
-    return [];
-  }
-}
-
-export function removeRoutingProfileReferences(
-  config: WorkspaceRoutingConfig,
-  profileId: string,
-): WorkspaceRoutingConfig | undefined {
-  let removed = false;
-  const providerProfiles = Object.fromEntries(
-    Object.entries(config.provider_profiles).map(([providerID, providerProfile]) => {
-      const removedTiers = new Set(
-        Object.entries(providerProfile.execution_profile_ids ?? {})
-          .filter(([, executionProfileID]) => executionProfileID === profileId)
-          .map(([tier]) => tier),
-      );
-      if (removedTiers.size === 0) return [providerID, providerProfile];
-
-      removed = true;
-      return [
-        providerID,
-        {
-          ...providerProfile,
-          tier_map: removeRoutingTiers(providerProfile.tier_map, removedTiers),
-          execution_profile_ids: removeRoutingTiers(
-            providerProfile.execution_profile_ids,
-            removedTiers,
-          ),
-        },
-      ];
-    }),
-  );
-  if (!removed) return undefined;
-
-  const updatedConfig = { ...config, provider_profiles: providerProfiles };
-  const roleTiers = config.role_tiers
-    ? Object.fromEntries(
-        Object.entries(config.role_tiers).filter(
-          ([, tier]) =>
-            tier === "" ||
-            tierMappedOnAnyProvider(tier, updatedConfig.provider_order, providerProfiles),
-        ),
-      )
-    : undefined;
-  return {
-    ...updatedConfig,
-    ...(roleTiers ? { role_tiers: roleTiers } : {}),
-    enabled: config.enabled && routingConfigCanStayEnabled(updatedConfig),
-  };
-}
-
-function removeRoutingTiers(
-  mappings: Record<string, string | undefined> | undefined,
-  removedTiers: Set<string>,
-): Record<string, string | undefined> {
-  return Object.fromEntries(
-    Object.entries(mappings ?? {}).filter(([tier]) => !removedTiers.has(tier)),
-  );
-}
-
-function routingConfigCanStayEnabled(config: WorkspaceRoutingConfig): boolean {
-  return config.provider_order.every(
-    (providerID) =>
-      config.provider_profiles[providerID]?.execution_profile_ids?.[config.default_tier] !==
-      undefined,
-  );
-}
-
-function tierMappedOnAnyProvider(
-  tier: string,
-  providerOrder: string[],
-  providerProfiles: Record<string, RoutingProviderProfile>,
-): boolean {
-  return providerOrder.some((providerID) => {
-    const executionProfileID = providerProfiles[providerID]?.execution_profile_ids?.[tier];
-    return typeof executionProfileID === "string" && executionProfileID !== "";
-  });
 }
 
 // --- Jira / Linear mock payload types ---

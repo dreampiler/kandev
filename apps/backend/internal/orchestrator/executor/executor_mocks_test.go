@@ -25,13 +25,19 @@ import (
 
 // mockAgentManager implements AgentManagerClient for testing
 type mockAgentManager struct {
-	launchAgentFunc                    func(ctx context.Context, req *LaunchAgentRequest) (*LaunchAgentResponse, error)
-	startAgentProcessFunc              func(ctx context.Context, agentExecutionID string) error
-	startupDisposition                 lifecycle.AgentStartupDisposition
-	stopAgentFunc                      func(ctx context.Context, agentExecutionID string, force bool) error
-	stopAgentWithReasonFunc            func(ctx context.Context, agentExecutionID string, reason string, force bool) error
-	resolveAgentProfileFunc            func(ctx context.Context, profileID string) (*AgentProfileInfo, error)
-	setExecutionDescriptionFunc        func(ctx context.Context, agentExecutionID string, description string) error
+	launchAgentFunc                                       func(ctx context.Context, req *LaunchAgentRequest) (*LaunchAgentResponse, error)
+	startAgentProcessFunc                                 func(ctx context.Context, agentExecutionID string) error
+	startupDisposition                                    lifecycle.AgentStartupDisposition
+	stopAgentFunc                                         func(ctx context.Context, agentExecutionID string, force bool) error
+	stopAgentWithReasonFunc                               func(ctx context.Context, agentExecutionID string, reason string, force bool) error
+	resolveAgentProfileFunc                               func(ctx context.Context, profileID string) (*AgentProfileInfo, error)
+	setExecutionDescriptionFunc                           func(ctx context.Context, agentExecutionID string, description string) error
+	bindInitialPromptInputFunc                            func(ctx context.Context, agentExecutionID, prompt string, attachments []v1.MessageAttachment) error
+	registerInitialPromptAdmissionCallbacksForAttemptFunc func(
+		executionID, attemptID string,
+		beforeAdmission func(context.Context, string, []v1.MessageAttachment) error,
+		onDispatched, onFailure func(),
+	) error
 	setInitialDeliverySubmissionIDFunc func(ctx context.Context, agentExecutionID, submissionID string) error
 	setExecutionEnvFunc                func(ctx context.Context, agentExecutionID string, env map[string]string) error
 	executorProfileEnvFunc             func(ctx context.Context, sessionID, taskEnvironmentID string) (map[string]string, error)
@@ -79,6 +85,26 @@ func (m *mockAgentManager) LaunchAgent(ctx context.Context, req *LaunchAgentRequ
 func (m *mockAgentManager) SetExecutionDescription(ctx context.Context, agentExecutionID string, description string) error {
 	if m.setExecutionDescriptionFunc != nil {
 		return m.setExecutionDescriptionFunc(ctx, agentExecutionID, description)
+	}
+	return nil
+}
+
+func (m *mockAgentManager) BindInitialPromptInput(ctx context.Context, agentExecutionID, prompt string, attachments []v1.MessageAttachment) error {
+	if m.bindInitialPromptInputFunc != nil {
+		return m.bindInitialPromptInputFunc(ctx, agentExecutionID, prompt, attachments)
+	}
+	return nil
+}
+
+func (m *mockAgentManager) RegisterInitialPromptAdmissionCallbacksForAttempt(
+	executionID, attemptID string,
+	beforeAdmission func(context.Context, string, []v1.MessageAttachment) error,
+	onDispatched, onFailure func(),
+) error {
+	if m.registerInitialPromptAdmissionCallbacksForAttemptFunc != nil {
+		return m.registerInitialPromptAdmissionCallbacksForAttemptFunc(
+			executionID, attemptID, beforeAdmission, onDispatched, onFailure,
+		)
 	}
 	return nil
 }
@@ -693,6 +719,32 @@ func (m *mockRepository) UpdateTaskSession(ctx context.Context, session *models.
 	m.updateTaskSessionCalls = append(m.updateTaskSessionCalls, session)
 	m.sessions[session.ID] = cloneMockTaskSession(session)
 	return nil
+}
+
+func (m *mockRepository) PinTaskSessionStateLayoutIfCurrentAttempt(
+	ctx context.Context,
+	pin models.TaskSessionStateLayoutPin,
+) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session, ok := m.sessions[pin.SessionID]
+	if !ok {
+		return false, models.ErrTaskSessionNotFound
+	}
+	if session.StateLayoutKnown && session.StateLayout != "" &&
+		session.StateLayout != pin.Layout {
+		return false, models.ErrTaskSessionStateLayoutConflict
+	}
+	attemptID, _ := session.Metadata[models.SessionMetaKeyAgentStartAttemptID].(string)
+	if pin.ExpectedState != "" && session.State != pin.ExpectedState ||
+		(pin.EnvironmentID != "" && session.TaskEnvironmentID != pin.EnvironmentID) ||
+		(pin.IncarnationID != "" && session.QueueIncarnationID != pin.IncarnationID) ||
+		(pin.StartAttemptID != "" && attemptID != pin.StartAttemptID) {
+		return false, models.ErrTaskSessionStateLayoutStale
+	}
+	session.StateLayout = pin.Layout
+	session.StateLayoutKnown = true
+	return true, nil
 }
 
 func (m *mockRepository) UpdateTaskSessionIfCurrentState(
@@ -1797,6 +1849,25 @@ func (m *mockRepository) CreateTaskEnvironmentRepo(_ context.Context, repo *mode
 }
 func (m *mockRepository) ListTaskEnvironmentRepos(_ context.Context, envID string) ([]*models.TaskEnvironmentRepo, error) {
 	return m.taskEnvironmentRepos[envID], nil
+}
+
+func (m *mockRepository) CompareAndSetSSHCloneBranchIdentity(
+	_ context.Context,
+	environmentID, environmentRepoID, repositoryID, workspaceRelativePath, expectedBranchSlug, branchSlug string,
+) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, row := range m.taskEnvironmentRepos[environmentID] {
+		if row == nil || row.ID != environmentRepoID || row.RepositoryID != repositoryID ||
+			row.WorkspaceRelativePath != workspaceRelativePath || row.BranchSlug != expectedBranchSlug ||
+			row.Status != taskEnvironmentRepoStatusActive || row.DeletedAt != nil ||
+			row.WorktreeOrigin != models.WorktreeOriginKandev || row.WorktreeID != "" || row.WorktreePath != "" {
+			continue
+		}
+		row.BranchSlug = branchSlug
+		return true, nil
+	}
+	return false, nil
 }
 func (m *mockRepository) UpdateTaskEnvironmentRepo(_ context.Context, repo *models.TaskEnvironmentRepo) error {
 	rows := m.taskEnvironmentRepos[repo.TaskEnvironmentID]

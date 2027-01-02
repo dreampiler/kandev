@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +9,10 @@ import type { TaskEnvironment } from "@/lib/api/domains/task-environment-api";
 import type { Executor, ExecutorProfile } from "@/lib/types/http";
 
 const { push } = vi.hoisted(() => ({ push: vi.fn() }));
+
+vi.mock("@/hooks/domains/system/use-executor-policy", () => ({
+  useExecutorAvailability: () => ({ effective: {}, can_manage: true }),
+}));
 
 vi.mock("@/lib/routing/client-router", () => ({
   useRouter: () => ({ push }),
@@ -85,9 +89,9 @@ describe("executor profile navigation", () => {
       </StateProvider>,
     );
 
-    fireEvent.click(screen.getByText("Primary profile"));
-
-    expect(push).toHaveBeenCalledWith("/settings/executors/profile%2Fprimary");
+    expect(screen.getByRole("link", { name: /Primary profile/ }).getAttribute("href")).toBe(
+      "/settings/executors/profile%2Fprimary",
+    );
   });
 
   it("opens the task disclosure settings action in the encoded canonical editor", () => {

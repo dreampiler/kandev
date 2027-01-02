@@ -22,6 +22,8 @@ func NewClientSideConnectionWithLogger(
 		ready:  make(chan struct{}),
 		reader: peerOutput,
 	}
+	// Known protocol notifications such as auth/status_update dispatch through
+	// optional handlers and stay silent when unsubscribed.
 	conn := acpsdk.NewClientSideConnection(client, peerInput, output, opts...)
 	if logger != nil {
 		conn.SetLogger(logger)

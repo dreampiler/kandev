@@ -1,29 +1,25 @@
 "use client";
 
 import { useTranslation } from "react-i18next";
-import { IconBolt, IconListDetails, IconLoader2 } from "@tabler/icons-react";
+import { IconBolt, IconListDetails, IconLoader2, IconPlus } from "@tabler/icons-react";
 import Link from "@/components/routing/app-link";
 import { useAppStore } from "@/components/state-provider";
 import { buildAutomationRows } from "@/components/runs/automation-rows";
 import { automationRunPresentation } from "@/components/runs/automation-run-presentation";
 import type { AutomationRow } from "@/components/runs/automation-rows";
-import { useAutomationSummaries } from "@/components/runs/use-automation-summaries";
-import { useLiveRefresh } from "@/components/runs/use-live-refresh";
-import { useWorkspaceAutomations } from "@/components/runs/use-workspace-automations";
 import { AUTOMATIONS_HREF } from "@/components/runs/runs-view";
 import { usePathname } from "@/lib/routing/client-router";
-import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { useNow } from "@/hooks/use-now";
-import { useForegroundRefresh } from "@/hooks/use-foreground-refresh";
+import { workspaceSettingsHref } from "@/lib/settings/workspace-settings-tabs";
 import { cn, formatRelativeTime } from "@/lib/utils";
+import type { Automation, AutomationSummary } from "@/lib/types/automation";
 import {
   APP_SIDEBAR_SECTION_IDS,
   SIDEBAR_ITEM_ACTIVE,
   SIDEBAR_ITEM_INACTIVE,
 } from "../app-sidebar-constants";
+import { shortcutActivityLabel } from "../shortcut-activity-indicator";
 import { AppSidebarSection } from "../app-sidebar-section";
-
-const NEW_AUTOMATION_HREF = "/settings/automations";
 
 function OpenAutomationsLink({ active }: { active: boolean }) {
   const { t } = useTranslation();
@@ -43,9 +39,21 @@ function OpenAutomationsLink({ active }: { active: boolean }) {
   );
 }
 
+/** Set while activity is not known, so a row never repeats a status that may be stale. */
+type UnavailableActivity = { loading: boolean; error: boolean };
+
 /** Newest outcome and age share one run; activity retains running/paused priority. */
-function AutomationRowLink({ row, active }: { row: AutomationRow; active: boolean }) {
-  const { automation, state, lastRun } = row;
+function AutomationRowLink({
+  row,
+  active,
+  unavailable,
+}: {
+  row: AutomationRow;
+  active: boolean;
+  unavailable?: UnavailableActivity;
+}) {
+  const { automation, state } = row;
+  const lastRun = unavailable ? null : row.lastRun;
   const { t } = useTranslation();
   // "4m ago" is the one thing here the websocket pipeline will never push an
   // update for: nothing about the automation changed, the clock did. An idle
@@ -58,6 +66,12 @@ function AutomationRowLink({ row, active }: { row: AutomationRow; active: boolea
   const metadata = presentation.showOutcome
     ? t("automations:runStatusWithAge", { status: t(presentation.outcomeLabelKey!), age })
     : age;
+  const stateLabel = unavailable
+    ? `${shortcutActivityLabel({ state: "unknown", ...unavailable }, t)}.`
+    : presentation.labelKeys
+        .filter((key) => !presentation.showOutcome || key !== presentation.outcomeLabelKey)
+        .map((key) => `${t(key)}.`)
+        .join(" ");
   return (
     <Link
       href={`${AUTOMATIONS_HREF}/${automation.id}`}
@@ -67,7 +81,7 @@ function AutomationRowLink({ row, active }: { row: AutomationRow; active: boolea
         active ? SIDEBAR_ITEM_ACTIVE : SIDEBAR_ITEM_INACTIVE,
       )}
     >
-      {state === "running" ? (
+      {state === "running" && !unavailable ? (
         <IconLoader2
           className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-500"
           aria-hidden="true"
@@ -75,16 +89,16 @@ function AutomationRowLink({ row, active }: { row: AutomationRow; active: boolea
         />
       ) : (
         <span
-          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", presentation.dotClass)}
+          className={cn(
+            "h-1.5 w-1.5 shrink-0 rounded-full",
+            unavailable ? "bg-muted-foreground/40" : presentation.dotClass,
+          )}
           aria-hidden="true"
+          title={unavailable ? stateLabel : undefined}
+          data-testid={`sidebar-automation-dot-${automation.id}`}
         />
       )}
-      <span className="sr-only">
-        {presentation.labelKeys
-          .filter((key) => !presentation.showOutcome || key !== presentation.outcomeLabelKey)
-          .map((key) => `${t(key)}.`)
-          .join(" ")}
-      </span>
+      <span className="sr-only">{stateLabel}</span>
       <span className="min-w-0 flex-1 truncate">{automation.name}</span>
       {lastRun && (
         <span
@@ -99,55 +113,53 @@ function AutomationRowLink({ row, active }: { row: AutomationRow; active: boolea
   );
 }
 
-function EmptyRow() {
+function NewAutomationLink({ href, active }: { href: string; active: boolean }) {
   const { t } = useTranslation();
   return (
     <Link
-      href={NEW_AUTOMATION_HREF}
-      data-testid="sidebar-automations-empty"
+      href={href}
+      aria-current={active ? "page" : undefined}
+      data-testid="sidebar-new-automation"
       className={cn(
-        "px-2.5 py-1.5 text-[13px] rounded-md cursor-pointer",
-        "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+        "flex min-h-8 items-center gap-2.5 px-2.5 py-1.5 [@media(pointer:coarse)]:min-h-11 text-[13px] font-medium rounded-md cursor-pointer",
+        active ? SIDEBAR_ITEM_ACTIVE : SIDEBAR_ITEM_INACTIVE,
       )}
     >
-      {t("automations:setUpAnAutomation")}
+      <IconPlus className="h-4 w-4 shrink-0" aria-hidden="true" />
+      <span className="flex-1 truncate">{t("automations:newAutomation")}</span>
     </Link>
   );
 }
 
-export function AutomationsSection({ collapsed }: { collapsed: boolean }) {
+type AutomationsSectionProps = {
+  collapsed: boolean;
+  automations: Automation[];
+  summaries: AutomationSummary[];
+  summariesLoading?: boolean;
+  summariesError?: string | null;
+  definitionsError?: string | null;
+};
+
+export function AutomationsSection({
+  collapsed,
+  automations,
+  summaries,
+  summariesLoading = false,
+  summariesError = null,
+  definitionsError = null,
+}: AutomationsSectionProps) {
   const { t } = useTranslation();
   const pathname = usePathname();
   const workspaceId = useAppStore((s) => s.workspaces.activeId);
-  const { isMobile } = useResponsiveBreakpoint();
-  // Folded until asked for. Automations are a background concern — they run
-  // whether or not anyone is looking — so they should not push the tasks
-  // someone came here to work on off the bottom of the rail.
-  const expanded = useAppStore(
-    (s) => s.appSidebar.sectionExpanded[APP_SIDEBAR_SECTION_IDS.automations] ?? false,
-  );
-
-  // The sidebar is mounted on every page, so the fetches are gated on what is
-  // actually being shown. The names list is cheap and a folded section still
-  // has to say how many it is hiding — a section that starts shut and shows
-  // nothing reads as empty, and nobody opens it. Health summaries are the
-  // heavier read and buy nothing until the rows themselves are on screen.
-  const showing = !collapsed && expanded && !isMobile;
-  const listScope = collapsed || isMobile ? undefined : (workspaceId ?? undefined);
-  const summaryScope = showing ? (workspaceId ?? undefined) : undefined;
-  const {
-    automations,
-    loading: definitionsLoading,
-    refresh: refreshDefinitions,
-  } = useWorkspaceAutomations(listScope, {
-    active: !isMobile,
-  });
-  const canRefreshDefinitions = Boolean(listScope) && !definitionsLoading;
-  useLiveRefresh(canRefreshDefinitions, refreshDefinitions);
-  useForegroundRefresh(refreshDefinitions, canRefreshDefinitions, listScope);
-  const { summaries, refresh } = useAutomationSummaries(summaryScope);
-  useLiveRefresh(showing, refresh);
   const rows = buildAutomationRows(automations, summaries);
+  const activityError = summariesError || definitionsError;
+  const unavailable =
+    summariesLoading || activityError
+      ? { loading: summariesLoading, error: Boolean(activityError) }
+      : undefined;
+  const newAutomationHref = workspaceId
+    ? `${workspaceSettingsHref(workspaceId, "automations")}/new`
+    : null;
 
   return (
     <AppSidebarSection
@@ -159,18 +171,18 @@ export function AutomationsSection({ collapsed }: { collapsed: boolean }) {
       defaultExpanded={false}
       collapsedSummary={rows.length > 0 ? rows.length : undefined}
     >
-      {rows.length === 0 ? (
-        <EmptyRow />
-      ) : (
-        rows.map((row) => (
-          <AutomationRowLink
-            key={row.automation.id}
-            row={row}
-            active={pathname === `${AUTOMATIONS_HREF}/${row.automation.id}`}
-          />
-        ))
-      )}
+      {rows.map((row) => (
+        <AutomationRowLink
+          key={row.automation.id}
+          row={row}
+          unavailable={unavailable}
+          active={pathname === `${AUTOMATIONS_HREF}/${row.automation.id}`}
+        />
+      ))}
       <OpenAutomationsLink active={pathname === AUTOMATIONS_HREF} />
+      {newAutomationHref && (
+        <NewAutomationLink href={newAutomationHref} active={pathname === newAutomationHref} />
+      )}
     </AppSidebarSection>
   );
 }

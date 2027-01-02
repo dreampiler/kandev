@@ -13,9 +13,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/kandev/kandev/internal/analytics"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
+	"github.com/kandev/kandev/internal/integrations/workspacescope"
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
 
@@ -67,6 +69,8 @@ func (c *Controller) RegisterHTTPRoutes(router *gin.Engine) {
 	api.POST("/personal-connection/start", c.httpStartPersonalAuth)
 	api.GET("/app/registrations/:registrationId/personal/callback", c.httpCompletePersonalAuth)
 	api.DELETE("/personal-connection", c.httpDisconnectPersonalAuth)
+	api.POST("/copilot/grants", c.httpImportCopilotAppGrant)
+	api.DELETE("/copilot/grants/:grantId", c.httpRevokeCopilotAppGrant)
 	api.GET("/credentials/resolve", c.httpCredentialBrokerReady)
 	api.POST("/credentials/resolve", c.httpResolveCredentialLease)
 	api.POST("/credentials/reissue", c.httpReissueCredentialLease)
@@ -78,6 +82,8 @@ func (c *Controller) RegisterHTTPRoutes(router *gin.Engine) {
 	gitAPI.POST("/credentials/resolve", c.httpResolveCredentialLease)
 	gitAPI.POST("/credentials/reissue", c.httpReissueCredentialLease)
 
+	api.GET("/inbox-attention", c.httpListInboxAttention)
+	api.POST("/inbox-attention/refresh", c.httpRefreshInboxAttention)
 	api.GET("/task-prs", c.httpListTaskPRs)
 	api.POST("/task-prs", c.httpCreateTaskPR)
 	api.DELETE("/task-prs/:associationId", c.httpDeleteTaskPR)
@@ -92,6 +98,8 @@ func (c *Controller) RegisterHTTPRoutes(router *gin.Engine) {
 	api.GET("/prs/:owner/:repo/:number", c.httpGetPRFeedback)
 	api.GET("/prs/:owner/:repo/:number/info", c.httpGetPRInfo)
 	api.GET("/prs/:owner/:repo/:number/status", c.httpGetPRStatus)
+	api.GET("/prs/:owner/:repo/:number/changelog", c.httpPRChangelog)
+	api.PUT("/prs/:owner/:repo/:number/changelog", c.httpPRChangelog)
 	api.POST("/prs/statuses", c.httpGetPRStatusesBatch)
 	api.POST("/prs/:owner/:repo/:number/reviews", c.httpSubmitReview)
 	api.POST("/prs/:owner/:repo/:number/requested-reviewers", c.httpRequestReviewers)
@@ -186,7 +194,7 @@ func (c *Controller) httpConfigureToken(ctx *gin.Context) {
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeGitHubAuthError(ctx, err)
 		return
 	}
 
@@ -1029,11 +1037,14 @@ func (c *Controller) httpListUserOrgs(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, gin.H{"orgs": orgs})
 }
 
-// httpListAccessibleRepos returns the merged list of repos the authenticated
-// user can access (own repos + each org they belong to). Accepts:
-//   - q: optional GitHub search qualifier appended to the per-source query
+// httpListAccessibleRepos returns the repositories the authenticated user can
+// access in the workspace. Accepts:
+//   - q: optional text. Empty returns the most recently pushed repositories;
+//     non-empty matches the complete accessible inventory by name and path,
+//     most relevant first
 //   - limit: 1..100, defaults to 50 when missing / non-positive
-//   - refresh: "true" bypasses the 60s cache and stores the fresh list
+//   - refresh: "true" rereads GitHub instead of the cached recent list or
+//     inventory and stores the fresh result
 //
 // Returns 503 with `{"code":"github_not_configured"}` (matches every other
 // GitHub-not-configured 503 in this file) when GitHub is not configured /
@@ -1249,9 +1260,12 @@ func (c *Controller) httpUpdateWorkspaceSettings(ctx *gin.Context) {
 	}
 	settings, err := c.service.UpdateWorkspaceSettings(ctx.Request.Context(), &req)
 	if err != nil {
-		if errors.Is(err, ErrWorkspaceSettingsValidation) {
+		switch {
+		case errors.Is(err, ErrWorkspaceSettingsValidation):
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		} else {
+		case errors.Is(err, workspacescope.ErrManagementForbidden):
+			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		default:
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		}
 		return
@@ -1357,6 +1371,9 @@ func (c *Controller) httpGetStats(ctx *gin.Context) {
 			return
 		}
 		req.EndDate = &t
+	}
+	if req.StartDate == nil && req.EndDate == nil {
+		req.StartDate, _ = analytics.RollingStatsRange(ctx.Query("range"))
 	}
 	stats, err := c.service.GetPRStats(ctx.Request.Context(), req)
 	if err != nil {

@@ -299,7 +299,15 @@ function readFileViewers(value: unknown): ActivePlugin["fileViewers"] {
         (ext): ext is string => typeof ext === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(ext),
       );
       if (extensions.length !== entry.extensions.length) return [];
-      return [{ id, title, extensions }];
+      if (entry.readMode !== undefined && entry.readMode !== "range") return [];
+      return [
+        {
+          id,
+          title,
+          extensions,
+          ...(entry.readMode === "range" ? { read_mode: "range" as const } : {}),
+        },
+      ];
     });
 }
 
@@ -316,6 +324,7 @@ export async function loadBootPayload(
     const path = `${win.location?.pathname || "/"}${win.location?.search || ""}`;
     const url = new URL(`${getBackendConfig().apiBaseUrl}/api/v1/app-state`);
     url.searchParams.set("path", path);
+    url.searchParams.set("view", "summary");
     const response = await fetcher(url.toString(), { cache: "no-store", credentials: "include" });
     if (!response.ok) return { initialState: {} };
     const payload = await response.json();

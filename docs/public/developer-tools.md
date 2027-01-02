@@ -116,6 +116,12 @@ opens. The topbar menu button shows Quick Chat activity: a blue dot while a chat
 is running and a green dot when a reply is ready to read. Terminal tabs do not
 contribute to this activity indicator.
 
+To open your host shell from the keyboard, go to **Settings > Preferences > Keyboard Shortcuts**,
+select **Unbound** next to **Quick Terminal**, press a key combination and select **Save changes**.
+The shortcut opens your most recent terminal in this workspace or creates the first one.
+Press it again to hide the dialog and keep the shell running. From Quick Chat, the shortcut
+switches to the terminal. Reset the binding and save to turn it off.
+
 On a phone, Quick Terminal includes the same shortcut row as a task terminal:
 **Esc**, navigation keys, **Enter**, and **Tab**, followed by **Ctrl**, **Shift**,
 **^C**, **^D**, and symbols. A horizontal swipe icon shows that the row scrolls.
@@ -150,11 +156,13 @@ To start a shell in the same tab, select the tab and then select **Start new she
 
 Quick Chat keeps the prompt, files, profile, and repositories in the setup after a creation error. Correct the problem and select **Send** again. After a conversation exists, a delivery error keeps the opening prompt in that chat for an explicit retry.
 
+Without a repository, Quick Chat uses the workspace's default executor. When that executor comes from a plugin, Quick Chat uses the only executor profile you can access for it. If no profile or more than one profile applies, setup stops before creating the chat. Add a profile in **Settings → Executors** when none is available, or use **New Task** to choose a profile when several are available. With repositories, Quick Chat honors an explicit Kubernetes executor or, when none is supplied, the workspace Kubernetes default. Choose a Kubernetes profile under **Run on** when several are available. Kubernetes requires cloneable repository remotes and a visible profile. It can run with Local and Worktree disabled. Other new repository chats retain the built-in Worktree fallback on the Kandev host. Retry and resume preserve recorded executor/profile bindings rather than migrating to changed defaults. See [Quick Chat executor selection](executors.md#quick-chat-executor-selection) for profile errors and recovery.
+
 If Kandev recognizes a terminal rate-limit error that it can retry safely, Quick Chat retries the accepted message up to five times. A status card shows progress and lets you cancel.
 
 Configuration Chat does not use repository selections. Its existing workspace permissions and Settings entry point remain in effect.
 
-Each selected repository gets an isolated worktree from the chosen branch. Uncommitted changes in your original checkout are not copied. Without a repository, Kandev creates an ephemeral working directory under `<KANDEV_HOME_DIR>/quick-chat/` (by default `~/.kandev/quick-chat/`).
+Each selected repository gets an isolated host worktree or Kubernetes clone from the chosen branch. Uncommitted changes in your original checkout are not copied. Without a repository, Kandev creates an ephemeral working directory under `<KANDEV_HOME_DIR>/quick-chat/` (by default `~/.kandev/quick-chat/`).
 
 Quick Chat supports multiple tabs, tab renaming, and **+** to open another ordinary-chat setup. When you switch conversations or terminals, the selected tab is brought into view; you can scroll the tab row to browse others. Structured profiles show ACP chat; CLI-passthrough profiles show their PTY interface. The desktop window is resizable, while mobile uses a full-screen view.
 
@@ -224,7 +232,7 @@ Turn on **Suggest next prompt** in **Settings > Task behavior > Conversation** t
 
 Suggestions come only from agents whose adapter establishes native support. Today the only implemented source is Claude Code. Claude Code's suggestion arrives about two seconds after the turn ends and reuses the conversation's prompt cache.
 
-Kandev recognizes the official Claude ACP bridge it pins (`@agentclientprotocol/claude-agent-acp` versions 0.81.2 and 0.100.0) when it reports the expected package identity and metadata shape. This includes a custom Kandev agent definition that launches that bridge. A bridge with any other name or version qualifies only when it explicitly declares the vendor extension `agentCapabilities._meta.claudeCode.promptSuggestions: true` and implements the matching suggestion options and raw-message forwarding. That declaration is a Kandev opt-in contract, not a standard ACP capability, and upstream bridges do not advertise it yet.
+Kandev recognizes the official Claude ACP bridge it pins (`@agentclientprotocol/claude-agent-acp`, at any version) when it reports the expected package identity and metadata shape. This includes a custom Kandev agent definition that launches that bridge. A bridge with any other name qualifies only when it explicitly declares the vendor extension `agentCapabilities._meta.claudeCode.promptSuggestions: true` and implements the matching suggestion options and raw-message forwarding. That declaration is a Kandev opt-in contract, not a standard ACP capability, and upstream bridges do not advertise it yet.
 
 The model does not matter: OpenCode or Codex running an Anthropic model have no suggestions. Turning the setting on or off affects a supported session from its next start or resume. Claude stays silent when the next step is not obvious, early in a conversation, after an error, or in plan mode.
 
@@ -262,7 +270,7 @@ Built-in prompts always reject agent writes, while remaining editable by an
 operator. Changes affect every future reference to that prompt. See the
 [MCP write contract](automation-and-mcp.md#create-or-update-a-saved-prompt).
 
-Type `@` in the task chat composer and select a prompt. The visible message keeps the `@name`; Kandev expands the prompt content into hidden system context for the agent. References are recognized only at the start of the text or after whitespace and must match the stored name. Prompt content can reference other saved prompts. Expansion stops at a depth of eight, skips cycles, and includes each prompt only once.
+Type `@` in the task chat composer and select a prompt. Matching saved prompts appear at the top of the results. The visible message keeps the `@name`; Kandev expands the prompt content into hidden system context for the agent. References are recognized only at the start of the text or after whitespace and must match the stored name. Prompt content can reference other saved prompts. Expansion stops at a depth of eight, skips cycles, and includes each prompt only once.
 
 In the new task form, the same completion inserts an editable `@name` chip.
 Select the chip to preview the saved prompt, or use its remove action to delete
@@ -352,8 +360,11 @@ re-picks their engine and language: preferences are not carried over.
 
 Markdown files open in Preview by default on desktop and phones. To start new files in the source view, turn off **Open Markdown files in Preview** in **Settings > Preferences > Terminal & Editors > Editors**, then save. You can switch modes in an open file at any time. The setting applies to newly opened files and preserves the mode of files already open.
 
+In the same section, set **Markdown preview width** to **Compact** (the default), **Wide**, or **Full**. Choose **Full** to use all available panel space for a wide table or diagram. Save the change to update open file previews and Markdown previews in Review. You can set the width even when files open in source view.
 
-To open a task folder in your file manager, open the **Open in editor** dropdown in the task toolbar and select **Open folder**. On a phone, use **Files → Workspace actions → Open workspace folder**. For tasks with several worktrees, choose the repository and branch to open.
+**Files** shows Git-ignored files by default, in muted text. Clear **Show ignored files** in **View settings** (the gear button in the **Files** toolbar) to hide them from the tree and from file search. **Changes** has its own setting, described in [Ignored files](git-operations.md#ignored-files).
+
+To open a task folder in your file manager, open the **Open in editor** dropdown in the task toolbar and select **Open folder**. On a phone, use **Files → View settings → Open workspace folder**. For tasks with several worktrees, choose the repository and branch to open.
 
 This opens Finder on macOS, the default file manager on Linux, or Explorer on Windows on the machine running Kandev. A browser connected to a remote Kandev instance does not open that folder on your own device. The host needs a desktop session and an available file manager.
 
@@ -492,9 +503,13 @@ The status surface separates process startup, the LSP `initialize` request, and 
 
 Kandev does not impose an automatic initialization timeout or invent a percentage or ETA. Some valid project imports take several minutes, and LSP has no universal indexing-progress contract. When a server reports standard work-done progress, Kandev shows its title, message, percentage, and concurrent work-item count when available. Those values describe only the work item the server reported; its completion does not guarantee that every cross-file definition or reference is ready. If cross-file navigation is still incomplete, leave the server running while its project model warms up, or stop it explicitly if the wait is unexpected.
 
-Task-owned browser continuity is on by default in shipped profiles. The restart-required `features.lspBrowserContinuity` runtime flag remains as an operator kill switch; an explicit false override restores browser-owned cleanup. With continuity enabled, each browser window owns an independent lease for the task-host language-server process. Closing a browser window or losing its network connection detaches the window while the lease continues to drain server messages. Reopening the task can reattach to that lease without a second `initialize`; duplicated tabs and other windows receive independent leases. Current diagnostics are cleared on detach and restored only after the editor resends its open files.
+Each browser window owns an independent lease for the task-host language-server process. Closing a browser window or losing its network connection detaches the window while the lease continues to drain server messages. Reopening the task can reattach to that lease without a second `initialize`; duplicated tabs and other windows receive independent leases. Current diagnostics are cleared on detach and restored only after the editor resends its open files.
 
-**Stop** releases that window's lease, and closing the last editor releases it after two minutes. Closing the browser retains a detached lease for up to one hour; reopening it resets that deadline, and an attached editor has no expiry deadline. Expiry releases the language server and lets normal task-host cleanup resume. Archiving or deleting the task starts background runtime cleanup that releases its leases. Stopping the task runtime or Kandev also releases its leases. Kandev allows eight active or detached leases by default; operators can change that startup limit with `KANDEV_LSP_MAX_CONNECTIONS`. If the limit is reached, a new request is rejected while every lease is attached. When a detached lease is available, Kandev evicts the one detached longest. After expiry, eviction, or a backend restart, the next eligible connection starts a fresh server and project analysis must run again. With continuity disabled by the kill switch, closing the browser connection reaps its process as before. If the toolbar says the server is unavailable, distinguish a missing task-host binary from an unsupported executor or the active-lease limit before retrying.
+**Stop** releases that window's lease, and closing the last editor releases it after two minutes. Closing the browser retains a detached lease for up to one hour; reopening it resets that deadline, and an attached editor has no expiry deadline. Expiry releases the language server and lets normal task-host cleanup resume. Archiving or deleting the task starts background runtime cleanup that releases its leases. Stopping the task runtime or Kandev also releases its leases. Kandev allows eight active or detached leases by default; operators can change that startup limit with `KANDEV_LSP_MAX_CONNECTIONS`. If the limit is reached, a new request is rejected while every lease is attached. When a detached lease is available, Kandev evicts the one detached longest. After expiry, eviction, or a backend restart, the next eligible connection starts a fresh server and project analysis must run again. If the toolbar says the server is unavailable, distinguish a missing task-host binary from an unsupported executor or the active-lease limit before retrying.
+
+Kandev ignores the retired `features.lspBrowserContinuity` override and the old
+`KANDEV_FEATURES_LSP_BROWSER_CONTINUITY` environment variable. Installations
+that used either value to disable continuity now use task-host leases.
 
 During a temporary browser-to-backend transport failure, the status changes to **Reconnecting** while Kandev attempts to reattach; browser closes `1005` and `1006`, backend restart close `1001`, and backend transport close `4009` do not prove that the language server exited. A confirmed server process exit uses `4006` and shows the server-exited state with **Retry**. Close `4010` means the task runtime stopped, so Kandev ends that lease without reconnecting it.
 
@@ -513,6 +528,12 @@ When tasks share a workspace or execution environment, each task keeps its own o
 
 When you scroll up in a task terminal or desktop dev-server output, select **Jump to latest output** to return to the newest output. The action disappears at the bottom. New output does not pull you away from the scrollback you are reading.
 
+Desktop dev-server output keeps moving after its 2 MiB display buffer fills. A panel that falls behind the retained output resets to the latest available text.
+
+In a CLI-passthrough agent terminal, **Shift+Enter** adds a line to the prompt. It does not change Enter behavior in a shell terminal.
+
+Programs can copy text to the system clipboard from a focused task, agent, Quick, or login terminal. Terminal programs cannot read clipboard contents, and replayed output does not repeat copy requests. A browser may refuse a write when it needs a recent user gesture; terminal output and input continue normally.
+
 Do not confuse a user terminal with a CLI-passthrough agent tab: both use PTYs, but only the agent tab is the agent's native interface. `Cmd/Ctrl+J` toggles the bottom terminal area.
 
 ![Settings > Preferences > Terminal & Editors showing shell, terminal font, font size, and link settings.](../screenshots/settings-terminal.png)
@@ -520,11 +541,11 @@ Do not confuse a user terminal with a CLI-passthrough agent tab: both use PTYs, 
 Open **Settings > Preferences > Terminal & Editors** (`/settings/preferences/terminal-editors`) to configure:
 
 - preferred shell, which defaults to the system shell; the built-in choices are zsh, bash, and sh on macOS/Linux, and PowerShell (`pwsh`), Windows PowerShell, and cmd on Windows, plus a custom executable;
-- terminal font, with a default Menlo/Monaco-style stack;
+- terminal font, with a default Menlo/Monaco-style stack. Kandev delivers Fira Code and JetBrains Mono with the common Nerd Font icons, so these choices look the same on a phone or another computer. The browser downloads them only when the device does not have the chosen font;
 - font size, default 13 px and allowed range 8–24 px;
 - URL handling, which defaults to a new browser tab and can instead use Kandev's built-in browser panel.
 
-Shell changes apply whenever a new or restarted terminal is created, including inside an existing task. Only an already-live PTY keeps its current shell. A custom shell must exist in the task environment. Fonts render only when available to the browser. Commands can behave differently from your login shell because the executor may use another user, `PATH`, credentials, working directory, or startup files.
+Changing the font family or size updates open task, agent, and dev-server terminals while preserving their output and connection. Shell changes apply whenever a new or restarted terminal is created, including inside an existing task. Only an already-live PTY keeps its current shell. A custom shell must exist in the task environment. Terminal fonts other than Fira Code and JetBrains Mono render only on devices where they are installed. Commands can behave differently from your login shell because the executor may use another user, `PATH`, credentials, working directory, or startup files.
 
 If no terminal can be created, wait for the task environment to become ready and confirm its executor is reachable. If a reopened terminal is dead, create a new one; the original PTY or remote connection may have exited.
 

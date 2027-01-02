@@ -1,15 +1,21 @@
+import { hasUnconfirmedQueueDelivery } from "@/lib/session-recovery-flow";
 import { useTranslation } from "react-i18next";
 import type { ActiveSessionRecovery } from "@/lib/active-session-recovery";
 import type { SessionRecoveryActions } from "@/hooks/domains/session/use-session-recovery-actions";
 import type { RecoveryChoice } from "../recovery-actions";
 import { sanitizeSessionErrorDetails } from "@/lib/session-error-details";
+import {
+  isManagedRuntimeFailure,
+  isManagedRuntimeRecovery,
+  recoveryPresentationDiagnostics,
+  sessionRecoveryFailureCopy,
+} from "./session-recovery-model-helpers";
 import { formatDateTime } from "@/lib/i18n/formats";
 import type { TaskLaunchErrorContextValue } from "../task-launch-error-context";
 import {
   buildRecoveryCardModel,
   automaticRecoveryCauses,
 } from "./session-bootstrap-recovery-model";
-import { causeLabel, operationLabel } from "./session-bootstrap-cause-labels";
 import {
   isSessionRecoveryBusy,
   matchingAutomaticRecovery,
@@ -21,47 +27,20 @@ import {
 } from "./messages/action-message-recovery";
 import { isProcessExitCause } from "./session-process-exit-recovery";
 import { interruptionRecoveryKey } from "./messages/interruption-recovery-feedback";
-import { managedRuntimeStartupCopy } from "./managed-runtime-startup-copy";
+import { managedRuntimeNoticeCopy } from "./managed-runtime-startup-copy";
 import { useOptionalAppStore } from "@/components/state-provider";
 import { storageCauseFromError } from "@/lib/session-delivery-storage";
-import { storageFailureCopy, storageRecoveryDetailFields } from "./session-storage-recovery";
+import { storageFailureCopy } from "./session-storage-recovery";
 import { resolveAuthenticationRecovery } from "@/lib/session-authentication-recovery";
 import { createRecoveryChoice } from "./session-recovery-choice";
+import { withoutRouteOwnedChoices } from "@/lib/dynamic-route-recovery";
+import { hasRemoteRecovery } from "@/lib/session-recovery-summary";
+import {
+  isFreshPreAttachmentBootstrapFailure,
+  recoveryChoiceKinds,
+} from "./session-recovery-choice-kinds";
 
 type RecoveryCopy = { title: string; summary: string; showSummary: boolean };
-
-function managedRuntimeFailureCopy(
-  model: ActiveSessionRecovery,
-  t: ReturnType<typeof useTranslation>["t"],
-): RecoveryCopy | null {
-  switch (model.kind) {
-    case "managed_runtime_npm_resolution":
-      return {
-        title: t("chat:managedRuntimeNpmTitle"),
-        summary: t("chat:managedRuntimeNpmBody"),
-        showSummary: true,
-      };
-    case "managed_runtime_npm_policy":
-      return {
-        title: t("chat:managedRuntimeNpmPolicyTitle"),
-        summary: t("chat:managedRuntimeNpmPolicyBody"),
-        showSummary: true,
-      };
-    case "managed_runtime_startup": {
-      const startupCopy = managedRuntimeStartupCopy(
-        {
-          startup_reason: model.metadata?.startup_reason ?? model.error?.startupReason,
-          startup_attempts: model.metadata?.startup_attempts ?? model.error?.startupAttempts,
-          startup_npm_code: model.metadata?.startup_npm_code ?? model.error?.startupNpmCode,
-        },
-        t,
-      );
-      return { ...startupCopy, showSummary: true };
-    }
-    default:
-      return null;
-  }
-}
 
 export function recoveryCopy(
   model: ActiveSessionRecovery,
@@ -69,6 +48,14 @@ export function recoveryCopy(
 ) {
   const storageCause = storageCauseFromError(model.error);
   if (storageCause) return storageFailureCopy(storageCause, model.error, t);
+  return stoppedKindCopy(model, t) ?? genericRecoveryCopy(model, t);
+}
+
+/** Copy for the kinds that own their title, checked in the order the causes take precedence. */
+function stoppedKindCopy(
+  model: ActiveSessionRecovery,
+  t: ReturnType<typeof useTranslation>["t"],
+): RecoveryCopy | null {
   if (model.kind === "delivery_history_gap")
     return {
       title: t("task:deliveryHistoryGapTitle"),
@@ -83,7 +70,7 @@ export function recoveryCopy(
     };
   if (model.kind === "provider_interrupted")
     return {
-      title: t("task:sessionRecoveryFailed"),
+      title: t("chat:recoveryStoppedTitle"),
       summary: t(interruptionRecoveryKey(model.metadata ?? {}), {
         count: model.metadata?.attempts_started,
       }),
@@ -94,14 +81,23 @@ export function recoveryCopy(
   if (model.kind === "provider_quota_limited") return providerQuotaRecoveryCopy(model, t);
   if (model.kind === "managed_clone_relocation_required")
     return {
-      title: t("task:managedCloneRelocationTitle"),
-      summary: t("task:managedCloneRelocationBody"),
+      title: t("chat:recoveryRelocationTitle"),
+      summary: t("chat:recoveryRelocationBody"),
       showSummary: true,
     };
+  return null;
+}
+
+/** Copy for any other failure: the stopped title for a generic stop, otherwise the failed-session title. */
+function genericRecoveryCopy(
+  model: ActiveSessionRecovery,
+  t: ReturnType<typeof useTranslation>["t"],
+): RecoveryCopy {
   const summary = model.summary?.trim();
   const safe = summary && summary.length <= 240 && sanitizeSessionErrorDetails(summary) === summary;
   return {
-    title: t("task:sessionRecoveryFailed"),
+    title:
+      model.kind === "generic" ? t("chat:recoveryStoppedTitle") : t("task:sessionRecoveryFailed"),
     summary: safe ? summary : t("task:agentHasStopped"),
     showSummary: true,
   };
@@ -118,7 +114,7 @@ function requestLocalOrManagedRuntimeCopy(
       showSummary: true,
     };
   }
-  return managedRuntimeFailureCopy(model, t);
+  return managedRuntimeNoticeCopy(model, t);
 }
 
 function providerQuotaRecoveryCopy(
@@ -147,7 +143,16 @@ type RecoveryChoiceOptions = {
   onInspectionRetry?: () => Promise<boolean> | undefined;
 };
 
-export function useRecoveryChoices({
+export function useRecoveryChoices(options: RecoveryChoiceOptions) {
+  const choices = useSessionRecoveryChoices(options);
+  const session = useOptionalAppStore(
+    (state) => state.taskSessions.items[options.model.sessionId],
+    undefined,
+  );
+  return withoutRouteOwnedChoices(choices, session, !options.profileExists);
+}
+
+function useSessionRecoveryChoices({
   model,
   actions,
   profileExists,
@@ -161,6 +166,10 @@ export function useRecoveryChoices({
     model.metadata,
   ).required;
   const nativeIdentity = useCurrentNativeIdentity(model.sessionId);
+  const remoteSession = useOptionalAppStore(
+    (state) => hasRemoteRecovery(state.taskSessions.items[model.sessionId]),
+    false,
+  );
   const supplied = model.metadata?.actions
     ?.map(sessionRecoveryAction)
     .filter((kind) => kind !== null);
@@ -168,19 +177,22 @@ export function useRecoveryChoices({
     model.kind === "managed_clone_relocation_required" ||
     Boolean(actions.managedCloneRecoveryStamp) ||
     actions.workspaceRecovery?.kind === "managed_clone_relocation";
-  const kinds = recoveryChoiceKinds(
+  const kinds = recoveryChoiceKinds({
     model,
     supplied,
     managedCloneRelocation,
     authenticationRequired,
     nativeIdentity,
-  );
+    allowFreshStart: !remoteSession,
+  });
+  const canResume = actions.resumeAvailable !== false || nativeIdentity === true;
+  const availableKinds = canResume ? kinds : kinds.filter((kind) => kind !== "resume");
   const inspectionBusy =
     model.kind === "recovery_inspection_busy" || actions.recoveryNoticeKind === "inspection_busy";
   if (inspectionBusy) {
-    const kind = authenticationRequired
-      ? kinds.find((candidate) => candidate === "resume")
-      : "resume";
+    let kind: (typeof availableKinds)[number] | undefined;
+    if (authenticationRequired) kind = availableKinds.find((candidate) => candidate === "resume");
+    else if (canResume) kind = "resume";
     if (!kind) return [];
     return [
       createRecoveryChoice({
@@ -197,7 +209,7 @@ export function useRecoveryChoices({
       }),
     ];
   }
-  const choices: RecoveryChoice[] = kinds.map((kind) =>
+  const choices: RecoveryChoice[] = availableKinds.map((kind) =>
     createRecoveryChoice({
       kind,
       model,
@@ -213,19 +225,6 @@ export function useRecoveryChoices({
   );
   appendAdditionalRecoveryChoices(choices, model, actions, managedCloneRelocation, t);
   return actions.guardDetails ? choices.filter((choice) => choice.kind !== "restore") : choices;
-}
-
-function recoveryChoiceKinds(
-  model: ActiveSessionRecovery,
-  supplied: NonNullable<ReturnType<typeof sessionRecoveryAction>>[] | undefined,
-  managedCloneRelocation: boolean,
-  authenticationRequired: boolean,
-  nativeIdentity: boolean | undefined,
-) {
-  if (managedCloneRelocation) return ["relocate_and_resume"] as const;
-  if (authenticationRequired)
-    return authenticationRecoveryActionKinds(model, supplied, nativeIdentity);
-  return recoveryActionKinds(model, supplied, managedCloneRelocation);
 }
 
 function appendAdditionalRecoveryChoices(
@@ -260,6 +259,7 @@ function appendReadOnlyRestoreChoice(
   managedCloneRelocation: boolean,
   t: ReturnType<typeof useTranslation>["t"],
 ) {
+  if (model.metadata?.workspace_restorable === false) return;
   const restoreAllowed =
     !managedCloneRelocation &&
     !isManagedRuntimeFailure(model.kind) &&
@@ -271,47 +271,6 @@ function appendReadOnlyRestoreChoice(
     testId: "recovery-restore-workspace-button",
     onClick: () => void actions.handleRestore(),
   });
-}
-
-function authenticationRecoveryActionKinds(
-  model: ActiveSessionRecovery,
-  supplied: NonNullable<ReturnType<typeof sessionRecoveryAction>>[] | undefined,
-  nativeIdentity: boolean | undefined,
-) {
-  const resumeEligibility = authenticationResumeEligibility(model, nativeIdentity);
-  const eligible = supplied?.filter((kind) => {
-    if (kind === "resume") return resumeEligibility !== false;
-    if (kind === "fresh_start") return resumeEligibility === false;
-    return true;
-  });
-  if (eligible?.length) return eligible;
-  if (resumeEligibility === true) return ["resume"] as const;
-  if (resumeEligibility === false) return ["fresh_start"] as const;
-  return [] as const;
-}
-
-function authenticationResumeEligibility(
-  model: ActiveSessionRecovery,
-  nativeIdentity: boolean | undefined,
-) {
-  const tokenEvidence = model.metadata?.has_resume_token;
-  if (nativeIdentity === true || tokenEvidence === true) return true;
-  if (
-    tokenEvidence === false ||
-    (nativeIdentity === false && isInitialAuthenticationStart(model))
-  ) {
-    return false;
-  }
-  return undefined;
-}
-
-function isInitialAuthenticationStart(model: ActiveSessionRecovery) {
-  return (
-    model.error?.phase === "bootstrap" &&
-    model.error.causes?.some(
-      (cause) => cause.code === "authentication_required" && cause.operation === "start",
-    ) === true
-  );
 }
 
 function useCurrentNativeIdentity(sessionId: string) {
@@ -340,18 +299,6 @@ function historyContinuationAvailable(
   return !managedCloneRelocation && Boolean(actions.continuationDetails);
 }
 
-function recoveryActionKinds(
-  model: ActiveSessionRecovery,
-  supplied: NonNullable<ReturnType<typeof sessionRecoveryAction>>[] | undefined,
-  managedCloneRelocation: boolean,
-) {
-  if (managedCloneRelocation) return ["relocate_and_resume"] as const;
-  if (model.kind === "provider_quota_limited" && !supplied) return ["resume"] as const;
-  if (isManagedRuntimeFailure(model.kind)) return ["runtime_retry"] as const;
-  if (model.kind === "missing_pr_branch" && !supplied) return [] as const;
-  return supplied ?? (["resume", "fresh_start"] as const);
-}
-
 export function useRecoveryPresentation(
   model: ActiveSessionRecovery,
   actions: SessionRecoveryActions,
@@ -373,17 +320,39 @@ export function useRecoveryPresentation(
     agentDisplayName,
     managedCloneRelocation,
   });
-  const copy = recoveryPresentationCopy(model, bootstrap, managedCloneRelocation, t);
+  const uncertain = useOptionalAppStore(
+    (state) => hasUnconfirmedQueueDelivery(state.taskSessions.items[model.sessionId]),
+    false,
+  );
+  const copy = queueDeliveryCopy(model, bootstrap, managedCloneRelocation, uncertain, t);
+  const workspaceCopy =
+    model.metadata?.workspace_restorable === false && !copy.prerequisite
+      ? { ...copy, prerequisite: t("task:workspaceRestoreUnavailable") }
+      : copy;
   const { busy, busyAction } = recoveryPresentationBusy(model, automatic, actions);
   const causes = recoveryPresentationCauses(model, bootstrap, automatic, t);
-  const details = recoveryPresentationDetails(model, bootstrap, causes, actions, t);
-  const detailFields = [
-    ...(bootstrap?.detailFields ?? []),
-    ...storageRecoveryDetailFields(storageCauseFromError(model.error), t),
-  ];
-  const failure = recoveryFailureCopy(actions, t);
+  const { details, detailFields } = recoveryPresentationDiagnostics({
+    model,
+    bootstrap,
+    causes,
+    actions,
+    t,
+  });
+  const operation = actions.manualRecoveryFailure?.operation;
+  const showRelocationGuidance =
+    managedCloneRelocation && operation === "resume" && !actions.guardDetails;
+  const failure = showRelocationGuidance
+    ? copy.summary
+    : sessionRecoveryFailureCopy(
+        {
+          operation,
+          branchUnavailable: Boolean(actions.branchDetails),
+          guardedError: actions.guardDetails ? actions.recoveryError?.message : null,
+        },
+        t,
+      );
   return {
-    copy: withAutomaticNotice(copy, automatic, actions),
+    copy: withAutomaticNotice(workspaceCopy, automatic, actions),
     agentDisplayName,
     busy,
     busyAction,
@@ -502,7 +471,32 @@ function buildBootstrapRecoveryModel(
     recoveryNoticeKind: actions.recoveryNoticeKind,
     translate: t,
     agentDisplayName,
+    workspaceRestorable: model.metadata?.workspace_restorable,
+    freshPreAttachmentBootstrap: isFreshPreAttachmentBootstrapFailure(model),
   });
+}
+
+function queueDeliveryCopy(
+  model: ActiveSessionRecovery,
+  bootstrap: ReturnType<typeof buildRecoveryCardModel> | null,
+  managedCloneRelocation: boolean,
+  uncertain: boolean,
+  t: ReturnType<typeof useTranslation>["t"],
+) {
+  const baseCopy = recoveryPresentationCopy(model, bootstrap, managedCloneRelocation, t);
+  if (
+    !uncertain ||
+    managedCloneRelocation ||
+    bootstrap?.primaryCause ||
+    (model.kind !== "generic" && model.kind !== "session_restore_required")
+  )
+    return baseCopy;
+  return {
+    ...baseCopy,
+    title: t("task:queueDeliveryUnconfirmed"),
+    summary: t("task:queueDeliveryCheck"),
+    showSummary: true,
+  };
 }
 
 function recoveryPresentationCopy(
@@ -522,6 +516,19 @@ function recoveryPresentationCopy(
       freshStartWarning: false,
       workspaceStatus: null,
     };
+  const storageCause = storageCauseFromError(model.error);
+  if (storageCause) {
+    return {
+      ...recoveryCopy(model, t),
+      hasTypedSelectionCause: false,
+      hasTypedCleanupCause: false,
+      hasTypedProcessCause: false,
+      prerequisite: null,
+      noPromptSent: false,
+      freshStartWarning: false,
+      workspaceStatus: null,
+    };
+  }
   const managedRuntimeProcess =
     bootstrap?.primaryCause?.code === "process_exited" &&
     isManagedRuntimeRecovery(model) &&
@@ -563,70 +570,11 @@ function recoveryPresentationCopy(
   };
 }
 
-function recoveryPresentationDetails(
-  model: ActiveSessionRecovery,
-  bootstrap: ReturnType<typeof buildRecoveryCardModel> | null,
-  causes: NonNullable<ReturnType<typeof buildRecoveryCardModel>>["causes"],
-  actions: SessionRecoveryActions,
-  t: ReturnType<typeof useTranslation>["t"],
-) {
-  if (
-    bootstrap?.hasTypedSelectionCause ||
-    bootstrap?.hasTypedCleanupCause ||
-    bootstrap?.hasTypedProcessCause
-  )
-    return "";
-  const manualFailure = actions.manualRecoveryFailure;
-  const ownsManualFailure =
-    !manualFailure ||
-    (manualFailure.sessionId === model.sessionId && manualFailure.errorStamp === model.stamp);
-  return [
-    model.details,
-    ...causes.map((cause) =>
-      [operationLabel(cause.operation, t), causeLabel(cause.code, t), cause.detail]
-        .filter(Boolean)
-        .join("\n"),
-    ),
-    ownsManualFailure ? actions.recoveryError?.message : null,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function recoveryFailureCopy(
-  actions: SessionRecoveryActions,
-  t: ReturnType<typeof useTranslation>["t"],
-) {
-  let failure =
-    actions.manualRecoveryFailure?.operation === "restore_workspace"
-      ? t("task:failedToRestoreWorkspace")
-      : t("task:failedToResumeSession");
-  if (actions.branchDetails) failure = t("task:branchIsNoLongerAvailable");
-  if (actions.guardDetails && actions.recoveryError)
-    failure = sanitizeSessionErrorDetails(actions.recoveryError.message, 240) || failure;
-  return failure;
-}
-
 function isBootstrapRecovery(model: ActiveSessionRecovery) {
   return (
     model.error?.phase === "bootstrap" &&
     model.kind !== "provider_quota_limited" &&
     model.kind !== "managed_clone_relocation_required" &&
     (!isManagedRuntimeFailure(model.kind) || Boolean(model.error?.causes?.some(isProcessExitCause)))
-  );
-}
-
-function isManagedRuntimeFailure(kind: string) {
-  return (
-    kind === "managed_runtime_npm_resolution" ||
-    kind === "managed_runtime_npm_policy" ||
-    kind === "managed_runtime_startup"
-  );
-}
-
-function isManagedRuntimeRecovery(model: ActiveSessionRecovery) {
-  if (isManagedRuntimeFailure(model.kind)) return true;
-  return Boolean(
-    model.metadata?.actions?.some((action) => sessionRecoveryAction(action) === "runtime_retry"),
   );
 }

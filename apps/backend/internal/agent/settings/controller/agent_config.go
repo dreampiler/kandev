@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -30,6 +31,28 @@ type UpdateAgentProfileMcpConfigRequest struct {
 type UpdateAgentProfileMcpConfigPatchRequest struct {
 	Enabled *bool
 	Servers *map[string]mcpconfig.ServerDef
+}
+
+func profileMcpConfigToModel(
+	profileID string,
+	req UpdateAgentProfileMcpConfigRequest,
+) (*models.AgentProfileMcpConfig, error) {
+	encodedServers, err := json.Marshal(req.Servers)
+	if err != nil {
+		return nil, fmt.Errorf("encode MCP servers: %w", err)
+	}
+	var servers map[string]interface{}
+	if err := json.Unmarshal(encodedServers, &servers); err != nil {
+		return nil, fmt.Errorf("decode MCP servers: %w", err)
+	}
+	if servers == nil {
+		servers = map[string]interface{}{}
+	}
+	meta := cloneStringInterfaceMap(req.Meta)
+	if meta == nil {
+		meta = map[string]interface{}{}
+	}
+	return &models.AgentProfileMcpConfig{ProfileID: profileID, Enabled: req.Enabled, Servers: servers, Meta: meta}, nil
 }
 
 func (c *Controller) GetAgentProfileMcpConfig(ctx context.Context, profileID string) (*dto.AgentProfileMcpConfigDTO, error) {
@@ -221,7 +244,8 @@ func (c *Controller) PreviewAgentCommand(ctx context.Context, agentName string, 
 	// launch path does the same via cliflags.Resolve; mirroring it here
 	// keeps the preview faithful to what the agent subprocess will see.
 	// Tolerate malformed entries silently — the preview is informational.
-	cliFlagTokens, _ := cliflags.Resolve(cliFlagsFromDTO(req.CLIFlags))
+	profileFlags := normalizeAntigravityCLIFlags(agentName, cliFlagsFromDTO(req.CLIFlags))
+	cliFlagTokens, _ := cliflags.Resolve(profileFlags)
 
 	copilotPlugins, err := previewCopilotPlugins(agentName, req.CopilotSelectedPlugins)
 	if err != nil {
@@ -245,6 +269,7 @@ func (c *Controller) PreviewAgentCommand(ctx context.Context, agentName string, 
 	// after the agent's BuildCommand.
 	var cmd agents.Command
 	requiresAntigravityWorkerMode := false
+	antigravitySkipPermissionsSupported := false
 	if ptAgent, ok := agentConfig.(agents.PassthroughAgent); ok && req.CLIPassthrough {
 		cmd = ptAgent.BuildPassthroughCommand(agents.PassthroughOptions{
 			Model:            req.Model,
@@ -283,12 +308,19 @@ func (c *Controller) PreviewAgentCommand(ctx context.Context, agentName string, 
 			}
 			requiresAntigravityWorkerMode = agentName == agents.AntigravityACPAgentID &&
 				selection.Variant == acpcompat.AntigravityRuntimeCLI
+			antigravitySkipPermissionsSupported = agentName == agents.AntigravityACPAgentID &&
+				selection.Variant == acpcompat.AntigravityRuntimeCLI && selection.SupportsDangerouslySkipPermissions
 		}
 		if len(cliFlagTokens) > 0 {
 			cmd = cmd.With().Flag(cliFlagTokens...).Build()
 		}
 		if requiresAntigravityWorkerMode {
 			cmd = agents.NewCommand(antigravityruntime.RequireWorkerMode(cmd.Args())...)
+		}
+		if agentName == agents.AntigravityACPAgentID {
+			cmd = agents.NewCommand(antigravityruntime.FilterDangerouslySkipPermissions(
+				cmd.Args(), antigravitySkipPermissionsSupported,
+			)...)
 		}
 		// Prepend the launcher prefix last, mirroring
 		// lifecycle.CommandBuilder.BuildCommand. Prefixes were validated above;
@@ -366,6 +398,9 @@ func previewPrefersNativeBinary(agentConfig agents.Agent) bool {
 // utility capability cache populated by the ACP probe at boot. The refresh
 // flag triggers a live Refresh() call against the warm host instance.
 func (c *Controller) FetchDynamicModels(ctx context.Context, agentName string, refresh bool) (*dto.DynamicModelsResponse, error) {
+	if err := c.executionPolicy.Check("local"); err != nil {
+		return nil, err
+	}
 	if _, ok := c.agentRegistry.Get(agentName); !ok {
 		return nil, ErrAgentNotFound
 	}
@@ -520,6 +555,9 @@ func (c *Controller) ResolveAgentModelConfig(
 		resolved, err := c.resolveProfileProbeContext(
 			ctx, agentName, req.AuthorizationScope, req.ProfileID, req.LaunchSettings, modeOverride,
 		)
+		if errors.Is(err, errWorkspaceProfileDiscovery) {
+			return resp, nil
+		}
 		if err != nil {
 			return nil, err
 		}

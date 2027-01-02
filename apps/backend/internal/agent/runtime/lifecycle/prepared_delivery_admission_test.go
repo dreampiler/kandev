@@ -24,7 +24,7 @@ func TestInitialPromptAdmitsMaterializedPayload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			sm, execution, repo, mock := initialDeliveryPersistenceFixture(t)
-			execution.ACPSessionID = "native-session"
+			execution.setACPSessionID("native-session")
 			execution.setMetadataValue(initialDeliverySubmissionIDMetadataKey, "first-message")
 			sm.SetAttachmentReader(testAttachmentReader{})
 			expectedName := "bundle.zip"
@@ -73,8 +73,9 @@ func TestInitialPromptAdmitsMaterializedPayload(t *testing.T) {
 				require.Equal(t, admitted, stored.Payload)
 				require.Equal(t, journal.SubmissionHash(admitted), stored.PayloadHash)
 			}
-			_, err := sm.sendPrompt(ctx, execution, "initial instruction", false, input, true,
-				sendPromptCallbacks{beforeAdmission: admit, deliverySubmissionID: "first-message"}, false)
+			_, err := sm.sendPrompt(
+				ctx, execution, "initial instruction", false, input, true, sendPromptCallbacks{beforeAdmission: admit, deliverySubmissionID: "first-message"},
+			)
 			require.NoError(t, err)
 			require.True(t, reached)
 			var dispatched struct {
@@ -94,15 +95,15 @@ func TestInitialPromptAdmitsMaterializedPayload(t *testing.T) {
 
 func TestPreparedDeliveryAdmissionFailureNeverDispatches(t *testing.T) {
 	sm, execution, repo, _ := initialDeliveryPersistenceFixture(t)
-	execution.ACPSessionID = "native-session"
+	execution.setACPSessionID("native-session")
 	sm.SetAttachmentReader(testAttachmentReader{})
 	id := initialPromptDeliverySubmissionID(execution)
 	reached := false
 	sm.beforePromptDispatchHook = func() { reached = true }
 	want := errors.New("canonical admission failed")
-	_, err := sm.sendPrompt(t.Context(), execution, "initial instruction", false,
-		[]v1.MessageAttachment{{AttachmentID: "attachment", Type: "resource", Name: "bundle.zip"}}, true,
-		sendPromptCallbacks{deliverySubmissionID: id, beforeAdmission: func(context.Context, string, []v1.MessageAttachment) error { return want }}, false)
+	_, err := sm.sendPrompt(
+		t.Context(), execution, "initial instruction", false, []v1.MessageAttachment{{AttachmentID: "attachment", Type: "resource", Name: "bundle.zip"}}, true, sendPromptCallbacks{deliverySubmissionID: id, beforeAdmission: func(context.Context, string, []v1.MessageAttachment) error { return want }},
+	)
 	require.ErrorIs(t, err, want)
 	require.False(t, reached)
 	require.Zero(t, execution.promptGenerationSnapshot())
@@ -128,7 +129,7 @@ func TestInitialAdmissionPersistenceFailureUsesFailureHandler(t *testing.T) {
 			}, nil, cleanup)
 			agentConfig, ok := newTestRegistry().Get("claude-acp")
 			require.True(t, ok)
-			sm.dispatchInitialPrompt(t.Context(), execution, agentConfig, "initial instruction", nil, func(string) error { return nil })
+			sm.dispatchInitialPrompt(t.Context(), execution, agentConfig, "initial instruction", nil, func(string) error { return nil }, 0)
 			select {
 			case failure := <-failures:
 				require.ErrorIs(t, failure.Err, want)

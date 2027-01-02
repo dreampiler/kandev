@@ -185,14 +185,17 @@ func TestPRBaseGHCLIQueriesAndRetainsBaseOID(t *testing.T) {
 		pr.BaseBranch != "release/next" || pr.BaseDefaultBranch != "" {
 		t.Fatalf("target repository = (%d, %q, %q), base=%q default=%q, want REST target identity and ref", pr.BaseRepoID, pr.BaseRepoOwner, pr.BaseRepoName, pr.BaseBranch, pr.BaseDefaultBranch)
 	}
+	if !pr.baseEvidenceUnavailable {
+		t.Fatal("separate CLI base read must not attest policy/mergeability provenance")
+	}
 	got := calls(t)
 	assertGHArgv(t, got, 0, []string{
 		"pr", "view", "7", "--repo", "acme/widget", "--json",
-		"number,title,url,state,body,headRefName,headRefOid,baseRefName,author,isDraft,mergeable,mergeStateStatus,additions,deletions,changedFiles,mergedBy,autoMergeRequest,createdAt,updatedAt,mergedAt,closedAt,reviewRequests,maintainerCanModify,headRepository,headRepositoryOwner",
+		"number,title,url,state,body,headRefName,headRefOid,baseRefName,reviewDecision,author,isDraft,mergeable,mergeStateStatus,additions,deletions,changedFiles,mergedBy,autoMergeRequest,createdAt,updatedAt,mergedAt,closedAt,reviewRequests,maintainerCanModify,headRepository,headRepositoryOwner",
 	})
 	assertGHArgv(t, got, 1, []string{
 		"api", "repos/acme/widget/pulls/7", "--jq",
-		"{sha: .base.sha, ref: .base.ref, repo: {id: .base.repo.id, name: .base.repo.name, owner: .base.repo.owner}}",
+		"{sha: .base.sha, ref: .base.ref, locked: .locked, repo: {id: .base.repo.id, name: .base.repo.name, owner: .base.repo.owner}}",
 	})
 	for _, invocation := range got {
 		for index, arg := range invocation {
@@ -431,14 +434,18 @@ func TestConvertGHPR(t *testing.T) {
 			{TypeName: "Team", Slug: "core-platform"},
 		},
 		Author: struct {
+			ID    string `json:"id"`
 			Login string `json:"login"`
-		}{Login: "alice"},
+		}{ID: "U_11", Login: "alice"},
 	}
 
 	pr := convertGHPR(raw, "owner", "repo")
 
 	if pr.Number != 42 {
 		t.Errorf("number = %d, want 42", pr.Number)
+	}
+	if pr.AuthorID != "U_11" {
+		t.Errorf("author ID = %q, want U_11", pr.AuthorID)
 	}
 	if pr.State != "open" {
 		t.Errorf("state = %q, want open", pr.State)
@@ -516,6 +523,7 @@ func TestConvertGHPR_Merged(t *testing.T) {
 		State:    "CLOSED",
 		MergedAt: "2025-01-10T12:00:00Z",
 		Author: struct {
+			ID    string `json:"id"`
 			Login string `json:"login"`
 		}{Login: "bob"},
 	}
@@ -536,6 +544,7 @@ func TestConvertGHPR_NotMergeable(t *testing.T) {
 		State:     "OPEN",
 		Mergeable: "CONFLICTING",
 		Author: struct {
+			ID    string `json:"id"`
 			Login string `json:"login"`
 		}{Login: "alice"},
 	}
@@ -567,6 +576,7 @@ func TestConvertGHPR_MergeStateStatus(t *testing.T) {
 				State:            "OPEN",
 				MergeStateStatus: tt.rawEnum,
 				Author: struct {
+					ID    string `json:"id"`
 					Login string `json:"login"`
 				}{Login: "alice"},
 			}

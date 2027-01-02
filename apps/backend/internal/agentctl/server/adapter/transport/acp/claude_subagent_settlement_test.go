@@ -32,7 +32,7 @@ func TestClaudeSubagentSettlementReadsReportAndPreservesLiveness(t *testing.T) {
 		t.Fatal("expected the launch to retain its existing active background identity")
 	}
 
-	adapter.settleClaudeSubagents("session-1", 7, "end_turn", false)
+	adapter.settleClaudeSubagents("session-1", 7, "end_turn")
 	update := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
 	if update == nil || update.Type != streams.EventTypeToolUpdate {
 		t.Fatalf("settlement did not emit a tool update: %+v", update)
@@ -86,7 +86,7 @@ func TestClaudeSubagentUnreadableReportsCompleteWithoutResult(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := newClaudeSubagentTestAdapter(t)
 			startClaudeAsyncSubagent(t, adapter, "session-1", "task-1", "agent-123", tc.path, tc.canRead, 7)
-			adapter.settleClaudeSubagents("session-1", 7, "end_turn", false)
+			adapter.settleClaudeSubagents("session-1", 7, "end_turn")
 			update := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
 			if update == nil || update.NormalizedPayload.SubagentTask().Status != "completed" ||
 				update.NormalizedPayload.SubagentTask().ResultText != tc.wantResult {
@@ -96,23 +96,21 @@ func TestClaudeSubagentUnreadableReportsCompleteWithoutResult(t *testing.T) {
 	}
 }
 
-func TestClaudeSubagentSettlementRequiresMatchingSuccessfulUnhandedPrompt(t *testing.T) {
+func TestClaudeSubagentSettlementRequiresMatchingSuccessfulPrompt(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		generation uint64
 		stopReason string
-		handedOff  bool
 	}{
 		{name: "different generation", generation: 8, stopReason: "end_turn"},
 		{name: "cancelled", generation: 7, stopReason: "cancelled"},
 		{name: "failed", generation: 7, stopReason: "failed"},
-		{name: "handed off", generation: 7, stopReason: "end_turn", handedOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := newClaudeSubagentTestAdapter(t)
 			payload := startClaudeAsyncSubagent(t, adapter, "session-1", "task-1", "agent-123", "", false, 7)
 			before := payload.SubagentTask().Status
-			adapter.settleClaudeSubagents("session-1", tc.generation, tc.stopReason, tc.handedOff)
+			adapter.settleClaudeSubagents("session-1", tc.generation, tc.stopReason)
 			if events := drainEvents(adapter); len(events) != 0 {
 				t.Fatalf("ineligible prompt settlement emitted updates: %+v", events)
 			}
@@ -126,7 +124,7 @@ func TestClaudeSubagentSettlementRequiresMatchingSuccessfulUnhandedPrompt(t *tes
 func TestClaudeSubagentResumeIsIdempotentAndDoesNotChangeBackgroundWork(t *testing.T) {
 	adapter := newClaudeSubagentTestAdapter(t)
 	payload := startClaudeAsyncSubagent(t, adapter, "session-1", "task-1", "agent-123", "", false, 7)
-	adapter.settleClaudeSubagents("session-1", 7, "end_turn", false)
+	adapter.settleClaudeSubagents("session-1", 7, "end_turn")
 	drainEvents(adapter)
 	backgroundBefore := payload.BackgroundWork()
 	activeBackgroundCount := countActiveBackgroundWork(adapter)
@@ -175,7 +173,7 @@ func TestClaudeSubagentResumeIsIdempotentAndDoesNotChangeBackgroundWork(t *testi
 		t.Fatalf("resume mutated the earlier launch snapshot: %+v", got)
 	}
 
-	adapter.settleClaudeSubagents("session-1", 9, "end_turn", false)
+	adapter.settleClaudeSubagents("session-1", 9, "end_turn")
 	settled := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
 	if settled == nil || settled.NormalizedPayload.SubagentTask().Status != "completed" ||
 		settled.NormalizedPayload.SubagentTask().ResumeCount != 1 {
@@ -207,7 +205,7 @@ func TestClaudeForegroundSubagentCanResumeFromCapturedFrames(t *testing.T) {
 		}
 		toolCallID := claudeFixtureToolCallID(frame)
 		if toolCallID == "send-message" {
-			adapter.settleClaudeSubagents("session-resume", 7, "end_turn", false)
+			adapter.settleClaudeSubagents("session-resume", 7, "end_turn")
 			for _, event := range drainEvents(adapter) {
 				if event.ToolCallID == "task-agent" {
 					t.Fatalf("unresumed foreground card settled at its original prompt end: %+v", event)
@@ -250,7 +248,7 @@ func TestClaudeForegroundSubagentCanResumeFromCapturedFrames(t *testing.T) {
 		}
 	}
 
-	adapter.settleClaudeSubagents("session-resume", 8, "end_turn", false)
+	adapter.settleClaudeSubagents("session-resume", 8, "end_turn")
 	settled := findClaudeSubagentEvent(drainEvents(adapter), "task-agent")
 	if settled == nil || settled.NormalizedPayload.SubagentTask().Status != "completed" {
 		t.Fatalf("resumed foreground card did not settle at its follow-up prompt end: %+v", settled)
@@ -265,7 +263,7 @@ func TestClaudeResumePreservesPriorResultWhenNoNewReportIsAvailable(t *testing.T
 		t.Fatal(err)
 	}
 	startClaudeAsyncSubagent(t, adapter, "session-1", "task-1", "agent-123", reportPath, true, 7)
-	adapter.settleClaudeSubagents("session-1", 7, "end_turn", false)
+	adapter.settleClaudeSubagents("session-1", 7, "end_turn")
 	settled := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
 	if settled == nil || settled.NormalizedPayload.SubagentTask().ResultText != "Earlier result." {
 		t.Fatalf("initial report missing from settled card: %+v", settled)
@@ -279,7 +277,7 @@ func TestClaudeResumePreservesPriorResultWhenNoNewReportIsAvailable(t *testing.T
 	if err := os.WriteFile(reportPath, []byte("malformed report"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	adapter.settleClaudeSubagents("session-1", 9, "end_turn", false)
+	adapter.settleClaudeSubagents("session-1", 9, "end_turn")
 	settled = findClaudeSubagentEvent(drainEvents(adapter), "task-1")
 	if settled == nil || settled.NormalizedPayload.SubagentTask().ResultText != "Earlier result." {
 		t.Fatalf("settlement without a new report discarded the prior result: %+v", settled)
@@ -294,7 +292,7 @@ func TestClaudeResumeAndSettlementPreserveParentToolCallID(t *testing.T) {
 		adapter.mu.Lock()
 		adapter.toolCallParents["task-1"] = "parent-agent"
 		adapter.mu.Unlock()
-		adapter.settleClaudeSubagents("session-1", 7, "end_turn", false)
+		adapter.settleClaudeSubagents("session-1", 7, "end_turn")
 		update := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
 		if update == nil || update.ParentToolCallID != "parent-agent" {
 			t.Fatalf("settlement lost the parent tool call: %+v", update)
@@ -436,4 +434,159 @@ func TestClaudeSubagentReportReaderRejectsMismatchedIdentity(t *testing.T) {
 	if got := readClaudeSubagentReport("agent-123", path, true); got != "" {
 		t.Fatalf("mismatched basename report = %q", got)
 	}
+}
+
+// @covers AC-AGENTS-SUBAGENT-LIFECYCLE-003.1, AC-AGENTS-SUBAGENT-LIFECYCLE-003.7
+func TestClaudeSubagentKeepsStableToolCallWorkIDAcrossAsyncAndForegroundLifecycle(t *testing.T) {
+	t.Run("async", func(t *testing.T) {
+		adapter := newClaudeSubagentTestAdapter(t)
+		launch := startClaudeSubagentLaunch(t, adapter, "task-async")
+		if got := launch.BackgroundWork().WorkID; got != "task-async" {
+			t.Fatalf("launch work id = %q, want the tool call id", got)
+		}
+		update := updateClaudeAsyncSubagent(t, adapter, "task-async", "agent-async")
+		if got := update.NormalizedPayload.BackgroundWork().WorkID; got != "task-async" {
+			t.Fatalf("async update work id = %q, want the stable tool call id", got)
+		}
+		if got := update.NormalizedPayload.SubagentTask().AgentID; got != "agent-async" {
+			t.Fatalf("async update agent id = %q, want agent-async", got)
+		}
+	})
+
+	t.Run("foreground", func(t *testing.T) {
+		adapter := newClaudeSubagentTestAdapter(t)
+		launch := startClaudeSubagentLaunch(t, adapter, "task-foreground")
+		if got := launch.BackgroundWork().WorkID; got != "task-foreground" {
+			t.Fatalf("launch work id = %q, want the tool call id", got)
+		}
+		adapter.handleACPUpdate(claudeForegroundSubagentCompletion("session-1", "task-foreground", "agent-foreground"), 7)
+		update := findClaudeSubagentEvent(drainEvents(adapter), "task-foreground")
+		if update == nil || update.NormalizedPayload.BackgroundWork() == nil {
+			t.Fatalf("foreground completion missing: %+v", update)
+		}
+		if got := update.NormalizedPayload.BackgroundWork().WorkID; got != "task-foreground" {
+			t.Fatalf("foreground completion work id = %q, want the stable tool call id", got)
+		}
+		if got := update.NormalizedPayload.SubagentTask().AgentID; got != "agent-foreground" {
+			t.Fatalf("foreground completion agent id = %q, want agent-foreground", got)
+		}
+	})
+}
+
+// @covers AC-AGENTS-BACKGROUND-WORK-002.2, AC-AGENTS-BACKGROUND-WORK-002.5, AC-AGENTS-SUBAGENT-LIFECYCLE-003.6, AC-AGENTS-SUBAGENT-LIFECYCLE-003.7
+func TestClaudeSubagentSettlementEmitsTerminalBackgroundWorkOnce(t *testing.T) {
+	adapter := newClaudeSubagentTestAdapter(t)
+	payload := startClaudeAsyncSubagent(t, adapter, "session-1", "task-1", "agent-123", "", false, 7)
+	backgroundBefore := payload.BackgroundWork()
+	activeBefore := countActiveBackgroundWork(adapter)
+
+	adapter.settleClaudeSubagents("session-1", 7, "end_turn")
+	settled := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
+	if settled == nil || settled.BackgroundWork == nil {
+		t.Fatalf("initial async settlement missing terminal observation: %+v", settled)
+	}
+	observation := settled.BackgroundWork
+	if observation.WorkID != "task-1" || observation.SourceCallID != "task-1" {
+		t.Fatalf("observation identity = %+v, want the launch tool call id", observation)
+	}
+	if observation.Kind != streams.WorkloadKindSubagent || observation.State != streams.RunStateCompleted ||
+		observation.FinishedAt == nil || observation.Title != "Resume a child" {
+		t.Fatalf("observation = %+v, want a completed subagent with title and finish time", observation)
+	}
+	if observation.Capabilities.Discovery == "" {
+		t.Fatal("terminal observation lost the workload capability declaration")
+	}
+	if !reflect.DeepEqual(backgroundBefore, settled.NormalizedPayload.BackgroundWork()) {
+		t.Fatal("settlement changed the normalized background-work payload")
+	}
+	if got := countActiveBackgroundWork(adapter); got != activeBefore {
+		t.Fatalf("settlement changed active background work count from %d to %d", activeBefore, got)
+	}
+
+	adapter.settleClaudeSubagents("session-1", 7, "end_turn")
+	if events := drainEvents(adapter); len(events) != 0 {
+		t.Fatalf("duplicate settlement emitted updates: %+v", events)
+	}
+
+	adapter.handleACPUpdate(claudeSendMessageNotification("session-1", "send-1", "agent-123"), 9)
+	resumed := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
+	if resumed == nil || resumed.BackgroundWork != nil {
+		t.Fatalf("resume must stay presentation-only: %+v", resumed)
+	}
+	adapter.settleClaudeSubagents("session-1", 9, "end_turn")
+	resent := findClaudeSubagentEvent(drainEvents(adapter), "task-1")
+	if resent == nil || resent.BackgroundWork != nil {
+		t.Fatalf("post-resume settlement must not re-emit terminal background work: %+v", resent)
+	}
+	if !reflect.DeepEqual(backgroundBefore, resent.NormalizedPayload.BackgroundWork()) {
+		t.Fatal("post-resume settlement changed the normalized background-work payload")
+	}
+}
+
+func startClaudeSubagentLaunch(t *testing.T, adapter *Adapter, toolCallID string) *streams.NormalizedPayload {
+	t.Helper()
+	adapter.handleACPUpdate(claudeAgentToolCallNotification("session-1", toolCallID), 7)
+	launch := findClaudeSubagentEvent(drainEvents(adapter), toolCallID)
+	if launch == nil || launch.NormalizedPayload.BackgroundWork() == nil {
+		t.Fatalf("subagent launch missing for %q", toolCallID)
+	}
+	return launch.NormalizedPayload
+}
+
+func updateClaudeAsyncSubagent(
+	t *testing.T,
+	adapter *Adapter,
+	toolCallID, agentID string,
+) *AgentEvent {
+	t.Helper()
+	adapter.handleACPUpdate(claudeAsyncSubagentUpdate("session-1", toolCallID, agentID), 7)
+	update := findClaudeSubagentEvent(drainEvents(adapter), toolCallID)
+	if update == nil || update.NormalizedPayload.BackgroundWork() == nil {
+		t.Fatalf("async subagent update missing for %q", toolCallID)
+	}
+	return update
+}
+
+func claudeAgentToolCallNotification(sessionID, toolCallID string) sdk.SessionNotification {
+	return acpNotification(sessionID, &sdk.SessionUpdateToolCall{
+		ToolCallId: sdk.ToolCallId(toolCallID),
+		Title:      "Task",
+		Kind:       sdk.ToolKindOther,
+		Status:     sdk.ToolCallStatusPending,
+		Meta:       map[string]any{"claudeCode": map[string]any{"toolName": "Agent"}},
+		RawInput: map[string]any{
+			"description":   "Resume a child",
+			"prompt":        "Continue work",
+			"subagent_type": "general-purpose",
+		},
+	})
+}
+
+func claudeAsyncSubagentUpdate(sessionID, toolCallID, agentID string) sdk.SessionNotification {
+	return acpNotification(sessionID, &sdk.SessionToolCallUpdate{
+		ToolCallId: sdk.ToolCallId(toolCallID),
+		Meta: map[string]any{"claudeCode": map[string]any{"toolResponse": map[string]any{
+			"agentId":           agentID,
+			"agentType":         "general-purpose",
+			"status":            subagentAsyncLaunchedStatus,
+			"isAsync":           true,
+			"canReadOutputFile": false,
+		}}},
+	})
+}
+
+func claudeForegroundSubagentCompletion(sessionID, toolCallID, agentID string) sdk.SessionNotification {
+	return acpNotification(sessionID, &sdk.SessionToolCallUpdate{
+		ToolCallId: sdk.ToolCallId(toolCallID),
+		Status:     statusPointer(sdk.ToolCallStatusCompleted),
+		RawOutput:  "Subagent finished.",
+		Meta: map[string]any{"claudeCode": map[string]any{
+			"toolName": "Agent",
+			"toolResponse": map[string]any{
+				"agentId":   agentID,
+				"agentType": "general-purpose",
+				"status":    toolStatusCompleted,
+			},
+		}},
+	})
 }

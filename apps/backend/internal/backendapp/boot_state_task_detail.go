@@ -87,28 +87,40 @@ func (b bootStateBuilder) taskDetailSidebarTaskPage(
 		return nil
 	}
 	dtos := b.taskDTOsWithSessionInfo(ctx, page.Tasks)
+	if b.taskSummary {
+		projected := make([]taskdto.TaskDTO, 0, len(dtos))
+		for _, dto := range dtos {
+			if dto.ID == task.ID {
+				projected = append(projected, dto)
+				continue
+			}
+			projected = append(projected, taskdto.ProjectTaskListSummary(dto))
+		}
+		dtos = projected
+	}
 	tasksByID := make(map[string]*taskdto.TaskDTO, len(dtos))
 	for index := range dtos {
 		tasksByID[dtos[index].ID] = &dtos[index]
 	}
 	type sidebarPageEntry struct {
-		Kind             string           `json:"kind"`
-		TaskID           string           `json:"task_id,omitempty"`
-		Task             *taskdto.TaskDTO `json:"task,omitempty"`
-		GroupKey         string           `json:"group_key,omitempty"`
-		GroupLabel       string           `json:"group_label,omitempty"`
-		GroupColor       string           `json:"group_color,omitempty"`
-		WorkflowName     string           `json:"workflow_name,omitempty"`
-		StepName         string           `json:"workflow_step_name,omitempty"`
-		StepColor        string           `json:"workflow_step_color,omitempty"`
-		Depth            int              `json:"depth,omitempty"`
-		ParentID         string           `json:"parent_id,omitempty"`
-		ParentTitle      string           `json:"parent_title,omitempty"`
-		Continuation     bool             `json:"continuation,omitempty"`
-		MatchingCount    int              `json:"matching_count,omitempty"`
-		WIPQueuePosition int              `json:"wip_queue_position,omitempty"`
-		WIPQueueTotal    int              `json:"wip_queue_total,omitempty"`
-		SubtaskCount     int              `json:"subtask_count,omitempty"`
+		Kind                string           `json:"kind"`
+		TaskID              string           `json:"task_id,omitempty"`
+		Task                *taskdto.TaskDTO `json:"task,omitempty"`
+		GroupKey            string           `json:"group_key,omitempty"`
+		GroupLabel          string           `json:"group_label,omitempty"`
+		GroupColor          string           `json:"group_color,omitempty"`
+		WorkflowName        string           `json:"workflow_name,omitempty"`
+		StepName            string           `json:"workflow_step_name,omitempty"`
+		StepColor           string           `json:"workflow_step_color,omitempty"`
+		Depth               int              `json:"depth,omitempty"`
+		ParentID            string           `json:"parent_id,omitempty"`
+		ParentTitle         string           `json:"parent_title,omitempty"`
+		Continuation        bool             `json:"continuation,omitempty"`
+		MatchingCount       int              `json:"matching_count,omitempty"`
+		WIPQueuePosition    int              `json:"wip_queue_position,omitempty"`
+		WIPQueueTotal       int              `json:"wip_queue_total,omitempty"`
+		SubtaskCount        int              `json:"subtask_count,omitempty"`
+		RunningSubtaskCount int              `json:"running_subtask_count,omitempty"`
 	}
 	type sidebarPageResponse struct {
 		QueryKey           string             `json:"query_key"`
@@ -133,7 +145,7 @@ func (b bootStateBuilder) taskDetailSidebarTaskPage(
 			ParentID: entry.ParentID, ParentTitle: entry.ParentTitle,
 			Continuation: entry.Continuation, MatchingCount: entry.MatchingCount,
 			WIPQueuePosition: entry.WIPQueuePosition, WIPQueueTotal: entry.WIPQueueTotal,
-			SubtaskCount: entry.SubtaskCount,
+			SubtaskCount: entry.SubtaskCount, RunningSubtaskCount: entry.RunningSubtaskCount,
 		})
 	}
 	return sidebarPageResponse{
@@ -238,22 +250,64 @@ func resolveTaskDetailSessionID(task *taskmodels.Task, sessions []*taskmodels.Ta
 	if task == nil {
 		return ""
 	}
+	owned := make([]*taskmodels.TaskSession, 0, len(sessions))
 	for _, session := range sessions {
-		if session != nil && session.TaskID == task.ID && session.ID == requestedSessionID && requestedSessionID != "" {
+		if session == nil || session.TaskID != task.ID || session.ID == "" {
+			continue
+		}
+		owned = append(owned, session)
+	}
+	for _, session := range owned {
+		if session.ID == requestedSessionID && requestedSessionID != "" {
 			return session.ID
 		}
 	}
-	for _, session := range sessions {
-		if session != nil && session.TaskID == task.ID && session.IsPrimary {
-			return session.ID
+	var running, recent *taskmodels.TaskSession
+	for _, session := range owned {
+		if session.State == taskmodels.TaskSessionStateRunning && isMoreRecentlyActive(session, running) {
+			running = session
+		}
+		if session.LastActivityAt != nil && isMoreRecentlyActive(session, recent) {
+			recent = session
 		}
 	}
-	for _, session := range sessions {
-		if session != nil && session.TaskID == task.ID && session.ID != "" {
-			return session.ID
+	if running != nil {
+		return taskDetailSessionDestination(owned, running)
+	}
+	if recent != nil {
+		return taskDetailSessionDestination(owned, recent)
+	}
+	for _, session := range owned {
+		if session.IsPrimary {
+			return taskDetailSessionDestination(owned, session)
 		}
+	}
+	if len(owned) > 0 {
+		return taskDetailSessionDestination(owned, owned[0])
 	}
 	return ""
+}
+
+func taskDetailSessionDestination(sessions []*taskmodels.TaskSession, session *taskmodels.TaskSession) string {
+	for _, candidate := range sessions {
+		if candidate.ID == session.DefaultSessionID && candidate.TaskID == session.TaskID && session.DefaultSessionID != "" {
+			return candidate.ID
+		}
+	}
+	return session.ID
+}
+
+func isMoreRecentlyActive(candidate, current *taskmodels.TaskSession) bool {
+	if current == nil {
+		return true
+	}
+	if candidate.LastActivityAt == nil {
+		return current.LastActivityAt == nil && candidate.ID < current.ID
+	}
+	if current.LastActivityAt == nil || candidate.LastActivityAt.After(*current.LastActivityAt) {
+		return true
+	}
+	return candidate.LastActivityAt.Equal(*current.LastActivityAt) && candidate.ID < current.ID
 }
 
 func (b bootStateBuilder) taskDetailInitialState(
@@ -269,7 +323,12 @@ func (b bootStateBuilder) taskDetailInitialState(
 	state := map[string]any{}
 	b.addTaskDetailResourceState(ctx, state, task, settings, hasSettings)
 	b.addTaskDetailKanbanState(ctx, state, task, taskDTO)
+	b.timeline = b.timeline && activeSession != nil && activeSession.ID == activeSessionID &&
+		activeSession.TaskID == task.ID && !activeSession.IsPassthrough
 	b.addTaskDetailActiveTaskState(ctx, state, taskDTO, activeSessionID)
+	if state["history_mode"] == "deferred" {
+		b.addTaskTimeline(ctx, state, activeSession, settings.Settings.UnreadDivider)
+	}
 	var projections bootSessionRuntimeProvider
 	if b.p.orchestratorSvc != nil {
 		projections = b.p.orchestratorSvc
@@ -277,6 +336,25 @@ func (b bootStateBuilder) taskDetailInitialState(
 	b.addTaskDetailSessionsState(ctx, state, task.ID, sessions, activeSession, activeSessionID, projections)
 	b.addTaskDetailAgentsState(ctx, state)
 	return state
+}
+
+func (b bootStateBuilder) addTaskTimeline(ctx context.Context, state map[string]any, session *taskmodels.TaskSession, unread bool) {
+	limit := 20
+	if unread && session.LastReadMessageID != "" {
+		limit = 50
+	}
+	window, err := b.p.taskSvc.ReadTimeline(ctx, taskservice.TimelineRequest{SessionID: session.ID, Limit: limit})
+	if err != nil {
+		b.logBootError("project task detail timeline", err)
+		return
+	}
+	// Leave the raw cache absent so older clients still request their own window.
+	state["timelineBoot"] = map[string]any{"sessionId": session.ID, "window": window}
+	state["history_mode"] = window.Projection
+	state["turns"] = taskDetailTurnWindowState(session.ID, taskmodels.MessageTurnWindow{
+		Turns:    window.Turns,
+		Coverage: &taskmodels.MessageTurnCoverage{MessageIDs: []string{}, ActiveTurnID: window.ActiveTurnID},
+	})
 }
 
 func (b bootStateBuilder) addTaskDetailResourceState(
@@ -385,6 +463,13 @@ func (b bootStateBuilder) addTaskDetailActiveTaskState(
 		b.logBootError("list task detail message turn window", err)
 		return
 	}
+	// Never expose a partial run. The route seeds compact history separately
+	// when the selected session supports it.
+	if b.timeline && window.HasMore {
+		delete(state, "turns")
+		state["history_mode"] = "deferred"
+		return
+	}
 	apiMessages := make([]*v1.Message, 0, len(window.Messages))
 	for i := len(window.Messages) - 1; i >= 0; i-- {
 		if window.Messages[i] != nil {
@@ -399,9 +484,10 @@ func (b bootStateBuilder) addTaskDetailActiveTaskState(
 		"bySession": map[string]any{activeSessionID: apiMessages},
 		"metaBySession": map[string]any{
 			activeSessionID: map[string]any{
-				"isLoading":    false,
-				"hasMore":      window.HasMore,
-				"oldestCursor": oldest,
+				"historyInitialized": true,
+				"isLoading":          false,
+				"hasMore":            window.HasMore,
+				"oldestCursor":       oldest,
 			},
 		},
 	}
@@ -455,6 +541,7 @@ type bootSessionRuntimeProvider interface {
 	taskdto.ForegroundActivityProvider
 	taskdto.CancellationPendingProvider
 	taskdto.RuntimeStorageHealthProvider
+	taskdto.RecoverySummaryProvider
 	taskdto.ParkedProvider
 }
 
@@ -487,6 +574,7 @@ func (b bootStateBuilder) addTaskDetailSessionsState(
 		if session == nil {
 			continue
 		}
+		destination := session.DefaultSessionID
 		isActive := session.ID == activeSessionID
 		if isActive && activeSession != nil {
 			session = activeSession
@@ -494,9 +582,11 @@ func (b bootStateBuilder) addTaskDetailSessionsState(
 		summaryDTO := taskdto.FromTaskSessionSummary(session)
 		var item any
 		if isActive {
-			item = b.taskDetailActiveSessionDTO(ctx, session, pendingActionsBySession, projections)
+			full := b.taskDetailActiveSessionDTO(ctx, session, pendingActionsBySession, projections)
+			full.DefaultSessionID = destination
+			item = full
 		} else {
-			enrichBootSessionRuntime(&summaryDTO, projections)
+			enrichBootSessionRuntime(ctx, &summaryDTO, projections)
 			summaryDTO.PendingAction = bootPendingActionPtr(&session.ID, pendingActionsBySession)
 			item = summaryDTO
 		}
@@ -537,9 +627,14 @@ func (b bootStateBuilder) addTaskDetailSessionsState(
 	}
 }
 
-func enrichBootSessionRuntime(summary *taskdto.TaskSessionSummaryDTO, projections bootSessionRuntimeProvider) {
+func enrichBootSessionRuntime(
+	ctx context.Context,
+	summary *taskdto.TaskSessionSummaryDTO,
+	projections bootSessionRuntimeProvider,
+) {
 	taskdto.EnrichForegroundActivitySummary(summary, projections)
 	taskdto.EnrichCancellationPendingSummary(summary, projections)
+	taskdto.EnrichRecoverySummarySummary(ctx, summary, projections)
 	taskdto.EnrichParkedProjectionSummary(summary, projections)
 }
 
@@ -588,6 +683,14 @@ func agentProfileOptionStates(agents []agentsettingsdto.AgentDTO) []map[string]a
 func (b bootStateBuilder) taskDetailActiveSessionDTO(ctx context.Context, session *taskmodels.TaskSession, pending map[string]taskmodels.TaskPendingAction, projections bootSessionRuntimeProvider) taskdto.TaskSessionDTO {
 	fullDTO := taskdto.FromTaskSession(session)
 	b.enrichSessionRecoveryBlocks(ctx, &fullDTO, session)
+	if b.p.taskRepo != nil {
+		notices, err := b.p.taskRepo.ListTaskSessionNotices(ctx, session.ID)
+		if err != nil {
+			b.logBootError("get task detail session notices", err)
+		} else {
+			fullDTO.SessionNotices = notices
+		}
+	}
 	if session.TaskEnvironmentID != "" {
 		operation, runnerLive, err := b.p.taskSvc.WorkspaceRecoveryProjection(ctx, session.TaskEnvironmentID)
 		if err != nil {
@@ -599,6 +702,7 @@ func (b bootStateBuilder) taskDetailActiveSessionDTO(ctx context.Context, sessio
 	taskdto.EnrichForegroundActivity(&fullDTO, projections)
 	taskdto.EnrichCancellationPending(&fullDTO, projections)
 	taskdto.EnrichRuntimeStorageHealth(&fullDTO, projections)
+	taskdto.EnrichRecoverySummary(ctx, &fullDTO, projections)
 	taskdto.EnrichParkedProjection(&fullDTO, projections)
 	fullDTO.PendingAction = bootPendingActionPtr(&session.ID, pending)
 	return fullDTO

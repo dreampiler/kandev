@@ -31,7 +31,8 @@ func (s *Service) retryInterruptedContinuation(ctx context.Context, taskID, sess
 		s.finishContinuationManual(ctx, taskID, sessionID, execID, entry)
 		return
 	}
-	if entry.continuationPolicy == continuationPolicyAgentManagedPendingLive {
+	if entry.continuationPolicy == continuationPolicyAgentManagedPendingLive ||
+		entry.continuationPolicy == continuationPolicyAgentStoreLive {
 		if entry.retainedRuntime == nil ||
 			s.retainedRuntimeRetryDisposition(ctx, taskID, sessionID, entry) != retainedRuntimeRetryUsable ||
 			!s.retryRetainedRuntimeContinuation(ctx, taskID, sessionID, entry, continuationInstruction) {
@@ -144,7 +145,8 @@ func (s *Service) retryRetainedRuntimeContinuation(
 	}
 	var liveExecutionFence *promptTaskLiveExecutionFence
 	if entry.continuationPolicy == continuationPolicyCapacityLive ||
-		entry.continuationPolicy == continuationPolicyAgentManagedPendingLive {
+		entry.continuationPolicy == continuationPolicyAgentManagedPendingLive ||
+		entry.continuationPolicy == continuationPolicyAgentStoreLive {
 		if entry.retainedRuntime == nil || entry.continuation == nil {
 			return false
 		}
@@ -361,6 +363,7 @@ func (s *Service) validateContinuationOwner(ctx context.Context, taskID, session
 	case continuationPolicySavedHistoryRestore:
 	case continuationPolicyCapacityLive:
 	case continuationPolicyAgentManagedPendingLive:
+	case continuationPolicyAgentStoreLive:
 	default:
 		return ErrResumeAttemptCancelled
 	}
@@ -397,7 +400,8 @@ func continuationSessionMatches(taskID string, session *models.TaskSession, bind
 
 func continuationTaskMatches(task *models.Task, binding *continuationBinding) bool {
 	return task != nil && task.ArchivedAt == nil && !task.IsFromOffice && task.WorkflowStepID == binding.workflowStepID &&
-		(binding.policy != continuationPolicyCapacityLive || !models.IsAutomationTaskOrigin(task.Origin))
+		((binding.policy != continuationPolicyCapacityLive && binding.policy != continuationPolicyAgentStoreLive) ||
+			!models.IsAutomationTaskOrigin(task.Origin))
 }
 
 func (s *Service) stopContinuationPredecessor(ctx context.Context, taskID, sessionID, executionID string) error {
@@ -431,6 +435,19 @@ func (s *Service) finishContinuationManual(ctx context.Context, taskID, sessionI
 	guard.Lock()
 	defer guard.Unlock()
 	defer release()
+	s.settleContinuationManualLocked(ctx, taskID, sessionID, executionID, entry, cancelConfirmed, disposition...)
+}
+
+// settleContinuationManualLocked persists a terminal continuation outcome. The
+// caller must hold the session cancel guard so a successor turn cannot be
+// admitted between the cancellation and this settlement.
+func (s *Service) settleContinuationManualLocked(
+	ctx context.Context,
+	taskID, sessionID, executionID string,
+	entry *transientRetryEntry,
+	cancelConfirmed bool,
+	disposition ...string,
+) {
 	current, ok := s.transientRetries.Load(sessionID)
 	expectedCancel, _ := ctx.Value(continuationCancelContextKey{}).(*transientRetryEntry)
 	retiredByAcceptedCancel := !ok && expectedCancel == entry && len(disposition) > 0 && disposition[0] == stopReasonCancelled

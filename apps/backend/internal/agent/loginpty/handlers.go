@@ -20,8 +20,11 @@ import (
 
 	"github.com/kandev/kandev/internal/agent/agents"
 	"github.com/kandev/kandev/internal/agent/registry"
+	"github.com/kandev/kandev/internal/authz"
+	"github.com/kandev/kandev/internal/common/ptyoutput"
 	"github.com/kandev/kandev/internal/common/wsinput"
 	"github.com/kandev/kandev/internal/common/wskeepalive"
+	"github.com/kandev/kandev/internal/executors/policy"
 )
 
 // LoginCommandLookup returns the agent's LoginCommand or nil. Implemented by
@@ -119,12 +122,13 @@ func defaultCheckOrigin(r *http.Request) bool {
 // install button doesn't cover.
 func (h *Handlers) RegisterRoutes(r *gin.Engine) {
 	api := r.Group("/api/v1")
-	api.POST("/agent-login/agents/:agentName/start", h.httpStart)
-	api.POST("/agent-login/sessions/:sessionID/stop", h.httpStop)
-	api.POST("/agent-login/sessions/:sessionID/resize", h.httpResize)
-	api.GET("/agent-login/sessions/:sessionID/status", h.httpStatus)
-	api.GET("/agent-login/sessions/:sessionID/stream", h.handleStream)
-	api.POST("/host-shell/start", h.httpStartHostShell)
+	manageHostPTY := authz.RequireOrgScope(authz.ScopeOrgConfigManage)
+	api.POST("/agent-login/agents/:agentName/start", manageHostPTY, h.httpStart)
+	api.POST("/agent-login/sessions/:sessionID/stop", manageHostPTY, h.httpStop)
+	api.POST("/agent-login/sessions/:sessionID/resize", manageHostPTY, h.httpResize)
+	api.GET("/agent-login/sessions/:sessionID/status", manageHostPTY, h.httpStatus)
+	api.GET("/agent-login/sessions/:sessionID/stream", manageHostPTY, h.handleStream)
+	api.POST("/host-shell/start", manageHostPTY, h.httpStartHostShell)
 }
 
 // hostShellAgentID is the synthetic key the session manager uses for host
@@ -137,6 +141,10 @@ const hostShellAgentID = HostShellAgentID
 // the standard session snapshot — the client uses the same
 // stop/resize/stream endpoints.
 func (h *Handlers) httpStartHostShell(c *gin.Context) {
+	if err := h.mgr.CheckHostExecution(); err != nil {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	var req startRequest
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
@@ -163,6 +171,10 @@ func (h *Handlers) httpStartHostShell(c *gin.Context) {
 	shell, shellArgs := detectShell()
 	command := append([]string{shell}, shellArgs...)
 	sess, err := h.mgr.StartWithKey(managerKey, hostShellAgentID, command, req.Cols, req.Rows)
+	if policy.ErrorCode(err) != "" {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	reused := errors.Is(err, ErrSessionAlreadyRunning)
 	if err != nil && !reused {
 		h.logger.Warn("host shell start failed", zap.Error(err))
@@ -245,6 +257,10 @@ type startRequest struct {
 }
 
 func (h *Handlers) httpStart(c *gin.Context) {
+	if err := h.mgr.CheckHostExecution(); err != nil {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	name := strings.TrimSpace(c.Param("agentName"))
 	if name == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "agent name is required"})
@@ -291,6 +307,10 @@ func (h *Handlers) httpStart(c *gin.Context) {
 		cmd...,
 	)
 	sess, err := h.mgr.Start(name, wrapped, req.Cols, req.Rows)
+	if policy.ErrorCode(err) != "" {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	if err != nil && err != ErrSessionAlreadyRunning {
 		h.logger.Warn("login session start failed",
 			zap.String("agent", name),
@@ -392,6 +412,10 @@ func (h *Handlers) httpStatus(c *gin.Context) {
 // detects this, sends a final TextMessage {"type":"exit","exit_code":N},
 // and the connection is closed.
 func (h *Handlers) handleStream(c *gin.Context) {
+	if err := h.mgr.CheckHostExecution(); err != nil {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	id := c.Param("sessionID")
 	sess := h.mgr.GetByID(id)
 	if sess == nil {
@@ -418,14 +442,35 @@ func (h *Handlers) handleStream(c *gin.Context) {
 		stopKeepalive()
 	}()
 
-	// Send buffered output up-front so a late-joining UI catches up.
-	if buf := sess.BufferedOutput(); len(buf) > 0 {
-		_ = conn.WriteMessage(gorillaws.BinaryMessage, buf)
+	// Subscribe before sending replay so no output falls between replay and live.
+	replay, output := sess.Subscribe()
+	defer sess.Unsubscribe(output)
+	replay = ptyoutput.StripReplay(replay)
+	if len(replay) > 0 {
+		if err := conn.WriteMessage(gorillaws.BinaryMessage, replay); err != nil {
+			return
+		}
 	}
 
-	out := make(chan []byte, 128)
-	sess.Subscribe(out)
-	defer sess.Unsubscribe(out)
+	outputCtx, cancelOutput := context.WithCancel(c.Request.Context())
+	defer cancelOutput()
+	out := make(chan []byte)
+	outputDone := make(chan struct{})
+	go func() {
+		defer close(outputDone)
+		defer close(out)
+		for {
+			data, err := output.Next(outputCtx)
+			if err != nil {
+				return
+			}
+			select {
+			case out <- data:
+			case <-outputCtx.Done():
+				return
+			}
+		}
+	}()
 
 	done := make(chan struct{})
 	// disconnect is closed by the reader on client disconnect so the writer
@@ -467,6 +512,10 @@ func (h *Handlers) handleStream(c *gin.Context) {
 	reader := wsinput.New(conn)
 	for message := range reader.Messages() {
 		reader.Consume(message)
+		if h.mgr.CheckHostExecution() != nil {
+			_ = conn.Close()
+			break
+		}
 		switch message.Type {
 		case gorillaws.BinaryMessage:
 			if _, err := sess.Write(message.Data); err != nil {
@@ -480,8 +529,10 @@ func (h *Handlers) handleStream(c *gin.Context) {
 		h.logger.Debug("login pty ws read error", zap.String("session_id", id), zap.Error(err))
 	}
 	close(disconnect)
+	cancelOutput()
 	_ = conn.Close()
 	stopKeepalive()
+	<-outputDone
 	<-done
 }
 

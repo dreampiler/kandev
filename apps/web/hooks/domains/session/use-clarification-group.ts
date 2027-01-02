@@ -9,7 +9,9 @@ import { getBackendConfig } from "@/lib/config";
 import { useAppStoreApi } from "@/components/state-provider";
 import { isPendingClarificationMessage } from "@/lib/utils/pending-clarification";
 import { parseTurnTimestamp } from "@/lib/state/slices/session/turn-actions";
+import { timelineListener } from "@/lib/state/slices/session/timeline";
 import type { LateClarificationSnapshot } from "@/lib/clarification/late-clarification-message";
+import type { ClarificationFailureCode } from "@/lib/clarification/response-error";
 
 export type SubmitState = "idle" | "submitting" | "ok" | "error" | "expired";
 export type LateAnswerDelivery = "sent" | "queued";
@@ -22,7 +24,7 @@ export type LateAnswerState = "idle" | "sending" | "sent" | "queued" | "error";
 // A 409 this client does not recognize is treated as an error rather than
 // risked as a silent success.
 const CLARIFICATION_CONFLICT_NOT_ACTIVE = "not_active";
-const CLARIFICATION_RESPONSE_TIMEOUT_MS = 40_000;
+const CLARIFICATION_RESPONSE_TIMEOUT_MS = 60_000;
 
 // The bundle status the backend can report on a resolved response (R10).
 // Upstream's claim cannot produce a cancelled winner, so a loss only ever
@@ -35,6 +37,7 @@ export type ResolvedStatus = "answered" | "rejected";
 // same envelope back.
 export type ClarificationRespondResult = {
   state: SubmitState;
+  errorCode?: ClarificationFailureCode;
   // Present only when the server returned a parseable 200 body. Absent on a
   // 409 (legacy backend, no body), malformed 200 body, or a network/non-2xx
   // failure — callers treat an absent `claimed` the same as an older backend
@@ -250,6 +253,14 @@ async function classifyConflictResult(res: Response): Promise<ClarificationRespo
   return { state: "error" };
 }
 
+function parseClarificationFailureCode(value: unknown): ClarificationFailureCode | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.code === "session_resuming" || value.code === "session_recovery_required") {
+    return value.code;
+  }
+  return undefined;
+}
+
 // postClarification posts the respond body and, on a 200, parses the R10
 // envelope so the caller can tell a win from a loss (W3) and read the
 // winner's own status/answers off the same response. credentials:
@@ -274,6 +285,14 @@ async function postClarification(
     if (res.status === 409) return await classifyConflictResult(res);
     if (!res.ok) {
       console.error("Clarification request failed:", res.status, res.statusText);
+      if (res.status === 503) {
+        try {
+          const errorCode = parseClarificationFailureCode(await res.json());
+          return errorCode ? { state: "error", errorCode } : { state: "error" };
+        } catch {
+          return { state: "error" };
+        }
+      }
       return { state: "error" };
     }
     try {
@@ -765,6 +784,14 @@ export function useClarificationGroup(
 ): ClarificationGroupApi {
   const { t } = useTranslation();
   const storeApi = useAppStoreApi();
+  // A projected request is absent from the raw cache, so the timeline is told too.
+  const updateMessage = useCallback(
+    (message: Message) => {
+      storeApi.getState().updateMessage(message);
+      timelineListener(storeApi, message.session_id)?.changed(message);
+    },
+    [storeApi],
+  );
   const [answers, setAnswers] = useState<Record<string, ClarificationAnswer>>({});
   const answersRef = useRef(answers);
   useEffect(() => {
@@ -826,7 +853,10 @@ export function useClarificationGroup(
 
   const getLatestMessage = useCallback(
     (sessionId: string, messageId: string) => {
-      const messages = storeApi.getState().messages?.bySession?.[sessionId];
+      const state = storeApi.getState();
+      const messages =
+        state.messages?.timelineBySession?.[sessionId]?.readerMessages ??
+        state.messages?.bySession?.[sessionId];
       return messages?.find((message) => message.id === messageId);
     },
     [storeApi],
@@ -851,7 +881,7 @@ export function useClarificationGroup(
     onOutcome,
     inactivePendingIdRef,
     getLatestMessage,
-    updateMessage: storeApi.getState().updateMessage,
+    updateMessage,
     defaultSkipReason: t("task:userSkippedClarification"),
   });
 
@@ -884,7 +914,7 @@ export function useClarificationGroup(
           activePendingIdRef,
           requestGenerationRef,
           getLatestMessage,
-          update: storeApi.getState().updateMessage,
+          update: updateMessage,
         });
         if (!ownsRetry()) return;
         onOutcome?.({ kind: "late_message_admitted", delivery });

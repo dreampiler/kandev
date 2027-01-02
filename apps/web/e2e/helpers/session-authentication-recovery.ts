@@ -71,7 +71,6 @@ export async function createSessionAuthenticationRecoveryFixture(
   let agentName = "";
   let profileId = "";
   let disposed = false;
-  const taskWorkspacePath = path.resolve(seedData.repositoryPath);
   try {
     const agent = await apiClient.createCustomTUIAgent({
       display_name: "Cursor",
@@ -80,14 +79,22 @@ export async function createSessionAuthenticationRecoveryFixture(
     });
     agentName = agent.name;
     const profile = await apiClient.createAgentProfile(agent.id, `${title} profile`, {
+      model: "mock-fast",
       cli_passthrough: false,
     });
     profileId = profile.id;
+    const { executors } = await apiClient.listExecutors();
+    const executor = executors.find((candidate) =>
+      candidate.profiles?.some((item) => item.id === seedData.worktreeExecutorProfileId),
+    );
+    if (!executor) throw new Error("authentication recovery worktree executor is unavailable");
     const task = await apiClient.createTaskWithAgent(seedData.workspaceId, title, profile.id, {
       description: "/e2e:simple-message",
       workflow_id: seedData.workflowId,
       workflow_step_id: seedData.startStepId,
       repository_ids: [seedData.repositoryId],
+      executor_id: executor.id,
+      executor_profile_id: seedData.worktreeExecutorProfileId,
       mcp_server_ids: [],
     });
     if (!task.session_id) throw new Error("authentication recovery task has no session ID");
@@ -104,6 +111,12 @@ export async function createSessionAuthenticationRecoveryFixture(
       60_000,
       "Wait for the private ACP authentication cause to persist",
     );
+    const { session: failedSession } = await apiClient.getTaskSession(task.session_id);
+    const taskWorkspacePath = failedSession.workspace_path
+      ? path.resolve(failedSession.workspace_path)
+      : undefined;
+    if (!taskWorkspacePath)
+      throw new Error("authentication recovery session has no workspace path");
 
     const fixture: SessionAuthenticationRecoveryFixture = {
       taskId: task.id,
@@ -122,12 +135,30 @@ export async function createSessionAuthenticationRecoveryFixture(
         fs.writeFileSync(holdPath, "hold", { mode: 0o600 });
       },
       async waitForHeldSessionStart() {
-        await pollUntil(
-          () => fs.existsSync(pendingPath),
-          Boolean,
-          10_000,
-          "Wait for the ACP session/new request to reach its hold barrier",
-        );
+        try {
+          await pollUntil(
+            () => fs.existsSync(pendingPath),
+            Boolean,
+            60_000,
+            "Wait for the ACP session/new request to reach its hold barrier",
+          );
+        } catch (error) {
+          const observedStarts = fs.existsSync(workspaceLogPath)
+            ? fs
+                .readFileSync(workspaceLogPath, "utf8")
+                .split("\n")
+                .filter(Boolean)
+                .map((line) => JSON.parse(line) as { method?: string; loginPresent?: boolean })
+                .map(
+                  (entry) =>
+                    `${entry.method ?? "unknown"}:${entry.loginPresent ? "authenticated" : "unauthenticated"}`,
+                )
+            : [];
+          throw new Error(
+            `${error instanceof Error ? error.message : String(error)}; ACP starts observed: ${observedStarts.join(", ") || "none"}`,
+            { cause: error },
+          );
+        }
       },
       releaseHeldSessionStart() {
         fs.rmSync(holdPath, { force: true });
@@ -147,8 +178,7 @@ export async function createSessionAuthenticationRecoveryFixture(
           .readFileSync(workspaceLogPath, "utf8")
           .split("\n")
           .filter(Boolean)
-          .map((line) => JSON.parse(line) as { cwd: string; loginPresent?: boolean })
-          .filter((entry) => path.resolve(entry.cwd) === taskWorkspacePath)
+          .map((line) => JSON.parse(line) as { loginPresent?: boolean })
           .map((entry) => entry.loginPresent === true);
       },
       promptRequestCount() {

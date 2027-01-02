@@ -7,19 +7,51 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kandev/kandev/internal/common/constants"
+
 	"go.uber.org/zap"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
+
+type streamExecutionEligibility struct {
+	status             v1.AgentStatus
+	deliveryMode       DurableDeliveryMode
+	runtimeName        agentruntime.Runtime
+	passthrough        bool
+	workspaceRebinding bool
+	suspended          bool
+}
+
+func streamExecutionEligibilityFor(current *AgentExecution) streamExecutionEligibility {
+	return streamExecutionEligibility{
+		status:             current.Status,
+		deliveryMode:       current.DeliveryMode,
+		runtimeName:        current.RuntimeName,
+		passthrough:        isPassthroughExecution(current),
+		workspaceRebinding: current.workspaceRebindDisconnectGeneration.Load() != 0,
+		suspended:          current.idleSuspensionInProgress.Load() || current.idleSuspensionAgentStopped.Load(),
+	}
+}
 
 // StreamCallbacks defines callbacks for stream events
 type StreamCallbacks struct {
-	OnAgentEvent       func(execution *AgentExecution, event agentctl.AgentEvent)
-	OnStreamDisconnect func(execution *AgentExecution, err error, promptGeneration uint64)
+	OnAgentEvent               func(execution *AgentExecution, event agentctl.AgentEvent)
+	PrepareCanonicalAgentEvent func(execution *AgentExecution, event *agentctl.AgentEvent)
+	// BeforeCanonicalAgentEvent can suppress transcript projection after the
+	// lifecycle manager has consumed a held wakeup event.
+	BeforeCanonicalAgentEvent func(execution *AgentExecution, event *agentctl.AgentEvent, startupGeneration uint64) bool
+	// OnDurableTerminalUsage runs before terminal delivery is acknowledged so a
+	// failed terminal's accounting event remains replayable if publication fails.
+	OnDurableTerminalUsage func(execution *AgentExecution, event agentctl.AgentEvent) error
+	OnStreamDisconnect     func(execution *AgentExecution, err error, promptGeneration uint64)
+	OnSessionNotice        func(context.Context, *AgentExecution, models.SessionNotice)
 	// Generation-aware callbacks are used for startup replacement streams. The
 	// lifecycle manager owns the completion signal and callback lease for this
 	// path; the legacy callbacks remain available to isolated callers and tests.
@@ -56,16 +88,26 @@ type StreamManager struct {
 	deliveryHealthRecoveryCooldown time.Duration
 	runtimeStorageProbeInterval    time.Duration
 	runtimeStorageSlots            chan struct{}
+	reattachBackoff                []time.Duration
 	runtimeStorageAdvisories       sync.Map
 	onRuntimeStorageProbe          func(context.Context, *AgentExecution, RuntimeStorageProbeResult)
 	onRuntimeStoragePressure       func(context.Context, *AgentExecution, RuntimeStoragePressure)
 	onRuntimeStorageDetached       func(*AgentExecution, *deliveryStreamAttachment)
+	deliveryAttachmentMu           sync.Mutex
 	deliveryAttachments            sync.Map
 	isExecutionCurrent             func(*AgentExecution) bool
+	executionEligibilityState      func(*AgentExecution) (streamExecutionEligibility, bool)
+	restoreSSHDelivery             func(context.Context, *AgentExecution) error
 	onDeliveryReconciliationPhase  func(*AgentExecution, DeliveryReconciliationIdentity, DeliveryReconciliationPhase)
 	deliverySubmissionSettler      func(context.Context, *AgentExecution, DeliveryReconciliationIdentity, *journal.Submission) (bool, error)
 	deliveryMu                     sync.RWMutex
 	delivery                       AgentDeliveryRepository
+	streamConnectionsMu            sync.Mutex
+	streamConnections              map[*AgentExecution]map[*streamConnectionMarker]struct{}
+	startupNoticeRetryMu           sync.Mutex
+	startupNoticeRetries           map[string]struct{}
+	startupNoticeRetryDelays       []time.Duration
+	startupNoticeRetryInterval     time.Duration
 	ackMu                          sync.Mutex
 	ackWorkers                     map[string]*durableDeliveryAckWorker
 	ackStopped                     bool
@@ -92,6 +134,9 @@ type StreamManager struct {
 	wg         sync.WaitGroup
 	wgMu       sync.Mutex
 	stopped    bool
+
+	e2eStreamHoldMu sync.Mutex
+	e2eStreamHolds  map[string]*e2eStreamHold
 }
 
 // stopChannelContext wraps a parent ctx with two auxiliary stop channels.
@@ -190,6 +235,8 @@ func NewStreamManager(log *logger.Logger, callbacks StreamCallbacks, mcpHandler 
 		stopCh:                         stopCh,
 		waitCh:                         make(chan struct{}),
 		ackWorkers:                     make(map[string]*durableDeliveryAckWorker),
+		startupNoticeRetries:           make(map[string]struct{}),
+		startupNoticeRetryInterval:     30 * time.Second,
 		deliveryReconciliations:        make(map[string]*deliveryReconciliationCycle),
 		stoppedReconciliations:         make(map[string]struct{}),
 		reconciliationContext:          reconciliationContext,
@@ -225,25 +272,52 @@ func (sm *StreamManager) ConnectAllAndWait(ctx context.Context, execution *Agent
 		ctx = context.Background()
 	}
 	if client, releaseClient := execution.AcquireAgentCtlClient(); client != nil {
+		err := ctx.Err()
 		connected := client.HasAgentStream()
 		releaseClient()
+		if err != nil {
+			return err
+		}
 		if connected {
-			return nil
+			sm.ConnectWorkspaceStream(execution, nil)
+			return execution.deliveryStreamFailureSnapshot()
 		}
 	} else {
 		return errors.New("agentctl client is unavailable")
 	}
 
-	ready := make(chan struct{})
-	sm.ConnectAll(execution, ready)
+	startup, cancel := context.WithTimeout(ctx, constants.AgentLaunchTimeout)
+	defer cancel()
+	generation := execution.startupAttemptSnapshot()
+	result := make(chan error, 1)
+	if !sm.start(func() {
+		result <- sm.dialUpdatesStream(execution, nil, updatesStreamDialOptions{
+			startupGeneration: generation, startup: startup,
+		})
+	}) {
+		return errors.New("stream manager stopped before updates stream connected")
+	}
+	sm.ConnectWorkspaceStream(execution, nil)
 	select {
-	case <-ready:
-	case <-ctx.Done():
-		return ctx.Err()
+	case err := <-result:
+		if err != nil && !errors.Is(err, agentctl.ErrUpdatesStreamAlreadyActive) {
+			return err
+		}
+	case <-startup.Done():
+		return fmt.Errorf("wait for agent stream: %w", startup.Err())
 	case <-sm.waitCh:
 		return errors.New("stream manager stopped before updates stream connected")
 	case <-sm.stopCh:
 		return errors.New("stream manager stopped before updates stream connected")
+	}
+	if err := startup.Err(); err != nil {
+		return err
+	}
+	if generation != execution.startupAttemptSnapshot() {
+		return errUpdatesStreamReattachSuperseded
+	}
+	if err := execution.deliveryStreamFailureSnapshot(); err != nil {
+		return err
 	}
 
 	client, releaseClient := execution.AcquireAgentCtlClient()
@@ -259,6 +333,41 @@ func (sm *StreamManager) ConnectAllAndWait(ctx context.Context, execution *Agent
 		return errors.New("agent updates stream did not connect")
 	}
 	return nil
+}
+
+func (sm *StreamManager) connectAllAndRefreshMCPCatalog(ctx context.Context, execution *AgentExecution) error {
+	if err := sm.ConnectAllAndWait(ctx, execution); err != nil {
+		return err
+	}
+	sm.refreshMCPCatalogAfterRecovery(execution)
+	return nil
+}
+
+func (sm *StreamManager) refreshMCPCatalogAfterRecovery(execution *AgentExecution) {
+	if execution == nil {
+		return
+	}
+	client, releaseClient := execution.AcquireAgentCtlClient()
+	if client == nil {
+		return
+	}
+	defer releaseClient()
+	ctx, cancel := context.WithTimeout(execution.SessionTraceContext(), 10*time.Second)
+	refreshCtx := &stopChannelContext{Context: ctx, primary: sm.stopCh, secondary: sm.waitCh}
+	// This request owns its stop watcher and drains it before returning.
+	defer func() {
+		cancel()
+		<-refreshCtx.Done()
+	}()
+	if err := client.RefreshMCPCatalog(refreshCtx); err != nil {
+		if errors.Is(err, agentctl.ErrMCPCatalogRefreshUnsupported) {
+			sm.logger.Debug("agentctl does not support MCP catalog refresh",
+				zap.String("instance_id", execution.ID), zap.Error(err))
+			return
+		}
+		sm.logger.Warn("failed to refresh MCP catalog after stream recovery",
+			zap.String("instance_id", execution.ID), zap.Error(err))
+	}
 }
 
 func (sm *StreamManager) connectUpdatesStreamAsync(execution *AgentExecution, ready chan<- struct{}) {
@@ -347,30 +456,54 @@ func (sm *StreamManager) ReconnectAll(execution *AgentExecution) {
 		return
 	}
 
-	// Check if agentctl is responsive
+	startupGeneration := execution.startupAttemptSnapshot()
+	// Check if agentctl is responsive before attempting to reconnect.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 
 	client, releaseClient := execution.AcquireAgentCtlClient()
 	if client == nil {
+		cancel()
 		sm.logger.Warn("agentctl unavailable for stream reconnection", zap.String("instance_id", execution.ID))
 		return
 	}
 	err := client.WaitForReady(ctx, 10*time.Second)
 	releaseClient()
+	cancel()
 	if err != nil {
 		sm.logger.Warn("agentctl not ready for stream reconnection",
 			zap.String("instance_id", execution.ID),
 			zap.Error(err))
-		// Don't return - still try to connect to streams
+		if !isRemoteDockerPendingStreamLoss(execution, err) {
+			sm.ConnectAll(execution, nil)
+			return
+		}
+		sm.ConnectWorkspaceStream(execution, nil)
+	} else {
+		err = sm.connectAllAndRefreshMCPCatalog(execution.SessionTraceContext(), execution)
+		if err != nil {
+			sm.logger.Warn("failed to reconnect agent streams after recovery",
+				zap.String("instance_id", execution.ID), zap.Error(err))
+		}
 	}
-
-	// Reconnect to WebSocket streams
-	sm.ConnectAll(execution, nil)
+	if isRemoteDockerPendingStreamLoss(execution, err) && startupGeneration == execution.startupAttemptSnapshot() {
+		// A transport failure can precede the updates socket's disconnect callback.
+		result := sm.reconcileDisconnectedSubmission(sm.streamContext(execution), execution)
+		switch result.Outcome {
+		case DeliveryReconciliationRunningAttached, DeliveryReconciliationTerminalSettled, DeliveryReconciliationOwnerMismatch:
+		default:
+			sm.handleUpdatesDisconnectWithGeneration(execution, errors.Join(ErrUncertainPromptDelivery, result.Err), startupGeneration)
+		}
+		return
+	}
 
 	sm.logger.Debug("agent streams reconnected",
 		zap.String("instance_id", execution.ID),
 		zap.String("task_id", execution.TaskID))
+}
+
+func isRemoteDockerPendingStreamLoss(execution *AgentExecution, err error) bool {
+	return execution.RuntimeName == agentruntime.RuntimeRemoteDocker && execution.DeliveryMode == DurableDeliveryV1 &&
+		sshDeliveryTransportError(err) && execution.deliverySubmissionIDSnapshot() != ""
 }
 
 // sleepOrStop blocks for d or until the Manager begins shutting down.
@@ -409,117 +542,377 @@ func (sm *StreamManager) streamContext(execution *AgentExecution) context.Contex
 	}
 }
 
+type streamConnectionMarker struct {
+	manager   *StreamManager
+	execution *AgentExecution
+	once      sync.Once
+}
+
+func (sm *StreamManager) beginStreamConnection(execution *AgentExecution) *streamConnectionMarker {
+	if sm == nil || execution == nil {
+		return nil
+	}
+	marker := &streamConnectionMarker{manager: sm, execution: execution}
+	sm.streamConnectionsMu.Lock()
+	if sm.streamConnections == nil {
+		sm.streamConnections = make(map[*AgentExecution]map[*streamConnectionMarker]struct{})
+	}
+	active := sm.streamConnections[execution]
+	if active == nil {
+		active = make(map[*streamConnectionMarker]struct{})
+		sm.streamConnections[execution] = active
+	}
+	active[marker] = struct{}{}
+	sm.streamConnectionsMu.Unlock()
+	return marker
+}
+
+func (m *streamConnectionMarker) release() {
+	if m == nil || m.manager == nil || m.execution == nil {
+		return
+	}
+	m.once.Do(func() {
+		m.manager.streamConnectionsMu.Lock()
+		active := m.manager.streamConnections[m.execution]
+		delete(active, m)
+		if len(active) == 0 {
+			delete(m.manager.streamConnections, m.execution)
+		}
+		m.manager.streamConnectionsMu.Unlock()
+	})
+}
+
+func (sm *StreamManager) streamConnectionActive(execution *AgentExecution) bool {
+	if sm == nil || execution == nil {
+		return false
+	}
+	sm.streamConnectionsMu.Lock()
+	defer sm.streamConnectionsMu.Unlock()
+	return len(sm.streamConnections[execution]) > 0
+}
+
 // connectUpdatesStream handles the updates WebSocket stream with ready signaling
 func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready chan<- struct{}) {
+	_ = sm.dialUpdatesStream(execution, ready, updatesStreamDialOptions{})
+}
+
+// updatesStreamDialOptions narrows a dial made by stream re-attach. The zero
+// value is an ordinary connect that replaces any existing stream or dial.
+type updatesStreamDialOptions struct {
+	// reattach makes the dial exclusive (it never replaces a live stream or a
+	// pending dial) and binds it to startupGeneration instead of the current one.
+	reattach          bool
+	startupGeneration uint64
+	startup           context.Context
+}
+
+// errUpdatesStreamReattachSuperseded reports that a newer startup replaced the
+// generation a re-attach was retrying for, so the attempt did not dial.
+var errUpdatesStreamReattachSuperseded = errors.New("updates stream re-attach superseded by a newer startup")
+
+// dialUpdatesStream opens the updates stream and returns the dial error, if any.
+func (sm *StreamManager) dialUpdatesStream(
+	execution *AgentExecution,
+	ready chan<- struct{},
+	opts updatesStreamDialOptions,
+) error {
+	// ready reports that the connection attempt finished, success or failure.
+	// StreamUpdates returns once the WebSocket is connected and its reader runs.
+	if ready != nil {
+		defer close(ready)
+	}
 	ctx := sm.streamContext(execution)
+	if err := sm.waitForE2EStreamHold(ctx, execution); err != nil {
+		return err
+	}
 	startupGeneration, attempt := execution.deliveryStreamStartupSnapshot()
+	if (opts.reattach || opts.startup != nil) && startupGeneration != opts.startupGeneration {
+		return errUpdatesStreamReattachSuperseded
+	}
+	startupLifetime, err := execution.deliveryStartupDialLifetime(startupGeneration)
+	if err != nil {
+		return err
+	}
 	client, releaseClient := execution.AcquireAgentCtlClient()
 	if client == nil {
-		if ready != nil {
-			close(ready)
-		}
-		return
+		return errors.New("agentctl client is unavailable")
 	}
 	delivery := sm.deliveryRepository()
-	streamID := execution.DeliveryStreamID
-	if streamID == "" {
-		streamID = execution.SessionID
+	preflight := opts.startup
+	if preflight == nil {
+		preflight = ctx
 	}
-	after, cursorErr := sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
-	execution.recordDeliveryStreamFailure(startupGeneration, cursorErr)
+	preflight, cancelPreflight := context.WithTimeout(preflight, constants.AgentLaunchTimeout)
+	defer cancelPreflight()
+	stopPreflight := context.AfterFunc(ctx, cancelPreflight)
+	defer stopPreflight()
+	stopSuperseded := context.AfterFunc(startupLifetime, cancelPreflight)
+	defer stopSuperseded()
+	after, cursorErr := sm.updatesStreamReplayCursor(preflight, execution, delivery, client, startupGeneration)
 	if cursorErr != nil {
-		sm.logger.Error("failed to load durable delivery replay cursor",
-			zap.String("instance_id", execution.ID),
-			zap.String("stream_id", streamID),
-			zap.Error(cursorErr))
 		releaseClient()
-		if ready != nil {
-			close(ready)
-		}
-		return
+		return cursorErr
 	}
 
-	if execution.DeliveryMode == DurableDeliveryV1 && after > 0 {
-		sm.scheduleDurableDeliveryAck(execution, client, agentctl.AgentEvent{DeliveryStreamID: streamID, DeliverySequence: after})
+	if err := preflight.Err(); err != nil {
+		releaseClient()
+		return err
 	}
-
+	if execution.startupAttemptSnapshot() != startupGeneration {
+		releaseClient()
+		return errUpdatesStreamReattachSuperseded
+	}
 	// Bind this connection to the startup attempt captured before the replay
 	// RPC. Reconnects and replacement attempts must never complete this gate.
 	processor := newStreamEventProcessor(sm, ctx, execution, client, delivery, startupGeneration, attempt)
+	processor.setReplayCursor(after)
+	execution.clearStreamRecoveryStateForStartup(startupGeneration)
+	execution.noteStreamProjectionProgress(startupGeneration, after)
 	monitorCtx, monitorCancel := context.WithCancel(ctx)
-	attachment := sm.startDeliveryHealthMonitor(monitorCtx, monitorCancel, execution, client)
+	var attachment *deliveryStreamAttachment
 	// Processor failure cancels only this connection, including when no later
 	// frame arrives. Disconnect handling reports the original processing error.
-	err := client.StreamUpdatesFromWithOwner(processor.ctx, func(event agentctl.AgentEvent) {
+	dialCtx := processor.ctx
+	if opts.reattach || opts.startup != nil {
+		dialCtx = agentctl.WithExclusiveUpdatesDial(dialCtx)
+	}
+	dialDeadline, cancelDial := context.WithTimeout(preflight, 10*time.Second)
+	defer cancelDial()
+	marker := sm.beginStreamConnection(execution)
+	callbackOwnsMarker := false
+	defer func() {
+		if !callbackOwnsMarker {
+			marker.release()
+		}
+	}()
+	err = client.StreamUpdatesFromWithDialContext(dialCtx, dialDeadline, func(event agentctl.AgentEvent) {
 		processor.enqueue(event)
 	}, sm.mcpHandlerFor(execution), func(disconnectErr error) {
-		attachment.close()
+		defer marker.release()
+		if attachment != nil {
+			attachment.close()
+		}
 		monitorCancel()
-		processErr := processor.close()
-		if processErr != nil {
-			sm.logger.Error("durable agent event processing failed",
-				zap.String("instance_id", execution.ID), zap.Error(processErr))
-			if disconnectErr == nil {
-				disconnectErr = processErr
-			} else {
-				disconnectErr = errors.Join(disconnectErr, processErr)
-			}
-		}
-		if disconnectErr != nil {
-			if errors.Is(disconnectErr, errDeliveryReplayReconciled) {
-				sm.reconnectAfterExpiredDeliveryReplay(execution)
-				return
-			}
-			overloaded := errors.Is(disconnectErr, agentctl.ErrAgentEventQueueFull) ||
-				errors.Is(disconnectErr, errStreamEventProcessorQueueFull)
-			if overloaded && execution.DeliveryMode != DurableDeliveryV1 {
-				disconnectErr = fmt.Errorf("%w: %v", ErrUncertainPromptDelivery, disconnectErr)
-				sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
-				return
-			}
-			if sm.shouldReconnectAfterStreamOverload(execution, disconnectErr) {
-				return
-			}
-			if execution.DeliveryMode == DurableDeliveryV1 && execution.deliverySubmissionIDSnapshot() != "" {
-				result := sm.reconcileDisconnectedSubmission(ctx, execution)
-				switch result.Outcome {
-				case DeliveryReconciliationRunningAttached, DeliveryReconciliationTerminalSettled,
-					DeliveryReconciliationOwnerMismatch:
-					return
-				default:
-					disconnectErr = errors.Join(ErrUncertainPromptDelivery, result.Err)
-				}
-			}
-			sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
-		}
+		sm.handleUpdatesStreamDrop(ctx, execution, processor, startupGeneration, disconnectErr)
 	}, after, func(ownerID uint64) {
 		processor.progress.ownerID = ownerID
 		stage, ok := client.UpdateStreamStage()
 		if ok && stage.OwnerID == ownerID {
 			execution.installStreamProgress(processor.progress)
+			attachment = sm.startDeliveryHealthMonitor(
+				monitorCtx, monitorCancel, execution, client, ownerID, startupGeneration,
+			)
 		}
 	})
-	execution.recordDeliveryStreamFailure(startupGeneration, err)
+	if err == nil {
+		callbackOwnsMarker = true
+	}
+	// A refused exclusive dial means another path owns the stream; it is not a
+	// failure of this startup's stream.
+	refused := errors.Is(err, agentctl.ErrUpdatesStreamAlreadyActive)
+	if !refused {
+		execution.recordDeliveryStreamFailure(startupGeneration, err)
+	}
 	if err != nil {
-		attachment.close()
+		if attachment != nil {
+			attachment.close()
+		}
 		monitorCancel()
 	}
 	releaseClient()
-
-	// Signal that the stream connection attempt is complete (success or failure)
-	// StreamUpdates returns immediately after establishing the WebSocket connection
-	// and starting the read goroutine, so this signals that we're ready to receive updates
-	if ready != nil {
-		close(ready)
-	}
-
 	if err != nil {
 		processor.fail(err)
 		_ = processor.close()
-		sm.logger.Error("failed to connect to updates stream",
-			zap.String("instance_id", execution.ID),
-			zap.Error(err))
+		if !refused {
+			sm.logger.Error("failed to connect to updates stream",
+				zap.String("instance_id", execution.ID),
+				zap.Error(err))
+		}
 	}
+	return err
+}
+
+// updatesStreamReplayCursor loads the durable replay cursor for a new updates
+// connection, records a load failure against startupGeneration, and schedules
+// the acknowledgement of an already-projected durable cursor.
+func (sm *StreamManager) updatesStreamReplayCursor(
+	ctx context.Context,
+	execution *AgentExecution,
+	delivery AgentDeliveryRepository,
+	client *agentctl.Client,
+	startupGeneration uint64,
+) (uint64, error) {
+	streamID := execution.DeliveryStreamID
+	if streamID == "" {
+		streamID = execution.SessionID
+	}
+	after, err := sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
+	execution.recordDeliveryStreamFailure(startupGeneration, err)
+	if err != nil {
+		sm.logger.Error("failed to load durable delivery replay cursor",
+			zap.String("instance_id", execution.ID),
+			zap.String("stream_id", streamID),
+			zap.Error(err))
+		return 0, err
+	}
+	if ctx.Err() == nil && execution.acceptsStartupAttempt(startupGeneration) && execution.DeliveryMode == DurableDeliveryV1 && after > 0 {
+		sm.scheduleDurableDeliveryAck(execution, client, agentctl.AgentEvent{DeliveryStreamID: streamID, DeliverySequence: after})
+	}
+	return after, nil
+}
+
+// handleUpdatesStreamDrop classifies an updates-stream disconnect after the
+// connection's processor has drained and either recovers the stream or
+// reports the disconnect for the startup generation the stream belonged to.
+func (sm *StreamManager) handleUpdatesStreamDrop(
+	ctx context.Context,
+	execution *AgentExecution,
+	processor *streamEventProcessor,
+	startupGeneration uint64,
+	disconnectErr error,
+) {
+	processErr := processor.close()
+	projectedCursor := sm.streamProjectionCursor(ctx, execution, processor)
+	failedSequence := uint64(0)
+	if processor != nil {
+		failedSequence = processor.failedSequence.Load()
+	}
+	if failedSequence == 0 && projectedCursor != ^uint64(0) {
+		failedSequence = projectedCursor + 1
+	}
+	if processErr != nil {
+		sm.logger.Error("durable agent event processing failed",
+			zap.String("instance_id", execution.ID),
+			zap.Uint64("projected_cursor", projectedCursor),
+			zap.Uint64("event_sequence", failedSequence),
+			zap.Error(processErr))
+		if disconnectErr == nil {
+			disconnectErr = processErr
+		} else {
+			disconnectErr = errors.Join(disconnectErr, processErr)
+		}
+	}
+	if disconnectErr == nil {
+		return
+	}
+	if errors.Is(disconnectErr, errDeliveryReplayReconciled) {
+		sm.reconnectAfterExpiredDeliveryReplay(execution)
+		return
+	}
+	overloaded := errors.Is(disconnectErr, agentctl.ErrAgentEventQueueFull) ||
+		errors.Is(disconnectErr, errStreamEventProcessorQueueFull)
+	if overloaded && execution.DeliveryMode != DurableDeliveryV1 {
+		disconnectErr = fmt.Errorf("%w: %v", ErrUncertainPromptDelivery, disconnectErr)
+		sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
+		return
+	}
+	if sm.shouldReconnectAfterStreamOverload(execution, disconnectErr) {
+		return
+	}
+	if execution.DeliveryMode == DurableDeliveryV1 && execution.deliverySubmissionIDSnapshot() != "" {
+		result := sm.reconcileDisconnectedSubmission(ctx, execution)
+		switch result.Outcome {
+		case DeliveryReconciliationRunningAttached, DeliveryReconciliationTerminalSettled,
+			DeliveryReconciliationOwnerMismatch:
+			return
+		default:
+			if processErr != nil && streamRecoveryFailureCounts(processErr) {
+				_, blocked, newlyBlocked := execution.recordStreamProcessingFailure(
+					startupGeneration, projectedCursor, failedSequence,
+				)
+				if blocked && newlyBlocked {
+					sm.logStreamRecoveryBlocked(execution, startupGeneration, projectedCursor, failedSequence)
+				}
+			}
+			disconnectErr = errors.Join(ErrUncertainPromptDelivery, result.Err)
+			sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
+			return
+		}
+	}
+	if processErr != nil {
+		if execution.DeliveryMode != DurableDeliveryV1 || !streamRecoveryFailureCounts(processErr) {
+			sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
+			return
+		}
+		failures, blocked, newlyBlocked := execution.recordStreamProcessingFailure(
+			startupGeneration, projectedCursor, failedSequence,
+		)
+		if blocked {
+			if !newlyBlocked {
+				sm.logger.Debug("agent stream recovery is already blocked",
+					zap.String("execution_id", execution.ID),
+					zap.Uint64("startup_generation", startupGeneration),
+					zap.Uint64("projected_cursor", projectedCursor))
+				return
+			}
+			sm.logStreamRecoveryBlocked(execution, startupGeneration, projectedCursor, failedSequence)
+			blockedErr := fmt.Errorf("%w at cursor %d after %d failures: %v",
+				errStreamRecoveryBlocked, projectedCursor, failures, processErr)
+			sm.handleUpdatesDisconnectWithGeneration(execution, blockedErr, startupGeneration)
+			return
+		}
+		processingErr := newStreamProcessingFailure(processErr, projectedCursor, failedSequence)
+		switch sm.scheduleStreamReattachAtCursor(
+			execution, processingErr, startupGeneration, streamRecoveryStarterDrop, projectedCursor,
+		) {
+		case streamReattachScheduled, streamReattachAlreadyActive:
+			return
+		}
+		sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
+		return
+	}
+	switch sm.scheduleStreamReattachAtCursor(
+		execution, disconnectErr, startupGeneration, streamRecoveryStarterDrop, projectedCursor,
+	) {
+	case streamReattachScheduled, streamReattachAlreadyActive:
+		return
+	}
+	sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
+}
+
+func (sm *StreamManager) logStreamRecoveryBlocked(
+	execution *AgentExecution,
+	startupGeneration, projectedCursor, eventSequence uint64,
+) {
+	sm.logger.Warn("agent stream recovery blocked after repeated processing failures",
+		zap.String("execution_id", execution.ID),
+		zap.String("session_id", execution.SessionID),
+		zap.Uint64("startup_generation", startupGeneration),
+		zap.Uint64("projected_cursor", projectedCursor),
+		zap.Uint64("event_sequence", eventSequence))
+}
+
+func (sm *StreamManager) streamProjectionCursor(
+	ctx context.Context,
+	execution *AgentExecution,
+	processor *streamEventProcessor,
+) uint64 {
+	var cursor uint64
+	if processor != nil {
+		cursor = processor.projectedCursor.Load()
+	}
+	if execution == nil {
+		return cursor
+	}
+	delivery := sm.deliveryRepository()
+	if delivery == nil {
+		return cursor
+	}
+	streamID := execution.DeliveryStreamID
+	if streamID == "" {
+		streamID = execution.SessionID
+	}
+	if streamID == "" {
+		return cursor
+	}
+	repoCursor, err := delivery.GetAgentDeliveryCursor(ctx, streamID)
+	if err != nil || repoCursor == nil || repoCursor.ProjectedSequence <= 0 {
+		return cursor
+	}
+	if projected := uint64(repoCursor.ProjectedSequence); projected > cursor {
+		cursor = projected
+	}
+	return cursor
 }
 
 func (sm *StreamManager) reconnectAfterExpiredDeliveryReplay(execution *AgentExecution) {
@@ -576,7 +969,18 @@ func (sm *StreamManager) handleUpdatesDisconnectWithGeneration(
 	disconnectErr error,
 	startupGeneration uint64,
 ) {
-	promptGeneration := execution.promptGenerationSnapshot()
+	sm.handleUpdatesDisconnectForGenerations(execution, disconnectErr, execution.promptGenerationSnapshot(), startupGeneration)
+}
+
+// handleUpdatesDisconnectForGenerations reports a disconnect against the prompt
+// generation observed when the stream dropped, so a delayed report cannot fail
+// a prompt admitted after the drop.
+func (sm *StreamManager) handleUpdatesDisconnectForGenerations(
+	execution *AgentExecution,
+	disconnectErr error,
+	promptGeneration uint64,
+	startupGeneration uint64,
+) {
 	if sm.callbacks.OnStreamDisconnectWithGeneration != nil {
 		// The lifecycle callback holds the startup lease across both the signal
 		// and disconnect mutation. Signalling here first would leave a window in

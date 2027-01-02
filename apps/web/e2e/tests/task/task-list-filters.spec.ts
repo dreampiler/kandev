@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, expect } from "../../fixtures/test-base";
 import type { Locator, Page } from "@playwright/test";
+import { selectOnlyListFilterOption } from "../../helpers/display-settings";
 import type { WorkflowStep } from "../../../lib/types/http";
 
 const TASK_VISIBLE_TIMEOUT = 10_000;
@@ -22,25 +23,12 @@ function taskInList(page: Page, title: string): Locator {
   return page.getByTestId("tasks-list").getByText(title);
 }
 
-async function pickListboxOption(page: Page, optionLabel: string): Promise<void> {
-  // Radix Select renders the currently-selected item twice (once in the trigger
-  // for SelectValue display, once in the listbox). Scope to the listbox so we
-  // click the real option.
-  const listbox = page.getByRole("listbox");
-  await listbox.getByRole("option", { name: optionLabel, exact: true }).click();
-  // Wait for the Select to fully unmount — until then Radix's pointer-events
-  // overlay intercepts subsequent clicks on the <html> element.
-  await expect(listbox).toHaveCount(0);
-}
-
 async function selectWorkflowFilter(page: Page, optionLabel: string): Promise<void> {
-  await page.getByTestId("tasks-list-workflow-filter").click();
-  await pickListboxOption(page, optionLabel);
+  await selectOnlyListFilterOption(page, "tasks-list-workflow-filter", optionLabel);
 }
 
 async function selectRepositoryFilter(page: Page, optionLabel: string): Promise<void> {
-  await page.getByTestId("tasks-list-repository-filter").click();
-  await pickListboxOption(page, optionLabel);
+  await selectOnlyListFilterOption(page, "tasks-list-repository-filter", optionLabel);
 }
 
 async function createLocalRepo(tmpDir: string, name: string): Promise<string> {
@@ -251,6 +239,35 @@ test.describe("Task list display filters", () => {
     await expect(taskInList(testPage, "Task with no repo")).toBeVisible();
   });
 
+  test("a hidden workflow selected on the board shows its rows on /tasks", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }) => {
+    const hidden = await apiClient.e2eCreateHiddenWorkflow(seedData.workspaceId, "Hidden Flow");
+    const startStep = await apiClient.createWorkflowStep(hidden.id, "Backlog", 0, {
+      is_start_step: true,
+    });
+    await apiClient.createTask(seedData.workspaceId, "Hidden list task", {
+      workflow_id: hidden.id,
+      workflow_step_id: startStep.id,
+    });
+    try {
+      await apiClient.saveUserSettings({
+        workspace_id: seedData.workspaceId,
+        workflow_filter_id: hidden.id,
+      });
+      await testPage.goto("/kanban");
+      await testPage.getByTestId("display-button").waitFor();
+      await gotoTasksPage(testPage);
+      await expect(taskInList(testPage, "Hidden list task")).toBeVisible({
+        timeout: TASK_VISIBLE_TIMEOUT,
+      });
+    } finally {
+      await apiClient.deleteWorkflow(hidden.id).catch(() => {});
+    }
+  });
+
   test("workflow + repository filters combine", async ({
     testPage,
     apiClient,
@@ -350,12 +367,18 @@ test.describe("Task list display filters", () => {
         url.searchParams.get("group") === "none",
     );
     for (const [width, height] of [
-      [767, 44],
+      [767, null],
       [768, 28],
-    ]) {
+    ] as const) {
       await testPage.setViewportSize({ width, height: 900 });
-      const control = testPage.getByTestId("tasks-list-archive-archived");
-      expect(Math.abs((await control.boundingBox())!.height - height)).toBeLessThanOrEqual(1);
+      if (width < 768) {
+        // Phone List replaces the standalone List archive modes with saved-view tabs.
+        await expect(testPage.getByTestId("sidebar-view-chip-row")).toBeVisible();
+        await expect(testPage.getByTestId("tasks-list-archive-modes")).toHaveCount(0);
+      } else {
+        const control = testPage.getByTestId("tasks-list-archive-archived");
+        expect(Math.abs((await control.boundingBox())!.height - height)).toBeLessThanOrEqual(1);
+      }
       expect(
         await testPage.evaluate(
           () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,

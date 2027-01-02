@@ -71,6 +71,8 @@ const placeholderComponents: Record<string, React.FunctionComponent<IDockviewPan
   "plugin-panel": PlaceholderPanel,
   // Reusable panels rendered through the same placeholder box in the editor.
   todos: PlaceholderPanel,
+  environment: PlaceholderPanel,
+  subscriptions: PlaceholderPanel,
 };
 
 const placeholderTabs = {

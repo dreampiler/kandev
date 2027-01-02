@@ -14,6 +14,7 @@ import (
 
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -133,6 +134,40 @@ func TestStartAgentProcessFailureAbortsInitialPromptDispatchHold(t *testing.T) {
 	}
 	if !failureCalled {
 		t.Fatal("initial prompt failure callback was not called when agent startup failed")
+	}
+}
+
+func TestInitialPromptEnvironmentFailureContextIsScopedToFreshCapableSession(t *testing.T) {
+	code := 7
+	profile := mcpprofile.New(mcpprofile.SurfaceKanbanTask, []mcpprofile.Capability{mcpprofile.CapabilityEnvironmentSetup}, nil)
+	execution := &AgentExecution{
+		McpProfile: &profile,
+		PrepareResult: &EnvPrepareResult{Steps: []PrepareStep{{
+			Name:                         "Repository setup",
+			Kind:                         "environment_setup",
+			EnvironmentSetupKind:         EnvironmentSetupStepKindRepository,
+			EnvironmentSetupRepositoryID: "repo-1",
+			Warning:                      "Repository setup failed",
+			ExitCode:                     &code,
+			Output:                       "install failed",
+		}}},
+	}
+	prompt := initialPromptWithEnvironmentFailure(execution, "Do the task")
+	if !strings.Contains(prompt, "1 failed step") || !strings.Contains(prompt, "repo-1") || !strings.Contains(prompt, "exit status 7") {
+		t.Fatalf("initial prompt omitted prepare failure context: %s", prompt)
+	}
+
+	execution.isResumedSession = true
+	if got := initialPromptWithEnvironmentFailure(execution, "Do the task"); strings.Contains(got, "Environment script failures") {
+		t.Fatalf("resumed session received failure context: %s", got)
+	}
+
+	execution.isResumedSession = false
+	profileWithoutCapability := mcpprofile.New(mcpprofile.SurfaceKanbanTask, nil, nil)
+	execution.McpProfile = &profileWithoutCapability
+	withoutCapability := initialPromptWithEnvironmentFailure(execution, "Do the task")
+	if strings.Contains(withoutCapability, "get_environment_setup_kandev") || strings.Contains(withoutCapability, "propose_environment_setup_kandev") {
+		t.Fatalf("session without setup capability received tool names: %s", withoutCapability)
 	}
 }
 
@@ -343,12 +378,20 @@ func TestPreflightRemoteContributionPushesBoundsDirectCaller(t *testing.T) {
 func TestPreflightRemoteContributionPushesUsesOneBudgetForAllRepositories(t *testing.T) {
 	firstStarted := make(chan struct{})
 	secondStarted := make(chan struct{})
+	secondResponse := make(chan struct{})
 	firstRelease := make(chan struct{})
 	firstReleased := false
+	secondReleased := false
 	releaseFirst := func() {
 		if !firstReleased {
 			firstReleased = true
 			close(firstRelease)
+		}
+	}
+	releaseSecond := func() {
+		if !secondReleased {
+			secondReleased = true
+			close(secondResponse)
 		}
 	}
 	requestCount := 0
@@ -365,17 +408,13 @@ func TestPreflightRemoteContributionPushesUsesOneBudgetForAllRepositories(t *tes
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
 		case 2:
 			close(secondStarted)
-			timer := time.NewTimer(1500 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
-			case <-r.Context().Done():
-			}
+			<-secondResponse
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
 		}
 	}))
 	t.Cleanup(func() {
 		releaseFirst()
+		releaseSecond()
 		server.Close()
 	})
 
@@ -412,6 +451,7 @@ func TestPreflightRemoteContributionPushesUsesOneBudgetForAllRepositories(t *tes
 	case <-time.After(1200 * time.Millisecond):
 		t.Fatal("preflight did not finish at the shared budget")
 	}
+	releaseSecond()
 	if requestCount != 2 {
 		t.Fatalf("preflight request count = %d, want both repositories checked", requestCount)
 	}

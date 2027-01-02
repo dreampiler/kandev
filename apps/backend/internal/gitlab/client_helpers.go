@@ -32,20 +32,21 @@ type rawMR struct {
 	References struct {
 		Full string `json:"full"`
 	} `json:"references"`
-	Author             rawUser    `json:"author"`
-	Reviewers          []rawUser  `json:"reviewers"`
-	Assignees          []rawUser  `json:"assignees"`
-	Labels             []string   `json:"labels"`
-	ChangesCount       string     `json:"changes_count"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
-	MergedAt           *time.Time `json:"merged_at"`
-	ClosedAt           *time.Time `json:"closed_at"`
-	AllowCollaboration bool       `json:"allow_collaboration"`
-	SourceProjectID    int64      `json:"source_project_id"`
-	TargetProjectID    int64      `json:"target_project_id"`
-	SourceProject      rawProject `json:"source_project"`
-	TargetProject      rawProject `json:"target_project"`
+	Author             rawUser      `json:"author"`
+	Reviewers          []rawUser    `json:"reviewers"`
+	Assignees          []rawUser    `json:"assignees"`
+	Labels             []string     `json:"labels"`
+	ChangesCount       string       `json:"changes_count"`
+	CreatedAt          time.Time    `json:"created_at"`
+	UpdatedAt          time.Time    `json:"updated_at"`
+	MergedAt           *time.Time   `json:"merged_at"`
+	ClosedAt           *time.Time   `json:"closed_at"`
+	AllowCollaboration bool         `json:"allow_collaboration"`
+	SourceProjectID    int64        `json:"source_project_id"`
+	TargetProjectID    int64        `json:"target_project_id"`
+	SourceProject      rawProject   `json:"source_project"`
+	TargetProject      rawProject   `json:"target_project"`
+	HeadPipeline       *rawPipeline `json:"head_pipeline"`
 }
 
 type rawUser struct {
@@ -57,15 +58,16 @@ type rawUser struct {
 }
 
 type rawProject struct {
-	HTTPURLToRepo     string `json:"http_url_to_repo"`
-	SSHURLToRepo      string `json:"ssh_url_to_repo"`
-	ID                int64  `json:"id"`
-	Path              string `json:"path"`
-	Name              string `json:"name"`
-	PathWithNamespace string `json:"path_with_namespace"`
-	Visibility        string `json:"visibility"`
-	WebURL            string `json:"web_url"`
-	DefaultBranch     string `json:"default_branch"`
+	HTTPURLToRepo     string     `json:"http_url_to_repo"`
+	SSHURLToRepo      string     `json:"ssh_url_to_repo"`
+	ID                int64      `json:"id"`
+	Path              string     `json:"path"`
+	Name              string     `json:"name"`
+	PathWithNamespace string     `json:"path_with_namespace"`
+	Visibility        string     `json:"visibility"`
+	WebURL            string     `json:"web_url"`
+	DefaultBranch     string     `json:"default_branch"`
+	LastActivityAt    *time.Time `json:"last_activity_at"`
 	Namespace         struct {
 		FullPath string `json:"full_path"`
 	} `json:"namespace"`
@@ -123,6 +125,7 @@ type rawNote struct {
 
 type rawPipeline struct {
 	ID         int64      `json:"id"`
+	ProjectID  int64      `json:"project_id"`
 	IID        int        `json:"iid"`
 	Status     string     `json:"status"`
 	Source     string     `json:"source"`
@@ -186,6 +189,11 @@ func convertRawMR(raw *rawMR) *MR {
 		UpdatedAt:                   raw.UpdatedAt,
 		MergedAt:                    raw.MergedAt,
 		ClosedAt:                    raw.ClosedAt,
+	}
+	// A fork pipeline's jobs live in another project, which this MR read does not cover.
+	if head := raw.HeadPipeline; head != nil && (head.ProjectID == 0 || head.ProjectID == targetProjectID) {
+		pipeline := convertRawPipeline(head)
+		mr.HeadPipeline = &pipeline
 	}
 	if raw.SourceProject.PathWithNamespace != "" {
 		mr.SourceProjectPath = raw.SourceProject.PathWithNamespace
@@ -283,7 +291,9 @@ func convertRawProject(raw *rawProject) Project {
 		Name:              raw.Name,
 		Visibility:        raw.Visibility,
 		WebURL:            raw.WebURL,
+		HTTPURLToRepo:     raw.HTTPURLToRepo,
 		DefaultBranch:     raw.DefaultBranch,
+		LastActivityAt:    raw.LastActivityAt,
 	}
 }
 
@@ -349,6 +359,21 @@ func convertRawPipelineJob(raw *rawPipelineJob) PipelineJob {
 		AllowFailure: raw.AllowFailure,
 		WebURL:       raw.WebURL,
 	}
+}
+
+func latestPipelineForHead(pipelines []Pipeline, headSHA string) *Pipeline {
+	if strings.TrimSpace(headSHA) == "" {
+		if len(pipelines) == 0 {
+			return nil
+		}
+		return &pipelines[0]
+	}
+	for i := range pipelines {
+		if strings.EqualFold(strings.TrimSpace(pipelines[i].SHA), strings.TrimSpace(headSHA)) {
+			return &pipelines[i]
+		}
+	}
+	return nil
 }
 
 // mrStateOpen is the normalized "open" state value shared with the GitHub

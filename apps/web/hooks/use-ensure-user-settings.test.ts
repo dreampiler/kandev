@@ -49,6 +49,8 @@ function makeUnloadedSettings(): UserSettingsState {
     revision: null,
     workspaceId: null,
     workflowId: null,
+    workflowFilterIds: [],
+    selectionWorkspaceId: null,
     kanbanViewMode: null,
     startupPage: "task_overview",
     repositoryIds: [],
@@ -62,10 +64,13 @@ function makeUnloadedSettings(): UserSettingsState {
     escapeCancelsAgent: false,
     chatSubmitKey: "cmd_enter",
     reviewAutoMarkOnScroll: true,
+    changesPanelShowIgnored: false,
+    filesPanelShowIgnored: true,
     confirmTaskArchive: true,
     preventAutoStartAgentOnOpen: false,
     unreadDivider: true,
     unreadTaskDot: false,
+    showMediumPriorityIcon: false,
     unreadTaskDotHideDelaySeconds: 2,
     agentGeneratedTaskTitles: false,
     promptSuggestions: false,
@@ -85,6 +90,7 @@ function makeUnloadedSettings(): UserSettingsState {
     sidebarViews: [],
     sidebarViewsByWorkspace: {},
     sidebarLayoutsByWorkspace: {},
+    officeTaskFiltersByWorkspace: {},
     sidebarActiveViewId: null,
     sidebarDraft: null,
     threadViews: [],
@@ -100,6 +106,7 @@ function makeUnloadedSettings(): UserSettingsState {
       executorProfileId: null,
       workflowIdsByWorkspace: {},
     },
+    quickChatLastUsedByWorkspace: {},
     jiraSavedViews: undefined,
     jiraTaskPresets: undefined,
     githubSavedPresets: undefined,
@@ -127,10 +134,12 @@ function makeUnloadedSettings(): UserSettingsState {
     lspAutoInstallLanguages: [],
     lspServerConfigs: {},
     markdownPreviewByDefault: true,
+    markdownPreviewWidth: "compact",
     lspStatusLocation: "toolbar",
     hiddenWorkflowStepIds: {},
     workflowIdsWithAutoHideEmptySteps: [],
     kanbanSort: "created_desc",
+    repositoryPickerSort: "recent",
     kanbanPriorityFilterTokens: [],
     loaded: false,
   };
@@ -170,6 +179,41 @@ describe("useEnsureUserSettings", () => {
     expect(mockSetUserSettings.mock.calls[0]![0].taskCreateLastUsed).toMatchObject({
       repositoryId: "repo-1",
       branch: "main",
+    });
+  });
+
+  it("keeps a newer remembered Quick Chat setup over a stale settings fetch", async () => {
+    const current = {
+      agentProfileId: "agent-new",
+      executorId: "executor-new",
+      executorProfileId: "profile-new",
+      workspaceSources: [],
+    };
+    mockState.userSettings = {
+      ...makeUnloadedSettings(),
+      revision: 8,
+      quickChatLastUsedByWorkspace: { "workspace-1": current },
+    };
+    mockFetchUserSettings.mockResolvedValue({
+      shell_options: [],
+      settings: {
+        revision: 7,
+        quick_chat_last_used_by_workspace: {
+          "workspace-1": {
+            agent_profile_id: "agent-old",
+            executor_id: "executor-old",
+            executor_profile_id: "profile-old",
+            workspace_sources: [],
+          },
+        },
+      },
+    });
+
+    renderHook(() => useEnsureUserSettings(true));
+
+    await waitFor(() => expect(mockSetUserSettings).toHaveBeenCalled());
+    expect(mockSetUserSettings.mock.calls[0]![0].quickChatLastUsedByWorkspace).toEqual({
+      "workspace-1": current,
     });
   });
 
@@ -216,6 +260,7 @@ describe("useEnsureUserSettings — fetched settings overlays", () => {
       agentProfileId: "agent-2",
       executorProfileId: "exec-profile-1",
       workflowIdsByWorkspace: {},
+      workspaceSourcesByWorkspace: {},
       synced: true,
     });
   });

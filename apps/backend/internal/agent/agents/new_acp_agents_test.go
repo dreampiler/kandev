@@ -192,6 +192,23 @@ grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.bashrc" 2>/dev/null || 
 		stripEnv:               []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME"},
 		sessionDirTemplate:     "{home}",
 	}},
+	{func() Agent { return NewFreeHandACP() }, acpAgentSpec{
+		id: "freehand-acp", displayName: "FreeHand", detectBinaries: []string{"freehand"},
+		expectedArgv:       []string{"freehand", "acp"},
+		inferenceArgv:      []string{"freehand", "acp"},
+		passthroughArgv:    []string{"freehand"},
+		installViaNpm:      false,
+		sessionDirTemplate: "{home}/.freehand",
+	}},
+	{func() Agent { return NewMakiACP() }, acpAgentSpec{
+		id: "maki-acp", displayName: "Maki", detectBinaries: []string{"maki"},
+		expectedArgv:       []string{"maki", "acp"},
+		inferenceArgv:      []string{"maki", "acp"},
+		passthroughArgv:    []string{"maki"},
+		installViaNpm:      false,
+		stripEnv:           []string{"XDG_STATE_HOME"},
+		sessionDirTemplate: "{home}/.local/state/maki",
+	}},
 }
 
 func TestNewACPAgents_IDAndDisplay(t *testing.T) {

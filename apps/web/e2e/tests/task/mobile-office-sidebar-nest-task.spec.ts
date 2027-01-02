@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { test, expect } from "../../fixtures/office-fixture";
 import { SessionPage } from "../../pages/session-page";
 
@@ -64,7 +65,7 @@ test.describe("Mobile Office sidebar Nest under", () => {
 
     await testPage.goto(`/t/${subject.id}`);
     await new SessionPage(testPage).waitForLoad();
-    await testPage.getByTestId("mobile-task-picker-trigger").tap();
+    await openPhoneTaskSwitcher(testPage);
 
     const taskSheet = testPage.getByRole("dialog", { name: "Tasks" });
     const subjectRow = taskSheet
@@ -72,11 +73,11 @@ test.describe("Mobile Office sidebar Nest under", () => {
       .filter({ hasText: "Mobile Office nesting subject" });
     await expect(subjectRow).toBeVisible();
     await subjectRow.getByRole("button", { name: "Task actions" }).tap();
-    await testPage.getByRole("menuitem", { name: "Nest under" }).tap();
+    await testPage.getByRole("button", { name: "Nest under" }).tap();
     await expect(
-      testPage.getByRole("menuitem", { name: "Mobile Office nesting descendant" }),
+      testPage.getByRole("button", { name: "Mobile Office nesting descendant" }),
     ).toHaveCount(0);
-    await testPage.getByRole("menuitem", { name: "Mobile Office nesting target" }).tap();
+    await testPage.getByRole("button", { name: "Mobile Office nesting target" }).tap();
 
     const taskBlock = (id: string) =>
       taskSheet.locator(`[data-testid="sortable-task-block"][data-task-id="${id}"]`);

@@ -63,15 +63,32 @@ test.describe("Completed workspace restoration", () => {
     expect(retryBox, "workspace retry has no rendered hitbox").not.toBeNull();
     expect(retryBox?.height ?? 0).toBeGreaterThanOrEqual(28);
     failure.allowNextRestores();
-    await retry.click();
+    await testPage.mouse.click(
+      retryBox!.x + retryBox!.width / 2,
+      retryBox!.y + retryBox!.height / 2,
+    );
+    await expect
+      .poll(() => failure.retryWasRequested(), {
+        timeout: 15_000,
+        message: "the workspace retry button sends a restore request",
+      })
+      .toBe(true);
 
     const fileNode = await session.fileTree.waitForFileTreeNode(RETAINED_WORKSPACE_FILE, 60_000);
+    const createMenu = session.files.getByTestId("files-create-menu");
+    await expect(createMenu).toBeVisible();
+    await createMenu.click();
+    await expect(testPage.getByRole("menuitem", { name: "New file" })).toBeEnabled();
+    await testPage.keyboard.press("Escape");
     await fileNode.click();
     const viewer = testPage.locator(".monaco-editor:visible").first();
     await expect(viewer).toBeVisible({ timeout: 15_000 });
     await expect(
       viewer.locator(".view-lines").filter({ hasText: RETAINED_WORKSPACE_CONTENT }),
     ).toBeVisible();
+    await prCapture.screenshot("completed-workspace-restoration-desktop", {
+      caption: "Desktop completed task with restored workspace files and actions",
+    });
 
     await session.clickTab("Changes");
     await expect(session.changes).toBeVisible();
@@ -102,10 +119,6 @@ test.describe("Completed workspace restoration", () => {
       primary_session_id: task.session_id,
     });
     await expect(session.recoveryError()).toHaveCount(0);
-
-    await prCapture.screenshot("completed-workspace-restoration-desktop", {
-      caption: "Desktop completed task with restored workspace panels",
-    });
 
     await testPage.reload();
     await session.showSessionContext();

@@ -18,6 +18,8 @@ const (
 // for one workspace. It is safe to persist in task-session metadata and render
 // in the Changes panel.
 type TaskGitCredentialPolicy struct {
+	WorkspaceHost   string `json:"-"`
+	Generation      int64  `json:"-"`
 	Mode            string `json:"mode"`
 	WorkspaceMethod string `json:"workspace_method,omitempty"`
 	WorkspaceActor  string `json:"workspace_actor,omitempty"`
@@ -39,6 +41,8 @@ func (s *Service) DescribeTaskGitCredentialPolicy(ctx context.Context, workspace
 		return policy, nil
 	}
 	policy.WorkspaceMethod = string(connection.Source)
+	policy.WorkspaceHost = connection.GitHubHost
+	policy.Generation = connection.CredentialGeneration
 	switch connection.Source {
 	case ConnectionSourcePAT, ConnectionSourceGHCLI:
 		policy.WorkspaceActor = connection.Login
@@ -46,6 +50,28 @@ func (s *Service) DescribeTaskGitCredentialPolicy(ctx context.Context, workspace
 		policy.WorkspaceActor = connection.InstallationAccountLogin
 	}
 	return policy, nil
+}
+
+// AuthorizeScratchCLI restores the persisted executor actor, not the broker HTTP caller.
+func (s *Service) AuthorizeScratchCLI(ctx context.Context, workspaceID, actorID string, generation int64) error {
+	if s == nil || s.installationActorContext == nil || s.store == nil {
+		return ErrCredentialScopeDenied
+	}
+	actor, err := s.installationActorContext(ctx, actorID)
+	if err != nil {
+		return err
+	}
+	settings, err := s.GetWorkspaceSettings(actor, workspaceID)
+	if err != nil || settings == nil || settings.TaskGitCredentialsMode != TaskGitCredentialsModeManaged {
+		return ErrCredentialScopeDenied
+	}
+	connection, err := s.store.GetWorkspaceConnection(actor, workspaceID)
+	if err != nil || connection == nil || connection.CredentialGeneration != generation ||
+		(connection.Source != ConnectionSourceGHCLI && connection.Source != ConnectionSourcePAT) {
+		return ErrCredentialScopeDenied
+	}
+	_, err = s.authorizeConnectionManagement(actor, workspaceID, connection, nil)
+	return err
 }
 
 // GetWorkspaceSettings returns the GitHub operational settings for a workspace.
@@ -109,7 +135,30 @@ func (s *Service) UpdateWorkspaceSettings(ctx context.Context, req *UpdateWorksp
 	if err := s.validateExpectedGitHubHost(ctx, req.WorkspaceID); err != nil {
 		return nil, err
 	}
+	if err := s.authorizeTaskGitModeChange(ctx, req); err != nil {
+		return nil, err
+	}
+
 	return s.store.PatchWorkspaceSettings(ctx, req)
+}
+
+func (s *Service) authorizeTaskGitModeChange(ctx context.Context, req *UpdateWorkspaceSettingsRequest) error {
+	if req.TaskGitCredentialsMode == nil {
+		return nil
+	}
+	current, err := s.store.GetWorkspaceSettings(ctx, req.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	if strings.ToLower(strings.TrimSpace(*req.TaskGitCredentialsMode)) == current.TaskGitCredentialsMode {
+		return nil
+	}
+	connection, err := s.store.GetWorkspaceConnection(ctx, req.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	_, err = s.authorizeConnectionManagement(ctx, req.WorkspaceID, connection, nil)
+	return err
 }
 
 func isValidTaskGitCredentialsMode(mode string) bool {

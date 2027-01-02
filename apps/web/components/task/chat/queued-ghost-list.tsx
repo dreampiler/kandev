@@ -1,11 +1,11 @@
 /* eslint-disable max-lines -- queue panel keeps its responsive controls and row composition together. */
 "use client";
 
-import { queueMutationErrorKey } from "@/lib/queue-mutation-error";
+import { queueMutationErrorKey, sendNowErrorKey } from "@/lib/queue-mutation-error";
 
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { IconLayoutList } from "@tabler/icons-react";
+import { IconClock, IconLayoutList } from "@tabler/icons-react";
 import {
   DndContext,
   KeyboardSensor,
@@ -24,20 +24,21 @@ import {
 } from "@dnd-kit/sortable";
 import { toast } from "@/lib/toast/sonner";
 import { useTranslation } from "react-i18next";
+import { COMPOSER_STATUS_ACTION_CLASS } from "./composer-status-item";
+import { ComposerWarning, ComposerWarningRow } from "./composer-warning";
 import { Collapsible, CollapsibleContent } from "@kandev/ui/collapsible";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@kandev/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { stripSystemTags } from "@/lib/utils/system-tags";
+import { stripSystemTags, stripVoiceRequest } from "@/lib/utils/system-tags";
 import {
   MergeReferenceOverflowError,
-  QueueEditConflictError,
   QueueEntryNotFoundError,
   QueueReorderError,
-  QueueSendNowError,
 } from "@/lib/api/domains/queue-api";
 import { useQueue, type MessageAttachment } from "@/hooks/domains/session/use-queue";
 import { useQueueEditProtection } from "@/hooks/use-queue-edit-protection";
 import { useQueuePinned } from "@/hooks/use-queue-pinned";
+import { useEffectiveSessionCapacity } from "@/hooks/domains/system/use-effective-session-capacity";
 import { canMergeWithAbove, QueuedGhostMessage } from "./queued-ghost-message";
 import { useQueuePanelOpenState } from "./use-queue-panel-open-state";
 import { useQueuePanelEscape } from "./use-queue-panel-escape";
@@ -57,14 +58,62 @@ function canUserEditEntry(entry: QueuedMessage): boolean {
 function headPreviewText(entries: QueuedMessage[]): string {
   const first = entries[0];
   if (!first) return "";
-  const clean = stripSystemTags(first.content);
+  const clean = stripVoiceRequest(stripSystemTags(first.content), first.metadata?.source);
   if (clean.length <= HEAD_PREVIEW_MAX) return clean;
   return clean.slice(0, HEAD_PREVIEW_MAX).trimEnd() + "…";
+}
+
+function hasExcludedQueueId(entry: QueuedMessage, excludedQueueIds: string[]) {
+  if (excludedQueueIds.length === 0) return false;
+  const metadata = entry.metadata as Record<string, unknown> | undefined;
+  const admissionIds = Array.isArray(metadata?.queue_admission_ids)
+    ? metadata.queue_admission_ids.filter((id): id is string => typeof id === "string")
+    : [];
+  return excludedQueueIds.some(
+    (id) => entry.id === id || metadata?.client_queue_id === id || admissionIds.includes(id),
+  );
+}
+
+function hasSessionCapacityEntry(
+  entries: QueuedMessage[],
+  sessionId: string | null,
+  detailActive: boolean,
+) {
+  if (!sessionId) return false;
+  return entries.some(
+    (entry) =>
+      detailActive &&
+      entry.session_id === sessionId &&
+      entry.admission_reason === "session_capacity",
+  );
+}
+
+type QueueChipNodeArgs = {
+  sessionId: string | null;
+  entries: QueuedMessage[];
+  count: number;
+  isFull: boolean;
+  isOpen: boolean;
+  onToggle: () => void;
+};
+
+function queueChipNode({ sessionId, entries, count, isFull, isOpen, onToggle }: QueueChipNodeArgs) {
+  if (!sessionId || entries.length === 0 || isOpen) return null;
+  return (
+    <QueueChip
+      count={count}
+      isFull={isFull}
+      previewText={headPreviewText(entries)}
+      onToggle={onToggle}
+    />
+  );
 }
 
 type QueueAffordanceProps = {
   sessionId: string | null;
   detailActive?: boolean;
+  autoDeliveryBlocked?: boolean;
+  excludedQueueIds?: string[];
   children: ReactNode;
   /**
    * Optional render slot for placing the chip inside an external row (e.g. the
@@ -94,34 +143,14 @@ type QueuePanelHandlerArgs = {
 
 function useSendNowPanelHandlers(sendEntryNow: (entryId: string) => Promise<void>) {
   const { t } = useTranslation();
-  const sendNowErrorMessage = useCallback(
-    (err: unknown) => {
-      if (err instanceof QueueEntryNotFoundError) return t("chat:sendNowEntryAlreadySent");
-      if (err instanceof QueueEditConflictError) return t("chat:queueEditSaveFailed");
-      if (err instanceof QueueSendNowError) {
-        const messages: Record<string, string> = {
-          queue_empty: "chat:sendNowQueueEmpty",
-          queue_changed: "chat:sendNowQueueChanged",
-          send_now_conflict: "chat:sendNowConflict",
-          turn_changed: "chat:sendNowTurnChanged",
-          send_now_attachment_overflow: "chat:sendNowAttachmentOverflow",
-          send_now_reference_overflow: "chat:sendNowReferenceOverflow",
-        };
-        const key = messages[err.code];
-        if (key) return t(key);
-      }
-      return t(queueMutationErrorKey(err, "chat:failedToSendQueuedMessageNow"));
-    },
-    [t],
-  );
   const handleSendEntryNow = useCallback(
     (entryId: string) => {
       sendEntryNow(entryId).catch((err) => {
         console.error("Failed to send queued message now:", err);
-        toast.error(sendNowErrorMessage(err));
+        toast.error(t(sendNowErrorKey(err)));
       });
     },
-    [sendEntryNow, sendNowErrorMessage],
+    [sendEntryNow, t],
   );
   return { handleSendEntryNow };
 }
@@ -246,6 +275,7 @@ function useQueuePanelHandlers({
 }
 
 type QueuePanelDisclosureProps = {
+  autoDeliveryBlocked: boolean;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
   entries: QueuedMessage[];
@@ -283,6 +313,7 @@ type QueuePanelDisclosureProps = {
 
 /** Wraps QueuePanel in the collapsible open/close animation shell. */
 function QueuePanelDisclosure({
+  autoDeliveryBlocked,
   isOpen,
   onOpenChange,
   entries,
@@ -320,6 +351,7 @@ function QueuePanelDisclosure({
         )}
       >
         <QueuePanel
+          autoDeliveryBlocked={autoDeliveryBlocked}
           entries={entries}
           count={count}
           max={max}
@@ -363,12 +395,13 @@ function QueuePanelDisclosure({
 export function QueueAffordance({
   sessionId,
   detailActive = true,
+  autoDeliveryBlocked = false,
+  excludedQueueIds = [],
   children,
   renderStatusBar,
 }: QueueAffordanceProps) {
   const {
     entries,
-    count,
     max,
     isFull,
     mergeEnabled,
@@ -386,13 +419,23 @@ export function QueueAffordance({
     sendEntryNow,
     cancellationPending,
   } = useQueue(sessionId, { detailActive });
+  const visibleEntries = useMemo(
+    () => entries.filter((entry) => !hasExcludedQueueId(entry, excludedQueueIds)),
+    [entries, excludedQueueIds],
+  );
+  const visibleCount = visibleEntries.length;
   const { editingEntryId, editLease, beginEdit, completeEdit } = useQueueEditProtection({
     sessionId,
-    entries,
+    entries: visibleEntries,
   });
   const { value: pinned, toggle: togglePin } = useQueuePinned(sessionId);
-  const [isOpen, setIsOpen] = useQueuePanelOpenState(sessionId, entries.length, pinned);
-  useComposerActivity({ overlay: isOpen && !pinned, draft: editingEntryId !== null });
+  const [isOpen, setIsOpen] = useQueuePanelOpenState(sessionId, visibleEntries.length, pinned);
+  const showCapacityNotice = hasSessionCapacityEntry(visibleEntries, sessionId, detailActive);
+  useComposerActivity({
+    overlay: isOpen && !pinned,
+    draft: editingEntryId !== null,
+    required: showCapacityNotice,
+  });
   const {
     handleSave: handlePanelSave,
     handleRemove,
@@ -430,19 +473,27 @@ export function QueueAffordance({
   const close = useCallback(() => setIsOpen(false), []);
   useQueuePanelEscape(isOpen, close);
 
-  const chipNode =
-    !!sessionId && entries.length > 0 && !isOpen ? (
-      <QueueChip
-        count={count}
-        isFull={isFull}
-        previewText={headPreviewText(entries)}
-        onToggle={() => setIsOpen((v) => !v)}
-      />
-    ) : null;
+  const chipNode = queueChipNode({
+    sessionId,
+    entries: visibleEntries,
+    count: visibleCount,
+    isFull,
+    isOpen,
+    onToggle: () => setIsOpen((value) => !value),
+  });
 
-  if (!sessionId || entries.length === 0) {
+  const capacityNotice = (
+    <QueueCapacityNotice
+      visible={showCapacityNotice}
+      autoRun={autoRun}
+      autoDeliveryBlocked={autoDeliveryBlocked || cancellationPending || editingEntryId !== null}
+    />
+  );
+
+  if (!sessionId || visibleEntries.length === 0) {
     return (
       <>
+        {capacityNotice}
         {/* Call renderStatusBar even with null so the status bar stays mounted when the queue is empty. */}
         {renderStatusBar?.(null)}
         {children}
@@ -452,12 +503,14 @@ export function QueueAffordance({
 
   return (
     <>
+      {capacityNotice}
       {renderStatusBar?.(chipNode)}
       <QueuePanelDisclosure
+        autoDeliveryBlocked={autoDeliveryBlocked || cancellationPending || editingEntryId !== null}
         isOpen={isOpen}
         onOpenChange={setIsOpen}
-        entries={entries}
-        count={count}
+        entries={visibleEntries}
+        count={visibleCount}
         editingEntryId={editingEntryId}
         max={max}
         isFull={isFull}
@@ -492,19 +545,61 @@ export function QueueAffordance({
   );
 }
 
+function QueueCapacityNotice({
+  visible,
+  autoRun,
+  autoDeliveryBlocked,
+}: {
+  visible: boolean;
+  autoRun: boolean;
+  autoDeliveryBlocked: boolean;
+}) {
+  return (
+    <div role="status">
+      {visible && (
+        <QueueCapacityWarning autoRun={autoRun} autoDeliveryBlocked={autoDeliveryBlocked} />
+      )}
+    </div>
+  );
+}
+
+function QueueCapacityWarning({
+  autoRun,
+  autoDeliveryBlocked,
+}: {
+  autoRun: boolean;
+  autoDeliveryBlocked: boolean;
+}) {
+  const { t } = useTranslation("chat");
+  const effective = useEffectiveSessionCapacity();
+  let deliveryHint = "";
+  if (!autoRun) deliveryHint = t("queueCapacityNoticeAutoRunOff");
+  if (autoRun && !autoDeliveryBlocked) {
+    deliveryHint = t("queueCapacityNoticeAutoSend");
+  }
+  let limitStatus = "";
+  if (effective?.enabled === false) limitStatus = t("queueCapacityNoticeLimitDisabled");
+  if (effective?.enabled && effective.max_sessions > 0) {
+    limitStatus = t("queueCapacityNoticeLimit", { limit: effective.max_sessions });
+  }
+
+  return (
+    <ComposerWarning data-testid="queue-capacity-notice">
+      <ComposerWarningRow icon={IconClock}>
+        <span className="min-w-0 flex-1 break-words text-xs font-medium">
+          {[t("queueCapacityNoticeReason"), limitStatus, deliveryHint].filter(Boolean).join(" ")}
+        </span>
+      </ComposerWarningRow>
+    </ComposerWarning>
+  );
+}
+
 type QueueChipProps = {
   count: number;
   isFull: boolean;
   previewText: string;
   onToggle: () => void;
 };
-
-function chipPalette(isFull: boolean): string {
-  if (isFull) {
-    return "text-amber-600 dark:text-amber-400 border-amber-500/60 hover:bg-amber-500/10";
-  }
-  return "text-muted-foreground border-muted-foreground/40 hover:text-foreground hover:border-muted-foreground/60";
-}
 
 function QueueChip({ count, isFull, previewText, onToggle }: QueueChipProps) {
   const { t } = useTranslation();
@@ -521,13 +616,12 @@ function QueueChip({ count, isFull, previewText, onToggle }: QueueChipProps) {
       aria-label={t("chat:queueChipExpand", { count })}
       onClick={onToggle}
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5",
-        "text-[11px] font-medium cursor-pointer transition-colors",
-        "[@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3",
-        chipPalette(isFull),
+        COMPOSER_STATUS_ACTION_CLASS,
+        isFull &&
+          "text-amber-600 hover:text-amber-600 dark:text-amber-400 dark:hover:text-amber-400",
       )}
     >
-      <IconLayoutList className="h-3 w-3" />
+      <IconLayoutList />
       <span>{t("chat:queuedCount", { count })}</span>
       {isFull && <span className="opacity-80">{t("chat:queueFullSuffix")}</span>}
     </button>
@@ -544,6 +638,7 @@ function QueueChip({ count, isFull, previewText, onToggle }: QueueChipProps) {
 }
 
 type QueuePanelProps = {
+  autoDeliveryBlocked: boolean;
   entries: QueuedMessage[];
   count: number;
   max: number;
@@ -686,6 +781,7 @@ function QueuePanelEntry({
 
 // eslint-disable-next-line max-lines-per-function -- the panel keeps responsive drag, edit, and status composition together.
 function QueuePanel({
+  autoDeliveryBlocked,
   entries,
   count,
   max,
@@ -777,7 +873,7 @@ function QueuePanel({
                 canDrag={canReorder}
                 showDragHandle={entries.length > 1}
                 isDragging={activeId === entry.id}
-                sendNowDisabled={isLoading || cancellationPending}
+                sendNowDisabled={isLoading || cancellationPending || autoDeliveryBlocked}
                 onSave={onSave}
                 onRemove={() => onRemove(entry.id)}
                 onMerge={() => onMerge(entry.id)}

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect } from "../../fixtures/test-base";
+import { openAllDiskUsage } from "../../helpers/storage-maintenance";
 
 async function runStorageAnalysis(page: Page): Promise<void> {
   const responsePromise = page.waitForResponse(
@@ -38,10 +39,13 @@ test.describe("System storage database footprint", () => {
     const backupDirectory = path.join(backend.tmpDir, "backups");
     const firstBackup = path.join(backupDirectory, "e2e-manual.db");
     const secondBackup = path.join(backupDirectory, "e2e-second.db");
+    // The backend is shared by every test in this worker, so earlier specs can leave backups here.
+    fs.rmSync(backupDirectory, { recursive: true, force: true });
     fs.mkdirSync(backupDirectory, { recursive: true });
     fs.writeFileSync(firstBackup, "first database snapshot");
 
     await testPage.goto("/settings/system/storage");
+    await openAllDiskUsage(testPage);
     await runStorageAnalysis(testPage);
 
     const firstOverview = await testPage.evaluate(async () => {

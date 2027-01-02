@@ -15,6 +15,7 @@ import (
 	"github.com/kandev/kandev/internal/office/shared"
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 	taskservice "github.com/kandev/kandev/internal/task/service"
+	"github.com/kandev/kandev/internal/task/statussummary"
 
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -89,6 +90,7 @@ func RegisterRoutes(api *gin.RouterGroup, svc *DashboardService, labelRepo label
 	h := NewHandler(svc, labelRepo, gitMgr, handoff, guard, log)
 
 	api.GET("/meta", h.getMeta)
+	api.GET("/workspaces/aggregate", h.getWorkspacesAggregate)
 	api.GET("/workspaces/:wsId/dashboard", h.getDashboard)
 	api.GET("/workspaces/:wsId/live-runs", h.getLiveRuns)
 	api.GET("/workspaces/:wsId/agent-summaries", h.getAgentSummaries)
@@ -124,16 +126,6 @@ func RegisterRoutes(api *gin.RouterGroup, svc *DashboardService, labelRepo label
 	api.POST("/workspaces/:wsId/git/pull", h.gitPull)
 	api.POST("/workspaces/:wsId/git/push", h.gitPush)
 	api.GET("/workspaces/:wsId/git/status", h.gitStatus)
-
-	// Provider routing endpoints (office-provider-routing).
-	api.GET("/workspaces/:wsId/routing", h.getWorkspaceRouting)
-	api.PUT("/workspaces/:wsId/routing", h.updateWorkspaceRouting)
-	api.PUT("/workspaces/:wsId/routing/author-exclusion", h.updateSeatAuthorExclusion)
-	api.POST("/workspaces/:wsId/routing/retry", h.retryWorkspaceProvider)
-	api.GET("/workspaces/:wsId/routing/health", h.listWorkspaceRoutingHealth)
-	api.GET("/workspaces/:wsId/routing/preview", h.getWorkspaceRoutingPreview)
-	api.GET("/runs/:id/attempts", h.listRunAttempts)
-	api.GET("/agents/:id/route", h.getAgentRoute)
 
 	registerLoopHealthRoutes(api, h)
 }
@@ -292,7 +284,7 @@ func (h *Handler) getAgentRunDetail(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "agent id and run id required"})
 		return
 	}
-	resp, err := GetRunDetail(c.Request.Context(), h.runDetail, agentID, runID)
+	resp, err := getRunDetail(c.Request.Context(), h.runDetail, agentID, runID)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrRunNotFound), errors.Is(err, ErrRunAgentMismatch):
@@ -343,9 +335,11 @@ func (h *Handler) searchTasks(c *gin.Context) {
 		return
 	}
 
+	summaries := h.taskStatusSummaries(c.Request.Context(), taskRowIDs(results))
 	tasks := make([]*TaskSearchResultDTO, len(results))
 	for i, r := range results {
 		tasks[i] = &TaskSearchResultDTO{
+			StatusSummary:          summaries[r.ID],
 			ID:                     r.ID,
 			WorkspaceID:            r.WorkspaceID,
 			Identifier:             r.Identifier,
@@ -407,7 +401,7 @@ func (h *Handler) listTasks(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	dtos := h.attachLabelsToTasks(ctx, tasks)
+	dtos := h.taskListDTOs(ctx, tasks)
 	c.JSON(http.StatusOK, TaskListResponse{Tasks: dtos})
 }
 
@@ -464,7 +458,7 @@ func (h *Handler) listTasksFiltered(c *gin.Context, wsID string) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	dtos := h.attachLabelsToTasks(ctx, page.Tasks)
+	dtos := h.taskListDTOs(ctx, page.Tasks)
 	c.JSON(http.StatusOK, gin.H{
 		"tasks":       dtos,
 		"next_cursor": page.NextCursor,
@@ -472,22 +466,40 @@ func (h *Handler) listTasksFiltered(c *gin.Context, wsID string) {
 	})
 }
 
-// attachLabelsToTasks runs a single batched ListLabelsForTasks call for
-// the supplied rows and projects them into TaskDTOs.
-func (h *Handler) attachLabelsToTasks(ctx context.Context, tasks []*sqlite.TaskRow) []*TaskDTO {
-	labelMap := map[string][]*sqlite.Label{}
-	if h.labels != nil && len(tasks) > 0 {
-		taskIDs := make([]string, len(tasks))
-		for i, t := range tasks {
-			taskIDs[i] = t.ID
-		}
-		labelMap, _ = h.labels.ListLabelsForTasks(ctx, taskIDs)
+// taskListDTOs combines task rows with their batched list projections.
+func (h *Handler) taskListDTOs(ctx context.Context, tasks []*sqlite.TaskRow) []*TaskDTO {
+	ids := taskRowIDs(tasks)
+	var labelMap map[string][]*sqlite.Label
+	if h.labels != nil && len(ids) > 0 {
+		labelMap, _ = h.labels.ListLabelsForTasks(ctx, ids)
 	}
+	summaries := h.taskStatusSummaries(ctx, ids)
 	dtos := make([]*TaskDTO, len(tasks))
 	for i, t := range tasks {
 		dtos[i] = taskRowToDTO(t, labelMap[t.ID])
+		dtos[i].StatusSummary = summaries[t.ID]
 	}
 	return dtos
+}
+
+func taskRowIDs(tasks []*sqlite.TaskRow) []string {
+	ids := make([]string, len(tasks))
+	for i, task := range tasks {
+		ids[i] = task.ID
+	}
+	return ids
+}
+
+func (h *Handler) taskStatusSummaries(ctx context.Context, ids []string) map[string]*statussummary.TaskStatusSummary {
+	if h.svc.taskStatusSummaries == nil || len(ids) == 0 {
+		return nil
+	}
+	summaries, err := h.svc.taskStatusSummaries.LoadTaskStatusSummaries(ctx, ids)
+	if err != nil {
+		h.logger.Warn("load Office task activity", zap.Error(err))
+		return nil
+	}
+	return summaries
 }
 
 const errTaskNotFound = "task not found"
@@ -529,6 +541,9 @@ func (h *Handler) getTask(c *gin.Context) {
 	dto := taskRowToDTO(task, lbls)
 	if parts, perr := h.svc.ListAllTaskParticipants(ctx, task.ID); perr == nil {
 		dto.Reviewers, dto.Approvers = splitParticipantsByRole(parts)
+	}
+	if required, rerr := h.svc.TaskRequiresHumanApproval(ctx, task.ID); rerr == nil {
+		dto.RequiresHumanApproval = required
 	}
 	// Populate the main task's BlockedBy so the picker UI and tests can
 	// observe blocker mutations. Children's BlockedBy is set further down.
@@ -682,6 +697,10 @@ func (h *Handler) updateTask(c *gin.Context) {
 
 	taskID := c.Param("id")
 	actorAgentID := agentIDFromCtx(c)
+	if actorAgentID != "" && (req.Status != "" || req.ParentID != nil) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "use kandev task update for agent status and parent changes"})
+		return
+	}
 
 	moved, ok := h.applyTaskMutations(c, taskID, actorAgentID, &req)
 	if !ok {

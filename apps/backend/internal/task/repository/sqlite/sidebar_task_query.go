@@ -20,6 +20,7 @@ const (
 	sidebarGroupNone                = "none"
 	sidebarStateKey                 = "state"
 	sidebarActivitySortField        = "lastActivityAt"
+	sidebarPrioritySortField        = "priority"
 	sidebarRunningSortField         = "running"
 	sidebarRunningActivitySortField = "runningFirstActivity"
 	sidebarRepositoryKey            = "repository"
@@ -48,6 +49,7 @@ type sidebarPageRow struct {
 	wipPosition    int
 	wipTotal       int
 	subtaskCount   int
+	runningCount   int
 }
 
 type sidebarPageQueryResult struct {
@@ -201,6 +203,11 @@ func sidebarTaskCandidateSQL(
 	if err != nil {
 		return "", nil, err
 	}
+	if query.SearchQuery != "" {
+		searchSQL, searchArgs := sidebarTaskSearchCondition(driver, query.SearchQuery)
+		scopeSQL += " AND " + searchSQL
+		scopeArgs = append(scopeArgs, searchArgs...)
+	}
 	filterSQL, filterArgs, err := sidebarFilterSQL(driver, projectionFilters, false)
 	if err != nil {
 		return "", nil, err
@@ -314,7 +321,7 @@ func scanSidebarPageRows(rows *sql.Rows) (sidebarPageQueryResult, error) {
 		var row sidebarPageRow
 		if err := rows.Scan(&row.taskID, &row.groupKey, &row.groupLabel, &row.workflowName, &row.stepName, &row.stepColor,
 			&row.parentID, &row.parentTitle, &row.groupCount, &row.depth, &row.continuesGroup,
-			&row.wipPosition, &row.wipTotal, &row.subtaskCount,
+			&row.wipPosition, &row.wipTotal, &row.subtaskCount, &row.runningCount,
 			&result.totalTasks, &result.totalVisible, &result.totalGroups, &result.page); err != nil {
 			return sidebarPageQueryResult{}, fmt.Errorf("scan sidebar task row: %w", err)
 		}
@@ -407,6 +414,7 @@ func buildSidebarTaskPageResult(
 				GroupLabel: row.groupLabel, WorkflowName: row.workflowName, StepName: row.stepName,
 				StepColor: row.stepColor, ParentID: row.parentID, ParentTitle: row.parentTitle, Depth: row.depth,
 				WIPQueuePosition: row.wipPosition, WIPQueueTotal: row.wipTotal, SubtaskCount: row.subtaskCount,
+				RunningSubtaskCount: row.runningCount,
 			})
 		}
 	}

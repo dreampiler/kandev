@@ -1,5 +1,6 @@
 import { test, expect } from "../../fixtures/test-base";
-import { injectLatency } from "../../helpers/causal-waits";
+import { dwell, injectLatency } from "../../helpers/causal-waits";
+import { openProfileRow } from "../../helpers/agent-profile-page";
 
 test.describe("Mobile agent profile config selector", () => {
   test("changes a dynamic profile config option", async ({ testPage, apiClient, backend }) => {
@@ -33,7 +34,9 @@ test.describe("Mobile agent profile config selector", () => {
     });
 
     try {
+      let resolveRequestCount = 0;
       await testPage.route("**/api/v1/agent-models/mock-agent/resolve", async (route) => {
+        resolveRequestCount += 1;
         const request = route.request().postDataJSON() as { model?: string };
         if (request.model === "mock-smart") {
           await injectLatency(
@@ -46,15 +49,30 @@ test.describe("Mobile agent profile config selector", () => {
       await testPage.goto(`/settings/agents/${agent.name}/profiles/${profile.id}`);
       const selector = testPage.getByTestId("model-config-trigger");
       await expect(selector).toBeVisible({ timeout: 15_000 });
+      const selectorBox = await selector.boundingBox();
+      expect(selectorBox?.height ?? 0).toBeGreaterThanOrEqual(44);
       await expect(testPage.getByTestId("model-config-resolution-loading")).toBeHidden({
         timeout: 15_000,
       });
       await expect(testPage.getByTestId("profile-refresh-capabilities")).toBeEnabled({
         timeout: 15_000,
       });
+      await dwell(
+        testPage,
+        500,
+        "negative-assertion",
+        "initial mobile profile resolve must settle",
+      );
+      const initialResolveCount = resolveRequestCount;
       await selector.tap();
       await testPage.getByRole("option", { name: /Mock Smart/ }).tap();
       await expect(testPage.getByTestId("model-config-options-loading")).toBeVisible();
+      await expect(selector).toHaveAttribute("aria-busy", "true");
+      await expect(selector).toHaveAttribute("data-loading", "true");
+      const inlineLoading = selector.getByTestId("model-config-resolution-loading");
+      await expect(inlineLoading).toBeVisible();
+      await expect(inlineLoading.locator("svg.tabler-icon-loader")).toBeVisible();
+      await expect(inlineLoading.getByText("Loading options…", { exact: true })).toBeHidden();
       const selectedModelRow = testPage.getByTestId("model-config-selected-row");
       await expect(selectedModelRow.locator("svg.tabler-icon-loader")).toBeVisible();
       await expect(selectedModelRow.locator("svg.tabler-icon-check.absolute")).toHaveCount(0);
@@ -68,10 +86,28 @@ test.describe("Mobile agent profile config selector", () => {
       await expect(testPage.getByTestId("model-config-resolution-loading")).toBeHidden({
         timeout: 15_000,
       });
+      expect(await selector.getAttribute("aria-busy")).toBeNull();
+      expect(await selector.getAttribute("data-loading")).toBeNull();
       await expect(testPage.getByTestId("model-config-options-loading")).toHaveCount(0);
       await expect(selectedModelRow.locator("svg.tabler-icon-loader")).toHaveCount(0);
       await expect(selectedModelRow.locator("svg.tabler-icon-check.absolute")).toBeVisible();
       await expect(selector).toContainText("Mock Smart", { timeout: 10_000 });
+      await dwell(testPage, 500, "negative-assertion", "mobile model switch resolve must settle");
+      const smartResolveCount = resolveRequestCount;
+      expect(smartResolveCount).toBeGreaterThan(initialResolveCount);
+
+      // Cached returns must not issue another resolve request.
+      await testPage.getByRole("option", { name: /Mock Fast/ }).tap();
+      await expect(selector).toContainText("Mock Fast", { timeout: 10_000 });
+      await expect(testPage.getByTestId("model-config-resolution-loading")).toBeHidden();
+      await dwell(testPage, 500, "negative-assertion", "cached Fast return must not probe again");
+      expect(resolveRequestCount).toBe(smartResolveCount);
+      await testPage.getByRole("option", { name: /Mock Smart/ }).tap();
+      await expect(selector).toContainText("Mock Smart", { timeout: 10_000 });
+      await expect(testPage.getByTestId("model-config-resolution-loading")).toBeHidden();
+      await dwell(testPage, 500, "negative-assertion", "cached Smart return must not probe again");
+      expect(resolveRequestCount).toBe(smartResolveCount);
+
       const effortTrigger = testPage.getByTestId("config-option-trigger-effort");
       await expect(effortTrigger).toBeVisible();
       await effortTrigger.tap();
@@ -80,6 +116,8 @@ test.describe("Mobile agent profile config selector", () => {
       });
       await testPage.getByRole("button", { name: "Max", exact: true }).tap();
       await expect(selector).toHaveText("Mock Smart / Max");
+      await dwell(testPage, 500, "negative-assertion", "mobile option edits must not probe again");
+      expect(resolveRequestCount).toBe(smartResolveCount);
     } finally {
       await apiClient.deleteAgentProfile(profile.id, true);
     }
@@ -101,26 +139,24 @@ test.describe("Mobile agent profile config selector", () => {
       await testPage.goto(`/settings/agents/${agent.name}/profiles/${profile.id}`);
 
       const prefixInput = testPage.getByTestId("command-prefix-input");
-      const advancedTrigger = testPage.getByTestId("profile-advanced-options-trigger");
-      await expect(advancedTrigger).toBeVisible({ timeout: 15_000 });
-      await expect(prefixInput).toBeHidden();
-      await advancedTrigger.tap();
+      await expect(prefixInput).toBeHidden({ timeout: 15_000 });
+      await openProfileRow(testPage, "profile-command-prefix-row", { touch: true });
       await expect(prefixInput).toBeVisible({ timeout: 15_000 });
       await prefixInput.fill("greywall --");
 
       const saveButton = testPage.getByRole("button", { name: /^Save( changes)?$/i }).first();
       await expect(saveButton).toBeEnabled({ timeout: 10_000 });
       await saveButton.click();
-      await expect(testPage.getByText(/unsaved changes/i)).toBeHidden({ timeout: 15_000 });
+      await expect(testPage.getByText(/unsaved changes/i)).toHaveCount(0, { timeout: 15_000 });
 
       // Reload — the saved prefix must still be there.
       await testPage.reload();
       const prefixInputAfterReload = testPage.getByTestId("command-prefix-input");
-      await expect(testPage.getByTestId("profile-advanced-options-trigger")).toBeVisible({
+      await expect(testPage.getByTestId("profile-command-prefix-row")).toBeVisible({
         timeout: 15_000,
       });
       await expect(prefixInputAfterReload).toBeHidden();
-      await testPage.getByTestId("profile-advanced-options-trigger").tap();
+      await openProfileRow(testPage, "profile-command-prefix-row", { touch: true });
       await expect(prefixInputAfterReload).toHaveValue("greywall --", {
         timeout: 15_000,
       });
@@ -136,14 +172,14 @@ test.describe("Mobile agent profile config selector", () => {
         .first();
       await expect(saveButtonAfterClear).toBeEnabled({ timeout: 10_000 });
       await saveButtonAfterClear.click();
-      await expect(testPage.getByText(/unsaved changes/i)).toBeHidden({ timeout: 15_000 });
+      await expect(testPage.getByText(/unsaved changes/i)).toHaveCount(0, { timeout: 15_000 });
 
       await testPage.reload();
       const prefixInputAfterClear = testPage.getByTestId("command-prefix-input");
-      await expect(testPage.getByTestId("profile-advanced-options-trigger")).toBeVisible({
+      await expect(testPage.getByTestId("profile-command-prefix-row")).toBeVisible({
         timeout: 15_000,
       });
-      await testPage.getByTestId("profile-advanced-options-trigger").tap();
+      await openProfileRow(testPage, "profile-command-prefix-row", { touch: true });
       await expect(prefixInputAfterClear).toHaveValue("", {
         timeout: 15_000,
       });

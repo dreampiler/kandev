@@ -1,12 +1,14 @@
 import { expect } from "@playwright/test";
 import { test } from "../../fixtures/test-base";
+import { agentsPageMenuTrigger, openRuntimeUpdates } from "../../helpers/agents-settings-menus";
 import {
+  checkBulkPreviewGroupRecovery,
   checkBulkPreviewRecovery,
   expectBulkManager,
   installBulkRuntimeFixture,
 } from "./agent-runtime-bulk-update-helpers";
 
-// @covers AC-AGENTS-RUNTIME-MANAGER-002.4, AC-AGENTS-RUNTIME-MANAGER-003.4
+// @covers AC-AGENTS-RUNTIME-MANAGER-002.4, AC-AGENTS-RUNTIME-MANAGER-003.4, AC-AGENTS-CODEX-SETTINGS-001.3
 test("failed checks explain the cause and retry without installing updates", async ({
   testPage,
   prCapture,
@@ -18,12 +20,21 @@ test("failed checks explain the cause and retry without installing updates", asy
   );
 });
 
+// @covers AC-AGENTS-RUNTIME-MANAGER-002.4, AC-AGENTS-CODEX-SETTINGS-001.3
+test("multiple failed checks share one group retry", async ({ testPage, prCapture }) => {
+  await checkBulkPreviewGroupRecovery(testPage, false, () =>
+    prCapture.screenshot("runtime-update-manager-group-failures-desktop", {
+      caption: "Runtime manager with two preview failures and one group retry",
+    }),
+  );
+});
+
 // @covers AC-AGENTS-RUNTIME-MANAGER-003.1, AC-AGENTS-RUNTIME-MANAGER-003.2
 test("bulk manager reviews exact targets and approves only the selection", async ({ testPage }) => {
   const runtime = await installBulkRuntimeFixture(testPage);
   await testPage.goto("/settings/agents");
-  await expect(testPage.getByTestId("runtime-updates-button")).toBeVisible();
-  await testPage.getByTestId("runtime-updates-button").click();
+  await expect(agentsPageMenuTrigger(testPage)).toBeVisible();
+  await openRuntimeUpdates(testPage);
   await expectBulkManager(testPage, false);
   const approve = testPage.getByTestId("runtime-bulk-approve");
   await expect(approve).toContainText("Update all (2)");
@@ -45,7 +56,7 @@ test("bulk manager reviews exact targets and approves only the selection", async
 test("partial admission failure retries only the failed target once", async ({ testPage }) => {
   const runtime = await installBulkRuntimeFixture(testPage);
   await testPage.goto("/settings/agents");
-  await testPage.getByTestId("runtime-updates-button").click();
+  await openRuntimeUpdates(testPage);
   await expectBulkManager(testPage, false);
 
   await testPage.getByTestId("runtime-bulk-approve").click();

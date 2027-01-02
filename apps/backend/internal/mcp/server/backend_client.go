@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
 	mcporigin "github.com/kandev/kandev/internal/mcp/origin"
+	p "github.com/kandev/kandev/internal/mcp/profile"
 	ws "github.com/kandev/kandev/pkg/websocket"
 	"go.uber.org/zap"
 )
@@ -184,7 +186,7 @@ func (c *ChannelBackendClient) FailRequest(requestID string, err error) {
 	c.completeRequest(requestID, backendResponse{err: err})
 }
 
-// FailStreamRequests releases requests delivered by one disconnected stream.
+// FailStreamRequests releases requests owned by one disconnected stream.
 func (c *ChannelBackendClient) FailStreamRequests(streamID string, err error) {
 	c.pendingMu.Lock()
 	failed := make([]*pendingRequest, 0)
@@ -229,8 +231,21 @@ func (c *ChannelBackendClient) RequestPayload(ctx context.Context, action string
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
+	if scope, present := streams.ProviderMCPScopeFromContext(ctx); present {
+		if err := scope.Validate(); err != nil {
+			return fmt.Errorf("invalid provider MCP scope: %w", err)
+		}
+		encoded, err := json.Marshal(scope)
+		if err != nil {
+			return err
+		}
+		msg.EnsureMetadata()[p.ProviderMCPScopeMetadataKey] = string(encoded)
+	}
 	if mcporigin.IsTrustedInternalCall(ctx) {
 		mcporigin.AttachTrustedInternalCall(msg)
+	}
+	if deliveryOrigin, ok := mcporigin.DeliveryOriginFromContext(ctx); ok {
+		mcporigin.AttachDeliveryOrigin(msg, deliveryOrigin)
 	}
 
 	respChan := make(chan backendResponse, 1)
@@ -253,7 +268,7 @@ func (c *ChannelBackendClient) RequestPayload(ctx context.Context, action string
 	}()
 
 	for {
-		early, err := c.publish(ctx, msg, respChan, isNoWait(ctx), start)
+		early, err := c.publish(ctx, msg, respChan, isNoWait(ctx), sessionID, start)
 		if err != nil {
 			return err
 		}
@@ -272,7 +287,7 @@ func (c *ChannelBackendClient) RequestPayload(ctx context.Context, action string
 
 // publish hands the request to a stream writer. It returns a response when the
 // call ended before publication (session reset), and nil once published.
-func (c *ChannelBackendClient) publish(ctx context.Context, msg *ws.Message, respChan chan backendResponse, noWait bool, start time.Time) (*backendResponse, error) {
+func (c *ChannelBackendClient) publish(ctx context.Context, msg *ws.Message, respChan chan backendResponse, noWait bool, sessionID string, start time.Time) (*backendResponse, error) {
 	if !c.beginPublish() {
 		return nil, fmt.Errorf("MCP backend client is closed")
 	}
@@ -300,7 +315,7 @@ func (c *ChannelBackendClient) publish(ctx context.Context, msg *ws.Message, res
 				}
 			}
 		}
-		sent, early, err := c.sendWindow(ctx, msg, respChan, snap, waits, start)
+		sent, early, err := c.sendWindow(ctx, msg, respChan, snap, waits, sessionID, start)
 		if err != nil || early != nil {
 			return early, err
 		}
@@ -313,7 +328,7 @@ func (c *ChannelBackendClient) publish(ctx context.Context, msg *ws.Message, res
 // sendWindow tries to hand msg to a stream writer for one send timeout. It
 // returns sent=false with no error when the attach epoch changed, so the
 // caller starts a new window at the next writer-ready.
-func (c *ChannelBackendClient) sendWindow(ctx context.Context, msg *ws.Message, respChan chan backendResponse, snap AttachmentSnapshot, waits bool, start time.Time) (bool, *backendResponse, error) {
+func (c *ChannelBackendClient) sendWindow(ctx context.Context, msg *ws.Message, respChan chan backendResponse, snap AttachmentSnapshot, waits bool, sessionID string, start time.Time) (bool, *backendResponse, error) {
 	timer := time.NewTimer(c.sendTimeout)
 	defer timer.Stop()
 	changeCh := snap.ChangeCh
@@ -354,6 +369,7 @@ func (c *ChannelBackendClient) sendWindow(ctx context.Context, msg *ws.Message, 
 			c.logger.Warn("timed out sending MCP request to agent stream",
 				zap.String("request_id", msg.ID),
 				zap.String("action", msg.Action),
+				zap.String("session_id", sessionID),
 				zap.Duration("duration", time.Since(start)))
 			return false, nil, fmt.Errorf("timeout sending request to agent stream")
 		}

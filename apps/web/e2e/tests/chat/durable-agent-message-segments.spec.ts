@@ -87,31 +87,35 @@ test.describe("durable agent text segments", () => {
         .toEqual(expected);
 
       const rows = await readOutputRows();
-      for (const row of rows) {
-        await expect(testPage.locator(`#msg-${row.id}`)).toBeVisible();
-      }
-      const rowOrder = await testPage.evaluate(
-        (ids) => {
-          const elements = ids.map((id) => document.getElementById(`msg-${id}`));
-          if (elements.some((element) => element === null)) return null;
-          const [before, tool, after] = elements as HTMLElement[];
-          return (
-            Boolean(before.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING) &&
-            Boolean(tool.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING)
-          );
-        },
-        rows.map((message) => message.id),
+      const selectors = rows.map((row) =>
+        row.type === "tool_call" ? `[data-activity-members~="${row.id}"]` : `#msg-${row.id}`,
       );
+      // A completed turn folds its activity: closed rows stay mounted with
+      // `hidden`, so membership and order are asserted on attachment.
+      for (const selector of selectors) {
+        await expect(testPage.locator(selector)).toBeAttached();
+      }
+      const rowOrder = await testPage.evaluate((targets) => {
+        const elements = targets.map((target) => document.querySelector(target));
+        if (elements.some((element) => element === null)) return null;
+        const [before, tool, after] = elements as HTMLElement[];
+        return (
+          Boolean(before.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+          Boolean(tool.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING)
+        );
+      }, selectors);
       expect(rowOrder).toBe(true);
     };
 
+    const finalReply = session.chat.getByText("Segment after one. Segment after two.", {
+      exact: true,
+    });
     await assertTranscript();
-    await expect(
-      session.chat.getByText("Segment after one. Segment after two.", { exact: true }),
-    ).toBeVisible();
+    await expect(finalReply).toBeVisible();
 
     await testPage.reload();
     await session.waitForLoad();
     await assertTranscript();
+    await expect(finalReply).toBeVisible();
   });
 });

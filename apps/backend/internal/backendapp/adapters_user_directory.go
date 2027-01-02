@@ -2,6 +2,8 @@ package backendapp
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 
 	"github.com/kandev/kandev/internal/task/service"
 	usermodels "github.com/kandev/kandev/internal/user/models"
@@ -58,6 +60,41 @@ func (a *userDirectoryAdapter) ListDirectory(ctx context.Context, orgID string) 
 	return out, nil
 }
 
+// LookupStatuses resolves the requested accounts from one account-list read,
+// returning only existing IDs. Status, role and organization stay internal.
+func (a *userDirectoryAdapter) LookupStatuses(
+	ctx context.Context, userIDs []string,
+) (map[string]service.UserAccountStatus, error) {
+	if len(userIDs) == 0 {
+		return map[string]service.UserAccountStatus{}, nil
+	}
+	wanted := make(map[string]struct{}, len(userIDs))
+	for _, userID := range userIDs {
+		if userID != "" {
+			wanted[userID] = struct{}{}
+		}
+	}
+	users, err := a.accounts.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]service.UserAccountStatus, len(wanted))
+	for _, user := range users {
+		if user == nil {
+			continue
+		}
+		if _, ok := wanted[user.ID]; !ok {
+			continue
+		}
+		out[user.ID] = service.UserAccountStatus{
+			Status: user.Status,
+			Role:   user.Role,
+			OrgID:  user.OrgID,
+		}
+	}
+	return out, nil
+}
+
 // LookupStatus reports whether a user exists and, if so, their status and role.
 func (a *userDirectoryAdapter) LookupStatus(ctx context.Context, userID string) (string, string, bool, error) {
 	user, err := a.accounts.GetUser(ctx, userID)
@@ -67,6 +104,22 @@ func (a *userDirectoryAdapter) LookupStatus(ctx context.Context, userID string) 
 		return "", "", false, nil //nolint:nilerr // absence is not an error on this path
 	}
 	return user.Status, user.Role, true, nil
+}
+
+// LookupAccount reads one account with a single-row lookup. A missing account
+// is ok=false; any other read failure is returned, so a database outage is never
+// reported as "user not found".
+func (a *userDirectoryAdapter) LookupAccount(
+	ctx context.Context, userID string,
+) (service.UserAccountStatus, bool, error) {
+	user, err := a.accounts.GetUser(ctx, userID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && user == nil) {
+		return service.UserAccountStatus{}, false, nil
+	}
+	if err != nil {
+		return service.UserAccountStatus{}, false, err
+	}
+	return service.UserAccountStatus{Status: user.Status, Role: user.Role, OrgID: user.OrgID}, true, nil
 }
 
 var _ service.UserDirectory = (*userDirectoryAdapter)(nil)

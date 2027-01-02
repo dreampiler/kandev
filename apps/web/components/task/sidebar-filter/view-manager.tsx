@@ -33,6 +33,11 @@ type HeaderProps = {
   deleteConfirmation?: ReactNode;
   renameRequestedViewId?: string | null;
   onRenameRequestHandled?: (viewId: string) => void;
+  draftActionsPlacement?: "inline" | "external";
+  saveAsRequestId?: number | null;
+  onSaveAsRequestHandled?: (requestId: number) => void;
+  onEditingChange?: (editing: boolean) => void;
+  extraActions?: ReactNode;
 };
 
 function useViewNaming(props: HeaderProps) {
@@ -42,6 +47,21 @@ function useViewNaming(props: HeaderProps) {
   const [editingGroup, setEditingGroup] = useState<SidebarViewDraft["group"] | null>(null);
   const activeViewId = props.activeView?.id;
   const activeViewName = props.activeView?.name;
+
+  useEffect(() => {
+    props.onEditingChange?.(mode !== "view");
+  }, [mode, props.onEditingChange]);
+
+  useEffect(() => {
+    if (props.saveAsRequestId == null) return;
+    if (props.draftOwner) {
+      setEditingViewId(props.draftOwner.baseViewId);
+      setEditingGroup(props.draftOwner.group);
+      setNameDraft("");
+      setMode("saveAs");
+    }
+    props.onSaveAsRequestHandled?.(props.saveAsRequestId);
+  }, [props.onSaveAsRequestHandled, props.saveAsRequestId, props.draftOwner]);
 
   function enterRename() {
     if (!props.activeView) return;
@@ -117,6 +137,7 @@ export function ViewHeaderRow(props: HeaderProps) {
   const { mode, nameDraft, setNameDraft, enterRename, enterSaveAs, exit, submit } =
     useViewNaming(props);
   const isEditing = mode !== "view";
+  const showActions = !props.hasDraft || props.draftActionsPlacement !== "external";
 
   if (props.deleteConfirmation && !isMobile) {
     return <div className="min-w-0 p-1">{props.deleteConfirmation}</div>;
@@ -124,9 +145,9 @@ export function ViewHeaderRow(props: HeaderProps) {
 
   return (
     <>
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex flex-1 items-center gap-2 text-xs">
-          <span className="text-muted-foreground">
+      <div className="flex items-center justify-between gap-2" data-testid="sidebar-view-header">
+        <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+          <span className="shrink-0 text-muted-foreground">
             {mode === "saveAs" ? t("task:saveAs") : t("task:view")}
           </span>
           {isEditing ? (
@@ -141,7 +162,7 @@ export function ViewHeaderRow(props: HeaderProps) {
             <NameDisplay activeView={props.activeView} hasDraft={props.hasDraft} />
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           {isEditing ? (
             <EditingActions
               mode={mode}
@@ -150,8 +171,9 @@ export function ViewHeaderRow(props: HeaderProps) {
               onCancel={exit}
             />
           ) : (
-            <ViewActions {...props} onRename={enterRename} onSaveAs={enterSaveAs} />
+            showActions && <ViewActions {...props} onRename={enterRename} onSaveAs={enterSaveAs} />
           )}
+          {!isEditing && props.extraActions}
         </div>
       </div>
       {isMobile ? props.deleteConfirmation : null}
@@ -169,7 +191,7 @@ function NameDisplay({
   const { t } = useTranslation();
   return (
     <>
-      <span className="font-medium" data-testid="sidebar-filter-active-view-name">
+      <span className="truncate font-medium" data-testid="sidebar-filter-active-view-name">
         {activeView ? sidebarViewName(activeView, t) : t("task:none")}
       </span>
       {hasDraft && (

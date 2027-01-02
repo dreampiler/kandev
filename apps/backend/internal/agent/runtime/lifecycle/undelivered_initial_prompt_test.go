@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
@@ -14,19 +15,27 @@ import (
 
 func TestUndeliveredPromptWithoutClientRetainsProof(t *testing.T) {
 	sm := NewSessionManager(newSessionTestLogger(), newTestStopCh(t))
-	err := sm.dispatchPrompt(t.Context(), &AgentExecution{ID: "execution"}, "unsent", nil, 1, false, "submission")
+	err := sm.dispatchPrompt(t.Context(), &AgentExecution{ID: "execution"}, "unsent", nil, 1, "submission")
 	var notSent *agentctl.RequestNotSentError
 	require.ErrorAs(t, err, &notSent)
 }
 
 // @covers AC-PLATFORM-UNDELIVERED-PROMPT-001.1
 func TestUndeliveredInitialPromptSettlesBeforeFailureCallback(t *testing.T) {
-	for _, callerAdmitted := range []bool{false, true} {
-		t.Run(map[bool]string{false: "runtime admission", true: "caller admission"}[callerAdmitted], func(t *testing.T) {
-			sm, execution, repo, _ := initialDeliveryPersistenceFixture(t)
+	for _, tc := range []struct {
+		name                       string
+		callerAdmitted, mcpFailure bool
+	}{
+		{"transport/runtime admission", false, false},
+		{"transport/caller admission", true, false},
+		{"MCP/runtime admission", false, true},
+		{"MCP/caller admission", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, execution, repo, mock := initialDeliveryPersistenceFixture(t)
 			id := initialPromptDeliverySubmissionID(execution)
 			callbacks := sendPromptCallbacks{deliverySubmissionID: id}
-			if callerAdmitted {
+			if tc.callerAdmitted {
 				execution.setMetadataValue(initialDeliverySubmissionIDMetadataKey, "first-message")
 				id = "prompt:first-message"
 				callbacks.deliverySubmissionID = "first-message"
@@ -41,17 +50,28 @@ func TestUndeliveredInitialPromptSettlesBeforeFailureCallback(t *testing.T) {
 				}
 			}
 			var observed models.DeliverySubmissionState
-			callbacks.onFailure = func(InitialPromptFailure) {
+			callbacks.onAdmissionRejected = func(InitialPromptFailure) { t.Error("preparation failure must reach lifecycle failure handling") }
+			callbacks.onFailure = func(failure InitialPromptFailure) {
+				var unsent *agentctl.RequestNotSentError
+				require.ErrorAs(t, failure.Err, &unsent)
+				require.Equal(t, execution.ID, failure.ExecutionID)
+				require.NotContains(t, mock.getActionLog(), "agent.prompt")
 				row, err := repo.GetAgentDeliverySubmission(t.Context(), id)
 				require.NoError(t, err)
 				observed = row.State
 			}
-			sm.beforePromptDispatchHook = func() {
-				execution.agentctlLifecycleMu.Lock()
-				execution.detachAgentctlClient()
-				execution.agentctlLifecycleMu.Unlock()
+			if tc.mcpFailure {
+				sm.preparePromptMCP = func(context.Context, *AgentExecution) error { return errors.New("MCP selection storage unavailable") }
+			} else {
+				sm.beforePromptDispatchHook = func() {
+					execution.agentctlLifecycleMu.Lock()
+					execution.detachAgentctlClient()
+					execution.agentctlLifecycleMu.Unlock()
+				}
 			}
-			_, err := sm.sendPrompt(t.Context(), execution, "initial instruction", false, nil, true, callbacks, false)
+			_, err := sm.sendPrompt(
+				t.Context(), execution, "initial instruction", false, nil, true, callbacks,
+			)
 			require.Error(t, err)
 			require.Equal(t, models.DeliverySubmissionFailed, observed)
 			row, err := repo.GetAgentDeliverySubmission(t.Context(), id)
@@ -84,7 +104,9 @@ func TestUndeliveredInitialPromptPreservesUncertainOrChangedReservation(t *testi
 					return mock.defaultHandler(message)
 				}
 			}
-			_, err := sm.sendPrompt(t.Context(), execution, "initial instruction", false, nil, true, sendPromptCallbacks{deliverySubmissionID: id}, false)
+			_, err := sm.sendPrompt(
+				t.Context(), execution, "initial instruction", false, nil, true, sendPromptCallbacks{deliverySubmissionID: id},
+			)
 			require.Error(t, err)
 			row, err := repo.GetAgentDeliverySubmission(t.Context(), id)
 			require.NoError(t, err)

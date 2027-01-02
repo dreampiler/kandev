@@ -2,10 +2,11 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/kandev/kandev/internal/agent/mcpconfig"
 	"strings"
 
+	"github.com/kandev/kandev/internal/agent/mcpconfig"
 	"github.com/kandev/kandev/internal/common/constants"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/orchestrator"
@@ -101,6 +102,7 @@ type wsCreateTaskRequest struct {
 	ExecutionGrade         string                                `json:"execution_grade,omitempty"`
 	State                  *v1.TaskState                         `json:"state,omitempty"`
 	Repositories           []httpTaskRepositoryInput             `json:"repositories,omitempty"`
+	WorkspaceSources       *[]json.RawMessage                    `json:"workspace_sources,omitempty"`
 	Position               int                                   `json:"position,omitempty"`
 	Metadata               map[string]interface{}                `json:"metadata,omitempty"`
 	MCPServerIDs           []string                              `json:"mcp_server_ids,omitempty"`
@@ -133,6 +135,17 @@ func (h *TaskHandlers) wsCreateTask(ctx context.Context, msg *ws.Message) (*ws.M
 	if req.StartAgent && req.AgentProfileID == "" {
 		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, "agent_profile_id is required to start agent", nil)
 	}
+	var workspaceSources *[]service.WorkspaceSourceInput
+	if req.WorkspaceSources != nil {
+		if len(req.Repositories) > 0 {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, "workspace_sources cannot be combined with repositories", nil)
+		}
+		parsed, parseErr := parseHTTPWorkspaceSources(*req.WorkspaceSources)
+		if parseErr != nil {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, parseErr.Error(), nil)
+		}
+		workspaceSources = &parsed
+	}
 
 	// Convert repositories
 	var repos []dto.TaskRepositoryInput
@@ -158,6 +171,8 @@ func (h *TaskHandlers) wsCreateTask(ctx context.Context, msg *ws.Message) (*ws.M
 			ProviderRepoID:  r.ProviderRepoID,
 			ProviderOwner:   r.ProviderOwner,
 			ProviderName:    r.ProviderName,
+			CheckoutSource:  r.CheckoutSource,
+			ExpectedOrigin:  r.ExpectedOrigin,
 		})
 	}
 
@@ -190,6 +205,22 @@ func (h *TaskHandlers) wsCreateTask(ctx context.Context, msg *ws.Message) (*ws.M
 		}
 	}
 
+	if req.Metadata != nil {
+		delete(req.Metadata, OfficeTaskApprovalMetadataKey)
+	}
+	metadata, approvalErr := h.applyOfficeTaskApprovalDefault(ctx, req.WorkspaceID, req.Metadata)
+	if approvalErr != nil {
+		h.logger.Error("failed to read task completion approval policy", zap.Error(approvalErr))
+		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "Failed to create task", nil)
+	}
+	if req.StartAgent {
+		if blocked := h.checkCreateStartReadiness(
+			ctx, req.WorkspaceID, req.WorkflowID, req.AgentProfileID,
+			req.ExecutorProfileID, req.ExecutorID, req.WorkflowAgentOverrides,
+		); blocked != nil {
+			return agentReadinessBlockedWS(msg, blocked)
+		}
+	}
 	result, err := h.service.CreateTask(ctx, &service.CreateTaskRequest{
 		WorkspaceID:                 req.WorkspaceID,
 		WorkflowID:                  req.WorkflowID,
@@ -204,8 +235,9 @@ func (h *TaskHandlers) wsCreateTask(ctx context.Context, msg *ws.Message) (*ws.M
 		ExecutionGrade:              req.ExecutionGrade,
 		State:                       req.State,
 		Repositories:                convertTaskRepositories(req.Repositories != nil, repos),
+		WorkspaceSources:            workspaceSources,
 		Position:                    req.Position,
-		Metadata:                    req.Metadata,
+		Metadata:                    metadata,
 		MCPServerIDs:                req.MCPServerIDs,
 		BuiltinMCPPreferences:       req.BuiltinMCPPreferences,
 		DeferredLaunch:              deferredLaunch,
@@ -223,6 +255,9 @@ func (h *TaskHandlers) wsCreateTask(ctx context.Context, msg *ws.Message) (*ws.M
 		}
 		if code, ok := repositorySelectionWSCode(err); ok {
 			return ws.NewError(msg.ID, msg.Action, code, err.Error(), taskErrorDetails(err))
+		}
+		if errors.Is(err, service.ErrInvalidWorkspaceSource) || errors.Is(err, service.ErrWorkspaceSourceConflict) {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeValidation, err.Error(), taskErrorDetails(err))
 		}
 		if errors.Is(err, service.ErrWIPLimitExceeded) {
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, err.Error(), nil)
@@ -253,13 +288,15 @@ func (h *TaskHandlers) wsCreateTask(ctx context.Context, msg *ws.Message) (*ws.M
 			h.recordSuccessfulTaskCreateProfileAsync(ctx, launchResp.AgentProfileID)
 		}
 	}
+	h.recordTaskRepositoryRecentUseAsync(ctx, taskDTO.WorkspaceID, taskRepositoryIDs(taskDTO.Repositories))
 	h.recordTaskCreateLastUsed(ctx, httpCreateTaskRequest{
 		WorkspaceID:       req.WorkspaceID,
 		WorkflowID:        req.WorkflowID,
 		AgentProfileID:    req.AgentProfileID,
 		ExecutorProfileID: req.ExecutorProfileID,
 		Repositories:      req.Repositories,
-	}, repos)
+		WorkspaceSources:  req.WorkspaceSources,
+	}, repos, workspaceSources)
 	return ws.NewResponse(msg.ID, msg.Action, response)
 }
 
@@ -317,6 +354,7 @@ type wsUpdateTaskRequest struct {
 	ID             string                    `json:"id"`
 	Title          *string                   `json:"title,omitempty"`
 	Description    *string                   `json:"description,omitempty"`
+	FlagNote       *string                   `json:"flag_note,omitempty"`
 	Priority       *string                   `json:"priority,omitempty"`
 	ExecutionGrade *string                   `json:"execution_grade,omitempty"`
 	State          *v1.TaskState             `json:"state,omitempty"`
@@ -360,6 +398,8 @@ func (h *TaskHandlers) wsUpdateTask(ctx context.Context, msg *ws.Message) (*ws.M
 				ProviderRepoID:  r.ProviderRepoID,
 				ProviderOwner:   r.ProviderOwner,
 				ProviderName:    r.ProviderName,
+				CheckoutSource:  r.CheckoutSource,
+				ExpectedOrigin:  r.ExpectedOrigin,
 			})
 		}
 	}
@@ -379,6 +419,7 @@ func (h *TaskHandlers) wsUpdateTask(ctx context.Context, msg *ws.Message) (*ws.M
 	task, err := h.service.UpdateTaskAsHuman(ctx, req.ID, &service.UpdateTaskRequest{
 		Title:          title,
 		Description:    description,
+		FlagNote:       req.FlagNote,
 		Priority:       req.Priority,
 		ExecutionGrade: req.ExecutionGrade,
 		State:          req.State,
@@ -449,6 +490,14 @@ func (h *TaskHandlers) wsDeleteTask(ctx context.Context, msg *ws.Message) (*ws.M
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, "task deletion preview is no longer current", nil)
 		case errors.Is(err, service.ErrForbidden):
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "Task not found", nil)
+		case errors.As(err, new(*service.TaskDeleteChildWorkspaceConflictError)):
+			if taskDeleteChildConflictHasCompensationErrors(err) {
+				h.logger.Warn("task delete conflict compensation failed",
+					zap.String("task_id", req.ID), zap.Bool("cascade", req.Cascade), zap.Error(err))
+			}
+			details, _ := taskDeleteChildConflictDetails(err)
+			message, _ := taskDeleteChildConflictMessage(err)
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, message, details)
 		case errors.Is(err, repoerrors.ErrTaskNotFound):
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "Task not found", nil)
 		case errors.Is(err, service.ErrKubernetesAdminRequired):
@@ -464,7 +513,8 @@ func (h *TaskHandlers) wsDeleteTask(ctx context.Context, msg *ws.Message) (*ws.M
 				dependencyKeyTaskID: req.ID,
 			})
 		default:
-			h.logger.Error("failed to delete task", zap.Error(err))
+			h.logger.Error("failed to delete task",
+				zap.String("task_id", req.ID), zap.Bool("cascade", req.Cascade), zap.Error(err))
 			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "failed to delete task", nil)
 		}
 	}
@@ -525,6 +575,7 @@ type wsMoveTaskRequest struct {
 	Position           int                                        `json:"position"`
 	EntryOptions       *workflowmove.EntryOptions                 `json:"entry_options,omitempty"`
 	WorkflowChange     *models.WorkflowChangeRequest              `json:"workflow_change,omitempty"`
+	StepAgentProfileID *string                                    `json:"step_agent_profile_id,omitempty"`
 	CompletionOverride *service.TaskCompletionMoveOverrideRequest `json:"completion_override,omitempty"`
 }
 
@@ -554,6 +605,7 @@ func (h *TaskHandlers) wsMoveTask(ctx context.Context, msg *ws.Message) (*ws.Mes
 			StepHistoryActor:          wfmodels.StepTransitionActorHuman,
 			EntryOptions:              req.EntryOptions,
 			WorkflowChange:            req.WorkflowChange,
+			StepAgentProfileID:        req.StepAgentProfileID,
 			CompletionOverride:        req.CompletionOverride,
 		},
 	)
@@ -581,10 +633,11 @@ func (h *TaskHandlers) wsMoveTask(ctx context.Context, msg *ws.Message) (*ws.Mes
 	}
 
 	response := dto.MoveTaskResponse{
-		Task:                  dto.FromTask(result.Task),
-		WorkflowEntryIdentity: result.WorkflowEntryIdentity,
-		MoveID:                result.MoveID,
-		EntryOptions:          result.EntryOptions,
+		Task:                     dto.FromTask(result.Task),
+		WorkflowEntryIdentity:    result.WorkflowEntryIdentity,
+		WorkflowFocusDisposition: result.WorkflowFocusDisposition,
+		MoveID:                   result.MoveID,
+		EntryOptions:             result.EntryOptions,
 	}
 	if result.WorkflowStep != nil {
 		response.WorkflowStep = dto.FromWorkflowStep(result.WorkflowStep)

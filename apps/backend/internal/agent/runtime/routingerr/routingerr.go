@@ -56,6 +56,7 @@ const (
 	CodeResumeCorrupted             Code = "resume_corrupted"
 	CodeAgentTransportLost          Code = "agent_transport_lost"
 	CodeProviderResourceExhausted   Code = "provider_resource_exhausted"
+	CodeAgentStorageUnavailable     Code = "agent_storage_unavailable"
 	// CodeAccountBlocked is a provider account restriction. Retrying cannot
 	// recover it and repeated requests can extend it, so routing holds the
 	// failing execution profile until its owner releases it.
@@ -123,6 +124,8 @@ const (
 // Error is the classifier's normalized output. It wraps stderr/stdout in
 // RawExcerpt after sanitization + truncation.
 type Error struct {
+	// ProbeDenied is set when the executor policy prevented the probe from running.
+	ProbeDenied      error `json:"-"`
 	Keyword          *KeywordDecision
 	Code             Code
 	Class            Class
@@ -135,8 +138,7 @@ type Error struct {
 	ClassifierRule   string
 	ExitCode         *int
 	ResetHint        *time.Time
-	// ResetHintInferred marks a ResetHint derived from a clock-only notice
-	// rather than an explicit, dated provider reset time.
+	// ResetHintInferred marks a reset derived without an explicit provider date.
 	ResetHintInferred bool
 	RawExcerpt        string
 	RemediationPath   string // path to clean before retry; only set for codes that have a known remediation
@@ -147,7 +149,8 @@ type Error struct {
 func ClassForCode(code Code) Class {
 	switch code {
 	case CodeNetworkUnavailable, CodeProviderUnavailable, CodeProviderOverloaded,
-		CodeModelCapacity, CodeRateLimited, CodeAgentTransportLost, CodeProviderResourceExhausted:
+		CodeModelCapacity, CodeRateLimited, CodeAgentTransportLost, CodeProviderResourceExhausted,
+		CodeAgentStorageUnavailable:
 		return ClassTransient
 	case CodeAuthRequired, CodeMissingCredentials, CodeSubscriptionRequired,
 		CodeQuotaLimited, CodeModelUnavailable, CodeProviderNotConfigured, CodeAccountBlocked:
@@ -220,6 +223,11 @@ func inferTextResetHint(in Input, e *Error, observedAt time.Time) {
 	// Providers such as codex state the retry time only in the human notice,
 	// not in a structured field. Deriving it here lets every consumer honor it.
 	text := in.Stderr + "\n" + in.Stdout
+	if e.ClassifierRule == RuleRelativeQuotaNotice {
+		e.ResetHint = parseRelativeQuotaResetAt(text, observedAt)
+		e.ResetHintInferred = e.ResetHint != nil
+		return
+	}
 	var ok bool
 	text, ok = resetHintSourceText(in, e, text)
 	if !ok {
@@ -294,7 +302,7 @@ func classify(in Input) *Error {
 		e.RawExcerpt = excerpt
 		return applyInvariants(e)
 	}
-	if e, ok := matchProviderNeutralRules(excerpt); ok {
+	if e, ok := matchProviderNeutralRules(excerpt, in.Phase); ok {
 		e.Phase = in.Phase
 		e.ExitCode = in.ExitCode
 		e.ResetHint = in.ResetHint
@@ -500,6 +508,12 @@ func applyInvariants(e *Error) *Error {
 		// Exact Cursor retriable resource exhaustion is transient and
 		// auto-retryable against the same provider without fallback or
 		// user action.
+		e.AutoRetryable = true
+		e.FallbackAllowed = false
+		e.UserAction = false
+	case CodeAgentStorageUnavailable:
+		// A recognized OpenCode storage failure recovers in the same runtime.
+		// Other providers and dynamic fallback candidates cannot serve it.
 		e.AutoRetryable = true
 		e.FallbackAllowed = false
 		e.UserAction = false

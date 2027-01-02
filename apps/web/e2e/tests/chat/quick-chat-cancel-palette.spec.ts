@@ -18,6 +18,7 @@ import {
 
 import type { ApiClient } from "../../helpers/api-client";
 import { waitForAgentMessage, waitForSessionDone } from "../../helpers/session";
+import { SessionPage } from "../../pages/session-page";
 
 async function openSettledQuickChat(page: Page, apiClient: ApiClient, navigateHome = true) {
   const dialog = await openQuickChatSetup(page, navigateHome);
@@ -55,8 +56,6 @@ test.describe("Quick Chat cancellation palette and composer", () => {
 
   test.beforeAll(async ({ backend }) => {
     await backend.restart({
-      KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF: "true",
-      KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING: "true",
       KANDEV_E2E_CANCEL_HOLD_DURATION: "8s",
       // The cancel-hold mock waits eight seconds before it acknowledges cancellation.
       KANDEV_E2E_PROMPT_CANCEL_JOIN_TIMEOUT: "12s",
@@ -79,7 +78,7 @@ test.describe("Quick Chat cancellation palette and composer", () => {
     const acceptanceMarker = "Quick Chat composer cancellation accepted";
     await sendQuickChatMessage(quickChat, testPage, `/e2e:cancel-hold ${acceptanceMarker}`);
     await waitForAgentMessage(apiClient, quickSessionId, acceptanceMarker, 30_000);
-    expect(await waitForActiveQuickChatSupportsSteering(testPage)).toBe(quickSessionId);
+    expect(await waitForActiveQuickChatSupportsSteering(testPage, false)).toBe(quickSessionId);
     await waitForActiveQuickChatForegroundActivity(testPage, "generating");
     const editor = quickChat.locator('.tiptap.ProseMirror[contenteditable="true"]:visible');
     await expect(editor).toHaveText("");
@@ -94,12 +93,11 @@ test.describe("Quick Chat cancellation palette and composer", () => {
     await expect(cancel).not.toBeVisible({ timeout: 15_000 });
   });
 
-  test("cancels Quick Chat while detached background work runs", async ({
+  test("keeps Quick Chat promptable without turn cancellation while detached work runs", async ({
     testPage,
     apiClient,
   }) => {
     test.setTimeout(120_000);
-    const cancellation = await holdCancellationSettlement(testPage);
     const { dialog: quickChat, sessionId: quickSessionId } = await openSettledQuickChat(
       testPage,
       apiClient,
@@ -111,25 +109,13 @@ test.describe("Quick Chat cancellation palette and composer", () => {
       "Launching detached background work; this foreground turn is complete.",
       30_000,
     );
-    await waitForActiveQuickChatForegroundActivity(testPage, "background");
-    await expect(
-      quickChat.locator('.tiptap.ProseMirror[contenteditable="true"]:visible'),
-    ).toHaveText("");
-    await expect(quickChat.getByTestId("queue-chip")).not.toBeVisible();
-    const cancel = quickChat.getByTestId("cancel-agent-button");
-    await expect(cancel).toBeVisible();
+    await expect(testPage.getByTestId("background-work-chip")).toBeVisible({ timeout: 15_000 });
+    await waitForQuickChatDirectInput(quickChat);
+    await expect(quickChat.getByTestId("cancel-agent-button")).not.toBeVisible();
 
-    cancellation.arm(quickSessionId);
-    try {
-      await cancel.click();
-      await expect(cancel).toBeDisabled();
-    } finally {
-      cancellation.release();
-    }
-    // A fresh session advances its projection for acceptance and settlement.
-    // Finish before the detached workload's natural 60-second completion.
-    await waitForQuickChatSessionSettled(testPage, quickSessionId, 20_000, 2);
-    await expect(cancel).not.toBeVisible({ timeout: 15_000 });
+    await sendQuickChatMessage(quickChat, testPage, "/e2e:bulk:2");
+    await waitForAgentMessage(apiClient, quickSessionId, "Done. Emitted 2 messages", 30_000);
+    await expect(quickChat.getByTestId("queue-chip")).not.toBeVisible();
   });
 
   test("cancels Quick Chat and leaves the underlying task turn running", async ({
@@ -138,6 +124,7 @@ test.describe("Quick Chat cancellation palette and composer", () => {
     seedData,
   }) => {
     test.setTimeout(120_000);
+    const cancellation = await holdCancellationSettlement(testPage);
     const { session } = await seedRunningGeneratingSession(
       testPage,
       apiClient,
@@ -153,12 +140,18 @@ test.describe("Quick Chat cancellation palette and composer", () => {
       apiClient,
       false,
     );
-    const acceptanceMarker = "Quick Chat palette cancellation accepted";
-    await sendQuickChatMessage(quickChat, testPage, `/e2e:cancel-hold ${acceptanceMarker}`);
-    await waitForAgentMessage(apiClient, quickSessionId, acceptanceMarker, 30_000);
-    await expect(
-      quickChat.getByRole("status", { name: /Agent is (starting|running)/ }),
-    ).toBeVisible({ timeout: 15_000 });
+    // The cancel-hold fixture deliberately outlasts the E2E cancellation join
+    // window and can leave the session in recovery instead of accepting a follow-up.
+    await sendQuickChatMessage(quickChat, testPage, "/slow 30s");
+    await waitForAgentMessage(
+      apiClient,
+      quickSessionId,
+      "Running slow response (30s total)",
+      30_000,
+    );
+    await expect(new SessionPage(testPage).agentStatus(quickChat)).toBeVisible({
+      timeout: 15_000,
+    });
 
     const modifier = process.platform === "darwin" ? "Meta" : "Control";
     await testPage.keyboard.press(`${modifier}+k`);
@@ -167,9 +160,14 @@ test.describe("Quick Chat cancellation palette and composer", () => {
     await palette.getByRole("combobox").fill("cancel");
     const cancelOption = palette.getByRole("option").filter({ hasText: /Cancel Turn/i });
     await expect(cancelOption).toHaveCount(1);
-    await cancelOption.click();
-
-    await expect(quickChat.getByTestId("cancel-agent-button")).toBeDisabled({ timeout: 5_000 });
+    cancellation.arm(quickSessionId);
+    try {
+      await cancelOption.click();
+      await waitForQuickChatCancellationPending(testPage, quickSessionId, true);
+      await expect(quickChat.getByTestId("cancel-agent-button")).toBeDisabled({ timeout: 5_000 });
+    } finally {
+      cancellation.release();
+    }
     await waitForQuickChatSessionSettled(testPage, quickSessionId, 75_000);
     await waitForQuickChatDirectInput(quickChat);
     await sendQuickChatMessage(quickChat, testPage, "/e2e:bulk:2");

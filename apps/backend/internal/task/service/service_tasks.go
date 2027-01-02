@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/kandev/kandev/internal/system/sessioncapacity"
 	"github.com/kandev/kandev/internal/task/models"
 	taskrepo "github.com/kandev/kandev/internal/task/repository"
+	"github.com/kandev/kandev/internal/task/repository/admission"
 	"github.com/kandev/kandev/internal/task/repository/completion"
 	"github.com/kandev/kandev/internal/task/repository/hierarchy"
 	managed "github.com/kandev/kandev/internal/task/repository/managedconversation"
@@ -81,6 +83,14 @@ var ErrInvalidTaskWorkflow = errors.New("invalid task workflow")
 // aborting the whole operation.
 var ErrTaskAlreadyArchived = errors.New("task is already archived")
 
+var ErrAgentProjectsDisabled = errors.New("agent projects are disabled")
+
+var ErrAgentProjectTaskForbidden = errors.New("agent project task creation is only available through the project service")
+
+var ErrAgentProjectCoordinatorActionRequired = errors.New("project coordinators can only be archived or deleted through the project")
+
+var ErrAgentProjectWorkflowOperation = errors.New("workflow operations are unavailable for agent project tasks")
+
 // ErrAutoTitlePromptRequired is returned when auto-title creation has neither
 // a prompt nor a usable provisional title.
 var ErrAutoTitlePromptRequired = errors.New("description or title is required when auto_title is enabled")
@@ -107,7 +117,7 @@ func isPriorityOnlyTaskUpdate(req *UpdateTaskRequest) bool {
 	return req != nil &&
 		req.Priority != nil && req.ExecutionGrade == nil &&
 		req.Title == nil &&
-		req.Description == nil &&
+		req.Description == nil && req.FlagNote == nil &&
 		req.State == nil &&
 		req.WorkflowStepID == nil &&
 		req.Repositories == nil &&
@@ -170,7 +180,7 @@ type workflowStepAdmissionTaskCreator interface {
 
 // isOfficeRequest returns true if the request should create an office task.
 func isOfficeRequest(req *CreateTaskRequest) bool {
-	return req.ProjectID != "" ||
+	return req.OfficeDestination || req.ProjectID != "" ||
 		req.Origin == models.TaskOriginAgentCreated ||
 		req.Origin == models.TaskOriginRoutine ||
 		req.Origin == models.TaskOriginOnboarding
@@ -258,32 +268,54 @@ func foundOutcomeFor(task *models.Task) CreateTaskOutcome {
 // call returns, so settlement is their responsibility (see the spec's
 // "Settlement call site" section).
 func (s *Service) CreateTask(ctx context.Context, req *CreateTaskRequest) (CreateTaskResult, error) {
-	if err := s.AuthorizeWorkspaceScope(ctx, req.WorkspaceID, authz.ScopeTaskWrite); err != nil {
-		return CreateTaskResult{}, err
+	if req == nil {
+		return CreateTaskResult{}, errors.New("task create request is required")
 	}
+	if req.AutomationStartOwned && req.BuiltinMCPPreferences != nil {
+		ctx = mcpconfig.WithAutomationTaskCreation(ctx, req.AutomationStartOwner)
+	}
+	if req.AgentProjectID != "" || req.AgentProjectTier != "" || req.AgentProjectProfileID != "" || req.Origin == models.TaskOriginAgentProject {
+		return CreateTaskResult{}, ErrAgentProjectTaskForbidden
+	}
+	if req.ParentID != "" {
+		parent, err := s.tasks.GetTask(ctx, req.ParentID)
+		if err != nil {
+			return CreateTaskResult{}, fmt.Errorf("invalid parent_id: %w", err)
+		}
+		if parent.AgentProjectID != "" {
+			return CreateTaskResult{}, ErrAgentProjectTaskForbidden
+		}
+	}
+	return s.createTask(ctx, req)
+}
 
-	externalID, err := NormalizeExternalID(req.ExternalID)
-	if err != nil {
+// CreateAgentProjectTask is the only task-service entry point that admits a
+// workflow-free Agent Project coordinator or worker. The project service must
+// validate its stored policy before this method is called.
+func (s *Service) CreateAgentProjectTask(ctx context.Context, req *CreateTaskRequest) (CreateTaskResult, error) {
+	if !s.agentProjectsEnabled {
+		return CreateTaskResult{}, ErrAgentProjectsDisabled
+	}
+	if req == nil || req.AgentProjectID == "" || req.AgentProjectTier == "" || req.AgentProjectProfileID == "" || req.WorkflowID != "" || req.WorkflowStepID != "" || req.ProjectID != "" {
+		return CreateTaskResult{}, ErrAgentProjectTaskForbidden
+	}
+	if s.agentProjectTaskAuthorizer == nil {
+		return CreateTaskResult{}, ErrAgentProjectTaskForbidden
+	}
+	if err := s.agentProjectTaskAuthorizer(ctx, req); err != nil {
 		return CreateTaskResult{}, err
 	}
-	if err := refuseReservedExternalIDPrefix(externalID, req.AllowReservedExternalID); err != nil {
-		return CreateTaskResult{}, err
-	}
-	req.ExternalID = externalID
+	req.agentProjectTask = true
+	req.Origin = models.TaskOriginAgentProject
+	return s.createTask(ctx, req)
+}
 
-	if found, result, err := s.findTaskByExternalIDIfPresent(ctx, req.WorkspaceID, externalID); found {
+func (s *Service) createTask(ctx context.Context, req *CreateTaskRequest) (CreateTaskResult, error) {
+	externalID, found, result, err := s.preflightTaskCreate(ctx, req)
+	if found {
 		return result, err
 	}
-	if err := refuseReservedMetadata(req.Metadata, req.AllowReservedMetadata); err != nil {
-		return CreateTaskResult{}, err
-	}
-	if err := s.authorizeTaskExecutorSelection(ctx, &models.Task{}, req.Metadata); err != nil {
-		return CreateTaskResult{}, err
-	}
-	if err := s.validateBuiltinTaskCreation(ctx, req); err != nil {
-		return CreateTaskResult{}, err
-	}
-	if err := s.validateRequestedExecutorAdmission(ctx, req); err != nil {
+	if err != nil {
 		return CreateTaskResult{}, err
 	}
 
@@ -297,6 +329,11 @@ func (s *Service) CreateTask(ctx context.Context, req *CreateTaskRequest) (Creat
 		return CreateTaskResult{}, newPreAllocationTaskCreateError(err)
 	}
 
+	if req.RequireProjectWorkspaceValidation {
+		ctx = admission.WithProjectWorkspaceValidation(ctx, admission.ProjectWorkspaceExpectation{
+			ProjectID: req.ProjectID, WorkspaceID: req.WorkspaceID,
+		})
+	}
 	ctx = taskrepo.WithTaskCreationParentValidator(ctx, hierarchy.ValidateCreationParent)
 	insertTask := func() error { return s.createTaskWithCapacity(ctx, prepared.task) }
 	var createErr error
@@ -318,6 +355,46 @@ func (s *Service) CreateTask(ctx context.Context, req *CreateTaskRequest) (Creat
 	return s.finalizeCreatedTask(ctx, prepared, req)
 }
 
+func (s *Service) preflightTaskCreate(
+	ctx context.Context,
+	req *CreateTaskRequest,
+) (externalID string, found bool, result CreateTaskResult, err error) {
+	if err := s.AuthorizeWorkspaceScope(ctx, req.WorkspaceID, authz.ScopeTaskWrite); err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+
+	externalID, err = NormalizeExternalID(req.ExternalID)
+	if err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+	if err := refuseReservedExternalIDPrefix(externalID, req.AllowReservedExternalID); err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+	req.ExternalID = externalID
+
+	if found, result, err := s.findTaskByExternalIDIfPresent(ctx, req.WorkspaceID, externalID); found {
+		return externalID, true, result, err
+	}
+	if req.RequireProjectWorkspaceValidation {
+		if err := s.validateProjectWorkspace(ctx, req.WorkspaceID, req.ProjectID); err != nil {
+			return "", false, CreateTaskResult{}, newPreAllocationTaskCreateError(err)
+		}
+	}
+	if err := refuseReservedMetadata(req.Metadata, req.AllowReservedMetadata); err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+	if err := s.authorizeTaskExecutorSelection(ctx, &models.Task{}, req.Metadata); err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+	if err := s.validateBuiltinTaskCreation(ctx, req); err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+	if err := s.validateRequestedExecutorAdmission(ctx, req); err != nil {
+		return "", false, CreateTaskResult{}, err
+	}
+	return externalID, false, CreateTaskResult{}, nil
+}
+
 // preparedTask carries everything CreateTask resolved BEFORE inserting the
 // task row: the row itself, and the fully-resolved task-repository rows that
 // only need a TaskID stamped once the insert succeeds.
@@ -326,8 +403,9 @@ func (s *Service) CreateTask(ctx context.Context, req *CreateTaskRequest) (Creat
 // whole point: a reference that does not resolve must fail while there is
 // still no task row to strand.
 type preparedTask struct {
-	task         *models.Task
-	repositories []*models.TaskRepository
+	task                 *models.Task
+	repositories         []*models.TaskRepository
+	workspaceSourceBatch *models.WorkspaceSourceBatch
 }
 
 // prepareTaskForCreation runs create-sequence steps 4-5's non-write half:
@@ -348,6 +426,9 @@ func (s *Service) prepareTaskForCreation(ctx context.Context, req *CreateTaskReq
 		return nil, err
 	}
 	if err := s.prepareWorkspacePolicyForCreation(ctx, req); err != nil {
+		return nil, err
+	}
+	if err := normalizeWorkspaceSourcesForCreation(req); err != nil {
 		return nil, err
 	}
 
@@ -486,7 +567,99 @@ func (s *Service) resolveTaskCreationReferences(
 	if err != nil {
 		return nil, err
 	}
-	return &preparedTask{task: task, repositories: repositories}, nil
+	if err := s.validateTaskCreationCloneSources(ctx, req, repositories); err != nil {
+		return nil, err
+	}
+	if req.WorkspaceSources == nil {
+		return &preparedTask{task: task, repositories: repositories}, nil
+	}
+	batch, err := s.prepareWorkspaceSourceBatchForCreation(ctx, task, *req.WorkspaceSources, repositories)
+	if err != nil {
+		return nil, err
+	}
+	return &preparedTask{task: task, repositories: repositories, workspaceSourceBatch: batch}, nil
+}
+
+func (s *Service) validateTaskCreationCloneSources(
+	ctx context.Context,
+	req *CreateTaskRequest,
+	repositories []*models.TaskRepository,
+) error {
+	if taskCreationReusesWorkspace(req) {
+		return nil
+	}
+	hasFolders := req.WorkspaceSources != nil && slices.ContainsFunc(*req.WorkspaceSources, func(source WorkspaceSourceInput) bool {
+		return source.Kind == WorkspaceSourceFolder
+	})
+	if !hasFolders && (len(repositories) == 0 || s.executorCapabilityProber == nil) {
+		return nil
+	}
+	executorType, named, err := s.requestedTaskCreationExecutorType(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !named {
+		return nil
+	}
+	if err := validateTaskCreationWorkspaceFolders(hasFolders, executorType); err != nil {
+		return err
+	}
+	return s.validateTaskCreationRepositoryCloneSources(ctx, executorType, repositories)
+}
+
+func validateTaskCreationWorkspaceFolders(hasFolders bool, executorType string) error {
+	if !hasFolders || executorType != string(models.ExecutorTypeRemoteDocker) {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: workspace folders are not supported by remote_docker; choose the worktree or local executor, or remove workspace folders",
+		ErrInvalidWorkspaceSource,
+	)
+}
+
+func (s *Service) validateTaskCreationRepositoryCloneSources(
+	ctx context.Context,
+	executorType string,
+	repositories []*models.TaskRepository,
+) error {
+	if len(repositories) == 0 || s.executorCapabilityProber == nil || executorType == string(models.ExecutorTypeLocalDocker) ||
+		!s.executorCapabilityProber.RequiresCloneURL(executorType) {
+		return nil
+	}
+	for _, taskRepository := range repositories {
+		if taskRepository == nil || taskRepository.RepositoryID == "" {
+			return fmt.Errorf("resolve selected repository for clone-source admission")
+		}
+		repository, err := s.repoEntities.GetRepository(ctx, taskRepository.RepositoryID)
+		if err != nil {
+			return fmt.Errorf("resolve selected repository %q for clone-source admission: %w", taskRepository.RepositoryID, err)
+		}
+		if repository == nil {
+			return fmt.Errorf("%w: selected repository %q is unavailable", ErrInvalidWorkspaceSource, taskRepository.RepositoryID)
+		}
+		cloneURLFound, lookupErr := runnerRepositoryHasCloneURL(ctx, repository)
+		if lookupErr != nil {
+			// Git lookup failures are inconclusive. The executor checks again
+			// before provisioning, where it has the authoritative result.
+			continue
+		}
+		if !cloneURLFound {
+			return fmt.Errorf(
+				"%w: repository %q has no cloneable remote; add an origin remote or choose a local executor",
+				ErrInvalidWorkspaceSource,
+				repository.Name,
+			)
+		}
+	}
+	return nil
+}
+
+func taskCreationReusesWorkspace(req *CreateTaskRequest) bool {
+	mode := taskWorkspaceMode(req.Metadata)
+	if req.WorkspacePolicy != nil && strings.TrimSpace(req.WorkspacePolicy.Mode) != "" {
+		mode = strings.TrimSpace(req.WorkspacePolicy.Mode)
+	}
+	return mode == workspaceModeInheritParent || mode == workspaceModeSharedGroup
 }
 
 func (s *Service) prepareContributionDestination(ctx context.Context, req *CreateTaskRequest) error {
@@ -557,7 +730,7 @@ func (s *Service) finalizeCreatedTask(ctx context.Context, prepared *preparedTas
 		s.publishDependencyChange(ctx, task.ID, relatedID)
 	}
 
-	if err := s.persistTaskRepositoryRows(ctx, task.ID, prepared.repositories); err != nil {
+	if err := s.persistPreparedWorkspace(ctx, task.ID, prepared); err != nil {
 		return CreateTaskResult{}, s.rollbackPartialTask(ctx, task.ID, err)
 	}
 	if req.WorkspacePolicy != nil && req.WorkspacePolicy.NeedsAttachment() {
@@ -582,6 +755,7 @@ func (s *Service) finalizeCreatedTask(ctx context.Context, prepared *preparedTas
 	} else {
 		task.Repositories = repos
 	}
+	s.hydrateTaskWorkspaceFolders(ctx, task)
 
 	s.publishTaskEventWithExtra(ctx, events.TaskCreated, task, nil,
 		map[string]interface{}{
@@ -593,11 +767,26 @@ func (s *Service) finalizeCreatedTask(ctx context.Context, prepared *preparedTas
 		s.logger.Warn("failed to refresh task after feeder pull", zap.String("task_id", task.ID), zap.Error(err))
 	} else if refreshed != nil {
 		refreshed.Repositories = task.Repositories
+		refreshed.WorkspaceFolders = task.WorkspaceFolders
 		task = refreshed
 	}
 	s.logger.Info("task created", zap.String("task_id", task.ID), zap.String("title", task.Title))
 
 	return CreateTaskResult{Task: task, Outcome: CreateTaskOutcomeCreated}, nil
+}
+
+func (s *Service) persistPreparedWorkspace(ctx context.Context, taskID string, prepared *preparedTask) error {
+	if prepared.workspaceSourceBatch == nil {
+		return s.persistTaskRepositoryRows(ctx, taskID, prepared.repositories)
+	}
+	if len(prepared.workspaceSourceBatch.Sources) == 0 {
+		return nil
+	}
+	store := s.workspaceSourceStore()
+	if store == nil {
+		return fmt.Errorf("%w: workspace source persistence is unavailable", ErrWorkspaceSourceMaterialize)
+	}
+	return store.CreateWorkspaceSourceBatch(ctx, prepared.workspaceSourceBatch)
 }
 
 // assignmentGenerationForCreate mirrors insertTaskTx's runner-row guard in
@@ -777,22 +966,35 @@ func prepareAutoTitle(req *CreateTaskRequest) error {
 }
 
 func (s *Service) pullTasksFromNewFeederWork(ctx context.Context, workflowID, feederStepID string) error {
-	stepLister, ok := s.workflowStepGetter.(workflowStepLister)
-	if !ok || workflowID == "" || feederStepID == "" {
-		return nil
-	}
-	steps, err := stepLister.ListStepsByWorkflow(ctx, workflowID)
+	steps, err := s.stepsPullingFrom(ctx, workflowID, feederStepID)
 	if err != nil {
 		s.logger.Warn("failed to list workflow steps after feeder task creation",
 			zap.String("workflow_id", workflowID), zap.Error(err))
 		return err
 	}
 	for _, step := range steps {
-		if step != nil && step.PullFromStepID == feederStepID {
-			s.pullNextTaskOnVacate(ctx, step.ID, "")
-		}
+		s.pullNextTaskOnVacate(ctx, step.ID, "")
 	}
 	return nil
+}
+
+// stepsPullingFrom returns the workflow steps whose feeder is feederStepID.
+func (s *Service) stepsPullingFrom(ctx context.Context, workflowID, feederStepID string) ([]*wfmodels.WorkflowStep, error) {
+	stepLister, ok := s.workflowStepGetter.(workflowStepLister)
+	if !ok || workflowID == "" || feederStepID == "" {
+		return nil, nil
+	}
+	steps, err := stepLister.ListStepsByWorkflow(ctx, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	var pulling []*wfmodels.WorkflowStep
+	for _, step := range steps {
+		if step != nil && step.PullFromStepID == feederStepID {
+			pulling = append(pulling, step)
+		}
+	}
+	return pulling, nil
 }
 
 // ReconcileFeederPulls wakes steps that pull from feederStepID. The
@@ -865,7 +1067,7 @@ func (s *Service) resolveAdmissionFeeder(ctx context.Context, step *wfmodels.Wor
 // reintroduce the exact fresh-worktree bug this inheritance is meant to fix —
 // failing fast surfaces the problem at creation time instead.
 func (s *Service) inheritParentRepositories(ctx context.Context, req *CreateTaskRequest) error {
-	if req.ParentID == "" || len(req.Repositories) > 0 {
+	if req.ParentID == "" || req.WorkspaceSources != nil || len(req.Repositories) > 0 {
 		return nil
 	}
 	parentRepos, err := s.taskRepos.ListTaskRepositories(ctx, req.ParentID)
@@ -939,11 +1141,21 @@ func (s *Service) validateCreateTaskRequest(req *CreateTaskRequest) error {
 		}
 	}
 	isOffice := isOfficeRequest(req)
+	isAgentProject := req.agentProjectTask && req.AgentProjectID != "" && req.Origin == models.TaskOriginAgentProject
+	if (req.AgentProjectID != "" || req.AgentProjectTier != "" || req.AgentProjectProfileID != "") && !isAgentProject {
+		return ErrAgentProjectTaskForbidden
+	}
+	if isAgentProject && (req.WorkflowID != "" || req.WorkflowStepID != "" || req.ProjectID != "") {
+		return ErrAgentProjectTaskForbidden
+	}
+	if isAgentProject && (req.AgentProjectProfileID == "" || req.AgentProjectProfileID != req.AssigneeAgentProfileID || !slices.Contains([]string{"coordinator", "economy", "frontier"}, req.AgentProjectTier)) {
+		return ErrAgentProjectTaskForbidden
+	}
 	// Automation runs never land on a board, so they need no workflow — the
 	// trigger is the start signal, not a column. They are still ordinary,
 	// persistent tasks; only their origin keeps them out of board reads.
 	isAutomationRun := req.Origin == models.TaskOriginAutomationRun
-	if !req.IsEphemeral && !isOffice && !isAutomationRun && req.WorkflowID == "" {
+	if !req.IsEphemeral && !isOffice && !isAutomationRun && !isAgentProject && req.WorkflowID == "" {
 		return fmt.Errorf("workflow_id is required for non-ephemeral tasks")
 	}
 	if req.IsEphemeral && req.WorkflowID != "" {
@@ -1145,6 +1357,9 @@ func (s *Service) buildTask(ctx context.Context, req *CreateTaskRequest, workflo
 		AssigneeAgentProfileID: req.AssigneeAgentProfileID,
 		Origin:                 origin,
 		ProjectID:              req.ProjectID,
+		AgentProjectID:         req.AgentProjectID,
+		AgentProjectTier:       req.AgentProjectTier,
+		AgentProjectProfileID:  req.AgentProjectProfileID,
 		Labels:                 labels,
 	}
 }
@@ -1398,6 +1613,12 @@ func buildTaskRepositoryMetadata(repoInput TaskRepositoryInput) (map[string]inte
 	if err := models.PutRepositoryCheckoutOptions(metadata, repoInput.CheckoutOptions); err != nil {
 		return nil, err
 	}
+	if repoInput.CheckoutSource != "" {
+		metadata["checkout_source"] = repoInput.CheckoutSource
+	}
+	if repoInput.ExpectedOrigin != "" {
+		metadata["expected_origin"] = repoInput.ExpectedOrigin
+	}
 	if prNum := resolvePRNumber(repoInput); prNum > 0 {
 		metadata[models.TaskRepositoryPRNumberMetadataKey] = prNum
 	}
@@ -1503,9 +1724,8 @@ func (s *Service) resolveRepoInput(ctx context.Context, workspaceID string, repo
 		return s.resolveRepoInputID(ctx, workspaceID, repositoryID, baseBranch)
 	}
 
-	// Only the plugin Host Tasks.Create path can set this internal marker.
-	// REST, WebSocket, and MCP callers must go through the built-in resolver;
-	// they cannot assert ownership of a plugin descriptor in request data.
+	// Only a server-side provider verifier can set this internal marker. Client
+	// transports cannot assert ownership of a provider descriptor in request data.
 	if repoInput.TrustedProviderDescriptor {
 		return s.resolveTrustedRemoteRepository(ctx, workspaceID, repoInput, baseBranch)
 	}
@@ -1551,7 +1771,7 @@ func (s *Service) safeRepositoryIDForTaskWorktree(ctx context.Context, workspace
 		return "", false, nil
 	}
 	if repo.Provider == "" || repo.ProviderOwner == "" || repo.ProviderName == "" {
-		return "", false, fmt.Errorf("repository %q points at a Kandev task worktree; use the source repository or GitHub URL", repo.ID)
+		return "", false, fmt.Errorf("%w: repository %q points at a Kandev task worktree; use the source repository or GitHub URL", ErrInvalidWorkspaceSource, repo.ID)
 	}
 	existing, err := s.findSafeReplacementRepository(ctx, workspaceID, repo)
 	if err != nil {
@@ -1718,7 +1938,7 @@ func (s *Service) resolveRepoInputLocal(
 	created := false
 	if repo == nil {
 		if isKandevTaskWorktreePath(lookupPath, s.discoveryConfig.TaskWorktreeRoots) {
-			return "", "", false, fmt.Errorf("local path %q points at a Kandev task worktree; use the source repository or GitHub URL", repoInput.LocalPath)
+			return "", "", false, fmt.Errorf("%w: local path %q points at a Kandev task worktree; use the source repository or GitHub URL", ErrInvalidWorkspaceSource, repoInput.LocalPath)
 		}
 		name := strings.TrimSpace(repoInput.Name)
 		if name == "" {
@@ -1815,7 +2035,9 @@ func (s *Service) resolveRepoInputRemote(
 		return "", "", false, fmt.Errorf("remote_url provider host %q does not match %q", providerHost, repoInput.ProviderHost)
 	}
 	if provider == providerGitLab && providerHost != "https://gitlab.com" && !repoInput.TrustedRemote {
-		return "", "", false, fmt.Errorf("untrusted GitLab origin %q", providerHost)
+		if err := s.verifyRemoteRepositoryOrigin(ctx, workspaceID, &repoInput); err != nil {
+			return "", "", false, err
+		}
 	}
 	repo, repoCreated, createErr := s.FindOrCreateRepository(ctx, &FindOrCreateRepositoryRequest{
 		WorkspaceID:    workspaceID,
@@ -1843,7 +2065,7 @@ func (s *Service) resolveRepoInputRemote(
 func (s *Service) resolveTrustedRemoteRepository(
 	ctx context.Context, workspaceID string, input TaskRepositoryInput, baseBranch string,
 ) (string, string, bool, error) {
-	if err := validateTrustedRemoteRepository(input); err != nil {
+	if err := validateTrustedRemoteRepository(input, s.allowsInsecureHTTPForProvider(input.Provider)); err != nil {
 		return "", "", false, err
 	}
 	repo, created, err := s.FindOrCreateRepository(ctx, &FindOrCreateRepositoryRequest{
@@ -1866,10 +2088,8 @@ func (s *Service) resolveTrustedRemoteRepository(
 	return repo.ID, baseBranch, created, nil
 }
 
-func validateTrustedRemoteRepository(input TaskRepositoryInput) error {
-	if strings.TrimSpace(input.Provider) == "" || strings.TrimSpace(input.ProviderHost) == "" ||
-		strings.TrimSpace(input.ProviderRepoID) == "" || strings.TrimSpace(input.ProviderOwner) == "" ||
-		strings.TrimSpace(input.ProviderName) == "" || strings.TrimSpace(input.RemoteURL) == "" {
+func validateTrustedRemoteRepository(input TaskRepositoryInput, allowInsecureHTTP bool) error {
+	if !completeTrustedRemoteDescriptor(input) {
 		return errors.New("complete trusted remote repository descriptor is required")
 	}
 	if normalizeProviderHost(input.Provider, input.ProviderHost) == "" {
@@ -1878,10 +2098,36 @@ func validateTrustedRemoteRepository(input TaskRepositoryInput) error {
 	if _, err := validateProviderScope(input.ProviderScope); err != nil {
 		return errors.New("trusted remote repository provider_scope is invalid")
 	}
-	if err := repoclone.ValidateHTTPSCloneOrigin(input.RemoteURL, input.ProviderHost); err != nil {
+	if err := validateTrustedRemoteOrigin(input, allowInsecureHTTP); err != nil {
+		return err
+	}
+	return validateCredentialFreeTrustedRemoteURL(input.RemoteURL)
+}
+
+func completeTrustedRemoteDescriptor(input TaskRepositoryInput) bool {
+	for _, value := range []string{
+		input.Provider, input.ProviderHost, input.ProviderRepoID,
+		input.ProviderOwner, input.ProviderName, input.RemoteURL,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func validateTrustedRemoteOrigin(input TaskRepositoryInput, allowInsecureHTTP bool) error {
+	if err := repoclone.ValidateCloneOrigin(input.RemoteURL, input.ProviderHost, allowInsecureHTTP); err != nil {
+		if errors.Is(err, repoclone.ErrInsecureHTTPDisallowed) {
+			return NewRepositorySelectionError(RepositorySelectionErrorInsecureHTTP, err)
+		}
 		return fmt.Errorf("trusted remote repository clone origin: %w", err)
 	}
-	parsed, _, err := normalizeRemoteRepositoryURL(input.RemoteURL)
+	return nil
+}
+
+func validateCredentialFreeTrustedRemoteURL(remoteURL string) error {
+	parsed, _, err := normalizeRemoteRepositoryURL(remoteURL)
 	if err != nil {
 		return err
 	}
@@ -1930,7 +2176,7 @@ func parseRemoteRepositoryURL(raw, providerHint string) (provider, owner, name, 
 	}
 	host := strings.ToLower(parsed.Hostname())
 	originHost := strings.ToLower(parsed.Host)
-	parts := strings.Split(strings.Trim(strings.TrimSuffix(parsed.Path, ".git"), "/"), "/")
+	parts := strings.Split(strings.TrimSuffix(strings.Trim(parsed.Path, "/"), ".git"), "/")
 	switch host {
 	case publicGitHubHostname, legacyGitHubHostname:
 		return parseGitHubRemote(host, parts, sshStyle)
@@ -2218,7 +2464,7 @@ func (s *Service) updateTask(ctx context.Context, id string, req *UpdateTaskRequ
 	if err != nil {
 		return nil, err
 	}
-	if isPriorityOnlyTaskUpdate(req) {
+	if isPriorityOnlyTaskUpdate(req) && req.ExpectedWorkspaceID == "" && req.ExpectedUpdatedAt == nil {
 		updated, handled, err := s.tryUpdateTaskPriorityOnly(ctx, id, task, *req.Priority)
 		if handled {
 			return updated, err
@@ -2240,6 +2486,9 @@ func (s *Service) validateTaskUpdateInput(ctx context.Context, id string, req *U
 		if err := sessioncapacity.ValidateGrade(*req.ExecutionGrade); err != nil {
 			return err
 		}
+	}
+	if err := validateTaskFlagNote(req.FlagNote); err != nil {
+		return err
 	}
 	if err := refuseReservedMetadata(req.Metadata, req.AllowReservedMetadata); err != nil {
 		return err
@@ -2294,9 +2543,12 @@ func (s *Service) writeTaskUpdateFields(
 	admission *completion.Admission,
 ) (*models.TaskFieldUpdateResult, error) {
 	update := models.TaskFieldUpdate{
-		Title: req.Title, Description: req.Description, Priority: req.Priority, ExecutionGrade: req.ExecutionGrade,
+		OfficeEditScope:     req.OfficeEditScope,
+		ExpectedWorkspaceID: req.ExpectedWorkspaceID,
+		ExpectedUpdatedAt:   req.ExpectedUpdatedAt,
+		Title:               req.Title, Description: req.Description, Priority: req.Priority, ExecutionGrade: req.ExecutionGrade,
 		State: req.State, WorkflowStepID: req.WorkflowStepID, Position: req.Position,
-		ParentID: req.ParentID, Metadata: req.Metadata,
+		ParentID: req.ParentID, Metadata: req.Metadata, FlagNote: req.FlagNote,
 	}
 	if req.AssigneeUserID != nil {
 		update.AssigneeUserID = &assignee
@@ -2382,6 +2634,9 @@ func (s *Service) finishTaskUpdate(
 
 // Validate task references before repository preparation can create entities.
 func (s *Service) validateTaskUpdateReferences(ctx context.Context, task *models.Task, req *UpdateTaskRequest) (string, error) {
+	if task.AgentProjectID != "" && (req.WorkflowStepID != nil || req.ParentID != nil && *req.ParentID != task.ParentID) {
+		return "", ErrAgentProjectWorkflowOperation
+	}
 	assignee := task.AssigneeUserID
 	if req.AssigneeUserID != nil {
 		resolved, err := s.resolveTaskAssignee(ctx, task, *req.AssigneeUserID)
@@ -2567,6 +2822,35 @@ func (s *Service) RestoreTaskMessageRollback(
 // The task remains in the DB but is excluded from active board views.
 // Active agent sessions are stopped and worktrees cleaned up in background.
 func (s *Service) ArchiveTask(ctx context.Context, id string) error {
+	return s.archiveTask(ctx, id, false)
+}
+
+// ArchiveAgentProjectTask is reserved for the project lifecycle service.
+func (s *Service) ArchiveAgentProjectTask(ctx context.Context, projectID, id string) error {
+	if !s.agentProjectsEnabled {
+		return ErrAgentProjectsDisabled
+	}
+	if s.agentProjectActionAuthorizer == nil {
+		return ErrAgentProjectTaskForbidden
+	}
+	if err := s.agentProjectActionAuthorizer(ctx, projectID, id); err != nil {
+		return err
+	}
+	return s.archiveTask(ctx, id, true)
+}
+
+type taskArchivePreparation struct {
+	task           *models.Task
+	activeSessions []*models.TaskSession
+	stopTargets    []taskStopTarget
+	sessions       []*models.TaskSession
+	worktrees      []*worktree.Worktree
+	taskEnv        *models.TaskEnvironment
+	envCleanup     taskEnvironmentCleanup
+	cleanupJob     *models.TaskResourceCleanupJob
+}
+
+func (s *Service) archiveTask(ctx context.Context, id string, projectLifecycle bool) error {
 	archiveDeadline := archivecascade.ArchiveDeadline(ctx)
 	archiveCtx, cancelArchive := context.WithDeadline(ctx, archiveDeadline)
 	defer cancelArchive()
@@ -2574,77 +2858,10 @@ func (s *Service) ArchiveTask(ctx context.Context, id string) error {
 	if err := s.authorizeTaskScope(archiveCtx, id, authz.ScopeTaskWrite); err != nil {
 		return err
 	}
-	// 1. Get task and verify it exists
-	task, err := s.tasks.GetTask(archiveCtx, id)
+	prepared, err := s.prepareTaskArchive(archiveCtx, id, projectLifecycle)
 	if err != nil {
 		return err
 	}
-	if exact, ok := archiveCtx.Value(exactTaskArchiveContextKey{}).(ExactTaskArchiveRequest); ok {
-		expectedVersion, parseErr := time.Parse(time.RFC3339Nano, exact.ExpectedResourceVersion)
-		if parseErr != nil || task.WorkspaceID != exact.WorkspaceID || !task.UpdatedAt.Equal(expectedVersion) {
-			return repoerrors.ErrTaskVersionConflict
-		}
-	}
-
-	if task.ArchivedAt != nil {
-		return fmt.Errorf("%w: %s", ErrTaskAlreadyArchived, id)
-	}
-
-	// 2. Gather data needed for cleanup BEFORE archive
-	var stopTargets []taskStopTarget
-	activeSessions, err := s.sessions.ListActiveTaskSessionsByTaskID(archiveCtx, id)
-	if err != nil {
-		return fmt.Errorf("list active task sessions for archive: %w", err)
-	}
-	if s.executionStopper != nil {
-		stopTargets, err = s.buildStopTargets(archiveCtx, id, activeSessions)
-		if err != nil {
-			return fmt.Errorf("list runtime cleanup inventory: %w", err)
-		}
-	}
-
-	// 2b. Capture git archive snapshot for active sessions BEFORE stopping agents
-	// Use a bounded timeout to prevent blocking the archive operation if agentctl is stuck.
-	if s.gitArchiveCapture != nil && len(activeSessions) > 0 {
-		for _, sess := range activeSessions {
-			if sess == nil || sess.ID == "" {
-				continue
-			}
-			snapCtx, cancel := context.WithTimeout(archiveCtx, 10*time.Second)
-			err := s.gitArchiveCapture.CaptureArchiveSnapshot(snapCtx, sess.ID)
-			cancel()
-			if err != nil {
-				s.logger.Warn("failed to capture git archive snapshot",
-					zap.String("task_id", id),
-					zap.String("session_id", sess.ID),
-					zap.Error(err))
-			}
-		}
-	}
-
-	sessions, err := s.sessions.ListTaskSessions(archiveCtx, id)
-	if err != nil {
-		return fmt.Errorf("list task sessions for archive: %w", err)
-	}
-
-	worktrees, err := s.gatherWorktreesForDelete(archiveCtx, id)
-	if err != nil {
-		return fmt.Errorf("list worktrees for archive: %w", err)
-	}
-	taskEnv, err := s.gatherTaskEnvironmentForCleanup(archiveCtx, id)
-	if err != nil {
-		return fmt.Errorf("lookup task environment for archive: %w", err)
-	}
-	envCleanup := taskEnvironmentCleanup{env: taskEnv, deleteRow: false, preserveBranches: true}
-	cleanupJob, err := s.persistTaskResourceCleanup(
-		archiveCtx, id, models.TaskResourceCleanupTriggerArchive, "",
-		sessions, worktrees, stopTargets, nil, envCleanup, true, true, task.WorkspaceID,
-	)
-	if err != nil {
-		return err
-	}
-
-	// 3. Set archived_at in DB
 	var archiveErr error
 	if exact, ok := archiveCtx.Value(exactTaskArchiveContextKey{}).(ExactTaskArchiveRequest); ok {
 		repository, supported := s.tasks.(taskrepo.ExactTaskArchiveRepository)
@@ -2660,77 +2877,138 @@ func (s *Service) ArchiveTask(ctx context.Context, id string) error {
 		archiveErr = s.tasks.ArchiveTask(archiveCtx, id)
 	}
 	if archiveErr != nil {
-		s.resolveTaskResourceCleanupAfterMutationError(archiveCtx, cleanupJob)
+		s.resolveTaskResourceCleanupAfterMutationError(archiveCtx, prepared.cleanupJob)
 		return archiveErr
 	}
+	s.registerTaskRuntimeStopOwners(prepared.stopTargets, true)
 
-	// Register the exact inventory before CANCELLED becomes visible. A launch
-	// persistence loser can then distinguish these owned executions from one
-	// that raced in after the snapshot and must clean itself up.
-	s.registerTaskRuntimeStopOwners(stopTargets, true)
-
-	// archived_at has committed above: the rest of this function only
-	// reports on that already-durable state (cancelling sessions, re-reading
-	// the task, publishing task.updated) or kicks off cleanup that already
-	// runs detached from ctx. A client disconnecting right after the write
-	// above must not stop any of that from finishing and reaching
-	// event-driven clients that don't share the archiving caller's
-	// connection.
 	finalizeCtx, cancelFinalize := archivecascade.ContinuationContextUntil(ctx, archiveDeadline)
 	defer cancelFinalize()
-
-	// 3b. Finalize active sessions in the DB and publish their cancellation
-	// events. See finalizeCancelledSessions for the detailed rationale.
-	s.finalizeCancelledSessions(finalizeCtx, id, activeSessions, archiveDeadline, models.SessionArchiveCancelReason)
-	var postCommitErr error
-
-	// 4. Re-read task for updated archived_at field. The archive row is
-	// already durable, so a projection read failure must not skip cleanup.
-	archivedTask := task
-	task, err = s.tasks.GetTask(finalizeCtx, id)
-	if err != nil {
-		task = archivedTask
-		postCommitErr = &CascadePostCommitError{
-			Err: fmt.Errorf("reload archived task %s: %w", id, err),
-		}
-		s.logger.Warn("failed to reload committed archived task",
-			zap.String("task_id", id), zap.Error(err))
-	} else {
-		// 5. Publish task.updated event so frontend removes from board
-		s.publishTaskEvent(finalizeCtx, events.TaskUpdated, task, nil)
-	}
-
-	// 5b. Archive cleanup tears down this task's runtime resources (worktree,
-	// container/sandbox) but preserves its task_environments row
-	// (deleteRow: false above) — the row is deleted only by a DELETE cascade
-	// or an explicit ResetTaskEnvironment, never by archive. An inherit_parent
-	// child that has not yet launched and still depends on this task's
-	// environment is therefore left pointing at a row that either dangles
-	// later (if something does delete it) or, more immediately, survives but
-	// now names a workspace whose worktree is gone. Mark those children now,
-	// while we still know which task was archived, instead of letting them
-	// silently strand.
-	s.markOrphanedInheritParentChildren(finalizeCtx, task)
-	s.pullNextTaskOnVacate(finalizeCtx, task.WorkflowStepID, task.ID)
+	s.finalizeCancelledSessions(finalizeCtx, id, prepared.activeSessions, archiveDeadline, models.SessionArchiveCancelReason)
+	archivedTask, postCommitErr := s.reloadCommittedArchivedTask(finalizeCtx, id, prepared.task)
+	s.markOrphanedInheritParentChildren(finalizeCtx, archivedTask)
+	s.pullNextTaskOnVacate(finalizeCtx, archivedTask.WorkflowStepID, archivedTask.ID)
 	s.logger.Info("task archived",
 		zap.String("task_id", id),
 		zap.Duration("duration", time.Since(start)))
+	s.completeTaskArchiveCleanup(finalizeCtx, id, prepared)
+	return postCommitErr
+}
 
-	// 6. Background: Stop agents and cleanup worktrees
-	if cleanupJob != nil {
-		if err := s.StartPreparedTaskResourceCleanup(context.WithoutCancel(finalizeCtx), cleanupJob.OperationID); err != nil {
-			s.logger.Warn("start committed archive resource cleanup",
-				zap.String("job_id", cleanupJob.ID), zap.String("task_id", id), zap.Error(err))
-		}
-	} else if len(stopTargets) > 0 || s.worktreeCleanup != nil || len(sessions) > 0 || taskEnv != nil {
-		s.runAsyncTaskCleanup(id, sessions, worktrees, stopTargets, envCleanup, false,
-			"task archived", "failed to stop session on task archive", "task archive cleanup completed")
+func (s *Service) prepareTaskArchive(
+	ctx context.Context,
+	id string,
+	projectLifecycle bool,
+) (*taskArchivePreparation, error) {
+	task, err := s.tasks.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
 	}
+	if err := validateTaskArchiveRequest(ctx, task, id, projectLifecycle); err != nil {
+		return nil, err
+	}
+	activeSessions, err := s.sessions.ListActiveTaskSessionsByTaskID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("list active task sessions for archive: %w", err)
+	}
+	var stopTargets []taskStopTarget
+	if s.executionStopper != nil {
+		stopTargets, err = s.buildStopTargets(ctx, id, activeSessions)
+		if err != nil {
+			return nil, fmt.Errorf("list runtime cleanup inventory: %w", err)
+		}
+	}
+	s.captureTaskArchiveSnapshots(ctx, id, activeSessions)
+	sessions, err := s.sessions.ListTaskSessions(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("list task sessions for archive: %w", err)
+	}
+	worktrees, err := s.gatherWorktreesForDelete(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("list worktrees for archive: %w", err)
+	}
+	taskEnv, err := s.gatherTaskEnvironmentForCleanup(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("lookup task environment for archive: %w", err)
+	}
+	envCleanup := taskEnvironmentCleanup{env: taskEnv, deleteRow: false, preserveBranches: true}
+	cleanupJob, err := s.persistTaskResourceCleanup(
+		ctx, id, models.TaskResourceCleanupTriggerArchive, "",
+		sessions, worktrees, stopTargets, nil, envCleanup, true, true, task.WorkspaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &taskArchivePreparation{
+		task: task, activeSessions: activeSessions, stopTargets: stopTargets,
+		sessions: sessions, worktrees: worktrees, taskEnv: taskEnv,
+		envCleanup: envCleanup, cleanupJob: cleanupJob,
+	}, nil
+}
 
-	if postCommitErr != nil {
-		return postCommitErr
+func validateTaskArchiveRequest(ctx context.Context, task *models.Task, id string, projectLifecycle bool) error {
+	if task.AgentProjectID != "" && task.ParentID == "" && !projectLifecycle {
+		return ErrAgentProjectCoordinatorActionRequired
+	}
+	if exact, ok := ctx.Value(exactTaskArchiveContextKey{}).(ExactTaskArchiveRequest); ok {
+		expectedVersion, parseErr := time.Parse(time.RFC3339Nano, exact.ExpectedResourceVersion)
+		if parseErr != nil || task.WorkspaceID != exact.WorkspaceID || !task.UpdatedAt.Equal(expectedVersion) {
+			return repoerrors.ErrTaskVersionConflict
+		}
+	}
+	if task.ArchivedAt != nil {
+		return fmt.Errorf("%w: %s", ErrTaskAlreadyArchived, id)
 	}
 	return nil
+}
+
+func (s *Service) reloadCommittedArchivedTask(
+	ctx context.Context,
+	id string,
+	fallback *models.Task,
+) (*models.Task, error) {
+	task, err := s.tasks.GetTask(ctx, id)
+	if err != nil {
+		s.logger.Warn("failed to reload committed archived task",
+			zap.String("task_id", id), zap.Error(err))
+		return fallback, &CascadePostCommitError{Err: fmt.Errorf("reload archived task %s: %w", id, err)}
+	}
+	s.publishTaskEvent(ctx, events.TaskUpdated, task, nil)
+	return task, nil
+}
+
+func (s *Service) completeTaskArchiveCleanup(ctx context.Context, id string, prepared *taskArchivePreparation) {
+	if prepared.cleanupJob != nil {
+		if err := s.StartPreparedTaskResourceCleanup(context.WithoutCancel(ctx), prepared.cleanupJob.OperationID); err != nil {
+			s.logger.Warn("start committed archive resource cleanup",
+				zap.String("job_id", prepared.cleanupJob.ID), zap.String("task_id", id), zap.Error(err))
+		}
+		return
+	}
+	if len(prepared.stopTargets) > 0 || s.worktreeCleanup != nil || len(prepared.sessions) > 0 || prepared.taskEnv != nil {
+		s.runAsyncTaskCleanup(id, prepared.sessions, prepared.worktrees, prepared.stopTargets,
+			prepared.envCleanup, false, "task archived", "failed to stop session on task archive", "task archive cleanup completed")
+	}
+}
+
+func (s *Service) captureTaskArchiveSnapshots(ctx context.Context, taskID string, sessions []*models.TaskSession) {
+	if s.gitArchiveCapture == nil || len(sessions) == 0 {
+		return
+	}
+	for _, session := range sessions {
+		if session == nil || session.ID == "" {
+			continue
+		}
+		snapshotCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := s.gitArchiveCapture.CaptureArchiveSnapshot(snapshotCtx, session.ID)
+		cancel()
+		if err != nil {
+			s.logger.Warn("failed to capture git archive snapshot",
+				zap.String("task_id", taskID),
+				zap.String("session_id", session.ID),
+				zap.Error(err))
+		}
+	}
 }
 
 // markOrphanedInheritParentChildren stamps an orphan marker on archived's
@@ -2774,16 +3052,13 @@ func (s *Service) markOrphanedInheritParentChildren(ctx context.Context, archive
 // by-task-id environment lookup finds that row first and never falls
 // through to the (now-gone) inherited one.
 func (s *Service) markOrphanedInheritParentChild(ctx context.Context, archived, child *models.Task) {
-	if child == nil || taskWorkspaceMode(child.Metadata) != workspaceModeInheritParent {
-		return
-	}
-	ownEnv, err := s.taskEnvironments.GetTaskEnvironmentByTaskID(ctx, child.ID)
+	shouldMark, err := isUnmaterializedInheritParentChild(ctx, s.taskEnvironments, child)
 	if err != nil {
 		s.logger.Warn("check child task environment for orphan marking failed",
 			zap.String("task_id", child.ID), zap.String("parent_task_id", archived.ID), zap.Error(err))
 		return
 	}
-	if ownEnv != nil {
+	if !shouldMark {
 		return
 	}
 
@@ -3128,28 +3403,43 @@ func (s *Service) registerTaskRuntimeStopOwners(stopTargets []taskStopTarget, fo
 // For fast UI response, the DB delete and event publish happen synchronously,
 // while agent stopping and worktree cleanup happen asynchronously.
 func (s *Service) DeleteTask(ctx context.Context, id string) error {
-	return s.deleteTaskWithReasonAndOptions(ctx, id, "", DeleteTaskOptions{})
+	return s.deleteTaskWithReasonAndOptions(ctx, id, "", DeleteTaskOptions{}, false)
+}
+
+// DeleteAgentProjectTask is reserved for the project lifecycle service.
+func (s *Service) DeleteAgentProjectTask(ctx context.Context, projectID, id string, options DeleteTaskOptions) error {
+	if !s.agentProjectsEnabled {
+		return ErrAgentProjectsDisabled
+	}
+	if s.agentProjectActionAuthorizer == nil {
+		return ErrAgentProjectTaskForbidden
+	}
+	if err := s.agentProjectActionAuthorizer(ctx, projectID, id); err != nil {
+		return err
+	}
+	return s.deleteTaskWithReasonAndOptions(ctx, id, "", options, true)
 }
 
 // DeleteTaskWithOptions deletes a task with explicit consent for destructive
 // worktree cleanup.
 func (s *Service) DeleteTaskWithOptions(ctx context.Context, id string, options DeleteTaskOptions) error {
-	return s.deleteTaskWithReasonAndOptions(ctx, id, "", options)
+	return s.deleteTaskWithReasonAndOptions(ctx, id, "", options, false)
 }
 
 // DeleteTaskWithReason behaves like DeleteTask but attaches a machine-readable
 // reason (e.g. "pr_approved_by_user") to the task.deleted event so the frontend
 // can explain why a focused task vanished.
 func (s *Service) DeleteTaskWithReason(ctx context.Context, id, reason string) error {
-	return s.deleteTaskWithReasonAndOptions(ctx, id, reason, DeleteTaskOptions{})
+	return s.deleteTaskWithReasonAndOptions(ctx, id, reason, DeleteTaskOptions{}, false)
 }
 
 func (s *Service) deleteTaskWithReason(ctx context.Context, id, reason string) error {
-	return s.deleteTaskWithReasonAndOptions(ctx, id, reason, DeleteTaskOptions{})
+	return s.deleteTaskWithReasonAndOptions(ctx, id, reason, DeleteTaskOptions{}, false)
 }
 
 func (s *Service) deleteTaskWithReasonAndOptions(
 	ctx context.Context, id, reason string, options DeleteTaskOptions,
+	projectLifecycle bool,
 ) error {
 	deadline := archivecascade.ArchiveDeadline(ctx)
 	operationCtx, cancelOperation := context.WithDeadline(ctx, deadline)
@@ -3160,6 +3450,12 @@ func (s *Service) deleteTaskWithReasonAndOptions(
 	task, err := s.tasks.GetTask(operationCtx, id)
 	if err != nil {
 		return err
+	}
+	if task.Origin == models.TaskOriginOfficeAgentChat {
+		return ErrForbidden
+	}
+	if task.AgentProjectID != "" && task.ParentID == "" && !projectLifecycle {
+		return ErrAgentProjectCoordinatorActionRequired
 	}
 	if task.Metadata[models.MetaKeyManagedRetained] == true {
 		request := managed.DeleteRequest{Identity: managedTaskIdentity(task), TaskCreatedAt: task.CreatedAt, ExpectedRevision: managed.Revision(task), OperationID: uuid.NewString(), PayloadDigest: uuid.NewString(), Ordinary: true}
@@ -4399,7 +4695,7 @@ func (s *Service) filterSharedWorktreesForTaskCleanup(
 	for _, wt := range worktrees {
 		count, err := guard.CountActiveWorktreeReferences(ctx, wt.ID, excludedSessionIDs)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("count active references for worktree %s: %w", wt.ID, err))
+			errs = append(errs, &worktreeReferenceCountError{WorktreeID: wt.ID, Err: err})
 			continue
 		}
 		if count == 0 {
@@ -4757,6 +5053,10 @@ type workspaceArchiveModeLister interface {
 	ListTasksByWorkspaceWithArchiveMode(ctx context.Context, workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived bool) ([]*models.Task, int, error)
 }
 
+type workspaceScopedLister interface {
+	ListTasksByWorkspaceScoped(ctx context.Context, params models.TaskListParams) ([]*models.Task, int, error)
+}
+
 type workspaceCommandPanelLister interface {
 	ListTasksByWorkspaceForCommandPanel(ctx context.Context, workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived bool) ([]*models.Task, int, error)
 }
@@ -4790,6 +5090,41 @@ func (s *Service) ListTasksByWorkspaceForCommandPanel(ctx context.Context, works
 		return nil, 0, fmt.Errorf("command panel listing requires a workflow and empty query")
 	}
 	return s.listTasksByWorkspace(ctx, workspaceID, workflowID, repositoryID, query, page, pageSize, sort, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, true)
+}
+
+// ListTasksByWorkspaceScoped lists tasks restricted to any of params.WorkflowIDs
+// and any of params.RepositoryIDs. The command-panel mode requires exactly one
+// workflow and an empty query.
+func (s *Service) ListTasksByWorkspaceScoped(ctx context.Context, params models.TaskListParams) ([]*models.Task, int, error) {
+	if params.CommandPanelVisible && (len(params.WorkflowIDs) != 1 || params.Query != "") {
+		return nil, 0, fmt.Errorf("command panel listing requires a workflow and empty query")
+	}
+	if len(params.WorkflowIDs) <= 1 && len(params.RepositoryIDs) <= 1 {
+		workflowID, repositoryID := "", ""
+		if len(params.WorkflowIDs) == 1 {
+			workflowID = params.WorkflowIDs[0]
+		}
+		if len(params.RepositoryIDs) == 1 {
+			repositoryID = params.RepositoryIDs[0]
+		}
+		return s.listTasksByWorkspace(ctx, params.WorkspaceID, workflowID, repositoryID, params.Query, params.Page, params.PageSize, params.Sort, params.IncludeArchived, params.IncludeEphemeral, params.OnlyEphemeral, params.ExcludeConfig, params.OnlyArchived, params.CommandPanelVisible)
+	}
+	if err := s.authorizeWorkspaceID(ctx, params.WorkspaceID); err != nil {
+		return nil, 0, err
+	}
+	lister, ok := s.tasks.(workspaceScopedLister)
+	if !ok {
+		return nil, 0, fmt.Errorf("multi-value workspace listing is unavailable")
+	}
+	tasks, total, err := lister.ListTasksByWorkspaceScoped(ctx, params)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := s.loadTaskRepositoriesBatch(ctx, tasks); err != nil {
+		s.logger.Error("failed to batch-load task repositories", zap.Error(err))
+	}
+	s.hydrateTaskWorkspaceFoldersBatch(ctx, tasks)
+	return tasks, total, nil
 }
 
 func (s *Service) listTasksByWorkspace(ctx context.Context, workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, commandPanelVisible bool) ([]*models.Task, int, error) {

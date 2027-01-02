@@ -1,6 +1,6 @@
 ---
 name: runtime-feature-flags
-description: Add, roll out, promote, graduate, or remove Kandev runtime feature flags and release toggles across the backend and frontend. Use whenever a task mentions a feature flag, release toggle, staged rollout, kill switch, or graduating a flag.
+description: Add, roll out, promote or remove runtime feature flags, release toggles and kill switches.
 ---
 
 # Runtime Feature Flags
@@ -22,6 +22,14 @@ those subtrees.
 - Use one identity across layers: `features.<camelCaseKey>`,
   `KANDEV_FEATURES_<UPPER_SNAKE_CASE>`, a Go `FeaturesConfig` field, its JSON tag,
   and the matching frontend key. Never add a parallel flag map or switch.
+- Stable feature controls are permanent installation policy only when the
+  owning spec says so. **Authentication & users**, **SSH Connection Manager**
+  and **Canvases** are `StabilityStable` feature controls under **Settings >
+  System > Installation controls** (`/settings/system/installation-controls`),
+  not experimental Feature Toggles rows. Their env locks, overrides and restart
+  requirements remain authoritative. Temporary release toggles still graduate
+  and retire; `StabilityStable` does not exempt them from retirement once the
+  feature is unconditional.
 - Never reuse an identity recorded in the repository's append-only retired
   registry. Before relying on retirement, verify that `retiredRuntimeFlagIdentities`
   and its collision/completeness test exist; if they do not, add that

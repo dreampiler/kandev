@@ -70,12 +70,7 @@ func (r *SSHExecutor) prepareSSHRecovery(
 
 	recoveryCtx, cancel := context.WithTimeout(ctx, sshAgentctlHealthTimeout)
 	defer cancel()
-	target, err := r.targetFromMetadata(record.Metadata)
-	if err != nil {
-		r.logger.Debug("ssh recovery cannot resolve saved target", zap.String("session_id", record.SessionID), zap.Error(err))
-		return nil, nil, RecoveryOutcomeUnknown
-	}
-	client, err := dialSSH(recoveryCtx, target)
+	target, client, _, err := r.dialSession(recoveryCtx, record.SessionID, cloneSSHMetadata(record.Metadata), false)
 	if err != nil {
 		r.logger.Debug("ssh recovery cannot connect to saved target", zap.String("session_id", record.SessionID), zap.Error(err))
 		return nil, nil, RecoveryOutcomeUnknown
@@ -95,6 +90,13 @@ func (r *SSHExecutor) prepareSSHRecovery(
 		_ = r.closeSSHClient(client)
 	}()
 
+	platform := sshPlatformFromMetadata(record.Metadata, identity.taskDir, identity.sessionDir)
+	if err := verifySSHJournalBinding(recoveryCtx, client, record.Metadata, identity.taskDir, platform); err != nil {
+		r.logger.Debug("ssh recovery rejected retained journal storage",
+			zap.String("session_id", record.SessionID), zap.Error(err))
+		return nil, nil, RecoveryOutcomeUnknown
+	}
+
 	if identity.launchReceipt != nil {
 		// The legacy verifier checks the command and pidfile only. A recycled
 		// PID with the same task command and a recreated pidfile must not be
@@ -109,8 +111,10 @@ func (r *SSHExecutor) prepareSSHRecovery(
 		case sshlaunch.OutcomeVerified:
 		case sshlaunch.OutcomeAbsent:
 			// The recorded controller and its session children are gone; a
-			// resumable session may start a fresh controller.
-			return nil, nil, RecoveryOutcomeNoMatchingInstance
+			// resumable session may start a fresh controller. The legacy PID
+			// check below cannot prove that children are gone, so it keeps the
+			// weaker no-match outcome.
+			return nil, nil, RecoveryOutcomeRecordedResourceAbsent
 		default:
 			r.logger.Debug("ssh recovery could not verify controller launch proof",
 				zap.String("session_id", record.SessionID), zap.String("reason", string(result.Reason)))
@@ -208,13 +212,8 @@ func sshRecoveryIdentity(record *models.ExecutorRunning) (sshRecoveryProcessIden
 	// Recovery may only reattach to a record whose own launch proof still
 	// describes it. A present but foreign or malformed receipt fails closed;
 	// a legacy record without one keeps the existing guarded path.
-	receipt, ok := sshLaunchReceiptForRecord(record.Metadata, record.TaskID, record.SessionID)
+	receipt, ok := sshLaunchReceiptForRecord(record)
 	if !ok {
-		return sshRecoveryProcessIdentity{}, false
-	}
-	if receipt != nil && receipt.Process.PID != identity.pid {
-		// Durable proof names a different process than the record. Recovery
-		// must not adopt either one on this contradiction.
 		return sshRecoveryProcessIdentity{}, false
 	}
 	identity.launchReceipt = receipt
@@ -286,8 +285,9 @@ func (r *SSHExecutor) readSSHRecoveryInstanceInfo(
 	if err != nil {
 		return nil, 0, fmt.Errorf("read exact agentctl instance: %w", err)
 	}
+	platform := sshPlatformFromMetadata(record.Metadata, identity.taskDir, identity.sessionDir)
 	if info == nil || info.ID != identity.nativeID || info.SessionID != record.SessionID ||
-		info.TaskID != record.TaskID || info.Port != identity.port || info.WorkspacePath != identity.taskDir {
+		info.TaskID != record.TaskID || info.Port != identity.port || !sshRemotePathsEqual(info.WorkspacePath, identity.taskDir, platform) {
 		return nil, 0, errors.New("live agentctl metadata does not match the persisted SSH instance")
 	}
 	return info, controlPort, nil
@@ -297,6 +297,9 @@ func (r *SSHExecutor) readSSHRecoveryControlPortFromLog(ctx context.Context, cli
 	sessionDir = strings.TrimSpace(sessionDir)
 	if sessionDir == "" {
 		return 0, errors.New("persisted agentctl session directory is unavailable")
+	}
+	if isWindowsRemotePath(sessionDir) {
+		return readWindowsSSHRecoveryControlPortFromLog(ctx, client, sessionDir)
 	}
 	logPath := shellQuote(sessionDir + "/agentctl.log")
 	command := "head -c 32768 " + logPath + " 2>/dev/null; printf '\\n'; tail -c 32768 " + logPath + " 2>/dev/null"
@@ -365,12 +368,14 @@ func sshAgentctlBoundAddress(line string) (string, error) {
 
 func sshRecoveryRequest(record *models.ExecutorRunning, identity sshRecoveryProcessIdentity) *ExecutorCreateRequest {
 	return &ExecutorCreateRequest{
-		InstanceID: identity.backendID,
-		TaskID:     record.TaskID,
-		SessionID:  record.SessionID,
-		AuthToken:  identity.authToken,
-		Metadata:   cloneSSHMetadata(record.Metadata),
-		Env:        make(map[string]string),
+		InstanceID:            identity.backendID,
+		TaskID:                record.TaskID,
+		SessionID:             record.SessionID,
+		TaskEnvironmentID:     getMetadataString(record.Metadata, MetadataKeyTaskEnvironmentID),
+		DurableJournalOwnerID: getMetadataString(record.Metadata, MetadataKeyDurableJournalOwnerID),
+		AuthToken:             identity.authToken,
+		Metadata:              cloneSSHMetadata(record.Metadata),
+		Env:                   make(map[string]string),
 	}
 }
 
@@ -386,8 +391,13 @@ func (r *SSHExecutor) preparedSSHRecoveryState(
 	controlPort int,
 ) (*ExecutorInstance, *sshSessionState) {
 	metadata := cloneSSHMetadata(req.Metadata)
+	copySSHJournalMetadata(metadata, req.Metadata)
+	platform := sshPlatformFromMetadata(metadata, identity.taskDir, identity.sessionDir)
 	metadata[MetadataKeySSHLocalForwardPort] = strconv.Itoa(forwarder.LocalPort())
 	metadata[MetadataKeySSHRemoteControlPort] = strconv.Itoa(controlPort)
+	if platform.isKnown() {
+		metadata[MetadataKeySSHRemotePlatform] = platform.String()
+	}
 	metadata[MetadataKeyReuseExistingProcess] = true
 	metadata[MetadataKeyIsRemote] = true
 	state := &sshSessionState{
@@ -407,6 +417,7 @@ func (r *SSHExecutor) preparedSSHRecoveryState(
 		launchReceipt:    identity.launchReceipt,
 		metadata:         metadata,
 		prepareEnv:       make(map[string]string),
+		platform:         platform,
 		runtimeAPITunnel: runtimeTunnel,
 		port:             identity.port,
 		controlPort:      controlPort,

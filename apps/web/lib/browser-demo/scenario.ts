@@ -112,7 +112,7 @@ export const demoPRFeedback: PRFeedback = {
     {
       id: 802,
       author: "kandev-demo",
-      author_avatar: "https://github.com/identicons/kandev-demo.png",
+      author_avatar: "",
       author_is_bot: false,
       body: "Done. The event now records the coarse region returned by the privacy filter.",
       path: "src/audit/record-event.ts",
@@ -1485,6 +1485,7 @@ export function createWorkflowSnapshot(tasks: Task[], workflow: Workflow, steps:
         workflowStepId: task.workflow_step_id,
         title: task.title,
         description: task.description,
+        flagNote: task.flag_note,
         position: task.position,
         state: task.state,
         repositoryId: DEMO_IDS.repository,

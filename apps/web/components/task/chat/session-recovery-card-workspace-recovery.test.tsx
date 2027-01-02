@@ -6,6 +6,10 @@ import type { TaskSession, WorkspaceRecoveryProjection } from "@/lib/types/http"
 import type { SessionRecoveryActions } from "@/hooks/domains/session/use-session-recovery-actions";
 import { SessionRecoveryProvider, useSessionComposerRecovery } from "./session-recovery-context";
 import { SessionRecoveryCard } from "./session-recovery-card";
+import {
+  openRecoveryNoticeMenu,
+  openRecoveryTechnicalDetails,
+} from "./recovery-notice.test-helpers";
 
 vi.mock("@/components/toast-provider", () => ({ useToast: () => ({ toast: vi.fn() }) }));
 afterEach(cleanup);
@@ -79,6 +83,59 @@ function ownerView(current: TaskSession) {
   );
 }
 
+describe("fresh pre-attachment bootstrap recovery card", () => {
+  it("shows setup failure copy and retry setup without a same-workspace hint", () => {
+    render(
+      <StateProvider
+        initialState={
+          {
+            taskSessions: { items: { session } },
+            agentProfiles: { items: [{ id: "profile" }] },
+          } as unknown as Partial<AppState>
+        }
+      >
+        <SessionRecoveryCard
+          model={{
+            sessionId: "session",
+            stamp: "setup-failure",
+            kind: "generic",
+            error: { message: "Environment setup failed.", phase: "bootstrap" },
+            metadata: {
+              workspace_restorable: false,
+              has_resume_token: false,
+              actions: [
+                {
+                  type: "ws_request",
+                  label: "Start fresh session",
+                  tooltip:
+                    "Starting fresh uses the same workspace without previous conversation context.",
+                  test_id: FRESH_BUTTON,
+                  params: {
+                    method: "session.recover",
+                    payload: { task_id: "task", session_id: "session", action: "fresh_start" },
+                  },
+                },
+              ],
+            },
+          }}
+          actions={{ ...actions, resumeAvailable: false } as SessionRecoveryActions}
+          onNewSession={vi.fn()}
+        />
+      </StateProvider>,
+    );
+
+    expect(screen.getByTestId(RECOVERY_CARD).textContent).toContain(
+      "Environment setup failed before the agent started. Retry setup to provision a new sandbox.",
+    );
+    expect(screen.queryByText(/Starting fresh uses the same workspace/)).toBeNull();
+    expect(screen.getByTestId(FRESH_BUTTON).textContent).toContain("Retry setup");
+    expect(screen.queryByTestId(RESTORE_WORKSPACE_BUTTON)).toBeNull();
+    expect(screen.getByTestId("session-recovery-prerequisite").textContent).toBe(
+      "Workspace restore is unavailable right now.",
+    );
+  });
+});
+
 describe("composer workspace recovery projection", () => {
   it("restores an active relocation from the durable projection after reload", () => {
     render(
@@ -106,7 +163,8 @@ describe("composer workspace recovery projection", () => {
     expect(
       screen.getByTestId("workspace-recovery-progress").getAttribute("data-recovery-phase"),
     ).toBe("publishing");
-    expect(screen.getByText("Workspace needs repair")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Move your files to resume" })).toBeTruthy();
+    expect(screen.getByText("They are safe in an older copy of the repository.")).toBeTruthy();
     expect(screen.getByTestId(RELOCATE_BUTTON)).toBeTruthy();
   });
 
@@ -148,6 +206,42 @@ describe("composer workspace recovery projection", () => {
   });
 });
 
+it("keeps the typed relocation guidance when the resume request also reports a generic failure", () => {
+  const stamp = "relocation-error-stamp";
+  render(
+    <StateProvider
+      initialState={
+        {
+          taskSessions: { items: { session } },
+          agentProfiles: { items: [{ id: "profile" }] },
+        } as unknown as Partial<AppState>
+      }
+    >
+      <SessionRecoveryCard
+        model={{ sessionId: "session", stamp, kind: "managed_clone_relocation_required" }}
+        actions={{
+          ...actions,
+          recoveryError: new Error("Resume failed"),
+          manualRecoveryFailure: {
+            operation: "resume",
+            sessionId: "session",
+            errorStamp: stamp,
+            requestKey: "task-session",
+            operationId: 1,
+          },
+        }}
+        onNewSession={vi.fn()}
+      />
+    </StateProvider>,
+  );
+
+  expect(screen.getByRole("heading", { name: "Couldn't resume the session" })).toBeTruthy();
+  openRecoveryTechnicalDetails();
+  expect(screen.getByText("Move your files to resume")).toBeTruthy();
+  expect(screen.getByText("They are safe in an older copy of the repository.")).toBeTruthy();
+  expect(screen.getByTestId(RELOCATE_BUTTON)).toBeTruthy();
+});
+
 describe("session recovery card attempt correlation", () => {
   it("keeps a new failure actionable when the environment only has an older completed relocation", () => {
     const completedRelocation = {
@@ -182,6 +276,7 @@ describe("session recovery card attempt correlation", () => {
 
     expect(screen.getByTestId(RECOVERY_CARD)).toBeTruthy();
     expect(screen.getByTestId(RESUME_BUTTON)).toBeTruthy();
+    openRecoveryNoticeMenu();
     expect(screen.getByTestId(FRESH_BUTTON)).toBeTruthy();
     expect(screen.queryByTestId(RELOCATE_BUTTON)).toBeNull();
   });
@@ -257,10 +352,11 @@ it("preserves bootstrap restore eligibility and separate cause details", () => {
       />
     </StateProvider>,
   );
+  openRecoveryTechnicalDetails();
+  expect(document.body.textContent).toContain("original cause");
+  openRecoveryNoticeMenu();
   expect(screen.getByTestId(RESTORE_WORKSPACE_BUTTON)).toBeTruthy();
   expect(screen.getByTestId(FRESH_BUTTON)).toBeTruthy();
-  fireEvent.click(screen.getByText("Technical details"));
-  expect(document.body.textContent).toContain("original cause");
 });
 
 describe("read-only recovery presentation", () => {
@@ -334,11 +430,19 @@ describe("read-only recovery presentation", () => {
 
     const error = screen.getByTestId("session-recovery-error");
     expect(error.getAttribute("role")).toBe("status");
-    expect(error.textContent).toContain("Failed to resume session");
+    expect(error.textContent).toBe("Open Technical details to see why.");
+    expect(screen.getByRole("heading", { name: "Couldn't resume the session" })).toBeTruthy();
+    openRecoveryTechnicalDetails();
+    expect(screen.getByTestId("session-recovery-original-cause").textContent).toContain(
+      "The agent could not start",
+    );
+    expect(screen.getByTestId("session-recovery-original-cause").textContent).not.toContain(
+      "The provider rejected the restored session.",
+    );
   });
 });
 
-it("keeps typed selection copy primary over a correlated manual recovery error", () => {
+it("moves the original typed selection cause to details after a failed attempt", () => {
   const stamp = "bootstrap-model-1";
   render(
     <StateProvider
@@ -387,14 +491,20 @@ it("keeps typed selection copy primary over a correlated manual recovery error",
     </StateProvider>,
   );
 
-  expect(screen.getByRole("heading", { name: "Saved model unavailable" })).toBeTruthy();
-  expect(screen.getByText(/did not list "claude-opus-4-8"/)).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Couldn't resume the session" })).toBeTruthy();
+  expect(screen.getByTestId("session-recovery-error").textContent).toBe(
+    "Open Technical details to see why.",
+  );
   expect(screen.getByTestId("session-bootstrap-no-prompt").textContent).toBe("No prompt was sent.");
   expect(screen.getByTestId("session-recovery-fresh-start-warning").textContent).toContain(
     "A fresh session uses your saved selections",
   );
   expect(screen.queryByText("Failed to resume session")).toBeNull();
-  fireEvent.click(screen.getByText("Technical details"));
+  openRecoveryTechnicalDetails();
+  expect(screen.getByTestId("session-recovery-original-cause").textContent).toContain(
+    "Saved model unavailable",
+  );
+  expect(screen.getByText(/did not list "claude-opus-4-8"/)).toBeTruthy();
   const details = screen.getByText(/Requested model/).textContent ?? "";
   expect(details).toContain("claude-opus-4-8");
   expect(details).toContain("The later resume request failed.");
@@ -448,6 +558,7 @@ it("keeps a typed startup cause and workspace status visible after read-only res
     "read-only mode",
   );
   expect(screen.getByTestId("recovery-resume-button")).toBeTruthy();
+  openRecoveryNoticeMenu();
   expect(screen.getByTestId("recovery-fresh-button")).toBeTruthy();
 });
 
@@ -474,6 +585,8 @@ it("shows only the confirmed managed clone relocation action", () => {
     </StateProvider>,
   );
 
+  expect(screen.getByRole("heading", { name: "Move your files to resume" })).toBeTruthy();
+  expect(screen.getByText("They are safe in an older copy of the repository.")).toBeTruthy();
   expect(screen.getByTestId(RELOCATE_BUTTON)).toBeTruthy();
   expect(screen.queryByTestId(RESUME_BUTTON)).toBeNull();
   expect(screen.queryByTestId(FRESH_BUTTON)).toBeNull();

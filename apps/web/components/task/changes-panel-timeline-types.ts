@@ -1,3 +1,4 @@
+import type { ChangesIgnoredItem } from "./changes-ignored-model";
 import type { ChangesPanelBodyProps } from "./changes-panel-data";
 
 export type ChangesPanelTimelineContentProps = Pick<
@@ -7,6 +8,7 @@ export type ChangesPanelTimelineContentProps = Pick<
   | "hasStaged"
   | "hasCommits"
   | "hasPRFiles"
+  | "hasPRCommits"
   | "relation"
   | "resolution"
   | "resolutionTarget"
@@ -47,21 +49,41 @@ export type ChangesPanelTimelineContentProps = Pick<
   | "repoDisplayName"
   | "perRepoStatus"
   | "prByRepo"
+  | "rootLinks"
+  | "rootOrder"
   | "comparisonRequestToken"
   | "inlineCommitDetails"
   | "inlineCommitDetailVersion"
   | "contextKey"
+  | "fileQuery"
+  | "ignored"
 > & {
   scrollElement: HTMLDivElement | null;
   beforeLayoutKey: string;
+  unstagedCount?: number;
+  stagedCount?: number;
+  prFileCount?: number;
+  unstagedRepositoryCounts?: Record<string, number>;
+  stagedRepositoryCounts?: Record<string, number>;
+  prRepositoryCounts?: Record<string, number>;
+  /** Loaded and already filtered ignored rows. */
+  ignoredItems?: ChangesIgnoredItem[];
+  onToggleIgnored?: (item: ChangesIgnoredItem) => void;
 };
 
 export type WorkingTreeProps = Pick<
   ChangesPanelTimelineContentProps,
+  | "rootLinks"
+  | "rootOrder"
+  | "fileQuery"
   | "hasUnstaged"
   | "hasStaged"
   | "unstagedFiles"
   | "stagedFiles"
+  | "unstagedCount"
+  | "stagedCount"
+  | "unstagedRepositoryCounts"
+  | "stagedRepositoryCounts"
   | "pendingStageFiles"
   | "isLoading"
   | "loadingOperation"
@@ -79,4 +101,6 @@ export type WorkingTreeProps = Pick<
   | "onRepoUnstageAll"
   | "onRepoCommit"
   | "repoDisplayName"
+  | "ignoredItems"
+  | "onToggleIgnored"
 >;

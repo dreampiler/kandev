@@ -5,6 +5,7 @@ import { DiffEditor, type DiffOnMount } from "@monaco-editor/react";
 import type { editor as monacoEditor } from "monaco-editor";
 import { useTheme } from "@/components/theme/app-theme";
 import { cn } from "@/lib/utils";
+import { patchSides } from "@/lib/diff/patch-lines";
 import type { FileDiffData } from "@/lib/diff/types";
 import { getMonacoLanguage } from "@/lib/editor/language-map";
 import { EDITOR_FONT_FAMILY } from "@/lib/theme/editor-theme";
@@ -23,40 +24,14 @@ function parseDiffData(data: FileDiffData): { original: string; modified: string
     return { original: data.oldContent ?? "", modified: data.newContent ?? "" };
   }
   if (data.diff) {
-    return parsePatchToSides(data.diff);
+    return patchSides(data.diff);
   }
   return { original: "", modified: "" };
 }
 
-/** Reconstruct original/modified sides from a unified diff patch. */
-function parsePatchToSides(diff: string): { original: string; modified: string } {
-  const originalLines: string[] = [];
-  const modifiedLines: string[] = [];
-  for (const line of diff.split("\n")) {
-    if (
-      line.startsWith("diff ") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
-      line.startsWith("@@") ||
-      line.startsWith("\\")
-    )
-      continue;
-    if (line.startsWith("-")) {
-      originalLines.push(line.slice(1));
-    } else if (line.startsWith("+")) {
-      modifiedLines.push(line.slice(1));
-    } else {
-      const content = line.startsWith(" ") ? line.slice(1) : line;
-      originalLines.push(content);
-      modifiedLines.push(content);
-    }
-  }
-  return { original: originalLines.join("\n"), modified: modifiedLines.join("\n") };
-}
-
 export function MonacoInlineDiff({ data, className }: MonacoInlineDiffProps) {
-  const { resolvedTheme } = useTheme();
+  const { resolvedTheme, effectiveTheme } = useTheme();
+  const monacoColorTheme = effectiveTheme?.definition ? "kandev-custom" : resolvedTheme;
   const language = getMonacoLanguage(data.filePath);
   const diffEditorRef = useRef<monacoEditor.IStandaloneDiffEditor | null>(null);
 
@@ -92,7 +67,7 @@ export function MonacoInlineDiff({ data, className }: MonacoInlineDiffProps) {
         language={language}
         original={original}
         modified={modified}
-        theme={resolvedTheme === "dark" ? "kandev-dark" : "kandev-light"}
+        theme={monacoColorTheme === "kandev-custom" ? monacoColorTheme : `kandev-${resolvedTheme}`}
         onMount={handleMount}
         options={{
           readOnly: true,

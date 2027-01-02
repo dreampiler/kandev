@@ -6,12 +6,13 @@ const PromptsChanged = "prompts.changed"
 
 // Event types for tasks
 const (
-	TaskCreated       = "task.created"
-	TaskUpdated       = "task.updated"
-	TaskStateChanged  = "task.state_changed"
-	TaskDeleted       = "task.deleted"
-	TaskMoved         = "task.moved" // Manual step change via MoveTask
-	TaskQueuePromoted = "task.queue_promoted"
+	TaskCreated              = "task.created"
+	TaskUpdated              = "task.updated"
+	TaskStateChanged         = "task.state_changed"
+	TaskDeleted              = "task.deleted"
+	TaskMoved                = "task.moved" // Manual step change via MoveTask
+	TaskQueuePromoted        = "task.queue_promoted"
+	AgentSubscriptionChanged = "agent_subscription.changed"
 	// TaskReordered fires when a within-step band reorder commits
 	// (REQ-TASKS-KANBAN-TASK-REORDERING-001.16). Payload:
 	// {workflow_step_id, band, revision, tasks: [{id, position}]}, the whole
@@ -76,6 +77,14 @@ const (
 	WorkflowCreated = "workflow.created"
 	WorkflowUpdated = "workflow.updated"
 	WorkflowDeleted = "workflow.deleted"
+	// WorkflowCompletionUpdated invalidates the bounded task projection after a
+	// durable provider-backed automatic-exit evaluation changes.
+	WorkflowCompletionUpdated = "workflow.completion_updated"
+	// WorkflowCompletionRetryRequested queues one explicit, authorized recheck.
+	WorkflowCompletionRetryRequested = "workflow.completion_retry_requested"
+	// WorkflowVerificationUpdated invalidates trusted external verification
+	// wait readers after criteria or evidence change.
+	WorkflowVerificationUpdated = "workflow.verification_updated"
 )
 
 // Event types for workflow steps
@@ -107,6 +116,8 @@ const (
 // Event types for task sessions
 const (
 	TaskSessionStateChanged = "task_session.state_changed"
+	// TaskSessionTurnFailed identifies a resumable error after automatic recovery stopped.
+	TaskSessionTurnFailed = "task_session.turn_failed"
 	// SessionPendingActionChanged carries the compact, workspace-scoped
 	// pending-action projection for one session. It contains no transcript
 	// content and lets inactive session selectors stay current.
@@ -134,6 +145,9 @@ const (
 	// capacity observation. It is independent of journal writes and transcript
 	// persistence.
 	TaskSessionRuntimeStorageChanged = "task_session.runtime_storage_changed"
+	// TaskSessionRecoverySummaryChanged carries the revisioned remote recovery
+	// projection for one authorized session.
+	TaskSessionRecoverySummaryChanged = "task_session.recovery_summary_changed"
 
 	// TaskSessionReadCursorChanged carries a session's persisted read cursor
 	// (last_read_message_id and its created_at) after a write. The task
@@ -180,6 +194,12 @@ const (
 	TurnRemoved   = "turn.removed"
 )
 
+// SecretChanged is published after a secret write through the secrets API.
+// Its payload carries only routing fields: workspace_id for workspace readers,
+// actor_user_id and personal for account-owned changes. It never contains a
+// secret ID, name, value, or policy.
+const SecretChanged = "secret.changed"
+
 // Event types for repositories
 const (
 	RepositoryCreated = "repository.created"
@@ -224,6 +244,9 @@ const (
 	ExecutorProfileCreated = "executor.profile.created"
 	ExecutorProfileUpdated = "executor.profile.updated"
 	ExecutorProfileDeleted = "executor.profile.deleted"
+	// ExecutorEnvironmentSetupUpdated invalidates the profile's environment
+	// setup read model; clients refetch the profile-scoped snapshot.
+	ExecutorEnvironmentSetupUpdated = "executor.environment_setup.updated"
 )
 
 // Event types for executor preparation
@@ -236,6 +259,7 @@ const (
 const (
 	UserSettingsUpdated              = "user.settings.updated"
 	UserAgentProfileRecentUseUpdated = "user.agent_profile_recent_use.updated"
+	UserRepositoryRecentUseUpdated   = "user.repository_recent_use.updated"
 	AuthSessionHostnameResolved      = "auth.session.hostname.resolved"
 )
 
@@ -255,9 +279,10 @@ const PluginSidebarGroupingUpdated = "plugins.sidebar-grouping.updated"
 // create/restore, disk walk). Published by internal/system/jobs.Tracker on
 // every state transition and broadcast to all WebSocket clients.
 const (
-	SystemJobUpdate                 = "system.job.update"
-	SystemStorageAnalysisUpdated    = "system.storage.analysis.updated"
-	AgentRuntimeAvailabilityChanged = "system.agent_runtime.availability_changed"
+	SystemJobUpdate                  = "system.job.update"
+	SystemStorageAnalysisUpdated     = "system.storage.analysis.updated"
+	SystemDatabaseMaintenanceUpdated = "system.database.maintenance.updated"
+	AgentRuntimeAvailabilityChanged  = "system.agent_runtime.availability_changed"
 )
 
 // Event types for environments
@@ -285,7 +310,8 @@ const (
 	AgentFailed            = "agent.failed"
 	AgentStalled           = "agent.stalled"
 	AgentStopped           = "agent.stopped"
-	AgentContextReset      = "agent.context_reset" // Agent subprocess restarted with fresh ACP session
+	AgentProcessReplaced   = "agent.process_replaced" // Old agent subprocess stopped during a restart
+	AgentContextReset      = "agent.context_reset"    // Agent subprocess restarted with fresh ACP session
 	AgentACPSessionCreated = "agent.acp_session_created"
 	AgentctlStarting       = "agentctl.starting"
 	AgentctlReady          = "agentctl.ready"
@@ -366,8 +392,22 @@ const (
 	SessionInfoUpdated                  = "session_info.updated"                    // ACP session info received
 	SessionPromptSuggestionUpdated      = "session_prompt_suggestion.updated"       // Native next-prompt suggestion received
 	SessionMCPStatusUpdated             = "session_mcp_status.updated"              // MCP attachment evidence changed
-	BackgroundWorkUpdated               = "background_work.updated"                 // Background workload updated
-	BackgroundWorkOutput                = "background_work.output"                  // Background workload output streamed
+	// SessionCopilotManagedPluginsWarning announces the first committed Copilot
+	// managed-plugin refresh warning. It never creates a turn or unread activity.
+	SessionCopilotManagedPluginsWarning = "session.copilot_managed_plugins_warning"
+	SessionNoticeChanged                = "session.notice_changed"
+	SessionSubagentUpdated              = "session.subagent.updated" // Subagent launch row updated
+	BackgroundWorkUpdated               = "background_work.updated"  // Background workload updated
+	BackgroundWorkOutput                = "background_work.output"   // Background workload output streamed
+)
+
+// Event types for dynamic route transitions
+const (
+	SessionRouteChanging        = "session.route_changing"
+	SessionRouteChanged         = "session.route_changed"
+	SessionCapabilitiesReplaced = "session.capabilities_replaced"
+	SessionRouteWaiting         = "session.route_waiting"
+	SessionRoutePending         = "session.route_pending"
 )
 
 // Event types for session todos (ACP plan entries)
@@ -376,14 +416,16 @@ const (
 )
 
 const (
-	SessionPromptUsageUpdated = "session_prompt_usage.updated" // Prompt token usage updated
-	SessionUsageUpdated       = "session.usage_updated"        // A committed usage row changed session projections
+	SessionPromptUsageUpdated        = "session_prompt_usage.updated" // Prompt token usage updated
+	SessionPromptUsageAdmittedSource = "orchestrator-usage-admitted"
+	SessionUsageUpdated              = "session.usage_updated" // A committed usage row changed session projections
 )
 
 // Event types for automations
 const (
 	AutomationTriggered  = "automation.triggered"   // A trigger fired
 	AutomationRunCreated = "automation.run.created" // Run outcome recorded
+	AutomationChanged    = "automation.changed"     // Automation definition or run history changed
 )
 
 // Event types for GitHub integration
@@ -578,6 +620,66 @@ func BuildSessionLaunchWarningWildcardSubject() string {
 	return SessionLaunchWarning + ".*"
 }
 
+// BuildSessionCopilotManagedPluginsWarningSubject creates a session-scoped
+// subject for the first committed Copilot managed-plugin refresh warning.
+func BuildSessionCopilotManagedPluginsWarningSubject(sessionID string) string {
+	return SessionCopilotManagedPluginsWarning + "." + sessionID
+}
+
+// BuildSessionCopilotManagedPluginsWarningWildcardSubject subscribes to all
+// Copilot managed-plugin refresh warning publications.
+func BuildSessionCopilotManagedPluginsWarningWildcardSubject() string {
+	return SessionCopilotManagedPluginsWarning + ".*"
+}
+
+func BuildSessionRouteChangingSubject(sessionID string) string {
+	return SessionRouteChanging + "." + sessionID
+}
+
+func BuildSessionRouteChangingWildcardSubject() string {
+	return SessionRouteChanging + ".*"
+}
+
+func BuildSessionRouteChangedSubject(sessionID string) string {
+	return SessionRouteChanged + "." + sessionID
+}
+
+func BuildSessionRouteChangedWildcardSubject() string {
+	return SessionRouteChanged + ".*"
+}
+
+func BuildSessionCapabilitiesReplacedSubject(sessionID string) string {
+	return SessionCapabilitiesReplaced + "." + sessionID
+}
+
+func BuildSessionCapabilitiesReplacedWildcardSubject() string {
+	return SessionCapabilitiesReplaced + ".*"
+}
+
+func BuildSessionRouteWaitingSubject(sessionID string) string {
+	return SessionRouteWaiting + "." + sessionID
+}
+
+func BuildSessionRouteWaitingWildcardSubject() string {
+	return SessionRouteWaiting + ".*"
+}
+
+func BuildSessionRoutePendingSubject(sessionID string) string {
+	return SessionRoutePending + "." + sessionID
+}
+
+func BuildSessionRoutePendingWildcardSubject() string {
+	return SessionRoutePending + ".*"
+}
+
+func BuildSessionNoticeSubject(sessionID string) string {
+	return SessionNoticeChanged + "." + sessionID
+}
+
+func BuildSessionNoticeWildcardSubject() string {
+	return SessionNoticeChanged + ".*"
+}
+
 // BuildAgentCapabilitiesWildcardSubject creates a wildcard subscription for all agent capabilities events
 func BuildAgentCapabilitiesWildcardSubject() string {
 	return AgentCapabilitiesUpdated + ".*"
@@ -687,6 +789,26 @@ func BuildSessionRuntimeStorageWildcardSubject() string {
 	return TaskSessionRuntimeStorageChanged + ".*"
 }
 
+// BuildSessionRecoverySummarySubject creates one session's recovery summary subject.
+func BuildSessionRecoverySummarySubject(sessionID string) string {
+	return TaskSessionRecoverySummaryChanged + "." + sessionID
+}
+
+// BuildSessionRecoverySummaryWildcardSubject subscribes to every recovery summary event.
+func BuildSessionRecoverySummaryWildcardSubject() string {
+	return TaskSessionRecoverySummaryChanged + ".*"
+}
+
+// BuildSessionSubagentUpdatedSubject creates one session's subagent update subject.
+func BuildSessionSubagentUpdatedSubject(sessionID string) string {
+	return SessionSubagentUpdated + "." + sessionID
+}
+
+// BuildSessionSubagentUpdatedWildcardSubject subscribes to every subagent update.
+func BuildSessionSubagentUpdatedWildcardSubject() string {
+	return SessionSubagentUpdated + ".*"
+}
+
 // BuildSessionPromptUsageSubject creates a prompt usage subject for a specific session
 func BuildSessionPromptUsageSubject(sessionID string) string {
 	return SessionPromptUsageUpdated + "." + sessionID
@@ -734,6 +856,7 @@ const (
 	OfficeCostRecorded       = "office.cost.recorded"
 	OfficeRunQueued          = "office.run.queued"
 	OfficeRunProcessed       = "office.run.processed"
+	OfficeTurnSettled        = "office.turn_settled" // A completed Office turn finished its runtime teardown.
 	// OfficeRunEventAppended is published after a row lands in
 	// office_run_events. Subjects are namespaced by run id so the
 	// gateway only delivers events for runs the client cares about.

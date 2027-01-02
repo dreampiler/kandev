@@ -8,6 +8,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/auth"
 	"github.com/kandev/kandev/internal/auth/authn"
+	authstore "github.com/kandev/kandev/internal/auth/store"
 	taskdto "github.com/kandev/kandev/internal/task/dto"
 	taskmodels "github.com/kandev/kandev/internal/task/models"
 	taskservice "github.com/kandev/kandev/internal/task/service"
@@ -26,9 +27,12 @@ const (
 // ssoProvidersForBoot lists the plugin-contributed external-login options for
 // the pre-auth login screen. Empty unless auth is enabled and at least one
 // active auth-capable plugin declares auth_providers.
-func ssoProvidersForBoot(p routeParams) []auth.SSOProvider {
+func ssoProvidersForBoot(ctx context.Context, p routeParams) []auth.SSOProvider {
 	if p.authSvc == nil || p.authSvc.Mode() == auth.ModeDisabled {
 		return nil
+	}
+	if p.authSvc.SSOMode() == authstore.SSOModeActive {
+		return p.authSvc.SSOProvidersForLogin(ctx)
 	}
 	if p.services == nil || p.services.Plugins == nil {
 		return nil
@@ -53,8 +57,9 @@ func bootInitialState(
 	req *http.Request,
 	p routeParams,
 	route webapp.RouteClassification,
+	options ...webapp.BootPayloadOptions,
 ) map[string]any {
-	builder := bootStateBuilder{p: p}
+	builder := bootStateBuilder{p: p, taskSummary: resolveBootPayloadOptions(options).TaskSummary}
 	state := map[string]any{
 		"features": p.features,
 	}
@@ -68,11 +73,14 @@ func bootInitialState(
 			identityPtr = &identity
 		}
 		authState := p.authSvc.StateFor(ctx, identityPtr)
-		authState.SSOProviders = ssoProvidersForBoot(p)
+		authState.SSOProviders = ssoProvidersForBoot(ctx, p)
 		state["auth"] = authState
 		if p.authSvc.Mode() != auth.ModeDisabled && identityPtr == nil {
 			return state
 		}
+	}
+	if inventory := themeInventoryForBoot(p); inventory != nil {
+		state["themeInventory"] = inventory
 	}
 	if p.agentRuntimeAvailability != nil {
 		if snapshot, ok := p.agentRuntimeAvailability.Snapshot(); ok {
@@ -80,6 +88,7 @@ func bootInitialState(
 		}
 	}
 	builder.addAgentProfileRecentUseState(ctx, state)
+	builder.addRepositoryRecentUseState(ctx, state)
 
 	if route.Route == webapp.RouteSettings {
 		// Resolve an active workspace rather than emitting null. The SPA derives
@@ -121,6 +130,7 @@ func bootInitialState(
 	}
 	builder.addQuickChatState(ctx, req, state, route)
 	builder.addNeedsYouInboxState(ctx, req, state, route)
+	builder.addPRInboxState(ctx, req, state, route)
 	return state
 }
 
@@ -129,8 +139,10 @@ func bootRouteData(
 	req *http.Request,
 	p routeParams,
 	route webapp.RouteClassification,
+	options ...webapp.BootPayloadOptions,
 ) map[string]any {
-	builder := bootStateBuilder{p: p}
+	opts := resolveBootPayloadOptions(options)
+	builder := bootStateBuilder{p: p, taskSummary: opts.TaskSummary, timeline: opts.Timeline}
 	switch route.Route {
 	case webapp.RouteTaskDetail:
 		return builder.taskDetailRouteData(ctx, req, route.Params["taskId"], queryValue(req, "sessionId"))
@@ -167,7 +179,9 @@ const (
 )
 
 type bootStateBuilder struct {
-	p routeParams
+	p           routeParams
+	taskSummary bool
+	timeline    bool
 }
 
 func (b bootStateBuilder) addWorkspaceState(ctx context.Context, state map[string]any, activeID *string) {
@@ -268,6 +282,26 @@ func mapAgentProfileRecentUseState(records []userdto.AgentProfileRecentUseDTO) m
 	return map[string]any{"records": byContext, "loaded": true}
 }
 
+func (b bootStateBuilder) addRepositoryRecentUseState(ctx context.Context, state map[string]any) {
+	if b.p.userCtrl == nil {
+		return
+	}
+	records, err := b.p.userCtrl.GetRepositoryRecentUse(ctx)
+	if err != nil {
+		b.logBootError("get repository recent use", err)
+		return
+	}
+	byWorkspace := make(map[string]any, len(records))
+	for _, record := range records {
+		byWorkspace[record.WorkspaceID] = map[string]any{
+			"repositoryIds": append([]string{}, record.RepositoryIDs...),
+			"revision":      record.Revision,
+			"updatedAt":     record.UpdatedAt,
+		}
+	}
+	state["repositoryRecentUse"] = map[string]any{"records": byWorkspace, "loaded": true}
+}
+
 func (b bootStateBuilder) addSettingsRouteState(ctx context.Context, state map[string]any, path string) {
 	switch path {
 	case "/settings/prompts":
@@ -291,10 +325,8 @@ func (b bootStateBuilder) addHomeKanbanRouteState(ctx context.Context, req *http
 
 	settings, hasSettings := b.userSettings(ctx)
 	settingsWorkspaceID := ""
-	settingsWorkflowID := ""
 	if hasSettings {
 		settingsWorkspaceID = settings.Settings.WorkspaceID
-		settingsWorkflowID = settings.Settings.WorkflowFilterID
 	}
 	activeWorkspaceID := firstValidID(
 		workspaceIDs,
@@ -326,7 +358,12 @@ func (b bootStateBuilder) addHomeKanbanRouteState(ctx context.Context, req *http
 		}
 		workflowItems = append(workflowItems, mapWorkflowItemState(taskdto.FromWorkflow(workflow)))
 	}
-	activeWorkflowID := resolveHomeWorkflowID(workflows, queryValue(req, "workflowId"), settingsWorkflowID, hasSettings)
+	activeWorkflowID := resolveHomeWorkflowID(
+		workflows,
+		queryValue(req, "workflowId"),
+		resolvedSoleWorkflowID(settings, hasSettings, activeWorkspaceID, workflows),
+		hasSettings,
+	)
 	state["workflows"] = map[string]any{
 		"items":                workflowItems,
 		"activeId":             nullString(activeWorkflowID),
@@ -338,7 +375,8 @@ func (b bootStateBuilder) addHomeKanbanRouteState(ctx context.Context, req *http
 	b.addRepositoriesState(ctx, state, activeWorkspaceID)
 	b.addRepositorySetsState(ctx, state, activeWorkspaceID)
 	b.addRepositoryBranchPoliciesState(ctx, state, activeWorkspaceID)
-	b.addKanbanSnapshotsState(ctx, state, workflows, activeWorkflowID)
+	selected := bootSelectedWorkflowIDs(settings, hasSettings, activeWorkspaceID, workflows, queryValue(req, "workflowId"))
+	b.addKanbanSnapshotsStateFor(ctx, state, workflows, activeWorkflowID, selected)
 }
 
 func (b bootStateBuilder) userSettings(ctx context.Context) (userdto.UserSettingsResponse, bool) {
@@ -527,6 +565,7 @@ func (b bootStateBuilder) quickChatSessions(ctx context.Context, workspaceID str
 	for _, item := range items {
 		sessions = append(sessions, mapQuickChatSessionState(item))
 		sessionDTO := taskdto.FromTaskSession(item.Session)
+		sessionDTO.SessionNotices = item.SessionNotices
 		b.enrichSessionRecoveryBlocks(ctx, &sessionDTO, item.Session)
 		if item.Session != nil && item.Session.TaskEnvironmentID != "" {
 			operation, runnerLive, recoveryErr := b.p.taskSvc.WorkspaceRecoveryProjection(ctx, item.Session.TaskEnvironmentID)
@@ -539,6 +578,7 @@ func (b bootStateBuilder) quickChatSessions(ctx context.Context, workspaceID str
 		if b.p.orchestratorSvc != nil {
 			taskdto.EnrichCancellationPending(&sessionDTO, b.p.orchestratorSvc)
 			taskdto.EnrichRuntimeStorageHealth(&sessionDTO, b.p.orchestratorSvc)
+			taskdto.EnrichRecoverySummary(ctx, &sessionDTO, b.p.orchestratorSvc)
 			taskdto.EnrichParkedProjection(&sessionDTO, b.p.orchestratorSvc)
 		}
 		taskSessions[item.SessionID] = sessionDTO
@@ -602,13 +642,96 @@ func (b bootStateBuilder) addKanbanSnapshotsState(
 	workflows []*taskmodels.Workflow,
 	activeWorkflowID string,
 ) {
-	if activeWorkflowID == "" {
+	b.addKanbanSnapshotsStateFor(ctx, state, workflows, activeWorkflowID, nil)
+}
+
+// bootSelectedWorkflowIDs returns the resolved workflow selection when it has two or
+// more workflows and no route override names a workflow of the workspace: the board
+// then renders exactly those lanes. An unknown override is ignored, matching the
+// client. Selections stored under another workspace count as empty.
+func bootSelectedWorkflowIDs(
+	settings userdto.UserSettingsResponse,
+	hasSettings bool,
+	activeWorkspaceID string,
+	workflows []*taskmodels.Workflow,
+	queryWorkflowID string,
+) []string {
+	if validWorkflowOrEmpty(workflows, queryWorkflowID) != "" {
+		return nil
+	}
+	resolved := resolvedWorkflowFilterIDs(settings, hasSettings, activeWorkspaceID, workflows)
+	if len(resolved) < 2 {
+		return nil
+	}
+	return resolved
+}
+
+// resolvedWorkflowFilterIDs returns the stored selection restricted to the
+// workflows of the active workspace. A selection stored under another
+// workspace resolves to nothing.
+func resolvedWorkflowFilterIDs(
+	settings userdto.UserSettingsResponse,
+	hasSettings bool,
+	activeWorkspaceID string,
+	workflows []*taskmodels.Workflow,
+) []string {
+	if !hasSettings {
+		return nil
+	}
+	if stored := settings.Settings.WorkspaceID; stored != "" && stored != activeWorkspaceID {
+		return nil
+	}
+	known := make(map[string]bool, len(workflows))
+	for _, workflow := range workflows {
+		if workflow != nil {
+			known[workflow.ID] = true
+		}
+	}
+	resolved := make([]string, 0, len(settings.Settings.WorkflowFilterIDs))
+	for _, id := range settings.Settings.WorkflowFilterIDs {
+		if known[id] {
+			resolved = append(resolved, id)
+		}
+	}
+	return resolved
+}
+
+// resolvedSoleWorkflowID is the one selected workflow that exists in the active
+// workspace, or "" when zero or several resolve.
+func resolvedSoleWorkflowID(
+	settings userdto.UserSettingsResponse,
+	hasSettings bool,
+	activeWorkspaceID string,
+	workflows []*taskmodels.Workflow,
+) string {
+	return soleWorkflowFilterID(resolvedWorkflowFilterIDs(settings, hasSettings, activeWorkspaceID, workflows))
+}
+
+func (b bootStateBuilder) addKanbanSnapshotsStateFor(
+	ctx context.Context,
+	state map[string]any,
+	workflows []*taskmodels.Workflow,
+	activeWorkflowID string,
+	selectedWorkflowIDs []string,
+) {
+	selected := make(map[string]bool, len(selectedWorkflowIDs))
+	for _, id := range selectedWorkflowIDs {
+		selected[id] = true
+	}
+	if activeWorkflowID == "" && len(selected) == 0 {
 		activeWorkflowID = firstBootBoardWorkflowID(workflows, state)
 	}
 	snapshots := make(map[string]any, len(workflows))
 	var active map[string]any
 	for _, workflow := range workflows {
-		if workflow == nil || activeWorkflowID == "" || workflow.ID != activeWorkflowID {
+		if workflow == nil {
+			continue
+		}
+		if len(selected) > 0 {
+			if !selected[workflow.ID] {
+				continue
+			}
+		} else if activeWorkflowID == "" || workflow.ID != activeWorkflowID {
 			continue
 		}
 		snapshot, ok := b.workflowSnapshotState(ctx, workflow)
@@ -618,6 +741,11 @@ func (b bootStateBuilder) addKanbanSnapshotsState(
 		snapshots[workflow.ID] = snapshot
 		if workflow.ID == activeWorkflowID {
 			active = snapshot
+		}
+		if len(selected) > 0 {
+			// A multi-selection seeds only its first loadable board, so the boot
+			// payload stays bounded however many workflows are selected.
+			break
 		}
 	}
 	state["kanbanMulti"] = map[string]any{
@@ -693,8 +821,12 @@ func (b bootStateBuilder) workflowSnapshotState(ctx context.Context, workflow *t
 		}
 		visibleTasks = append(visibleTasks, task)
 	}
-	taskStates := make([]map[string]any, 0, len(visibleTasks))
-	for _, task := range b.taskDTOsWithSessionInfo(ctx, visibleTasks) {
+	taskDTOs := b.taskDTOsWithSessionInfo(ctx, visibleTasks)
+	if b.taskSummary {
+		taskDTOs = taskdto.ProjectTaskListSummaries(taskDTOs)
+	}
+	taskStates := make([]map[string]any, 0, len(taskDTOs))
+	for _, task := range taskDTOs {
 		taskStates = append(taskStates, mapKanbanTaskState(task))
 	}
 	return map[string]any{

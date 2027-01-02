@@ -12,6 +12,7 @@ import type {
   FrontendLogUploadChunk,
   UpdatesResponse,
   JobAcceptResponse,
+  MaintenanceProgress,
   RestartCapability,
   RestartResponse,
   StorageAdoptionResponse,
@@ -28,6 +29,14 @@ import type {
   RetentionStatus,
 } from "@/lib/types/system";
 import type { AgentRuntimeAvailability, AgentRuntimeRetryRequest } from "@/lib/types/agent-runtime";
+import type {
+  CleanupRunRequest,
+  CleanupRunView,
+  CleanupScheduleUpdate,
+  CleanupScheduleView,
+  CleanupSelection,
+  DatabaseCleanupStatus,
+} from "@/lib/types/database-cleanup";
 
 const SYSTEM_BASE = "/api/v1/system";
 
@@ -63,6 +72,12 @@ export function fetchDatabaseStats(options?: ApiRequestOptions): Promise<Databas
   return fetchJson<DatabaseStats>(`${SYSTEM_BASE}/database`, options);
 }
 
+export function fetchMaintenanceProgress(
+  options?: ApiRequestOptions,
+): Promise<MaintenanceProgress> {
+  return fetchJson<MaintenanceProgress>(`${SYSTEM_BASE}/database/maintenance`, options);
+}
+
 export function retryDatabaseStats(options?: ApiRequestOptions): Promise<void> {
   return fetchJson<void>(`${SYSTEM_BASE}/database/refresh`, {
     ...options,
@@ -94,6 +109,79 @@ export function resetDatabase(
   });
 }
 
+// --- Database cleanup ---------------------------------------------------
+
+export function fetchDatabaseCleanup(
+  options?: ApiRequestOptions & { runId?: string },
+): Promise<DatabaseCleanupStatus> {
+  const { runId, ...requestOptions } = options ?? {};
+  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+  return fetchJson<DatabaseCleanupStatus>(`${SYSTEM_BASE}/database/cleanup${query}`, {
+    ...requestOptions,
+    cache: "no-store",
+  });
+}
+
+export function analyzeDatabaseCleanup(
+  selection: CleanupSelection,
+  options?: ApiRequestOptions,
+): Promise<{ operation_id: string; preview_id?: string }> {
+  return fetchJson(`${SYSTEM_BASE}/database/cleanup/analyze`, {
+    ...options,
+    init: { method: "POST", body: JSON.stringify(selection), ...(options?.init ?? {}) },
+  });
+}
+
+export function runDatabaseCleanup(
+  request: CleanupRunRequest,
+  options?: ApiRequestOptions,
+): Promise<{ operation_id: string; run_id?: string }> {
+  return fetchJson(`${SYSTEM_BASE}/database/cleanup/runs`, {
+    ...options,
+    init: { method: "POST", body: JSON.stringify(request), ...(options?.init ?? {}) },
+  });
+}
+
+export function cancelDatabaseCleanup(
+  operationId: string,
+  options?: ApiRequestOptions,
+): Promise<DatabaseCleanupStatus> {
+  return fetchJson(`${SYSTEM_BASE}/database/cleanup/cancel`, {
+    ...options,
+    init: {
+      method: "POST",
+      body: JSON.stringify({ operation_id: operationId }),
+      ...(options?.init ?? {}),
+    },
+  });
+}
+
+export function shrinkDatabaseCleanup(
+  operationId: string,
+  options?: ApiRequestOptions,
+): Promise<{ operation_id: string; run_id?: string }> {
+  return fetchJson(`${SYSTEM_BASE}/database/cleanup/shrink`, {
+    ...options,
+    init: {
+      method: "POST",
+      body: JSON.stringify({ operation_id: operationId }),
+      ...(options?.init ?? {}),
+    },
+  });
+}
+
+export function saveDatabaseCleanupSchedule(
+  update: CleanupScheduleUpdate,
+  options?: ApiRequestOptions,
+): Promise<CleanupScheduleView> {
+  return fetchJson(`${SYSTEM_BASE}/database/cleanup/schedule`, {
+    ...options,
+    init: { method: "PUT", body: JSON.stringify(update), ...(options?.init ?? {}) },
+  });
+}
+
+export type { CleanupRunView };
+
 // --- Backups ------------------------------------------------------------
 
 export async function fetchBackups(options?: ApiRequestOptions): Promise<SnapshotInfo[]> {
@@ -108,18 +196,50 @@ export function createBackup(options?: ApiRequestOptions): Promise<JobAcceptResp
   });
 }
 
+export interface RestoreAcceptance extends JobAcceptResponse {
+  recovery_proof?: string;
+}
+
+export interface RestoreRecoveryStatus {
+  job: import("@/lib/types/system").SystemJob;
+  boot_id: string;
+  restart_supported: boolean;
+}
+
 export function restoreBackup(
   name: string,
   confirm: string,
   options?: ApiRequestOptions,
-): Promise<JobAcceptResponse> {
-  return fetchJson<JobAcceptResponse>(
+): Promise<RestoreAcceptance> {
+  return fetchJson<RestoreAcceptance>(
     `${SYSTEM_BASE}/backups/${encodeURIComponent(name)}/restore`,
     {
       ...options,
       init: { method: "POST", body: JSON.stringify({ confirm }), ...(options?.init ?? {}) },
     },
   );
+}
+
+function restoreRecoveryOptions(proof: string): ApiRequestOptions {
+  return {
+    cache: "no-store",
+    init: { headers: { "X-Kandev-Restore-Recovery": proof }, redirect: "error" },
+  };
+}
+
+export function fetchRestoreRecovery(id: string, proof: string): Promise<RestoreRecoveryStatus> {
+  return fetchJson(
+    `${SYSTEM_BASE}/restore-recovery/${encodeURIComponent(id)}`,
+    restoreRecoveryOptions(proof),
+  );
+}
+
+export function restartAfterRestore(id: string, proof: string): Promise<RestartResponse> {
+  const options = restoreRecoveryOptions(proof);
+  return fetchJson(`${SYSTEM_BASE}/restore-recovery/${encodeURIComponent(id)}/restart`, {
+    ...options,
+    init: { ...options.init, method: "POST" },
+  });
 }
 
 export function deleteBackup(name: string, options?: ApiRequestOptions): Promise<void> {
@@ -316,9 +436,14 @@ export function fetchStoragePolicy(options?: ApiRequestOptions): Promise<Storage
   });
 }
 
+export interface StorageSettingsConfirmations {
+  dedicatedDocker?: "DEDICATED";
+  detectedGoCachePath?: string;
+}
+
 export function saveStorageSettings(
   settings: StorageMaintenanceSettings,
-  dedicatedDockerConfirmation?: "DEDICATED",
+  confirmations: StorageSettingsConfirmations = {},
   options?: ApiRequestOptions,
 ): Promise<StorageSettingsResponse> {
   return fetchJson<StorageSettingsResponse>(`${SYSTEM_BASE}/storage/settings`, {
@@ -328,9 +453,14 @@ export function saveStorageSettings(
       method: "PATCH",
       body: JSON.stringify({
         settings,
-        confirmations: dedicatedDockerConfirmation
-          ? { dedicated_docker: dedicatedDockerConfirmation }
-          : {},
+        confirmations: {
+          ...(confirmations.dedicatedDocker
+            ? { dedicated_docker: confirmations.dedicatedDocker }
+            : {}),
+          ...(confirmations.detectedGoCachePath
+            ? { detected_go_cache_path: confirmations.detectedGoCachePath }
+            : {}),
+        },
       }),
     },
   });
@@ -357,18 +487,26 @@ export function analyzeStorage(options?: ApiRequestOptions): Promise<JobAcceptRe
   });
 }
 
+function normalizeStorageResourceSelection(resources: string[]): string[] {
+  return Array.from(new Set(resources.map((resource) => resource.trim()).filter(Boolean)));
+}
+
 export function runStorageMaintenance(
-  resources?: string[],
+  resources: string[],
   force = false,
   options?: ApiRequestOptions,
 ): Promise<JobAcceptResponse> {
+  const selected = normalizeStorageResourceSelection(resources);
+  if (selected.length === 0) {
+    return Promise.reject(new Error("storage cleanup requires a selected resource"));
+  }
   return fetchJson<JobAcceptResponse>(`${SYSTEM_BASE}/storage/run`, {
     ...options,
     init: {
       ...(options?.init ?? {}),
       method: "POST",
       body: JSON.stringify({
-        ...(resources?.length ? { resources } : {}),
+        resources: selected,
         ...(force ? { force: true } : {}),
       }),
     },

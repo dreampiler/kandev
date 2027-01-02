@@ -48,7 +48,7 @@ func TestJournalOpenFailureClassification(t *testing.T) {
 
 	t.Run("corrupt journal", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "delivery.bbolt")
-		if err := os.WriteFile(path, make([]byte, 8192), 0o600); err != nil {
+		if err := os.WriteFile(path, make([]byte, 2*os.Getpagesize()), 0o600); err != nil {
 			t.Fatalf("write corrupt journal: %v", err)
 		}
 		_, err := Open(Config{Path: path})
@@ -73,7 +73,7 @@ func TestJournalOpenFailureClassification(t *testing.T) {
 		}
 		if err := db.Update(func(tx *bolt.Tx) error {
 			version := make([]byte, 4)
-			binary.BigEndian.PutUint32(version, CurrentVersion+1)
+			binary.BigEndian.PutUint32(version, providerMCPJournalVersion+1)
 			return tx.Bucket([]byte("meta")).Put([]byte("version"), version)
 		}); err != nil {
 			_ = db.Close()

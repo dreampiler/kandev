@@ -1,4 +1,10 @@
+import type { AppState } from "@/lib/state/store";
 import { test, expect } from "../../fixtures/test-base";
+import { openAgentsPageMenu, selectAgentsPageMenuItem } from "../../helpers/agents-settings-menus";
+
+type StoreWindow = Window & {
+  __KANDEV_E2E_STORE__?: { getState(): Pick<AppState, "setUpdateAvailableNotification"> };
+};
 
 const SWITCH_LABEL = "Hide disabled profiles from navigation";
 
@@ -20,25 +26,32 @@ test.describe("Mobile agent page options", () => {
     try {
       await apiClient.updateAgentProfile(profile.id, { enabled: false });
       await testPage.goto("/settings/agents");
-      const options = testPage.getByTestId("agent-options-trigger");
-      await expect(options).toBeVisible({ timeout: 15_000 });
+      const trigger = testPage.getByTestId("agents-page-menu-trigger");
+      await expect(trigger).toBeVisible({ timeout: 15_000 });
       await expect
         .poll(
           async () => {
-            const box = await options.boundingBox();
+            const box = await trigger.boundingBox();
             return box ? box.height : null;
           },
           { timeout: 10_000 },
         )
         .toBeGreaterThanOrEqual(44);
-      const optionsBox = await options.boundingBox();
+      const optionsBox = await trigger.boundingBox();
       expect(optionsBox).not.toBeNull();
       expect(optionsBox!.width).toBeGreaterThanOrEqual(44);
       expect(optionsBox!.height).toBeGreaterThanOrEqual(44);
 
+      const menu = await openAgentsPageMenu(testPage, { touch: true });
+      const options = menu.getByTestId("agent-options-trigger");
+      await expect
+        .poll(async () => {
+          const box = await options.boundingBox();
+          return box ? box.height : null;
+        })
+        .toBeGreaterThanOrEqual(44);
       await options.tap();
       const drawer = testPage.getByTestId("agent-options-drawer");
-      const surface = testPage.getByTestId("agent-options-mobile-card");
       await expect(drawer).toBeVisible();
       await expect(drawer.getByRole("heading", { name: "Agent options" })).toBeVisible();
       await expect(drawer).toHaveAccessibleDescription("Changes apply immediately.");
@@ -55,38 +68,46 @@ test.describe("Mobile agent page options", () => {
           { timeout: 10_000 },
         )
         .toBe(true);
-      const [drawerBox, surfaceBox] = await Promise.all([
-        drawer.boundingBox(),
-        surface.boundingBox(),
-      ]);
+      const drawerBox = await drawer.boundingBox();
       expect(drawerBox).not.toBeNull();
-      expect(surfaceBox).not.toBeNull();
       expect(drawerBox!.x).toBeGreaterThanOrEqual(0);
       expect(drawerBox!.y).toBeGreaterThanOrEqual(0);
       expect(drawerBox!.x + drawerBox!.width).toBeLessThanOrEqual(viewport.width);
       expect(drawerBox!.y + drawerBox!.height).toBeLessThanOrEqual(viewport.height);
-      expect(drawerBox!.height).toBeLessThan(viewport.height * 0.7);
-      expect(surfaceBox!.x).toBeGreaterThanOrEqual(drawerBox!.x);
-      expect(surfaceBox!.x + surfaceBox!.width).toBeLessThanOrEqual(
-        drawerBox!.x + drawerBox!.width,
-      );
 
-      const scrollRegion = drawer.getByTestId("agent-options-mobile-scroll");
+      await testPage.clock.install();
+      await testPage.clock.pauseAt(await testPage.evaluate(() => Date.now() + 250));
+      await testPage.evaluate(() => {
+        const store = (window as StoreWindow).__KANDEV_E2E_STORE__;
+        if (!store) throw new Error("E2E app store is unavailable");
+        store.getState().setUpdateAvailableNotification({
+          occurrence_id: "release-agent-options-v99.0.3",
+          version: "v99.0.3",
+          title: "Kandev update available",
+          body: "Kandev v99.0.3 is available.",
+        });
+      });
+      const toast = testPage.getByTestId("toast-message").filter({ hasText: "v99.0.3" });
+      await expect(drawer.getByTestId("toast-message")).toHaveCount(0);
+      await expect(toast).toBeVisible();
+      await expect(testPage.getByTestId("toast-container")).toHaveAttribute("aria-hidden", "true");
+      const scrollRegion = drawer.getByTestId("agent-options-body");
       await expect(scrollRegion).toBeVisible();
       expect(
-        await drawer.locator("*").evaluateAll(
-          (elements) =>
-            elements.filter((element) => {
+        await drawer.locator("*").evaluateAll((elements) =>
+          elements
+            .filter((element) => {
               const overflowY = getComputedStyle(element).overflowY;
               return overflowY === "auto" || overflowY === "scroll";
-            }).length,
+            })
+            .map((element) => element.getAttribute("data-testid")),
         ),
-      ).toBe(1);
-      const footer = drawer.getByTestId("agent-options-mobile-footer");
+      ).toEqual(["agent-options-body"]);
+      const footer = drawer.getByTestId("settings-dialog-footer");
       const footerBottomPadding = Number.parseFloat(
         await footer.evaluate((element) => getComputedStyle(element).paddingBottom),
       );
-      expect(footerBottomPadding).toBeGreaterThanOrEqual(16);
+      expect(footerBottomPadding).toBeGreaterThanOrEqual(12);
 
       const switchTarget = drawer.getByTestId("agent-options-switch-target");
       const targetBox = await switchTarget.boundingBox();
@@ -125,18 +146,21 @@ test.describe("Mobile agent page options", () => {
       });
       await testPage.screenshot({ path: test.info().outputPath("agent-options-mobile.png") });
       await done.tap();
+      await testPage.clock.resume();
       await expect(drawer).toBeHidden();
-      await expect(options).toBeFocused();
+      await expect(trigger).toBeFocused();
+      await toast.getByRole("button", { name: "Dismiss notification" }).tap();
+      await expect(toast).toBeHidden();
 
-      await options.tap();
+      await selectAgentsPageMenuItem(testPage, "agent-options-trigger", { touch: true });
       await expect(drawer.getByRole("switch", { name: SWITCH_LABEL })).toHaveAttribute(
         "aria-checked",
         "true",
       );
       await drawer.getByRole("button", { name: "Done", exact: true }).tap();
       await testPage.reload();
-      await expect(options).toBeVisible();
-      await options.tap();
+      await expect(trigger).toBeVisible();
+      await selectAgentsPageMenuItem(testPage, "agent-options-trigger", { touch: true });
       await expect(drawer.getByRole("switch", { name: SWITCH_LABEL })).toHaveAttribute(
         "aria-checked",
         "true",

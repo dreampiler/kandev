@@ -8,6 +8,17 @@ import type { SeedData } from "../../fixtures/test-base";
 import type { ApiClient } from "../../helpers/api-client";
 import { verifyNativeResumeClearsRecoveryNotice } from "../../helpers/native-resume-notice";
 
+import { verifyStartupRecoveryBar } from "../../helpers/startup-recovery-bar";
+import { expectRecoveryNoticeActionAbsent } from "../../helpers/recovery-notice";
+
+test("keeps the draft and blocks sending throughout the startup recovery states", async ({
+  testPage,
+  apiClient,
+  seedData,
+}) => {
+  await verifyStartupRecoveryBar(testPage, apiClient, seedData);
+});
+
 test("native resume clears the uncertain notice after reload and accepts another prompt", async ({
   testPage,
   apiClient,
@@ -60,7 +71,7 @@ test("surfaces uncertain delivery with state-only retry and Stop", async ({
   const { task, sessionId } = await seedUncertainDeliverySession(apiClient, seedData);
   const proxy = await routeSessionEntryRecovery(testPage);
   proxy.holdResponses("session.recover", { sessionId });
-  proxy.rejectResponsesUntilReleased("session.stop", "Stop was refused", { sessionId });
+  proxy.rejectNextRequest("session.stop", "Stop was refused", { sessionId });
 
   await testPage.goto(`/t/${task.id}`);
   const session = new SessionPage(testPage);
@@ -72,7 +83,7 @@ test("surfaces uncertain delivery with state-only retry and Stop", async ({
     "The connection was interrupted. Kandev cannot confirm whether the agent processed your message.",
   );
   await expect(banner.getByTestId("recovery-resume-button")).toHaveCount(0);
-  await expect(banner.getByTestId("recovery-fresh-button")).toHaveCount(0);
+  await expectRecoveryNoticeActionAbsent(testPage, banner, "recovery-fresh-button");
   await expect(testPage.getByTestId("interrupted-sessions-notice")).toHaveCount(0);
   await expect(testPage.getByTestId("interrupted-session-continuation")).toHaveCount(0);
 
@@ -114,18 +125,7 @@ test("surfaces uncertain delivery with state-only retry and Stop", async ({
   });
   await testPage.reload();
   await assertDeliveryRecoveryGeometry(testPage);
-  await expect
-    .poll(
-      () =>
-        capture.frames.some(
-          (frame) =>
-            frame.direction === "sent" &&
-            frame.action === "session.stop" &&
-            frame.sessionId === sessionId,
-        ),
-      { timeout: 10_000, message: "Stop must remain reachable after retry failure" },
-    )
-    .toBe(true);
+  expect(proxy.requestCount("session.stop")).toBe(1);
 });
 
 // @covers AC-PLATFORM-DURABLE-AGENT-DELIVERY-006.8

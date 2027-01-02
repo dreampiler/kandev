@@ -27,7 +27,8 @@ test.describe("Web preview feedback", () => {
     backend,
   }) => {
     const server = await startPreviewServer();
-    const busyTurn = mockTurnGate(backend.tmpDir, "Preview blocking turn completed");
+    const blockingTurnCompleted = "Preview blocking turn completed";
+    const busyTurn = mockTurnGate(backend.tmpDir, blockingTurnCompleted, { announceStart: false });
     const createFailure = await routeMainWebSocketWithPreviewFeedbackCreateFailure(testPage);
     try {
       await startWithCommentPanelHidden(testPage);
@@ -185,14 +186,13 @@ test.describe("Web preview feedback", () => {
       });
       await expect(screenshotAttachment).toBeVisible();
       await screenshotAttachment.click();
-      await expect(testPage.getByRole("dialog", { name: "Image preview" })).toBeVisible();
+      const imagePreview = testPage.getByRole("dialog", { name: "Image preview" });
+      await expect(imagePreview).toBeVisible();
       await testPage.keyboard.press("Escape");
+      await expect(imagePreview).toHaveCount(0);
       await session.waitForChatIdle({ timeout: 45_000 });
 
-      await session.sendMessage(busyTurn.prompt);
-      await expect(
-        session.activeChat().getByText("Queue blocking turn started", { exact: true }),
-      ).toBeVisible();
+      await session.sendMessageViaButton(busyTurn.prompt);
       await waitForComposerQueueMode(testPage);
       await session.addBrowserPanel();
       await session.clickTab("Browser");
@@ -210,6 +210,9 @@ test.describe("Web preview feedback", () => {
       await session.submitButton().click();
       await expect(testPage.getByTestId("queue-chip")).toBeVisible({ timeout: 15_000 });
       await busyTurn.release();
+      await expect(
+        session.activeChat().getByText(blockingTurnCompleted, { exact: true }),
+      ).toBeVisible({ timeout: 15_000 });
 
       const queuedMessage = session
         .activeChat()

@@ -63,7 +63,7 @@ org_units
 unit_members
   unit_id    string   PK part, FK -> org_units.id (cascade delete)
   user_id    string   PK part, FK -> users.id     (cascade delete)
-  role       enum     owner | collaborator | viewer
+  role       enum     owner | maintainer | collaborator | viewer
   added_by   string
   created_at timestamp
 
@@ -115,13 +115,19 @@ effective `viewer_role` and `scopes`. They no longer carry `visibility`.
 
 Ancestors come from the workspace unit's `path`, so the membership lookup is a
 single query against `unit_members` filtered by the ids in that path. Roles rank
-`viewer < collaborator < owner` and the maximum wins, which is why no grant can
+`viewer < collaborator < maintainer < owner` and the maximum wins, which is why no grant can
 lower an inherited role.
 
 A personal unit contributes nothing to any subject except its owner, because it
 holds no membership rows.
 
 A disabled account resolves to no reach before the union is computed.
+
+Adding a direct role, transferring ownership and naming an executor owner check
+the target's organization with the account directory's status lookup. The check
+does not depend on an organization service, so it works when multi-tenancy is
+off. The membership routes report a refused target as a validation error with
+its message.
 
 ## Personal units
 

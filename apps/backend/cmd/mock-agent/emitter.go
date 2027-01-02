@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -20,10 +21,12 @@ type sessionUpdater interface {
 type emitter struct {
 	ctx                  context.Context
 	conn                 sessionUpdater
+	rawOut               *serializedACPWriter
 	sid                  acp.SessionId
 	mcpServers           map[string]mcpServerDef
 	registerDetachedWork func(acp.SessionId, context.CancelFunc) func()
 	supportsCompaction   bool
+	openCodeChildUpdates bool
 	// scenarioArgs carries the text after `/e2e:<name>` for scenarios that
 	// accept per-session arguments. Empty for ordinary predefined scenarios.
 	scenarioArgs string
@@ -234,6 +237,49 @@ func (e *emitter) startClaudeControlTool(id acp.ToolCallId, title, toolName stri
 	})
 }
 
+func (e *emitter) completeClaudeTaskStopTool(id acp.ToolCallId, taskID string) {
+	output := map[string]any{
+		"task_id":   taskID,
+		"task_type": "local_bash",
+		"message":   "Successfully stopped task: " + taskID,
+	}
+	encodedOutput, _ := json.Marshal(output)
+	stopMeta := func(toolResponse any) map[string]any {
+		claudeCode := map[string]any{"toolName": "TaskStop"}
+		if toolResponse != nil {
+			claudeCode["toolResponse"] = toolResponse
+		}
+		return map[string]any{"claudeCode": claudeCode}
+	}
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.UpdateToolCall(id,
+			func(update *acp.SessionToolCallUpdate) {
+				update.Meta = stopMeta(nil)
+				update.RawInput = map[string]any{"task_id": taskID}
+			},
+		),
+	})
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.UpdateToolCall(id,
+			func(update *acp.SessionToolCallUpdate) {
+				update.Meta = stopMeta(output)
+			},
+		),
+	})
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.UpdateToolCall(id,
+			acp.WithUpdateStatus(acp.ToolCallStatusCompleted),
+			func(update *acp.SessionToolCallUpdate) {
+				update.Meta = stopMeta(nil)
+				update.RawOutput = string(encodedOutput)
+			},
+		),
+	})
+}
+
 // toMetaMap is a small adapter so the local meta builders can return `any`
 // (matching the kandev-side recognizer signature) while the SDK's Meta field
 // requires `map[string]any` specifically.
@@ -327,24 +373,26 @@ type subagentResult struct {
 	durationMs   int64
 	totalTokens  int64
 	toolUseCount int
+	report       string
 }
 
 // subagentClaudeMetaWithResponse embeds a `toolResponse` block mirroring the
 // real claude-agent-acp completion frame so the kandev adapter's
 // EnrichSubagentResult populates every metric the UI renders.
 func subagentClaudeMetaWithResponse(r subagentResult) any {
+	response := map[string]any{
+		"agentId":           r.agentID,
+		"agentType":         r.subagentType,
+		subagentKeyStatus:   subagentStatusCompleted,
+		"totalDurationMs":   r.durationMs,
+		"totalTokens":       r.totalTokens,
+		"totalToolUseCount": r.toolUseCount,
+	}
+	if r.report != "" {
+		response["content"] = []any{map[string]any{"type": "text", "text": r.report}}
+	}
 	return map[string]any{
-		"claudeCode": map[string]any{
-			"toolName": "Agent",
-			"toolResponse": map[string]any{
-				"agentId":           r.agentID,
-				"agentType":         r.subagentType,
-				subagentKeyStatus:   subagentStatusCompleted,
-				"totalDurationMs":   r.durationMs,
-				"totalTokens":       r.totalTokens,
-				"totalToolUseCount": r.toolUseCount,
-			},
-		},
+		"claudeCode": map[string]any{"toolName": "Agent", "toolResponse": response},
 	}
 }
 
@@ -402,6 +450,50 @@ func (e *emitter) launchAsyncSubagentTool(
 	})
 }
 
+// startDetachedBackgroundShell mirrors Claude's detached Bash launch: the
+// launch tool call completes while the command keeps running.
+func (e *emitter) startDetachedBackgroundShell(id acp.ToolCallId, command, title string) {
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.StartToolCall(id, title,
+			acp.WithStartKind(acp.ToolKindExecute),
+			acp.WithStartStatus(acp.ToolCallStatusPending),
+			acp.WithStartRawInput(map[string]any{
+				"command":           command,
+				"description":       title,
+				"run_in_background": true,
+			}),
+		),
+	})
+}
+
+// completeDetachedBackgroundShell reports the launch result without an exit
+// code so the background workload stays running.
+func (e *emitter) completeDetachedBackgroundShell(id acp.ToolCallId, output string) {
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.UpdateToolCall(id,
+			acp.WithUpdateStatus(acp.ToolCallStatusCompleted),
+			acp.WithUpdateRawOutput(map[string]any{"output": output}),
+		),
+	})
+}
+
+// finishDetachedBackgroundShell reports the workload's terminal exit so the
+// durable background-work row settles.
+func (e *emitter) finishDetachedBackgroundShell(id acp.ToolCallId, output string) {
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.UpdateToolCall(id,
+			acp.WithUpdateStatus(acp.ToolCallStatusCompleted),
+			acp.WithUpdateRawOutput(map[string]any{
+				"output":    output,
+				"exit_code": 0,
+			}),
+		),
+	})
+}
+
 // completeDetachedWork emits the same task-notification usage boundary Claude
 // sends when an async workload finishes. The provider does not expose the task
 // ID on this frame, so the orchestrator retires it only when one registration is
@@ -422,6 +514,9 @@ func (e *emitter) completeDetachedWork() {
 // completeSubagentTool emits the terminal subagent tool_call_update with the
 // result text and the `toolResponse` metadata block.
 func (e *emitter) completeSubagentTool(id acp.ToolCallId, resultText string, r subagentResult) {
+	if r.report == "" {
+		r.report = resultText
+	}
 	withUpdateMeta := func(meta any) acp.ToolCallUpdateOpt {
 		return func(tu *acp.SessionToolCallUpdate) { tu.Meta = toMetaMap(meta) }
 	}
@@ -440,6 +535,19 @@ func (e *emitter) completeSubagentTool(id acp.ToolCallId, resultText string, r s
 // adapter nests it under the parent Task card.
 func subagentChildMeta(parentToolUseID acp.ToolCallId) any {
 	return map[string]any{"claudeCode": map[string]any{"parentToolUseId": string(parentToolUseID)}}
+}
+
+// childText emits one complete text message attributed to a parent subagent.
+func (e *emitter) childText(parent acp.ToolCallId, msg string) {
+	messageID := acp.MessageId(uuid.NewString())
+	_ = e.conn.SessionUpdate(e.ctx, acp.SessionNotification{
+		SessionId: e.sid,
+		Update: acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+			Content:   acp.TextBlock(msg),
+			MessageId: &messageID,
+			Meta:      toMetaMap(subagentChildMeta(parent)),
+		}},
+	})
 }
 
 // startChildTool emits a tool_call attributed to a parent subagent (Task).

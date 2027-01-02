@@ -28,6 +28,8 @@ vi.mock("@/hooks/use-kanban-display-settings", () => ({
   useKanbanDisplaySettings: () => ({
     activeWorkspaceId: "ws1",
     activeWorkflowId: null,
+    workflowFilterIds: [],
+    repositoryIds: [],
     repositories: [],
     selectedRepositoryId: null,
   }),
@@ -70,7 +72,7 @@ vi.mock("./tasks-page-content", () => ({
     </div>
   ),
 }));
-import { TasksPageClient } from "./tasks-page-client";
+import { TasksPageDesktopClient } from "./tasks-page-desktop-client";
 let capturedStore: StoreApi<AppState>;
 
 function StoreCapture() {
@@ -114,7 +116,7 @@ function renderPage(
       }}
     >
       <StoreCapture />
-      <TasksPageClient
+      <TasksPageDesktopClient
         workspaces={[]}
         initialWorkspaceId="ws1"
         initialMetadataLoaded={{ workflows: true, repositories: true }}
@@ -150,7 +152,7 @@ it("uses the resolved workspace workflow without saving a stale portable default
   await waitFor(() =>
     expect(listTasksByWorkspace).toHaveBeenCalledWith(
       "ws1",
-      expect.objectContaining({ query: "current", workflowId: null }),
+      expect.objectContaining({ query: "current", workflowIds: [] }),
       expect.anything(),
     ),
   );

@@ -26,7 +26,7 @@ func (wt *WorkspaceTracker) pollGitChanges(ctx context.Context) {
 	// If no valid git index was found at startup, git commands will fail.
 	// Exit immediately to avoid repeated rev-parse probes on a non-repo directory.
 	if wt.gitIndexPath == "" {
-		wt.logger.Warn("no valid git repository found, git polling not started",
+		wt.logger.Debug("no valid git repository found, git polling not started",
 			zap.String("workDir", wt.workDir))
 		return
 	}
@@ -133,7 +133,7 @@ func (wt *WorkspaceTracker) gitPollTick(ctx context.Context, consecutiveFailures
 	}
 	*consecutiveFailures = 0
 
-	noteSlowPollIdle(&wt.slowIdleGitPollTicks, wt.checkGitChanges(ctx, snap))
+	wt.noteSlowPollIdle(&wt.slowIdleGitPollTicks, &wt.gitOverruns, wt.checkGitChanges(ctx, snap), time.Since(start))
 	wt.observeWorktreeInventory(ctx)
 	return false
 }
@@ -146,6 +146,13 @@ func (wt *WorkspaceTracker) gitPollTick(ctx context.Context, consecutiveFailures
 //
 // Returns true if pollGitChanges should exit.
 func (wt *WorkspaceTracker) handleGitPollFailure(ctx context.Context, consecutiveFailures *int, cause error) bool {
+	if errors.Is(cause, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		wt.logger.Debug("git poll canceled; preserving tracker liveness",
+			zap.String("workDir", wt.workDir),
+			zap.Error(cause))
+		*consecutiveFailures = 0
+		return false
+	}
 	if fsdiagnostics.IsAccessDenied(cause) {
 		wt.recordFilesystemFailure("workspace.git_poll", workspaceTrigger(ctx, "poll"), cause)
 		*consecutiveFailures = 0
@@ -264,11 +271,10 @@ func (wt *WorkspaceTracker) readGitPollSnapshot(ctx context.Context) (gitPollSna
 	if snap.upstream != "" {
 		sha, err := wt.getUpstreamSHA(ctx)
 		if err != nil {
-			// Propagate rather than coerce to "", which would be
-			// indistinguishable from "no upstream" and could mask a real
-			// transition. Returning the error routes through the same
-			// gitPollTick failure/retry path as the status read above, so
-			// the next tick just tries the snapshot again.
+			// Real lookup failures propagate through the same gitPollTick
+			// failure/retry path as the status read above. A missing tracking
+			// ref is not a failure: getUpstreamSHA reports it as an empty SHA
+			// so the poll tick still reaches linked-worktree observation.
 			return gitPollSnapshot{}, err
 		}
 		snap.upstreamSHA = sha
@@ -277,9 +283,15 @@ func (wt *WorkspaceTracker) readGitPollSnapshot(ctx context.Context) (gitPollSna
 }
 
 // getUpstreamSHA resolves the current branch's upstream ref to a SHA.
+// A configured upstream whose tracking ref was pruned exits 1 under
+// --verify --quiet; that is reported as an empty SHA so the rest of the poll
+// tick, including linked-worktree observation, still runs.
 func (wt *WorkspaceTracker) getUpstreamSHA(ctx context.Context) (string, error) {
-	out, err := wt.runPollingGitOutput(ctx, "rev-parse", "@{upstream}")
+	out, err := wt.runPollingGitOutput(ctx, "rev-parse", "--verify", "--quiet", "@{upstream}")
 	if err != nil {
+		if isGitExitCode(err, 1) {
+			return "", nil
+		}
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil

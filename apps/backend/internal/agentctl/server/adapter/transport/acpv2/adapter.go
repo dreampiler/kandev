@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 	wire "github.com/coder/acp-go-sdk/experimental/v2"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/agentctl/types/deliverylimits"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
 	"go.uber.org/zap"
@@ -19,39 +21,59 @@ type AgentInfo struct{ Name, Version string }
 
 // Adapter holds the protocol state of one ACP v2 subprocess.
 type Adapter struct {
+	shared.AutomaticControl
 	cfg *shared.Config
 	log *logger.Logger
 
 	ctx     context.Context
 	cancel  context.CancelFunc
 	closing sync.Once
-	emitMu  sync.RWMutex
+	emitMu  emitGate
 	updates chan streams.AgentEvent
 
 	// projectMu keeps projected events ordered across state changes and channel delivery.
 	projectMu sync.Mutex
+	// toolImages is guarded by projectMu.
+	toolImages map[string]*toolImageOwner
 	// commands serializes setup and configuration RPCs with prompt admission.
 	// Notifications and server requests use mu and can run during those RPCs.
-	commands chan struct{}
-	mu       sync.Mutex
-	client   *wire.ClientSideConnection
-	info     *wire.InitializeResponse
-	session  wire.SessionID
-	attach   *sessionAttachment
-	state    projection
-	blocked  bool
-	turn     *promptTurn
-	settings []streams.ConfigOption
-	revision uint64
-	approval types.PermissionHandler
-	input    types.UserInputRequestHandler
+	commands               chan struct{}
+	updateOrder            *updateSequencer
+	mu                     sync.Mutex
+	client                 *wire.ClientSideConnection
+	info                   *wire.InitializeResponse
+	session                wire.SessionID
+	sessionStarted         time.Time
+	turnStartedAt          time.Time
+	attach                 *sessionAttachment
+	state                  projection
+	blocked                bool
+	turn                   *promptTurn
+	scope                  *interactionScope
+	childScopes            map[wire.SessionID]*interactionScope
+	settings               []streams.ConfigOption
+	settingsComplete       bool
+	titleForwarded         bool
+	sessionUsage           map[wire.SessionID]*sessionUsageCounter
+	verifiedOptionIDs      []string
+	revision               uint64
+	configGeneration       uint64
+	approval               types.PermissionHandler
+	input                  types.UserInputRequestHandler
+	scheduledOwnership     *shared.ScheduledTurnOwnership
+	contextWindowOwnership *shared.ContextWindowOwnership
 }
 
 func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Adapter{
 		cfg: cfg, log: log, ctx: ctx, cancel: cancel,
-		commands: make(chan struct{}, 1), updates: make(chan streams.AgentEvent, 128),
+		commands:               make(chan struct{}, 1),
+		updates:                make(chan streams.AgentEvent, 128),
+		scheduledOwnership:     shared.NewScheduledTurnOwnership(),
+		contextWindowOwnership: shared.NewContextWindowOwnership(),
+		sessionUsage:           make(map[wire.SessionID]*sessionUsageCounter),
+		updateOrder:            newUpdateSequencer(),
 	}
 }
 
@@ -64,12 +86,32 @@ func (a *Adapter) Connect(stdin io.Writer, stdout io.Reader) error {
 	if a.client != nil || a.ctx.Err() != nil {
 		return errors.New("ACP v2 adapter cannot be connected again")
 	}
-	a.client = wire.NewClientSideConnection(wire.ClientHandlers{
+	client := wire.NewClientSideConnection(wire.ClientHandlers{
 		SessionUpdate:     a.handleUpdate,
 		RequestPermission: a.requestPermission,
 		CreateElicitation: a.createElicitation,
-	}, stdin, stdout, acp.WithMaxQueuedNotifications(a.cfg.NotificationQueueCapacity))
+	}, stdin, newUpdateOrderingReader(stdout, a.updateOrder),
+		acp.WithMaxQueuedNotifications(a.cfg.NotificationQueueCapacity),
+		acp.WithMaxQueuedNotificationBytes(deliverylimits.ACPNotificationQueueBytes),
+	)
+	a.client = client
+	go a.watchConnection(client)
 	return nil
+}
+
+func (a *Adapter) watchConnection(client *wire.ClientSideConnection) {
+	select {
+	case <-client.Done():
+		if a.updateOrder != nil {
+			a.updateOrder.close()
+		}
+		a.mu.Lock()
+		if a.client == client {
+			a.retireInteractionsLocked("connection_lost")
+		}
+		a.mu.Unlock()
+	case <-a.ctx.Done():
+	}
 }
 
 func (a *Adapter) acquire(ctx context.Context) error {
@@ -190,8 +232,106 @@ func (a *Adapter) SetUserInputRequestHandler(handler types.UserInputRequestHandl
 	a.input = handler
 }
 
-func (a *Adapter) Updates() <-chan streams.AgentEvent { return a.updates }
-func (a *Adapter) RequiresProcessKill() bool          { return a.cfg.RequiresProcessKill }
+// WithDeliveryFence runs capture after every update already emitted by the
+// adapter has crossed the manager's persistence barrier, while blocking later
+// emissions until capture returns. This gives bridge requests an exact causal
+// delivery position without relying on a lagging journal high-water mark.
+// Admission and the fence wait both honor ctx cancellation and adapter close.
+// A forwarding consumer that cannot certify preceding updates rejects the
+// fence with an error instead of running capture. If the caller abandons the
+// fence, a late consumer callback is a no-op.
+func (a *Adapter) WithDeliveryFence(ctx context.Context, capture func()) error {
+	if a == nil {
+		return errors.New("ACP v2 adapter is unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.emitMu.lockCancellable(ctx, a.ctx); err != nil {
+		return err
+	}
+	defer a.emitMu.Unlock()
+	if err := firstContextError(ctx, a.ctx); err != nil {
+		return err
+	}
+	return a.waitDeliveryFence(ctx, capture)
+}
+
+func firstContextError(contexts ...context.Context) error {
+	for _, ctx := range contexts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *Adapter) waitDeliveryFence(ctx context.Context, capture func()) error {
+	fence := &deliveryFence{
+		adapter: a, ctx: ctx, capture: capture, done: make(chan error, 1),
+	}
+	event := streams.AgentEvent{DeliveryFence: fence.handle}
+	select {
+	case a.updates <- event:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	}
+	select {
+	case err := <-fence.done:
+		return err
+	case <-ctx.Done():
+		fence.abandon()
+		return ctx.Err()
+	case <-a.ctx.Done():
+		fence.abandon()
+		return a.ctx.Err()
+	}
+}
+
+// deliveryFence coordinates one callback on the adapter update stream with the
+// caller waiting on its verdict.
+type deliveryFence struct {
+	adapter       *Adapter
+	ctx           context.Context
+	capture       func()
+	done          chan error
+	once          sync.Once
+	mu            sync.Mutex
+	abandonedFlag bool
+}
+
+func (f *deliveryFence) handle(certifyErr error) {
+	f.once.Do(func() {
+		if f.abandoned() {
+			return
+		}
+		if certifyErr == nil {
+			f.capture()
+		}
+		f.done <- certifyErr
+	})
+}
+
+func (f *deliveryFence) abandoned() bool {
+	if f.ctx.Err() != nil || f.adapter.ctx.Err() != nil {
+		return true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.abandonedFlag
+}
+
+func (f *deliveryFence) abandon() {
+	f.mu.Lock()
+	f.abandonedFlag = true
+	f.mu.Unlock()
+}
+
+func (a *Adapter) Updates() <-chan streams.AgentEvent  { return a.updates }
+func (a *Adapter) RequiresProcessKill() bool           { return a.cfg.RequiresProcessKill }
+func (*Adapter) SupportsProviderTurnEndEvidence() bool { return true }
 
 // OwnsPromptDisconnect keeps a process exit from settling the turn while
 // the adapter is still deciding whether the correlated prompt was accepted.
@@ -201,7 +341,12 @@ func (a *Adapter) OwnsPromptDisconnect() bool {
 	return a.turn != nil || a.blocked
 }
 
-func (*Adapter) SanitizeStderrLine(string) (string, bool) { return "", false }
+func (a *Adapter) SanitizeStderrLine(line string) (string, bool) {
+	if a != nil && a.cfg != nil && a.cfg.AgentID == "opencode-acp" {
+		return "", false
+	}
+	return line, true
+}
 
 type eventBatch struct {
 	events  []streams.AgentEvent
@@ -218,14 +363,37 @@ func (a *Adapter) project(update func(*eventBatch)) {
 	var batch eventBatch
 	a.mu.Lock()
 	update(&batch)
-	a.mu.Unlock()
-	for _, event := range batch.events {
-		a.emit(event)
+	settled := batch.settled
+	settledContextToken := uint64(0)
+	if settled != nil {
+		settledContextToken = settled.contextTurnToken
+		settled.contextTurnToken = 0
 	}
-	if turn := batch.settled; turn != nil {
+	a.mu.Unlock()
+	if settledContextToken != 0 {
+		a.endContextWindowTurn(settledContextToken)
+	}
+	for i := range batch.events {
+		event := &batch.events[i]
+		if event.SessionID != "" {
+			shared.LogNormalizedEvent(shared.ProtocolACP, a.cfg.AgentID, event.SessionID, event)
+		}
+		prepared, images := a.splitImages(*event)
+		if len(images) == 0 || prepared.Type != streams.EventTypeMessageChunk ||
+			prepared.Text != "" || prepared.ReplaceMessageContent {
+			a.emit(prepared)
+		}
+		for _, message := range images {
+			a.emit(message)
+		}
+	}
+	if settled != nil {
 		a.mu.Lock()
 		a.turn = nil
-		close(turn.done)
+		a.state.unsolicitedRunning = false
+		a.state.unsolicitedActivity = false
+		a.state.unsolicitedOtherActivity = false
+		close(settled.done)
 		a.mu.Unlock()
 	}
 }
@@ -244,6 +412,16 @@ func (a *Adapter) emit(event streams.AgentEvent) {
 
 func (a *Adapter) Close() error {
 	a.closing.Do(func() {
+		if a.scheduledOwnership != nil {
+			a.scheduledOwnership.Close()
+		}
+		a.revokeContextWindowOwnership()
+		a.mu.Lock()
+		a.retireInteractionsLocked("closed")
+		a.mu.Unlock()
+		if a.updateOrder != nil {
+			a.updateOrder.close()
+		}
 		a.cancel()
 		a.emitMu.Lock()
 		defer a.emitMu.Unlock()

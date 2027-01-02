@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { sessionId as toSessionId, taskId as toTaskId, type Message } from "@/lib/types/http";
 import {
+  isImageOnlyMessage,
   isLaunchErrorSurfaceMessage,
   isMatchingTaskLaunchError,
   isTaskLaunchErrorOwnedBySession,
   isRichOutputMessage,
+  hasVisibleRichContent,
   kandevToolStemOf,
   type ToolCallMetadata,
 } from "./types";
@@ -169,6 +171,93 @@ describe("isRichOutputMessage", () => {
 
   it("rejects non-tool messages", () => {
     expect(isRichOutputMessage({ ...toolCall("show_rich_output_kandev"), type: "message" })).toBe(
+      false,
+    );
+  });
+});
+
+describe("hasVisibleRichContent", () => {
+  it.each([
+    { thinking: "reasoning" },
+    { todos: ["Review the change"] },
+    { diff: "--- a/file\n+++ b/file" },
+    { content_blocks: [{ type: "image", data: "image-data" }] },
+    { content_blocks: [{ type: "resource_link", uri: "https://example.test" }] },
+  ])("recognizes rendered rich metadata %#", (metadata) => {
+    expect(hasVisibleRichContent(metadata)).toBe(true);
+  });
+
+  it.each([undefined, null, "metadata", {}, { todos: [] }, { content_blocks: [{ type: "text" }] }])(
+    "ignores metadata without rendered rich content %#",
+    (metadata) => {
+      expect(hasVisibleRichContent(metadata)).toBe(false);
+    },
+  );
+});
+
+describe("isImageOnlyMessage", () => {
+  function agentImageMessage(overrides: Partial<Message> = {}): Message {
+    return {
+      id: "image-message-1",
+      session_id: toSessionId("session-1"),
+      task_id: toTaskId("task-1"),
+      author_type: "agent",
+      content: "",
+      type: "message",
+      metadata: {
+        content_blocks: [{ type: "image", data: "aW1hZ2U=", mime_type: "image/png" }],
+      },
+      created_at: "2026-12-30T00:00:00Z",
+      ...overrides,
+    };
+  }
+
+  // @covers AC-TASKS-IMAGE-THUMBNAILS-001.6
+  it("matches blank agent message and content rows with image blocks", () => {
+    expect(isImageOnlyMessage(agentImageMessage())).toBe(true);
+    expect(isImageOnlyMessage(agentImageMessage({ type: "content", content: " \n\t " }))).toBe(
+      true,
+    );
+  });
+
+  // @covers AC-TASKS-IMAGE-THUMBNAILS-001.5
+  it("keeps an unavailable image block image-only", () => {
+    expect(
+      isImageOnlyMessage(
+        agentImageMessage({
+          metadata: { content_blocks: [{ type: "image" }] },
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    { label: "user author", overrides: { author_type: "user" as const } },
+    { label: "tool call row", overrides: { type: "tool_call" as const } },
+    { label: "thinking row", overrides: { type: "thinking" as const } },
+    { label: "visible text", overrides: { content: "Caption" } },
+    { label: "missing metadata", overrides: { metadata: undefined } },
+    { label: "no blocks", overrides: { metadata: { content_blocks: [] } } },
+    { label: "text block only", overrides: { metadata: { content_blocks: [{ type: "text" }] } } },
+  ])("rejects $label", ({ overrides }) => {
+    expect(isImageOnlyMessage(agentImageMessage(overrides))).toBe(false);
+  });
+
+  it.each([
+    { label: "thinking", metadata: { thinking: "reasoning" } },
+    { label: "todos", metadata: { todos: ["Review"] } },
+    { label: "diff", metadata: { diff: "--- a/file" } },
+    {
+      label: "resource link",
+      metadata: { content_blocks: [{ type: "image" }, { type: "resource_link", uri: "u" }] },
+    },
+    {
+      label: "other rich block",
+      metadata: { content_blocks: [{ type: "image" }, { type: "audio" }] },
+    },
+  ])("rejects metadata with $label", ({ metadata }) => {
+    const base = agentImageMessage();
+    expect(isImageOnlyMessage({ ...base, metadata: { ...base.metadata, ...metadata } })).toBe(
       false,
     );
   });

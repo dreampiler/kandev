@@ -1,7 +1,8 @@
 "use client";
 
+import { guardPendingSave } from "@/lib/settings/display-settings-payload";
 import {
-  readJourneyRepositories,
+  readJourneyRepositoryInventory,
   readJourneyWorkspaces,
   readJourneyWorkflows,
   readJourneyUserSettings,
@@ -158,10 +159,10 @@ export function useKanbanRouteBootstrap(route: KanbanRouteSelection, skip: boole
 
       store.getState().hydrate({
         workspaces: { items: workspaceItems, activeId: workspaceBeforeHydration },
-        userSettings: {
-          ...mapUserSettingsResponse(settingsResponse),
-          workspaceId: activeWorkspaceId,
-        },
+        userSettings: guardPendingSave(
+          { ...mapUserSettingsResponse(settingsResponse), workspaceId: activeWorkspaceId },
+          store.getState().userSettings,
+        ),
       });
       if (activeWorkspaceId !== workspaceBeforeHydration) {
         store.getState().setActiveWorkspace(activeWorkspaceId);
@@ -203,7 +204,7 @@ export function useKanbanRouteBootstrap(route: KanbanRouteSelection, skip: boole
           }),
         ),
         settleKanbanRead(
-          readJourneyRepositories(store, activeWorkspaceId, {
+          readJourneyRepositoryInventory(store, activeWorkspaceId, {
             signal: controller.signal,
             retryTransient: false,
           }),
@@ -258,19 +259,20 @@ export function useKanbanRouteBootstrap(route: KanbanRouteSelection, skip: boole
 
       if (workflowsResult.ok) {
         store.getState().hydrate({
-          userSettings: {
-            ...mapUserSettingsResponse(settingsResponse),
-            workspaceId: activeWorkspaceId,
-            workflowId,
-          },
+          userSettings: guardPendingSave(
+            {
+              ...mapUserSettingsResponse(settingsResponse),
+              workspaceId: activeWorkspaceId,
+              workflowId,
+            },
+            store.getState().userSettings,
+          ),
           workflows: {
             items: workflowsResult.value.workflows.map(mapWorkflowItem),
             activeId: workflowId,
+            hiddenLoadedByWorkspaceId: { [activeWorkspaceId]: true },
           },
         });
-      }
-      if (repositoriesResult.ok) {
-        store.getState().setRepositories(activeWorkspaceId, repositoriesResult.value.repositories);
       }
     }
 

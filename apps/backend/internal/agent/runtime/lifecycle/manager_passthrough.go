@@ -19,17 +19,23 @@ import (
 	"github.com/kandev/kandev/internal/agent/mcpconfig"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	settingsmodels "github.com/kandev/kandev/internal/agent/settings/models"
+	agentctlconfig "github.com/kandev/kandev/internal/agentctl/server/config"
 	"github.com/kandev/kandev/internal/agentctl/server/process"
 	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	agentruntime "github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/common/launchwrapper"
 	"github.com/kandev/kandev/internal/common/passthroughconfig"
 	"github.com/kandev/kandev/internal/events"
+	"github.com/kandev/kandev/internal/executors/authmode"
+	"github.com/kandev/kandev/internal/githubauth"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
-var errPassthroughProcessReplaced = errors.New("passthrough process was replaced")
+var (
+	errPassthroughProcessReplaced = errors.New("passthrough process was replaced")
+	errPassthroughPromptDelivery  = errors.New("passthrough prompt delivery failed")
+)
 
 // PreparePassthroughRunning marks a passthrough execution as running and
 // returns a one-shot callback that publishes the corresponding AgentRunning
@@ -226,6 +232,9 @@ func (m *Manager) buildPassthroughEnvForProfile(
 	requiredEnv []string,
 	profileInfo *AgentProfileInfo,
 ) (map[string]string, error) {
+	if err := hydrateExecutionAgentAuthPolicy(execution); err != nil {
+		return nil, err
+	}
 	env := execution.RuntimeEnvironment()
 	hasRuntimeSnapshot := env != nil
 	if env == nil {
@@ -236,9 +245,18 @@ func (m *Manager) buildPassthroughEnvForProfile(
 	env["KANDEV_AGENT_PROFILE_ID"] = execution.officeProfileID()
 	env["KANDEV_EXECUTION_PROFILE_ID"] = execution.AgentProfileID
 	if !hasRuntimeSnapshot {
+		setTaskArtifactsEnv(env, execution.ExecutorType, execution.WorkspacePath)
 		var err error
-		if profileInfo != nil {
-			err = m.mergeAgentProfileEnvFromInfoWithPartial(ctx, profileInfo, env, false)
+		mergeProfileInfo := profileInfo
+		if execution.AgentAuthMode == authmode.Executor {
+			mergeProfileInfo = executorModeProfileInfoByKeys(
+				profileInfo,
+				providerKeySet(execution.AgentProviderEnvKeys),
+				execution.AgentProviderEnvKeyPrefixes,
+			)
+		}
+		if mergeProfileInfo != nil {
+			err = m.mergeAgentProfileEnvFromInfoWithPartial(ctx, mergeProfileInfo, env, false)
 		} else {
 			err = m.mergeAgentProfileEnvForExecution(ctx, execution, env)
 		}
@@ -246,7 +264,7 @@ func (m *Manager) buildPassthroughEnvForProfile(
 			return nil, fmt.Errorf("resolve passthrough profile environment: %w", err)
 		}
 	}
-	if m.credsMgr != nil && !isSSHPassthrough(execution) {
+	if m.credsMgr != nil && !isSSHPassthrough(execution) && execution.AgentAuthMode != authmode.Executor {
 		for _, credKey := range requiredEnv {
 			if value, err := m.credsMgr.GetCredentialValue(ctx, credKey); err == nil && value != "" {
 				env[credKey] = value
@@ -254,7 +272,13 @@ func (m *Manager) buildPassthroughEnvForProfile(
 		}
 	}
 	if isSSHPassthrough(execution) {
-		env = sshRemoteAgentEnv(&ExecutorCreateRequest{Env: env, ApprovedSecretEnvKeys: execution.sshApprovedEnvKeys})
+		passthroughRequest := &ExecutorCreateRequest{
+			Env:                   env,
+			ApprovedSecretEnvKeys: execution.sshApprovedEnvKeys,
+			AgentAuthMode:         execution.AgentAuthMode,
+			AgentProviderEnvKeys:  execution.AgentProviderEnvKeys,
+		}
+		env = sshRemoteAgentEnv(passthroughRequest)
 		if env == nil {
 			env = make(map[string]string)
 		}
@@ -263,8 +287,22 @@ func (m *Manager) buildPassthroughEnvForProfile(
 		env["KANDEV_AGENT_PROFILE_ID"] = execution.officeProfileID()
 		env["KANDEV_EXECUTION_PROFILE_ID"] = execution.AgentProfileID
 	}
+	if execution.AgentAuthMode == authmode.Executor {
+		keys := append([]string(nil), execution.AgentProviderEnvKeys...)
+		if execution.AgentID == copilotAgentID {
+			keys = append(keys, ghTokenKey, gitHubTokenKey)
+		}
+		filterProviderEnvByKeys(env, keys, execution.AgentProviderEnvKeyPrefixes)
+		if execution.AgentID == copilotAgentID {
+			agentctlconfig.DeactivateManagedGitTools(
+				env,
+				env[githubauth.CredentialCLIShimDirEnv],
+				env[githubauth.CredentialCLIBashEnvEnv],
+			)
+		}
+	}
 	// Merge env vars contributed by the passthrough MCP strategy (e.g. opencode's
-	// OPENCODE_CONFIG). Set during command building in applyPassthroughMCP.
+	// OPENCODE_CONFIG) after filtering so the trusted overlay survives executor mode.
 	for key, value := range getPassthroughMCPEnv(execution) {
 		env[key] = value
 	}
@@ -470,6 +508,11 @@ func (m *Manager) applyPassthroughMCPWithPreparation(
 	if pt.MCPStrategy == nil {
 		return preparedPassthroughMCP{}, nil
 	}
+	// Refuse an unsafe workspace before any file or environment delivery.
+	paths, err := m.passthroughMCPPathsFor(ctx, execution, pt.MCPStrategy)
+	if err != nil {
+		return preparedPassthroughMCP{}, err
+	}
 	operation, err := m.prepareExecutionMCP(ctx, execution, agentConfig)
 	if err != nil {
 		return preparedPassthroughMCP{}, err
@@ -497,7 +540,7 @@ func (m *Manager) applyPassthroughMCPWithPreparation(
 	if err != nil {
 		return preparedPassthroughMCP{}, err
 	}
-	artifacts, err := pt.MCPStrategy.BuildPassthroughMCP(servers, m.passthroughMCPPaths(execution))
+	artifacts, err := pt.MCPStrategy.BuildPassthroughMCP(servers, paths)
 	if err != nil {
 		return preparedPassthroughMCP{}, fmt.Errorf("build passthrough MCP config: %w", err)
 	}
@@ -628,6 +671,9 @@ func (m *Manager) materializePassthroughFile(ctx context.Context, execution *Age
 }
 
 func (m *Manager) materializePassthroughFileLocked(execution *AgentExecution, f mcpconfig.PassthroughConfigFile) (bool, bool, error) {
+	if f.Exclusive {
+		return m.createExclusivePassthroughFileLocked(execution, f)
+	}
 	if escapes, err := workspacePathEscapes(execution.WorkspacePath, f.Path); err != nil {
 		return false, false, fmt.Errorf("validate passthrough MCP config path: %w", err)
 	} else if escapes {
@@ -874,6 +920,7 @@ type passthroughCommand struct {
 	agents.Command
 	wrapper       launchwrapper.Spec
 	initialPrompt string
+	startupInput  *initialPromptInput
 }
 
 // passthroughAgentCommand validates passthrough support and builds the command for a passthrough session.
@@ -896,7 +943,14 @@ func (m *Manager) passthroughAgentCommandWithPreparation(ctx context.Context, ex
 
 	pt := ptAgent.PassthroughConfig()
 	rt := agentConfig.Runtime()
-	taskDescription, err := m.preparePassthroughCommentPrompt(ctx, execution, getTaskDescriptionFromMetadata(execution))
+	taskDescription := getTaskDescriptionFromMetadata(execution)
+	var startupInput *initialPromptInput
+	if input := execution.initialPromptInput.Load(); input != nil {
+		startupInput = input
+		taskDescription, err = m.preparePassthroughStartupPrompt(ctx, execution, input.taskDescription, input.attachments)
+	} else {
+		taskDescription, err = m.preparePassthroughCommentPrompt(ctx, execution, taskDescription)
+	}
 	if err != nil {
 		return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, err
 	}
@@ -905,25 +959,19 @@ func (m *Manager) passthroughAgentCommandWithPreparation(ctx context.Context, ex
 	if err != nil {
 		return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, err
 	}
+	baseCommand, err := m.passthroughBaseCommand(ctx, agentConfig, execution, profileInfo)
+	if err != nil {
+		return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, err
+	}
 	mcpArgs, err := m.applyPassthroughMCPWithPreparation(ctx, execution, pt, agentConfig, profileInfo, progress)
 	if err != nil {
 		return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, err
-	}
-	baseCommand, err := m.openCodePassthroughCommand(ctx, agentConfig, execution.RuntimeName)
-	if err != nil {
-		return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, err
-	}
-	if baseCommand.IsEmpty() {
-		baseCommand, err = m.copilotPassthroughBaseCommand(ctx, agentConfig, profileInfo)
-		if err != nil {
-			return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, err
-		}
 	}
 
 	cmd := ptAgent.BuildPassthroughCommand(agents.PassthroughOptions{
 		Runtime:          execution.RuntimeName,
 		Model:            effectivePassthroughModel(execution, profileInfo),
-		SessionID:        execution.ACPSessionID,
+		SessionID:        execution.ACPSessionID(),
 		Prompt:           promptForCmd,
 		PermissionValues: profilePermissionValues(profileInfo),
 		MCPArgs:          mcpArgs.args,
@@ -933,7 +981,9 @@ func (m *Manager) passthroughAgentCommandWithPreparation(ctx context.Context, ex
 	if cmd.IsEmpty() {
 		return nil, agents.PassthroughConfig{}, nil, passthroughCommand{}, nil, fmt.Errorf("passthrough command is empty for agent %s", agentConfig.ID())
 	}
-	return ptAgent, pt, rt, passthroughCommand{Command: cmd, wrapper: launchwrapper.Profile(prefix), initialPrompt: taskDescription}, mcpArgs.operation, nil
+	return ptAgent, pt, rt, passthroughCommand{
+		Command: cmd, wrapper: launchwrapper.Profile(prefix), initialPrompt: taskDescription, startupInput: startupInput,
+	}, mcpArgs.operation, nil
 }
 
 // buildInteractiveStartRequest builds the InteractiveStartRequest for a passthrough session.
@@ -1036,6 +1086,12 @@ func (m *Manager) startPassthroughSession(ctx context.Context, execution *AgentE
 		return err
 	}
 	m.publishExecutionPrepareCompleted(execution, progress, nil)
+	launched := false
+	defer func() {
+		if !launched {
+			m.releaseExclusivePassthroughMCP(execution, pt.MCPStrategy)
+		}
+	}()
 
 	m.logger.Info("passthrough command built",
 		zap.String("session_id", execution.SessionID),
@@ -1052,10 +1108,22 @@ func (m *Manager) startPassthroughSession(ctx context.Context, execution *AgentE
 	if err := m.ensureLaunchSessionStillActive(ctx, execution.SessionID, executionAdmissionAgent); err != nil {
 		return err
 	}
+	promptFlagDelivery := !pt.PromptFlag.IsEmpty() && (cmd.initialPrompt != "" || cmd.startupInput != nil)
+	var promptOnDispatched, promptOnFailure func()
+	if promptFlagDelivery {
+		promptOnDispatched, promptOnFailure, err = m.admitPassthroughPromptFlag(ctx, execution, cmd)
+		if err != nil {
+			return err
+		}
+	}
 	processInfo, err := m.startInteractiveProcess(ctx, execution, pt, env, cmd, rt.StripEnv, operation)
 	if err != nil {
+		if promptFlagDelivery {
+			settlePassthroughInitialPrompt(execution, cmd.startupInput, nil, promptOnFailure, err)
+		}
 		return err
 	}
+	launched = true
 	capturePassthroughCopilotProfile(execution, profileInfo)
 
 	execution.passthroughLifecycleMu.Lock()
@@ -1069,6 +1137,9 @@ func (m *Manager) startPassthroughSession(ctx context.Context, execution *AgentE
 	}
 	execution.passthroughLifecycleMu.Unlock()
 	m.observeRemotePassthrough(execution)
+	if promptFlagDelivery {
+		settlePassthroughInitialPrompt(execution, cmd.startupInput, promptOnDispatched, nil, nil)
+	}
 
 	m.logger.Info("passthrough session started",
 		zap.String("execution_id", execution.ID),
@@ -1082,9 +1153,34 @@ func (m *Manager) startPassthroughSession(ctx context.Context, execution *AgentE
 
 	m.connectPassthroughMCPStream(execution)
 
-	go m.autoInjectInitialPrompt(execution, pt, processInfo.ID, cmd.initialPrompt)
+	go m.autoInjectInitialPromptForInput(execution, pt, processInfo.ID, cmd.startupInput, cmd.initialPrompt)
 
 	return nil
+}
+
+func (m *Manager) admitPassthroughPromptFlag(
+	ctx context.Context,
+	execution *AgentExecution,
+	command passthroughCommand,
+) (func(), func(), error) {
+	beforeAdmission, onDispatched, onFailure, matched := execution.takeInitialPromptDispatchCallbacksForInput(command.startupInput)
+	if !matched {
+		return nil, nil, ErrInitialPromptInputSuperseded
+	}
+	// Metadata-backed startup prompts use legacy passthrough delivery. Only a
+	// transient input has an ACP admission callback for its payload.
+	if beforeAdmission == nil || command.startupInput == nil {
+		return onDispatched, onFailure, nil
+	}
+	var attachments []v1.MessageAttachment
+	if command.startupInput != nil {
+		attachments = convertAttachments(command.startupInput.attachments)
+	}
+	if err := beforeAdmission(ctx, command.initialPrompt, attachments); err != nil {
+		settlePassthroughInitialPrompt(execution, command.startupInput, nil, onFailure, err)
+		return nil, nil, err
+	}
+	return onDispatched, onFailure, nil
 }
 
 // profileModel extracts the model from profile info, returning empty string if nil.
@@ -1139,21 +1235,15 @@ func (m *Manager) freshPassthroughCommandForResolved(ctx context.Context, execut
 	if err != nil {
 		return agents.PassthroughConfig{}, nil, passthroughCommand{}, err
 	}
+	baseCommand, err := m.passthroughBaseCommand(ctx, resolved.agentConfig, execution, resolved.profile)
+	if err != nil {
+		return agents.PassthroughConfig{}, nil, passthroughCommand{}, err
+	}
 	mcpArgs, err := m.applyPassthroughMCPWithPreparation(ctx, execution, resolved.pt, resolved.agentConfig, resolved.profile, progress)
 	if err != nil {
 		return agents.PassthroughConfig{}, nil, passthroughCommand{}, err
 	}
 	resolved.mcpOperation = mcpArgs.operation
-	baseCommand, err := m.openCodePassthroughCommand(ctx, resolved.agentConfig, execution.RuntimeName)
-	if err != nil {
-		return agents.PassthroughConfig{}, nil, passthroughCommand{}, err
-	}
-	if baseCommand.IsEmpty() {
-		baseCommand, err = m.copilotPassthroughBaseCommand(ctx, resolved.agentConfig, resolved.profile)
-		if err != nil {
-			return agents.PassthroughConfig{}, nil, passthroughCommand{}, err
-		}
-	}
 
 	cmd := resolved.agent.BuildPassthroughCommand(agents.PassthroughOptions{
 		Runtime:          execution.RuntimeName,
@@ -1205,21 +1295,15 @@ func (m *Manager) resumePassthroughCommandWithPreparation(ctx context.Context, e
 	if err != nil {
 		return passthroughCommand{}, err
 	}
+	baseCommand, err := m.passthroughBaseCommand(ctx, resolved.agentConfig, execution, resolved.profile)
+	if err != nil {
+		return passthroughCommand{}, err
+	}
 	mcpArgs, err := m.applyPassthroughMCPWithPreparation(ctx, execution, resolved.pt, resolved.agentConfig, resolved.profile, progress)
 	if err != nil {
 		return passthroughCommand{}, err
 	}
 	resolved.mcpOperation = mcpArgs.operation
-	baseCommand, err := m.openCodePassthroughCommand(ctx, resolved.agentConfig, execution.RuntimeName)
-	if err != nil {
-		return passthroughCommand{}, err
-	}
-	if baseCommand.IsEmpty() {
-		baseCommand, err = m.copilotPassthroughBaseCommand(ctx, resolved.agentConfig, resolved.profile)
-		if err != nil {
-			return passthroughCommand{}, err
-		}
-	}
 	cmd := resolved.agent.BuildPassthroughCommand(agents.PassthroughOptions{
 		Runtime:          execution.RuntimeName,
 		Model:            effectivePassthroughModel(execution, resolved.profile),
@@ -1362,6 +1446,11 @@ func (m *Manager) resumePassthroughExecution(ctx context.Context, execution *Age
 
 // launchResumedPassthroughProcess requires both process lifecycle locks.
 func (m *Manager) launchResumedPassthroughProcess(ctx context.Context, execution *AgentExecution) error {
+	release, err := m.executionPolicy.Admit(executionPolicyType(execution))
+	if err != nil {
+		return err
+	}
+	defer release()
 	sessionID := execution.SessionID
 	resolved, err := m.resolvePassthroughAgent(ctx, execution)
 	if err != nil {
@@ -1386,6 +1475,13 @@ func (m *Manager) launchResumedPassthroughProcess(ctx context.Context, execution
 	if progress != nil {
 		m.publishExecutionPrepareCompleted(execution, progress, nil)
 	}
+
+	launched := false
+	defer func() {
+		if !launched {
+			m.releaseExclusivePassthroughMCP(execution, resolved.pt.MCPStrategy)
+		}
+	}()
 
 	m.logger.Info("resuming passthrough session",
 		zap.String("session_id", sessionID),
@@ -1415,6 +1511,7 @@ func (m *Manager) launchResumedPassthroughProcess(ctx context.Context, execution
 	if err != nil {
 		return fmt.Errorf("failed to start passthrough session: %w", err)
 	}
+	launched = true
 	capturePassthroughCopilotProfile(execution, resolved.profile)
 
 	execution.PassthroughStartedAt = time.Now()
@@ -1870,7 +1967,13 @@ type passthroughRunner interface {
 }
 
 func requiresPassthroughInitialPrompt(execution *AgentExecution, pt agents.PassthroughConfig) bool {
-	return pt.PromptFlag.IsEmpty() && getTaskDescriptionFromMetadata(execution) != ""
+	if !pt.PromptFlag.IsEmpty() {
+		return false
+	}
+	if input := execution.initialPromptInput.Load(); input != nil {
+		return input.taskDescription != "" || len(input.attachments) > 0
+	}
+	return getTaskDescriptionFromMetadata(execution) != ""
 }
 
 // claimPassthroughInitialPrompt verifies that this goroutine is still
@@ -1902,21 +2005,49 @@ func clearPassthroughInitialPrompt(execution *AgentExecution, processID string) 
 // startPassthroughSession and attemptResumeFallback only — never from
 // ResumePassthroughSession (would duplicate the prompt in agent history).
 func (m *Manager) autoInjectInitialPrompt(execution *AgentExecution, pt agents.PassthroughConfig, processID string, prompt ...string) {
+	m.autoInjectInitialPromptForInput(execution, pt, processID, nil, prompt...)
+}
+
+func (m *Manager) autoInjectInitialPromptForInput(
+	execution *AgentExecution,
+	pt agents.PassthroughConfig,
+	processID string,
+	startupInput *initialPromptInput,
+	prompt ...string,
+) {
 	runner := m.passthroughRunnerForExecution(execution)
 	if runner == nil {
 		return
 	}
+	var selectedPrompt string
+	if len(prompt) > 0 {
+		selectedPrompt = prompt[0]
+	}
 	if remote, ok := runner.(*remotePassthroughRunner); ok {
-		count := passthroughInitialPromptChunks(passthroughPromptText(execution, prompt...), pt)
-		m.autoInjectInitialPromptWith(&remoteInitialPromptRunner{remotePassthroughRunner: remote, manager: m, count: count}, execution, pt, processID, prompt...)
+		count := passthroughInitialPromptChunks(passthroughPromptText(execution, selectedPrompt), pt)
+		m.autoInjectInitialPromptWithInput(
+			&remoteInitialPromptRunner{remotePassthroughRunner: remote, manager: m, count: count},
+			execution, pt, processID, startupInput, selectedPrompt,
+		)
 		return
 	}
-	m.autoInjectInitialPromptWith(runner, execution, pt, processID, prompt...)
+	m.autoInjectInitialPromptWithInput(runner, execution, pt, processID, startupInput, selectedPrompt)
 }
 
 // autoInjectInitialPromptWith is the testable inner of autoInjectInitialPrompt,
 // taking a runner seam so unit tests can avoid spawning a real PTY.
 func (m *Manager) autoInjectInitialPromptWith(runner passthroughRunner, execution *AgentExecution, pt agents.PassthroughConfig, processID string, prompt ...string) {
+	m.autoInjectInitialPromptWithInput(runner, execution, pt, processID, nil, prompt...)
+}
+
+func (m *Manager) autoInjectInitialPromptWithInput(
+	runner passthroughRunner,
+	execution *AgentExecution,
+	pt agents.PassthroughConfig,
+	processID string,
+	startupInput *initialPromptInput,
+	prompt ...string,
+) {
 	if !pt.PromptFlag.IsEmpty() {
 		// The agent already received the prompt as a CLI flag — no stdin
 		// delivery. This mirrors promptForPassthroughCommand, which only
@@ -1941,29 +2072,140 @@ func (m *Manager) autoInjectInitialPromptWith(runner passthroughRunner, executio
 		return
 	}
 	defer clearPassthroughInitialPrompt(execution, processID)
+	beforeAdmission, onDispatched, onFailure, matched := execution.takeInitialPromptDispatchCallbacksForInput(startupInput)
+	if !matched {
+		m.logger.Warn("initial passthrough prompt was superseded before admission",
+			zap.String("execution_id", execution.ID), zap.String("process_id", processID))
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := runner.WaitForFirstIdle(ctx, processID); err != nil {
-		m.logger.Warn("autoInjectInitialPrompt timed out waiting for idle",
-			zap.String("execution_id", execution.ID),
-			zap.String("process_id", processID),
-			zap.Error(err))
+	err := m.writePassthroughPrompt(ctx, runner, execution, pt, processID, description, func(admissionCtx context.Context) error {
+		// Metadata-backed prompts keep the legacy passthrough startup contract.
+		if startupInput == nil {
+			return nil
+		}
+		if execution.initialPromptInput.Load() != startupInput {
+			return ErrInitialPromptInputSuperseded
+		}
+		if beforeAdmission == nil {
+			return nil
+		}
+		var attachments []v1.MessageAttachment
+		if startupInput != nil {
+			attachments = convertAttachments(startupInput.attachments)
+		}
+		return beforeAdmission(admissionCtx, description, attachments)
+	})
+	if err != nil {
+		m.logger.Warn("failed to deliver initial passthrough prompt", zap.String("process_id", processID), zap.Error(err))
+		if errors.Is(err, errPassthroughPromptDelivery) {
+			attemptID := ""
+			if startupInput != nil {
+				attemptID = startupInput.attemptID
+			}
+			m.markPassthroughInitialPromptFailed(execution, processID, startupInput, attemptID, err)
+		}
+		settlePassthroughInitialPrompt(execution, startupInput, nil, onFailure, err)
 		return
+	}
+	settlePassthroughInitialPrompt(execution, startupInput, onDispatched, nil, nil)
+}
+
+func (m *Manager) markPassthroughInitialPromptFailed(
+	execution *AgentExecution,
+	processID string,
+	input *initialPromptInput,
+	attemptID string,
+	err error,
+) {
+	execution.initialPromptInputMu.Lock()
+	if execution.initialPromptInput.Load() != input {
+		execution.initialPromptInputMu.Unlock()
+		return
+	}
+	execution.passthroughLifecycleMu.Lock()
+	if execution.PassthroughProcessID != processID {
+		execution.passthroughLifecycleMu.Unlock()
+		execution.initialPromptInputMu.Unlock()
+		return
+	}
+	if m.IsShuttingDown() {
+		execution.passthroughLifecycleMu.Unlock()
+		execution.initialPromptInputMu.Unlock()
+		if stopErr := m.markStoppedDuringShutdown(execution, 1, err.Error(), execution.promptTurnIDSnapshot()); stopErr != nil {
+			m.logger.Warn("failed to mark passthrough prompt as stopped",
+				zap.String("execution_id", execution.ID), zap.Error(stopErr))
+		}
+		return
+	}
+	status, applied := m.applyCompletionStatus(execution, 1, err.Error())
+	execution.passthroughLifecycleMu.Unlock()
+	execution.initialPromptInputMu.Unlock()
+	if !applied {
+		return
+	}
+	execution.EndSessionSpan()
+	m.persistExecutorRunning(context.Background(), execution)
+	m.releaseActivity(executionActivityKey(execution.ID))
+	m.logger.Info("execution completed",
+		zap.String("execution_id", execution.ID), zap.Int("exit_code", 1), zap.String("status", string(status)))
+	m.eventPublisher.PublishAgentEvent(WithResumeAttemptID(context.Background(), attemptID), events.AgentFailed, execution)
+}
+
+// A native resume command restores history. The new Office prompt must reach
+// the resumed terminal through stdin, even for agents with a fresh-launch prompt flag.
+func (m *Manager) dispatchPassthroughOfficeWake(ctx context.Context, execution *AgentExecution, wake *string) error {
+	resolved, err := m.resolvePassthroughAgent(ctx, execution)
+	if err != nil {
+		return err
+	}
+	prompt, err := m.preparePassthroughCommentPrompt(ctx, execution, *wake)
+	if err != nil {
+		return err
+	}
+	runner := m.passthroughRunnerForExecution(execution)
+	if runner == nil {
+		return errors.New("interactive runner not available")
+	}
+	execution.passthroughLifecycleMu.Lock()
+	processID := execution.PassthroughProcessID
+	execution.passthroughLifecycleMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if err := m.writePassthroughPrompt(ctx, runner, execution, resolved.pt, processID, prompt, nil); err != nil {
+		return err
+	}
+	execution.officeWakePrompt.CompareAndSwap(wake, nil)
+	return nil
+}
+
+func (m *Manager) writePassthroughPrompt(
+	ctx context.Context,
+	runner passthroughRunner,
+	execution *AgentExecution,
+	pt agents.PassthroughConfig,
+	processID, description string,
+	beforeAdmission func(context.Context) error,
+) error {
+	if err := runner.WaitForFirstIdle(ctx, processID); err != nil {
+		return fmt.Errorf("%w: wait for passthrough input: %w", errPassthroughPromptDelivery, err)
 	}
 	if !m.passthroughProcessMatches(execution, processID) {
-		return
+		return errPassthroughProcessReplaced
 	}
-	// WaitForFirstIdle also unblocks when the process exits — skip the write
-	// during shutdown so we don't race the lifecycle manager's teardown. If the
-	// process is already gone, WriteStdin returns "process not found" and the
-	// existing error branch logs it.
 	if m.IsShuttingDown() {
-		return
+		return context.Canceled
+	}
+	if beforeAdmission != nil {
+		if err := beforeAdmission(ctx); err != nil {
+			return err
+		}
 	}
 	// Mark RUNNING before the chunk loop so a composer/message.add fired during
 	// the inter-chunk SubmitDelay window (150ms for Claude) is blocked by
 	// checkSessionPromptable instead of racing into the same PTY mid-submit.
-	if err := m.MarkPassthroughRunning(execution.SessionID); err != nil {
+	if err := m.MarkPassthroughRunningWithContext(ctx, execution.SessionID); err != nil {
 		m.logger.Warn("failed to mark passthrough as running before auto-inject",
 			zap.String("execution_id", execution.ID),
 			zap.String("session_id", execution.SessionID),
@@ -1971,24 +2213,37 @@ func (m *Manager) autoInjectInitialPromptWith(runner passthroughRunner, executio
 	}
 	for _, chunk := range agents.PlanPassthroughStdinChunks(description, pt) {
 		if err := waitPassthroughChunkDelay(ctx, chunk.DelayBefore); err != nil {
-			m.logger.Warn("autoInjectInitialPrompt delay interrupted",
-				zap.String("execution_id", execution.ID),
-				zap.String("process_id", processID),
-				zap.Error(err))
-			return
+			return fmt.Errorf("%w: wait between passthrough prompt chunks: %w", errPassthroughPromptDelivery, err)
 		}
 		if err := runner.WriteStdin(processID, chunk.Data); err != nil {
-			m.logger.Warn("autoInjectInitialPrompt write failed",
-				zap.String("execution_id", execution.ID),
-				zap.String("process_id", processID),
-				zap.Error(err))
-			return
+			return fmt.Errorf("%w: write passthrough prompt: %w", errPassthroughPromptDelivery, err)
 		}
 	}
 	m.logger.Info("autoInjectInitialPrompt wrote task description to PTY",
 		zap.String("execution_id", execution.ID),
 		zap.String("process_id", processID),
 		zap.Int("description_len", len(description)))
+	return nil
+}
+
+func settlePassthroughInitialPrompt(
+	execution *AgentExecution,
+	input *initialPromptInput,
+	onDispatched, onFailure func(),
+	dispatchErr error,
+) {
+	if dispatchErr != nil {
+		if onFailure != nil {
+			onFailure()
+		}
+		return
+	}
+	if onDispatched != nil {
+		onDispatched()
+	}
+	if input != nil {
+		execution.initialPromptInput.CompareAndSwap(input, nil)
+	}
 }
 
 func waitPassthroughChunkDelay(ctx context.Context, delay time.Duration) error {

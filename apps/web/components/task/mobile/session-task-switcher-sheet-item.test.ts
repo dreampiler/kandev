@@ -55,6 +55,12 @@ describe("toSheetItem repository projection", () => {
     expect(item.priority).toBe("critical");
   });
 
+  it("carries a saved flag note into the phone task drawer row", () => {
+    const item = toSheetItem(task({ flagNote: "Look at the build" }), emptyCtx());
+
+    expect(item.flagNote).toBe("Look at the build");
+  });
+
   it("marks active rows covered by a pending archive", () => {
     const item = toSheetItem(task(), {
       ...emptyCtx(),
@@ -157,4 +163,16 @@ describe("toSheetItem unread projection", () => {
     });
     expect(toSheetItem(cleared, emptyCtx()).unreadSessionIds).toBeUndefined();
   });
+});
+
+it("preserves parked background work on a settled phone row", () => {
+  const item = toSheetItem(
+    task({
+      state: "REVIEW",
+      parkedOnBackgroundWork: true,
+      statusSummary: { revision: 1, updated_at: "2026-07-22T00:00:00Z" },
+    }),
+    emptyCtx(),
+  );
+  expect(item.parkedOnBackgroundWork).toBe(true);
 });

@@ -93,6 +93,7 @@ test.describe("Mobile plugin navigation", () => {
     testPage,
     backend,
     browser,
+    seedData,
   }, testInfo) => {
     test.setTimeout(120_000);
     const capture = new PrAssetCapture(testPage, testInfo.file);
@@ -116,9 +117,10 @@ test.describe("Mobile plugin navigation", () => {
     const navItem = testPage.getByTestId(`mobile-plugin-nav-item-${NAV_ITEM_ID}`);
     await expect(navItem).toBeVisible();
     await expect(navItem).toHaveText(/Hello E2E/);
+    // Allow fractional browser rounding at the 44 CSS px boundary.
     await expect
       .poll(() => navItem.evaluate((element) => element.getBoundingClientRect().height))
-      .toBeGreaterThanOrEqual(44);
+      .toBeGreaterThanOrEqual(44 - 0.01);
 
     // Saved layouts own plugin destinations, so scroll the projected row into
     // view instead of the legacy plugin section that no longer renders it.
@@ -142,7 +144,12 @@ test.describe("Mobile plugin navigation", () => {
     await home.click();
     // The crumb resolves through the navigation manifest, which keeps the
     // active workspace instead of dropping to the workspace-less overview.
-    await expect(testPage).toHaveURL(/\/\?home=overview(&workspaceId=[^&]+)?$/);
+    await expect(testPage).toHaveURL(
+      (url) =>
+        url.pathname === "/" &&
+        url.searchParams.get("home") === "overview" &&
+        url.searchParams.get("workspaceId") === seedData.workspaceId,
+    );
 
     // Desktop parity reference: the same item in the always-visible sidebar.
     const desktop = await openDesktopClient(browser, backend.frontendUrl, backend.port);

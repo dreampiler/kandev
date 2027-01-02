@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { execSync } from "node:child_process";
 import { test, expect } from "../../fixtures/test-base";
+import { submitTaskWithoutAgent } from "../../helpers/create-task-dialog";
 import { useRegularMode } from "../../helpers/regular-mode";
 import { KanbanPage } from "../../pages/kanban-page";
 import { makeGitEnv } from "../../helpers/git-helper";
@@ -177,8 +178,7 @@ test.describe("Local executor branch split", () => {
     const createTaskResponse = opts.testPage.waitForResponse(
       (res) => res.url().endsWith("/api/v1/tasks") && res.request().method() === "POST",
     );
-    await testPage.getByTestId("submit-start-agent-chevron").click();
-    await testPage.getByTestId("submit-create-without-agent").click();
+    await submitTaskWithoutAgent(testPage);
     await createTaskResponse;
   }
 
@@ -460,13 +460,14 @@ test.describe("Local executor + fresh-branch toggle", () => {
       // bypass, base_branch would be "main" and applyFreshBranch would fork
       // from the wrong base.
       const payload = JSON.parse(req.postData() ?? "{}") as {
-        repositories?: Array<{
+        workspace_sources?: Array<{
+          kind?: string;
           base_branch?: string;
           checkout_branch?: string;
           fresh_branch?: boolean;
         }>;
       };
-      const repo = payload.repositories?.[0];
+      const repo = payload.workspace_sources?.find((source) => source.kind === "repository");
       expect(repo?.base_branch).toBe("develop");
       expect(repo?.checkout_branch ?? undefined).toBeUndefined();
       expect(repo?.fresh_branch).toBe(true);
@@ -525,10 +526,15 @@ test.describe("Local executor + fresh-branch toggle", () => {
       const req = (await createTaskResponse).request();
 
       const payload = JSON.parse(req.postData() ?? "{}") as {
-        repositories?: Array<{ base_branch?: string; checkout_branch?: string }>;
+        workspace_sources?: Array<{
+          kind?: string;
+          base_branch?: string;
+          checkout_branch?: string;
+        }>;
       };
-      expect(payload.repositories?.[0]?.base_branch).toBe("main");
-      expect(payload.repositories?.[0]?.checkout_branch ?? undefined).toBeUndefined();
+      const repo = payload.workspace_sources?.find((source) => source.kind === "repository");
+      expect(repo?.base_branch).toBe("main");
+      expect(repo?.checkout_branch ?? undefined).toBeUndefined();
     } finally {
       await apiClient.deleteExecutorProfile(setup.profileId).catch(() => {});
     }

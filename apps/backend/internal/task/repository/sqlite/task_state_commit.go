@@ -24,6 +24,14 @@ func (r *Repository) CommitTaskState(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if scope, ok := models.ChatTaskWriteScopeFromContext(ctx); ok {
+		if err := r.lockTaskHierarchy(ctx, tx, []string{scope.WorkspaceID}, nil); err != nil {
+			return models.TaskStateChange{}, err
+		}
+		if err := r.checkChatTaskWrites(ctx, tx, scope, []string{taskID}); err != nil {
+			return models.TaskStateChange{}, err
+		}
+	}
 	rawState, workflowID, stepID, err := r.readTaskStateForCommit(ctx, tx, taskID)
 	if err != nil {
 		return models.TaskStateChange{}, err
@@ -103,6 +111,10 @@ func (r *Repository) writeTaskStateCommit(
 		query += ` AND COALESCE(workflow_step_id, '') = ?`
 		args = append(args, *write.ExpectedWorkflowStepID)
 	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(query), args...)
 	if err != nil {
 		return err
@@ -114,7 +126,7 @@ func (r *Repository) writeTaskStateCommit(
 	if rows == 0 {
 		return fmt.Errorf("task state changed while committing task %s", taskID)
 	}
-	return nil
+	return recordClosure()
 }
 
 func (r *Repository) readTaskStateSnapshot(ctx context.Context, tx *sql.Tx, taskID string) (*models.Task, error) {

@@ -118,10 +118,15 @@ plus the minimum opacity needed by the surface. It reads the current CSS
 duration and easing, disables CSS sampling only after setup, and starts an
 infinite Web Animations API opacity effect on the HTML span.
 
-The chat composer replaces its animated `::after` pseudo-element with an
+Outside the [standard phone composer](phone-composer-actions.md),
+the chat composer replaces its animated `::after` pseudo-element with an
 `aria-hidden` absolute HTML pulse target inside the existing isolated wrapper.
-The target retains the current running and starting glow classes, box shadows,
-opacity bounds, and two- or three-second cadence. The editor, resize handle,
+The target retains the running and starting glow classes and their two- or
+three-second cadence. Its `fadeSteps` option holds the halo at each extreme and
+uses `steps()` easing between opacity 1 and 0.35, so Chromium draws about five
+frames per second instead of one per display refresh. The CSS keyframes repeat
+the same holds and steps for the fallback path. The halo stays within a few
+pixels of the border to keep its blurred layer small. The editor, resize handle,
 focus behavior, and input geometry remain unchanged.
 
 Long-lived `animate-pulse` status dots on task, session, agent, and run surfaces
@@ -170,16 +175,20 @@ the Boolean rotation state. Rotating configurations use the shared wrapper.
 
 ## Desktop and mobile composition
 
+The phone task header and session row replace the static generating dot with
+the existing compositor rotation primitive (AC-UI-PERSISTENT-STATUS-MOTION-001.6).
+The override belongs to these two phone components. `SESSION_STATE_ICONS` keeps
+its `RUNNING` entry, so desktop surfaces do not change.
+
 Desktop and mobile task switchers share task-row rendering. The wrapper keeps
 the current inline size and does not add a new touch target, scroll owner, or
 layout branch. Focusable tooltip wrappers and accessible labels stay outside
 the rotating element.
 
-The grid spinner and composer glow also keep the existing shared desktop/mobile
-components. The closest mobile exemplars are the Quick Chat tab activity state
-and the task chat composer. No presentation branch changes: the existing dialog
-or task surface remains the scroll owner, current touch targets remain in place,
-and the motion target stays pointer-inert. Mobile coverage uses those surfaces
+Keep the shared grid spinner on phones. For REQ-UI-PERSISTENT-STATUS-MOTION-003,
+the standard phone composer omits the glow target during startup and
+active turns. Keep activity visible through the existing status controls.
+Wider layouts keep the pointer-inert glow. Mobile coverage uses those surfaces
 and confirms that the document has no horizontal overflow.
 
 ## Verification and performance evidence

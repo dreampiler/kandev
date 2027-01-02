@@ -1,3 +1,4 @@
+import type { Route } from "@playwright/test";
 import { test, expect } from "../../fixtures/test-base";
 import { waitForHttp, watchWs } from "../../helpers/causal-waits";
 import {
@@ -8,12 +9,105 @@ import {
 test.describe("Picker feedback on phone", () => {
   test.describe.configure({ retries: 1, timeout: 90_000 });
 
+  test("keeps standalone mode in More once the phone session is ready", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }) => {
+    const ws = watchWs(testPage);
+    const task = await apiClient.seedTask(seedData.workspaceId, "Phone composer startup", {
+      workflow_id: seedData.workflowId,
+      workflow_step_id: seedData.startStepId,
+      state: "IN_PROGRESS",
+    });
+    const metadata = {
+      acp_model_state: { settings_policy: "provider_restored", current_mode_id: "full-access" },
+    };
+    const { session_id: sessionId } = await apiClient.seedTaskSession(task.task_id, {
+      state: "STARTING",
+      metadata,
+    });
+
+    await testPage.goto(`/t/${task.task_id}`);
+    const toolbar = testPage.getByTestId("mobile-chat-input-toolbar");
+    const rowMode = toolbar.getByTestId("session-mode-selector");
+    const more = toolbar.getByTestId("phone-composer-more");
+    const sheet = testPage.getByRole("dialog", { name: "More actions" });
+    const mode = sheet.getByTestId("session-mode-selector");
+    const preparing = testPage.getByText("Preparing environment...", { exact: true });
+    await expect(preparing).toBeVisible();
+    await expect(toolbar.getByTestId("chat-attachments-button")).toBeVisible();
+    await expect(rowMode).toHaveCount(0);
+    await more.tap();
+    await expect(sheet).toBeVisible();
+    await expect(mode).toHaveCount(0);
+
+    const ready = ws.waitForEvent("session.state_changed", {
+      where: (payload) =>
+        payload.session_id === sessionId && payload.new_state === "WAITING_FOR_INPUT",
+    });
+    await apiClient.seedTaskSession(task.task_id, {
+      sessionId,
+      state: "WAITING_FOR_INPUT",
+      metadata,
+    });
+    await ready;
+    await expect(preparing).toHaveCount(0);
+    await expect(rowMode).toHaveCount(0);
+    await expect(mode).toBeVisible();
+  });
+
+  test("hides mode in the open phone model settings sheet during startup", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }) => {
+    const ws = watchWs(testPage);
+    const { taskId, sessionId } = await seedAndOpenChat(
+      testPage,
+      apiClient,
+      seedData,
+      "Phone model settings during startup",
+    );
+
+    const setSessionState = async (state: "STARTING" | "WAITING_FOR_INPUT") => {
+      const changed = ws.waitForEvent("session.state_changed", {
+        where: (payload) => payload.session_id === sessionId && payload.new_state === state,
+      });
+      await apiClient.seedTaskSession(taskId, { sessionId, state });
+      await changed;
+    };
+
+    await testPage
+      .getByTestId("mobile-chat-input-toolbar")
+      .getByTestId("model-config-trigger")
+      .tap();
+    const sheet = testPage.getByTestId("model-config-sheet-scroll");
+    const mode = sheet.getByTestId("session-mode-selector");
+    await expect(mode).toBeVisible();
+
+    await setSessionState("STARTING");
+    await expect(mode).toHaveCount(0);
+    await expect(sheet).toBeVisible();
+
+    await setSessionState("WAITING_FOR_INPUT");
+    await expect(mode).toBeVisible();
+    await testPage.getByTestId("model-config-sheet-close").tap();
+    await expect(sheet).toHaveCount(0);
+    const toolbar = testPage.getByTestId("mobile-chat-input-toolbar");
+    await expect(toolbar.getByTestId("session-mode-selector")).toHaveCount(0);
+    await toolbar.getByTestId("phone-composer-more").tap();
+    const more = testPage.getByRole("dialog", { name: "More actions" });
+    await expect(more).toBeVisible();
+    await expect(more.getByTestId("session-mode-selector")).toHaveCount(0);
+  });
+
   test("keeps draft and reading position, and provides a touch-sized dismiss action", async ({
     testPage,
     apiClient,
     seedData,
   }) => {
-    const { session } = await seedAndOpenChat(
+    const { session, taskId } = await seedAndOpenChat(
       testPage,
       apiClient,
       seedData,
@@ -53,6 +147,7 @@ test.describe("Picker feedback on phone", () => {
       .toBeLessThan(beforeReadingScroll);
     const keyboardScrollTop = await transcript.evaluate((element) => element.scrollTop);
 
+    await trigger.tap();
     await testPage.getByTestId("session-mode-selector").tap();
     const modeResponse = waitForHttp(testPage, "POST", /\/set-mode$/);
     await testPage.getByTestId("session-mode-option-plan-mock").tap();
@@ -121,6 +216,18 @@ test.describe("Picker feedback on phone", () => {
     await dismiss.tap();
     await expect(feedback).toBeHidden();
     await expect(testPage.getByTestId("toast-message")).toHaveCount(0);
+
+    await testPage.unroute("**/set-config-option");
+    await expect
+      .poll(async () => {
+        const { sessions } = await apiClient.listTaskSessionDetails(taskId);
+        const metadata = sessions[0]?.metadata;
+        return (metadata?.runtime_config as { model?: string } | undefined)?.model;
+      })
+      .toBe("mock-smart");
+    await testPage.reload();
+    await session.waitForLoad();
+    await expect(trigger).toContainText("Mock Smart");
   });
 
   test("shows silent command feedback without replacing the draft or reading position", async ({
@@ -154,6 +261,7 @@ test.describe("Picker feedback on phone", () => {
       timeout: 30_000,
     });
     await session.waitForChatIdle();
+    await testPage.setViewportSize({ width: 390, height: 420 });
 
     const transcript = session.activeChat().locator(".chat-message-list");
     await expect
@@ -208,7 +316,9 @@ test.describe("Picker feedback on phone", () => {
     await expect(receipt).toHaveCount(1);
     await expect(receipt).toHaveClass(/text-muted-foreground/);
     await expect(receipt).toContainText("The agent applied Mock Smart.");
-    await expect(session.chat).not.toContainText(/finished without producing any output/i);
+    const unexpectedNotice =
+      /finished without a reply|content filter blocked the response|without the leading slash/i;
+    await expect(session.chat).not.toContainText(unexpectedNotice);
     const followsCommand = await receipt.evaluate((status, commandText) => {
       const commandMessage = Array.from(
         document.querySelectorAll('[data-testid="user-message-bubble"]'),
@@ -224,5 +334,39 @@ test.describe("Picker feedback on phone", () => {
     expect(await transcript.evaluate((element) => element.scrollTop)).toBe(scrollTopBeforeReceipt);
     await testPage.clock.runFor(5_000);
     await expect(receipt).toHaveCount(0);
+    await expect(session.chat).not.toContainText(unexpectedNotice);
   });
+});
+
+test("reopening the model sheet keeps the newest mode feedback after a late failure", async ({
+  testPage,
+  apiClient,
+  seedData,
+}) => {
+  await seedAndOpenChat(testPage, apiClient, seedData, "Phone mode request order");
+  const toolbar = testPage.getByTestId("mobile-chat-input-toolbar");
+  const trigger = toolbar.getByTestId("model-config-trigger");
+  const sheet = testPage.getByTestId("model-config-sheet-scroll");
+  const choosePlan = async () => {
+    await expect(toolbar.getByTestId("session-mode-selector")).toHaveCount(0);
+    await trigger.tap();
+    await sheet.getByTestId("session-mode-selector").tap();
+    await sheet.getByTestId("session-mode-option-plan-mock").tap();
+    await expect(sheet).toHaveCount(0);
+  };
+  const first = Promise.withResolvers<Route>();
+  await testPage.route("**/set-mode", (route) => first.resolve(route), { times: 1 });
+  await choosePlan();
+  const held = await first.promise;
+  const applied = waitForHttp(testPage, "POST", /\/set-mode$/);
+  await choosePlan();
+  await applied;
+  const feedback = testPage.getByTestId("session-configuration-feedback");
+  await expect(feedback).toHaveText("Changed mode Plan Mock.");
+  const rejected = testPage.waitForResponse((response) => response.request() === held.request());
+  await held.fulfill({ status: 500, json: { error: "Earlier request timed out." } });
+  await (await rejected).finished();
+  await trigger.tap();
+  await expect(sheet.getByTestId("session-mode-selector")).toBeVisible();
+  await expect(feedback).toHaveText("Changed mode Plan Mock.");
 });

@@ -77,6 +77,54 @@ func (f *fakeGitHubCredentialLeaseIssuer) Issue(
 	return f.lease, f.err
 }
 
+// @covers AC-INTEGRATIONS-GITHUB-AUTHENTICATION-001.24
+func TestScratchGitHubCLI(t *testing.T) {
+	repo := newMockRepository()
+	session := &models.TaskSession{ID: "session", TaskID: "task", ExecutorID: "worktree"}
+	repo.sessions[session.ID] = session
+	exec := newTestExecutor(t, &mockAgentManager{}, repo)
+	issuer := &fakeGitHubCredentialLeaseIssuer{lease: gitcredentials.Lease{Token: "opaque"}}
+	exec.SetGitHubCredentialBroker(issuer, "https://example.org/resolve")
+	exec.SetTaskGitCredentialPolicyResolver(fakeTaskGitCredentialPolicyResolver{policy: TaskGitCredentialPolicy{
+		Mode: "managed", WorkspaceMethod: "gh_cli", WorkspaceActor: "personal", WorkspaceHost: "https://github.com", Generation: 2,
+	}})
+	req := &LaunchAgentRequest{TaskID: "task", SessionID: "session", WorkspaceID: "workspace", ExecutorType: string(models.ExecutorTypeWorktree)}
+	if err := exec.configureGitCredentialBrokerForRepositories(t.Context(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if req.Env[envGitHubCredentialLease] != "opaque" || req.Env["GIT_CONFIG_COUNT"] != "" || req.Env["GH_TOKEN"] != "" {
+		t.Fatal("scratch launch missing CLI-only broker routing")
+	}
+	resume := func() {
+		t.Helper()
+		if err := exec.configureResumeGitHubCredentialsWithProfileEnvAndBridge(t.Context(), req, session, nil, nil, nil, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resume()
+	if !issuer.request.ScratchCLI || issuer.request.ExecutorID != "worktree" || issuer.request.Host != "github.com" || issuer.request.Generation != 2 {
+		t.Fatal("resume lost workspace binding")
+	}
+	exec.SetTaskGitCredentialPolicyResolver(fakeTaskGitCredentialPolicyResolver{policy: TaskGitCredentialPolicy{Mode: "managed", WorkspaceMethod: "github_app_installation"}})
+	resume()
+	if req.Env[githubauth.CredentialScratchDeniedEnv] != "1" || req.Env[envGitHubCredentialLease] != "" {
+		t.Fatal("App must require repository attachment")
+	}
+	req.Env["GH_TOKEN"] = "override"
+	if err := exec.configureGitCredentialBrokerForRepositories(t.Context(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if req.Env[envGitHubCredentialLease] != "" || req.Env["GH_TOKEN"] != "override" {
+		t.Fatal("profile override retained workspace lease")
+	}
+	delete(req.Env, "GH_TOKEN")
+	exec.SetTaskGitCredentialPolicyResolver(fakeTaskGitCredentialPolicyResolver{policy: TaskGitCredentialPolicy{Mode: "executor"}})
+	resume()
+	if req.Env[githubauth.CredentialScratchDeniedEnv] != "" || req.Env[envGitHubCredentialBrokerURL] != "" {
+		t.Fatal("executor mode retained managed routing")
+	}
+}
+
 func TestConfigureGitHubCredentialBroker(t *testing.T) {
 	issuer := &fakeGitHubCredentialLeaseIssuer{lease: gitcredentials.Lease{Token: "opaque-lease"}}
 	exec := newTestExecutor(t, &mockAgentManager{}, newMockRepository())
@@ -1178,13 +1226,11 @@ func TestResolveAuthSecrets(t *testing.T) {
 			wantGHTokenSet: true,
 		},
 		{
-			name: "agent env var resolved",
+			name: "provider method is not resolved from generic metadata",
 			metadata: map[string]interface{}{
 				"remote_auth_secrets": `{"agent:test:env:CUSTOM_KEY": "secret-ai"}`,
 			},
-			wantEnv: map[string]string{
-				"CUSTOM_KEY": "sk-test456",
-			},
+			wantEnv: map[string]string{},
 		},
 		{
 			name: "skip if already set",
@@ -1216,7 +1262,7 @@ func TestResolveAuthSecrets(t *testing.T) {
 				req.Env = make(map[string]string)
 			}
 
-			executor.resolveAuthSecrets(context.Background(), req, tt.metadata)
+			_ = executor.resolveRemoteCredentials(context.Background(), req, tt.metadata)
 
 			for key, wantVal := range tt.wantEnv {
 				if gotVal := req.Env[key]; gotVal != wantVal {
@@ -1290,6 +1336,9 @@ func (m *mockSecretStore) Create(_ context.Context, secret *secrets.SecretWithVa
 func (m *mockSecretStore) Get(_ context.Context, id string) (*secrets.Secret, error) {
 	if name, ok := m.names[id]; ok {
 		return &secrets.Secret{ID: id, Name: name}, nil
+	}
+	if _, ok := m.secrets[id]; ok {
+		return &secrets.Secret{ID: id, Scope: secrets.ScopeGlobal}, nil
 	}
 	return nil, fmt.Errorf("secret not found")
 }

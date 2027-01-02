@@ -10,22 +10,12 @@ import {
 } from "../../helpers/session-store";
 import { seedIdleSession } from "../../helpers/session";
 import { seedRunningGeneratingSession } from "../../helpers/generating-session";
+import { typeWhileBusy } from "../../helpers/type-while-busy";
 
 test.describe.serial("Cancel turn availability", () => {
   test.describe.configure({ retries: 0 });
 
-  test.beforeAll(async ({ backend }) => {
-    await backend.restart({
-      KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF: "true",
-      KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING: "true",
-    });
-  });
-
-  test.afterAll(async ({ backend }) => {
-    await backend.restart();
-  });
-
-  test("keeps the direct input cancel control available during a steerable turn", async ({
+  test("keeps the direct input cancel control available while a running turn has queued input", async ({
     testPage,
     apiClient,
     seedData,
@@ -40,19 +30,22 @@ test.describe.serial("Cancel turn availability", () => {
       seedData,
       "Direct input cancellation availability",
       {
-        predecessorPrompt: `e2e:message("Steerable cancellation ready")\ne2e:await_file(${JSON.stringify(releaseMarker)})`,
+        predecessorPrompt: `e2e:message("Cancellation ready")\ne2e:await_file(${JSON.stringify(releaseMarker)})`,
       },
     );
     await expect(
-      session.activeChat().getByText("Steerable cancellation ready", { exact: true }),
+      session.activeChat().getByText("Cancellation ready", { exact: true }),
     ).toBeVisible();
 
-    await waitForActiveSessionSupportsSteering(testPage);
+    await waitForActiveSessionSupportsSteering(testPage, false);
     const activeSessionChat = testPage
       .locator(`[data-testid="session-chat"][data-session-id="${sessionId}"]:visible`)
       .first();
+    const editor = activeSessionChat.locator(".tiptap.ProseMirror:visible");
+    await typeWhileBusy(testPage, editor, "queued cancellation follow-up");
+    await activeSessionChat.getByTestId("submit-message-button").click();
+    await expect(testPage.getByTestId("queue-chip")).toBeVisible({ timeout: 10_000 });
     await expect(activeSessionChat.getByTestId("cancel-agent-button")).toBeVisible();
-    await expect(activeSessionChat.getByTestId("submit-message-button")).toBeVisible();
 
     const cancelButton = activeSessionChat.getByTestId("cancel-agent-button");
     cancellation.arm(sessionId);
@@ -64,20 +57,20 @@ test.describe.serial("Cancel turn availability", () => {
           timeout: 15_000,
         })
         .toBe(true);
-      await waitForActiveSessionCancellationPending(testPage, true);
+      await waitForActiveSessionCancellationPending(testPage, true, sessionId);
       await expect(cancelButton).toBeDisabled();
     } finally {
       cancellation.release();
     }
     await expect(session.idleInput()).toBeVisible({ timeout: 15_000 });
-    await waitForActiveSessionCancellationPending(testPage, false);
-    await waitForActiveSessionForegroundActivity(testPage, null);
+    await waitForActiveSessionCancellationPending(testPage, false, sessionId);
+    await waitForActiveSessionForegroundActivity(testPage, null, sessionId);
     await expect(activeSessionChat.getByTestId("cancel-agent-button")).not.toBeVisible({
       timeout: 15_000,
     });
   });
 
-  test("keeps the cancel control available while detached background work runs", async ({
+  test("offers no turn cancellation once only detached background work remains", async ({
     testPage,
     apiClient,
     seedData,
@@ -87,25 +80,17 @@ test.describe.serial("Cancel turn availability", () => {
       testPage,
       apiClient,
       seedData,
-      "Background input cancellation availability",
+      "Settled background cancellation availability",
     );
     const sessionId = await activeTaskSessionId(testPage);
 
-    await session.sendMessage("/detached-background 20s");
-    await expect(session.agentStatus()).toBeVisible({ timeout: 15_000 });
+    await session.sendMessage("/detached-background 60s");
+    await expect(testPage.getByTestId("background-work-chip")).toBeVisible({ timeout: 20_000 });
     await expect(session.idleInput()).toBeVisible({ timeout: 20_000 });
-    await waitForActiveSessionForegroundActivity(testPage, "background", sessionId);
-    await expect(session.activeChat().getByTestId("cancel-agent-button")).toBeVisible();
-    await expect(session.activeChat().getByTestId("submit-message-button")).toBeVisible();
-
-    await session.activeChat().getByTestId("cancel-agent-button").click();
-    // Detached background work has no foreground cancellation acknowledgement
-    // to keep this transient progress flag observable in every browser frame.
-    // The assertions below verify the user-visible activity settles instead.
-    await expect(session.idleInput()).toBeVisible({ timeout: 15_000 });
     await waitForActiveSessionForegroundActivity(testPage, null, sessionId);
-    await expect(session.activeChat().getByTestId("cancel-agent-button")).not.toBeVisible({
-      timeout: 15_000,
-    });
+    const activeChat = session.activeChat();
+    await expect(activeChat.getByTestId("submit-message-button")).toBeVisible();
+    await expect(activeChat.getByTestId("cancel-agent-button")).not.toBeVisible();
+    await expect(testPage.getByTestId("background-work-chip")).toBeVisible();
   });
 });

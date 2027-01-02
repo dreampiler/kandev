@@ -30,6 +30,10 @@ func TestDeliveryClientStatusCachesAdoptionDescriptor(t *testing.T) {
 				ID: "submission-1", SessionID: "session-1", IncarnationID: "incarnation-1",
 				HarnessGeneration: 2, State: journal.SubmissionDispatching,
 			}},
+			ScheduledOperations: []journal.ScheduledOperationSummary{{
+				OperationID: "opencode-scheduled:aut_1:1", NativeSessionID: "native-1",
+				Started: true, Uncertain: true, UncertainReason: "recovered", LastSequence: 5,
+			}},
 		})
 	}))
 	t.Cleanup(server.Close)
@@ -51,6 +55,11 @@ func TestDeliveryClientStatusCachesAdoptionDescriptor(t *testing.T) {
 	if !cachedOK || cached == nil || cached.IncarnationID != "incarnation-1" || cached.HarnessGeneration != 2 {
 		t.Fatalf("cached descriptor = %#v, ok = %v", cached, cachedOK)
 	}
+	if len(cached.ScheduledOperations) != 1 ||
+		cached.ScheduledOperations[0].OperationID != "opencode-scheduled:aut_1:1" ||
+		cached.ScheduledOperations[0].UncertainReason != "recovered" {
+		t.Fatalf("cached scheduled operations = %#v", cached.ScheduledOperations)
+	}
 }
 
 func TestDeliveryClientStatusDoesNotOverwriteStableCapability(t *testing.T) {
@@ -59,14 +68,14 @@ func TestDeliveryClientStatusDoesNotOverwriteStableCapability(t *testing.T) {
 		Version: journal.CurrentVersion,
 		Durable: true,
 	})
-	c.setDeliveryStatus(&DeliveryStatus{
+	_ = c.applyDeliveryStatus(1, &DeliveryStatus{
 		StorageCapability: journal.StorageCapability{
 			Version:    journal.CurrentVersion,
 			Durable:    true,
 			Unresolved: true,
 			Reason:     "unresolved_durable_work",
 		},
-	})
+	}, false)
 
 	capability, advertised := c.DurableDeliveryCapability()
 	if !advertised || !capability.Durable || capability.Unresolved || capability.Reason != "" {
@@ -118,6 +127,9 @@ func TestDeliveryClientUsesDurableStatusAndReplayCursors(t *testing.T) {
 
 func TestDeliveryClientAcceptsSubmissionAndAcknowledges(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(journal.RichOutputProjectionHeader); got != journal.RichOutputProjectionVersion {
+			t.Errorf("rich output projection version = %q, want %q", got, journal.RichOutputProjectionVersion)
+		}
 		switch r.URL.Path {
 		case "/api/v1/agent/submissions":
 			if r.Method != http.MethodPost {

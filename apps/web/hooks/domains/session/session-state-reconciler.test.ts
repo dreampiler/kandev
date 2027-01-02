@@ -1,8 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 import * as api from "@/lib/api";
 import { createAppStore } from "@/lib/state/store";
-import type { TaskSession } from "@/lib/types/http";
-import { acquireSessionStateReconciliation } from "./session-state-reconciler";
+import type { SessionNotice, TaskSession } from "@/lib/types/http";
+import {
+  acquireSessionStateReconciliation,
+  reconcileSessionStateNow,
+} from "./session-state-reconciler";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -19,6 +22,8 @@ function deferred<T>() {
 
 const SAVED_MODEL = "saved-model";
 const SESSION_ETAG_V1 = '"session-v1"';
+const SKILL_BUDGET_100 = "100 budget";
+const SKILL_BUDGET_450 = "450 budget";
 
 function sessionWithSavedModel(): TaskSession {
   return {
@@ -157,7 +162,6 @@ it("restarts with an unconditional read when consumers reacquire during a releas
   await vi.waitFor(() =>
     expect(store.getState().taskSessions.items[session.id].metadata).toEqual(session.metadata),
   );
-  vi.setSystemTime(Date.now() + 29_500);
   await vi.advanceTimersByTimeAsync(750);
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(fetch).toHaveBeenLastCalledWith(session.id, SESSION_ETAG_V1);
@@ -180,3 +184,150 @@ it("restarts with an unconditional read when consumers reacquire during a releas
   );
   releaseSecond();
 });
+
+// @covers AC-PLATFORM-IDLE-LIVE-UPDATES-005.4
+it("backs off from 750ms with six reads inside the 30-second window", async () => {
+  vi.useFakeTimers();
+  const session = { ...sessionWithSavedModel(), state: "RUNNING" as const };
+  const store = createAppStore();
+  store.getState().setTaskSession({ ...session, metadata: {} });
+  const fetch = vi.spyOn(api, "fetchTaskSessionConditional").mockResolvedValue({
+    status: "ok",
+    data: { session },
+    etag: null,
+  });
+  const release = acquireSessionStateReconciliation(store, session.id);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(749);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(6);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch).toHaveBeenCalledTimes(6);
+  } finally {
+    release();
+  }
+});
+
+it("resets the reconciliation backoff when the loop restarts", async () => {
+  vi.useFakeTimers();
+  const session = { ...sessionWithSavedModel(), state: "RUNNING" as const };
+  const store = createAppStore();
+  store.getState().setTaskSession({ ...session, metadata: {} });
+  const fetch = vi.spyOn(api, "fetchTaskSessionConditional").mockResolvedValue({
+    status: "ok",
+    data: { session },
+    etag: null,
+  });
+  const releaseFirst = acquireSessionStateReconciliation(store, session.id);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(750);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    releaseFirst();
+  }
+
+  const releaseSecond = acquireSessionStateReconciliation(store, session.id);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(749);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(4);
+  } finally {
+    releaseSecond();
+  }
+});
+
+it("keeps a committed warning from a stale readiness snapshot", async () => {
+  const store = createAppStore();
+  const current = {
+    id: "session",
+    task_id: "task",
+    state: "WAITING_FOR_INPUT",
+    updated_at: "2026-11-30T10:00:10Z",
+  } as TaskSession;
+  store.getState().setTaskSession(current);
+  vi.spyOn(api, "fetchTaskSessionConditional").mockResolvedValue({
+    status: "ok",
+    data: {
+      session: {
+        ...current,
+        updated_at: "2026-11-30T10:00:00Z",
+        state: "RUNNING",
+        copilot_managed_plugins_warning_at: "2026-11-30T10:00:05Z",
+      },
+    },
+    etag: null,
+  });
+
+  await reconcileSessionStateNow(store, current.id);
+
+  const merged = store.getState().taskSessions.items[current.id];
+  expect(merged.copilot_managed_plugins_warning_at).toBe("2026-11-30T10:00:05Z");
+  expect(merged.state).toBe("WAITING_FOR_INPUT");
+});
+
+it.each([1, 2])(
+  "keeps the higher session notice revision when the live row is at revision %s",
+  async (liveRevision) => {
+    const store = createAppStore();
+    const initial: SessionNotice = {
+      key: "condition:copilot-acp:skill_budget",
+      first_at: "2026-12-09T10:00:05Z",
+      agent_type: "copilot-acp",
+      severity: "warning",
+      condition: "skill_budget",
+      description: SKILL_BUDGET_100,
+      revision: 1,
+    };
+    const latest = { ...initial, description: SKILL_BUDGET_450, revision: 2 };
+    const current = {
+      id: "session",
+      task_id: "task",
+      state: "WAITING_FOR_INPUT",
+      updated_at: "2026-12-09T10:00:10Z",
+      session_notices: [liveRevision === 1 ? initial : latest],
+    } as TaskSession;
+    store.getState().setTaskSession(current);
+    vi.spyOn(api, "fetchTaskSessionConditional").mockResolvedValue({
+      status: "ok",
+      data: {
+        session: {
+          ...current,
+          updated_at: "2026-12-09T10:00:00Z",
+          state: "RUNNING",
+          session_notices: [liveRevision === 1 ? latest : initial],
+        },
+      },
+      etag: null,
+    });
+
+    await reconcileSessionStateNow(store, current.id);
+
+    const merged = store.getState().taskSessions.items[current.id];
+    expect(merged.session_notices).toEqual([latest]);
+    expect(merged.state).toBe("WAITING_FOR_INPUT");
+  },
+);

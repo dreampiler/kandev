@@ -38,6 +38,19 @@ var (
 
 const antigravityCLILoginVariant = "antigravity-cli"
 
+const antigravitySkipPermissionsFlag = "--dangerously-skip-permissions"
+
+var antigravityACPPermSettings = map[string]PermissionSetting{
+	PermissionKeyAntigravitySkipPermissions: {
+		Supported:   true,
+		Default:     false,
+		Label:       "Skip Antigravity CLI tool prompts",
+		Description: "Antigravity automatically approves all tool requests when this flag applies to a supported CLI launch.",
+		ApplyMethod: PermissionApplyMethodCLIFlag,
+		CLIFlag:     antigravitySkipPermissionsFlag,
+	},
+}
+
 // AntigravityACP implements Agent for Google's standalone Antigravity ACP
 // server (registry entry "antigravity-acp"), a signed native binary distinct
 // from the `agy` CLI. Discovery, launch argv, config root, and remote-auth
@@ -54,9 +67,7 @@ func (a *AntigravityACP) ID() string          { return AntigravityACPAgentID }
 func (a *AntigravityACP) Name() string        { return "Antigravity ACP Agent" }
 func (a *AntigravityACP) DisplayName() string { return "Antigravity" }
 func (a *AntigravityACP) Description() string {
-	return "Uses the compatible Antigravity CLI (`agy acp`) from PATH when available, otherwise the standalone antigravity-acp server " +
-		"(`agy_acp_server.par` or `agy_acp_server.exe`). Install or check the standalone ACP server in Settings. " +
-		"Each runtime uses its own Google sign-in and conversation store."
+	return "Google Antigravity CLI (agy acp) with your Google sign-in."
 }
 func (a *AntigravityACP) Enabled() bool     { return true }
 func (a *AntigravityACP) DisplayOrder() int { return 22 }
@@ -113,15 +124,6 @@ func (a *AntigravityACP) IsInstalled(ctx context.Context) (*DiscoveryResult, err
 	}, nil
 }
 
-// SupportsLocalInstall reports the explicit settings installation capability.
-func (a *AntigravityACP) SupportsLocalInstall() bool { return true }
-
-// LocalInstall installs the reviewed bundle for the host platform.
-func (a *AntigravityACP) LocalInstall(ctx context.Context, progress func(string)) error {
-	_, err := antigravityruntime.Install(ctx, antigravityruntime.InstallOptions{Progress: progress})
-	return err
-}
-
 // ResolveLocalRuntime returns the complete host-local command and the
 // environment entry that pins the validated harness. It is only called for
 // local executions; remote executors keep the base command.
@@ -176,10 +178,11 @@ func (a *AntigravityACP) ResolveLoginCommand(
 func antigravitySelection(selected *antigravityruntime.LocalRuntime) LocalRuntimeSelection {
 	policy := acpcompat.AntigravityAuthPolicyForRuntime(selected.Variant, selected.Version, false)
 	selection := LocalRuntimeSelection{
-		Command:        NewCommand(selected.Args...),
-		Variant:        selected.Variant,
-		Version:        selected.Version,
-		AdapterVersion: policy.AdapterVersion,
+		Command:                            NewCommand(selected.Args...),
+		Variant:                            selected.Variant,
+		Version:                            selected.Version,
+		AdapterVersion:                     policy.AdapterVersion,
+		SupportsDangerouslySkipPermissions: selected.SupportsDangerouslySkipPermissions,
 	}
 	if selected.Bundle != nil {
 		selection.Env = map[string]string{acpcompat.AntigravityHarnessPathEnv: selected.Bundle.HarnessPath}
@@ -247,7 +250,7 @@ func (a *AntigravityACP) InstallScript() string {
 }
 
 func (a *AntigravityACP) PermissionSettings() map[string]PermissionSetting {
-	return emptyPermSettings
+	return antigravityACPPermSettings
 }
 
 func (a *AntigravityACP) InferenceConfig() *InferenceConfig {

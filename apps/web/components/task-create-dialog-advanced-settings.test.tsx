@@ -6,9 +6,11 @@ import { TaskCreateAdvancedSettings } from "./task-create-dialog-advanced-settin
 import { TaskCreateParentWorkspaceSetting } from "./task-create-dialog-parent-workspace-setting";
 
 const touchState = vi.hoisted(() => ({ enabled: false }));
+const responsiveState = vi.hoisted(() => ({ isMobile: false }));
 
 afterEach(() => {
   touchState.enabled = false;
+  responsiveState.isMobile = false;
   cleanup();
   vi.clearAllMocks();
 });
@@ -20,11 +22,17 @@ vi.mock("@/hooks/use-compact-task-chrome", () => ({
   useTouchDrawer: () => touchState.enabled,
 }));
 
+vi.mock("@/hooks/use-responsive-breakpoint", () => ({
+  useResponsiveBreakpoint: () => ({ isMobile: responsiveState.isMobile, isFinePointer: true }),
+}));
+
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string) =>
       ({
         "task:advancedSettings": "Advanced settings",
+        "task:options": "Options",
+        "task:done": "Done",
         "task:dependsOn": "Depends on",
         "task:dependencyInfoLabel": "About task dependencies",
         "task:dependencyInfo": "This task waits until every selected task completes successfully.",
@@ -102,9 +110,21 @@ describe("TaskCreateAdvancedSettings", () => {
 
     const trigger = screen.getByTestId(ADVANCED_SETTINGS_TRIGGER_TEST_ID);
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(trigger.className).toContain("min-h-12");
     expect(screen.queryByTestId(DEPENDENCY_TRIGGER_TEST_ID)).toBeNull();
     expect(screen.queryByTestId("task-create-priority-select")).toBeNull();
+  });
+
+  it("shows phone settings in an independently controlled options drawer", async () => {
+    responsiveState.isMobile = true;
+    const onMobileOpenChange = vi.fn();
+    renderAdvancedSettings({ mobileOpen: true, onMobileOpenChange });
+
+    expect(screen.getByTestId("task-create-mobile-options")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Options" })).toBeTruthy();
+    expect(screen.getByTestId("task-create-priority-select")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+
+    await waitFor(() => expect(onMobileOpenChange).toHaveBeenCalledWith(false));
   });
 
   it("reveals the dependency selector when expanded", () => {
@@ -136,21 +156,10 @@ describe("TaskCreateAdvancedSettings", () => {
     expect(screen.getByTestId("task-create-dependency-setting-label").textContent).toContain(
       "Depends on",
     );
-    const grid = screen.getByTestId("task-create-advanced-settings-grid");
     const row = screen.getByTestId("task-create-dependency-setting-row");
-    const priorityRow = screen.getByTestId("task-create-priority-setting-row");
     const selectorContainer = screen.getByTestId("task-create-dependency-selector-container");
-    expect(grid.className).toContain("md:grid-cols-2");
-    expect(row.className).toContain("items-center");
-    expect(row.className).toContain("gap-3");
-    expect(row.className).not.toContain("flex-col");
-    expect(row.parentElement).toBe(grid);
-    expect(grid.firstElementChild).toBe(row);
-    expect(priorityRow.parentElement).toBe(grid);
-    expect(priorityRow.className).toContain("md:col-start-2");
-    expect(priorityRow.className).toContain("md:justify-self-start");
-    expect(priorityRow.className).not.toContain("md:justify-self-end");
-    expect(selectorContainer.parentElement).toBe(row);
+    expect(row.contains(selectorContainer)).toBe(true);
+    expect(selectorContainer.contains(screen.getByTestId(DEPENDENCY_TRIGGER_TEST_ID))).toBe(true);
     const info = screen.getByTestId("task-create-dependency-setting-info");
     expect(info.getAttribute("aria-label")).toBe("About task dependencies");
 
@@ -238,7 +247,7 @@ describe("TaskCreateAdvancedSettings", () => {
 
     render(<Harness />);
     await waitFor(() => expect(screen.getByTestId("current-layout").textContent).toBe("task_root"));
-    fireEvent.click(screen.getByRole("button", { name: "Remove repository" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Remove repository/ }));
     await waitFor(() =>
       expect(screen.getByTestId("current-layout").textContent).toBe("repository"),
     );

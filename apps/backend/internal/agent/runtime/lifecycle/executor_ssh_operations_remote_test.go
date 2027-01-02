@@ -171,7 +171,11 @@ func TestNormalizeSSHRemotePlatformAcceptsUnameAliases(t *testing.T) {
 		{osName: "linux", arch: "amd64", wantGOOS: "linux", wantArch: "amd64", wantSupported: true},
 		{osName: "  Linux  ", arch: "  X86_64 ", wantGOOS: "linux", wantArch: "amd64", wantSupported: true},
 		{osName: "DARWIN", arch: "AARCH64", wantGOOS: "darwin", wantArch: "arm64", wantSupported: true},
-		{osName: "Windows_NT", arch: "x86_64", wantGOOS: "", wantArch: "amd64", wantSupported: false},
+		{osName: "Windows_NT", arch: "x86_64", wantGOOS: "windows", wantArch: "amd64", wantSupported: true},
+		{osName: "MINGW64_NT-10.0-22631", arch: "AMD64", wantGOOS: "windows", wantArch: "amd64", wantSupported: true},
+		{osName: "MSYS_NT-10.0-22631", arch: "ARM64", wantGOOS: "windows", wantArch: "arm64", wantSupported: false},
+		{osName: "CYGWIN_NT-10.0", arch: "x86_64", wantGOOS: "windows", wantArch: "amd64", wantSupported: true},
+		{osName: "FreeBSD", arch: "x86_64", wantGOOS: "", wantArch: "amd64", wantSupported: false},
 		{osName: "Linux", arch: "i686", wantGOOS: "linux", wantArch: "", wantSupported: false},
 	}
 	for _, tc := range tests {
@@ -189,9 +193,12 @@ func TestNormalizeSSHRemotePlatformAcceptsUnameAliases(t *testing.T) {
 }
 
 func TestSSHDefaultShellForPlatformIsPlatformAware(t *testing.T) {
-	// End-to-end contract: Darwin defaults to zsh, everything else to bash.
+	// End-to-end contract: Darwin defaults to zsh, Windows to powershell, everything else to bash.
 	if got := SSHDefaultShellForPlatform(SSHRemotePlatform{GOOS: "darwin", GOARCH: "arm64"}); got != "zsh" {
 		t.Fatalf("darwin default shell = %q, want zsh", got)
+	}
+	if got := SSHDefaultShellForPlatform(SSHRemotePlatform{GOOS: "windows", GOARCH: "amd64"}); got != "powershell" {
+		t.Fatalf("windows default shell = %q, want powershell", got)
 	}
 	if got := SSHDefaultShellForPlatform(SSHRemotePlatform{GOOS: "linux", GOARCH: "amd64"}); got != "bash" {
 		t.Fatalf("linux default shell = %q, want bash", got)
@@ -618,9 +625,10 @@ func TestEnsureRemoteTaskDir(t *testing.T) {
 	t.Run("creates the dir under the expanded workdir root", func(t *testing.T) {
 		server := newFakeSSHServer(t, newSSHScriptedHandler(t,
 			sshScriptRule{match: remoteHomeCommand, result: sshOut("/home/kandev")},
+			sshScriptRule{match: "kandev-marker-absent", result: sshOut("kandev-marker-absent\n")},
 			sshScriptRule{match: "mkdir -p", result: sshOK},
 		).handle)
-		taskDir, err := ensureRemoteTaskDir(context.Background(), server.dial(t), "~/.kandev", "task-42")
+		taskDir, err := ensureRemoteTaskDir(context.Background(), server.dial(t), "~/.kandev", "task-42", SSHRemotePlatform{})
 		if err != nil {
 			t.Fatalf("ensureRemoteTaskDir: %v", err)
 		}
@@ -635,7 +643,7 @@ func TestEnsureRemoteTaskDir(t *testing.T) {
 
 	t.Run("empty task dir name is rejected before dialing", func(t *testing.T) {
 		server := newFakeSSHServer(t, nil)
-		_, err := ensureRemoteTaskDir(context.Background(), server.dial(t), "~/.kandev", "")
+		_, err := ensureRemoteTaskDir(context.Background(), server.dial(t), "~/.kandev", "", SSHRemotePlatform{})
 		if err == nil || !strings.Contains(err.Error(), "task dir name is empty") {
 			t.Fatalf("error = %v", err)
 		}
@@ -646,12 +654,15 @@ func TestEnsureRemoteTaskDir(t *testing.T) {
 
 	t.Run("mkdir failure is wrapped with the path", func(t *testing.T) {
 		server := newFakeSSHServer(t, func(command, _ string) sshExecResult {
+			if strings.Contains(command, "kandev-marker-absent") {
+				return sshOut("kandev-marker-absent\n")
+			}
 			if strings.HasPrefix(command, "mkdir") {
 				return sshFail("permission denied")
 			}
 			return sshOut("/home/kandev")
 		})
-		_, err := ensureRemoteTaskDir(context.Background(), server.dial(t), "~/.kandev", "task-42")
+		_, err := ensureRemoteTaskDir(context.Background(), server.dial(t), "~/.kandev", "task-42", SSHRemotePlatform{})
 		if err == nil || !strings.Contains(err.Error(), "/home/kandev/.kandev/tasks/task-42") {
 			t.Fatalf("error = %v, want the task dir path in the message", err)
 		}
@@ -678,6 +689,7 @@ func TestEnsureRemoteSessionDir(t *testing.T) {
 
 	t.Run("does not recreate a task directory deleted after the reuse probe", func(t *testing.T) {
 		server := newFakeSSHServer(t, newSSHScriptedHandler(t,
+			sshScriptRule{match: "kandev-marker-absent", result: sshOut("kandev-marker-absent\n")},
 			sshScriptRule{match: "test -d", result: sshOK},
 			sshScriptRule{match: "cd --", result: sshFail("no such file or directory")},
 		).handle)
@@ -715,18 +727,20 @@ func TestEnsureRemoteSessionDir(t *testing.T) {
 func TestEnsureReuseRequiredRemoteTaskDirExists(t *testing.T) {
 	t.Run("existing canonical directory is accepted without creating it", func(t *testing.T) {
 		server := newFakeSSHServer(t, newSSHScriptedHandler(t,
+			sshScriptRule{match: "kandev-marker-absent", result: sshOut("kandev-marker-absent\n")},
 			sshScriptRule{match: "test -d", result: sshOK},
 		).handle)
 		if err := ensureReuseRequiredRemoteTaskDirExists(context.Background(), server.dial(t), "/remote/task"); err != nil {
 			t.Fatalf("ensureReuseRequiredRemoteTaskDirExists: %v", err)
 		}
-		if got := server.commands(); len(got) != 1 || got[0] != "test -d '/remote/task'" {
-			t.Fatalf("commands = %v, want only the non-mutating directory probe", got)
+		if got := server.commands(); len(got) != 2 || !strings.Contains(got[0], "kandev-marker-absent") || got[1] != "test -d '/remote/task'" {
+			t.Fatalf("commands = %v, want stop-marker and non-mutating directory probes", got)
 		}
 	})
 
 	t.Run("missing canonical directory fails closed", func(t *testing.T) {
 		server := newFakeSSHServer(t, newSSHScriptedHandler(t,
+			sshScriptRule{match: "kandev-marker-absent", result: sshOut("kandev-marker-absent\n")},
 			sshScriptRule{match: "test -d", result: sshFail("missing")},
 		).handle)
 		err := ensureReuseRequiredRemoteTaskDirExists(context.Background(), server.dial(t), "/remote/task")
@@ -783,14 +797,14 @@ func TestIsRemoteAgentctlAlive(t *testing.T) {
 		server := newFakeSSHServer(t, newSSHScriptedHandler(t,
 			sshScriptRule{match: "kill -0 4242", result: sshOK},
 		).handle)
-		if !isRemoteAgentctlAlive(context.Background(), server.dial(t), 4242) {
+		if !isRemoteAgentctlAlive(context.Background(), server.dial(t), 4242, SSHRemotePlatform{}) {
 			t.Fatal("expected pid to be reported alive")
 		}
 	})
 
 	t.Run("dead pid", func(t *testing.T) {
 		server := newFakeSSHServer(t, func(string, string) sshExecResult { return sshFail("no such process") })
-		if isRemoteAgentctlAlive(context.Background(), server.dial(t), 4242) {
+		if isRemoteAgentctlAlive(context.Background(), server.dial(t), 4242, SSHRemotePlatform{}) {
 			t.Fatal("failed kill -0 must report not alive")
 		}
 	})
@@ -798,8 +812,8 @@ func TestIsRemoteAgentctlAlive(t *testing.T) {
 	t.Run("non-positive pid short-circuits", func(t *testing.T) {
 		server := newFakeSSHServer(t, nil)
 		client := server.dial(t)
-		if isRemoteAgentctlAlive(context.Background(), client, 0) ||
-			isRemoteAgentctlAlive(context.Background(), client, -1) {
+		if isRemoteAgentctlAlive(context.Background(), client, 0, SSHRemotePlatform{}) ||
+			isRemoteAgentctlAlive(context.Background(), client, -1, SSHRemotePlatform{}) {
 			t.Fatal("non-positive pids must report not alive")
 		}
 		if cmds := server.commands(); len(cmds) != 0 {

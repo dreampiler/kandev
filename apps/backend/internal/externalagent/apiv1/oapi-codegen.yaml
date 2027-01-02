@@ -1,0 +1,8 @@
+package: apiv1
+output: contract.gen.go
+generate:
+  gin-server: true
+  client: true
+  models: true
+output-options:
+  nullable-type: true

@@ -1,0 +1,96 @@
+"use client";
+
+import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import { Button } from "@kandev/ui/button";
+import { SettingsDialog } from "@/components/settings/settings-dialog";
+import { settingsActionClassName } from "@/components/settings/settings-control";
+import type {
+  EnvironmentSetupRevision,
+  EnvironmentSetupRevisionInput,
+} from "@/lib/api/domains/environment-setup-api";
+import type { EnvironmentScriptTarget } from "@/lib/settings/environment-script-link";
+import { ScriptEditorBody } from "./setup-script-editor-fields";
+import { useScriptEditorContent, useScriptEditorWorkspace } from "./use-setup-script-editor";
+
+type SetupScriptEditorProps = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initial?: EnvironmentSetupRevision | null;
+  onSave: (input: EnvironmentSetupRevisionInput) => Promise<void>;
+  initialTarget?: EnvironmentScriptTarget;
+  missingRepositoryScript?: boolean;
+};
+
+export function SetupScriptEditor({
+  open,
+  onOpenChange,
+  initial,
+  onSave,
+  initialTarget,
+  missingRepositoryScript,
+}: SetupScriptEditorProps) {
+  const { t } = useTranslation();
+  const workspace = useScriptEditorWorkspace(open, initial?.id);
+  const content = useScriptEditorContent({ open, initial, onSave, onOpenChange, t });
+  const addable = useMemo(
+    () =>
+      workspace.availableRepositories.filter(
+        (repository) => !content.repositories.some((row) => row.repository_id === repository.id),
+      ),
+    [workspace.availableRepositories, content.repositories],
+  );
+  return (
+    <SettingsDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next || !content.busy) onOpenChange(next);
+      }}
+      disableClose={content.busy}
+      title={t("executors:environmentSetupEditorTitle")}
+      description={t("executors:environmentSetupEditorDescription")}
+      size="wide"
+      contentTestId="environment-setup-script-editor"
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            className={settingsActionClassName("cursor-pointer")}
+            onClick={() => onOpenChange(false)}
+            disabled={content.busy}
+          >
+            {t("common:cancel")}
+          </Button>
+          <Button
+            type="button"
+            className={settingsActionClassName("cursor-pointer")}
+            onClick={() => void content.submit()}
+            disabled={content.busy || !content.canSave}
+            data-testid="environment-setup-script-save"
+          >
+            {t("executors:environmentSetupSaveProposal")}
+          </Button>
+        </>
+      }
+    >
+      <ScriptEditorBody
+        workspaces={workspace.workspaces}
+        workspaceId={workspace.workspaceId}
+        onWorkspaceChange={workspace.changeWorkspace}
+        sharedScript={content.sharedScript}
+        onSharedScriptChange={content.setSharedScript}
+        addable={addable}
+        onAddRepository={content.addRepository}
+        repositories={content.repositories}
+        onUpdateRepository={content.updateRepository}
+        onRemoveRepository={content.removeRepository}
+        requiredSecrets={content.requiredSecrets}
+        onSecretsChange={content.setRequiredSecrets}
+        error={content.error}
+        initialTarget={initialTarget}
+        missingRepositoryScript={missingRepositoryScript}
+      />
+    </SettingsDialog>
+  );
+}

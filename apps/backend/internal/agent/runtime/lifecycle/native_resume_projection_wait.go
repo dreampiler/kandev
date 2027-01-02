@@ -31,7 +31,7 @@ type nativeResumeProofOwner struct {
 func captureNativeResumeProofOwner(execution *AgentExecution, client *agentctl.Client) nativeResumeProofOwner {
 	return nativeResumeProofOwner{
 		execution: execution, client: client, sessionID: execution.SessionID,
-		nativeID: execution.ACPSessionID, incarnationID: execution.DeliveryIncarnationID,
+		nativeID: execution.ACPSessionID(), incarnationID: execution.DeliveryIncarnationID,
 		streamID: execution.DeliveryStreamID, generation: execution.DeliveryHarnessGeneration,
 	}
 }
@@ -42,7 +42,7 @@ func (m *Manager) ownsNativeResumeProof(owner nativeResumeProofOwner) bool {
 		return false
 	}
 	// Each proof attempt holds the client lease while it verifies ownership.
-	return current.currentAgentCtlClient() == owner.client && current.ACPSessionID == owner.nativeID &&
+	return current.currentAgentCtlClient() == owner.client && current.ACPSessionID() == owner.nativeID &&
 		current.DeliveryIncarnationID == owner.incarnationID &&
 		current.DeliveryStreamID == owner.streamID && current.DeliveryHarnessGeneration == owner.generation
 }
@@ -57,22 +57,52 @@ func (m *Manager) nativeResumeOwnedProof(ctx context.Context, owner nativeResume
 	if !m.ownsNativeResumeProof(owner) {
 		return nil, ErrDurableAdoptionIdentityMismatch
 	}
+	if err == nil {
+		return proof, nil
+	}
+	if !acpFirstFallbackEligible(err) {
+		return proof, err
+	}
+	fallback, fallbackErr := m.acpFirstNativeResumeProof(ctx, owner.execution, client)
+	if fallbackErr == nil {
+		if !m.ownsNativeResumeProof(owner) {
+			return nil, ErrDurableAdoptionIdentityMismatch
+		}
+		return fallback, nil
+	}
+	var reasoner interface{ DeliveryRecoveryRefusalReason() string }
+	if errors.As(fallbackErr, &reasoner) && IsDeliveryRecoveryRefusalReason(reasoner.DeliveryRecoveryRefusalReason()) {
+		return nil, fallbackErr
+	}
 	return proof, err
 }
 
 func (m *Manager) waitForNativeResumeProjection(ctx context.Context, owner nativeResumeProofOwner) (*models.NativeResumeDeliveryEvidence, error) {
+	var proof *models.NativeResumeDeliveryEvidence
+	err := retryNativeResumeProjection(ctx, func(ctx context.Context) error {
+		var err error
+		proof, err = m.nativeResumeOwnedProof(ctx, owner)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return proof, nil
+}
+
+func retryNativeResumeProjection(ctx context.Context, attempt func(context.Context) error) error {
 	waiting := false
 	for {
 		if ctx.Err() != nil {
-			return nil, withDeliveryRecoveryRefusal(DeliveryRecoveryRefusalProjectionPending, errors.Join(errNativeResumeProjectionLag, ctx.Err()))
+			return withDeliveryRecoveryRefusal(DeliveryRecoveryRefusalProjectionPending, errors.Join(errNativeResumeProjectionLag, ctx.Err()))
 		}
-		proof, err := m.nativeResumeOwnedProof(ctx, owner)
+		err := attempt(ctx)
 		if ctx.Err() != nil {
-			return nil, withDeliveryRecoveryRefusal(DeliveryRecoveryRefusalProjectionPending, errors.Join(errNativeResumeProjectionLag, ctx.Err()))
+			return withDeliveryRecoveryRefusal(DeliveryRecoveryRefusalProjectionPending, errors.Join(errNativeResumeProjectionLag, ctx.Err()))
 		}
 		lag := errors.Is(err, errNativeResumeProjectionLag)
 		if !lag && !errors.Is(err, errNativeResumeStreamProgress) {
-			return proof, err
+			return err
 		}
 		if !waiting {
 			var cancel context.CancelFunc
@@ -84,7 +114,7 @@ func (m *Manager) waitForNativeResumeProjection(ctx context.Context, owner nativ
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, withDeliveryRecoveryRefusal(DeliveryRecoveryRefusalProjectionPending, errors.Join(errNativeResumeProjectionLag, ctx.Err()))
+			return withDeliveryRecoveryRefusal(DeliveryRecoveryRefusalProjectionPending, errors.Join(errNativeResumeProjectionLag, ctx.Err()))
 		case <-timer.C:
 		}
 	}

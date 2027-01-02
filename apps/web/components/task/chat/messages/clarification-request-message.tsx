@@ -10,10 +10,15 @@ import type {
   ClarificationRequestMetadata,
 } from "@/lib/types/http";
 import { useTranslation } from "react-i18next";
+import { canAnswerAsNewMessage } from "@/lib/utils/pending-clarification";
 import { QuestionImages } from "../question-images";
 import { QuestionImageGallery } from "../question-image-gallery";
 import { ClarificationChoiceImages } from "../clarification-choice-images";
 import { ClarificationMarkdown } from "../clarification-markdown";
+import {
+  clarificationDraftBundleKey,
+  useIsRetainedClarificationPanelVisible,
+} from "../clarification-draft-context";
 import { ClarificationInputOverlay } from "../clarification-input-overlay";
 import { ClarificationAttachmentSummary } from "../clarification-answer-attachments";
 import { AnswerRegionSummary } from "../question-review/answer-region-summary";
@@ -93,6 +98,10 @@ export function ClarificationRequestMessage({
     requestAnimationFrame(() => answerButtonRef.current?.focus());
   }, []);
   const metadata = comment.metadata as ClarificationRequestMetadata | undefined;
+  const draftBundleKey = metadata?.pending_id
+    ? clarificationDraftBundleKey(comment.session_id, metadata.pending_id)
+    : null;
+  const retainedInPanel = useIsRetainedClarificationPanelVisible(draftBundleKey);
 
   if (!metadata?.question) {
     return null;
@@ -104,8 +113,7 @@ export function ClarificationRequestMessage({
   const isSkipped = status === "rejected";
   const isExpired = status === "expired";
   const isCancelled = status === "cancelled";
-  const canAnswerAsNewMessage =
-    !metadata.response && (status === "expired" || (status === "pending" && !isCurrentTurn));
+  const offersNewMessageAnswer = !retainedInPanel && canAnswerAsNewMessage(metadata, isCurrentTurn);
 
   const getStatusIndicator = () => {
     if (isAnswered) {
@@ -195,7 +203,7 @@ export function ClarificationRequestMessage({
                 {t("task:timedOutAgentMovedOn")}
               </div>
             )}
-            {canAnswerAsNewMessage && !isAnswering && (
+            {offersNewMessageAnswer && !isAnswering && (
               <Button
                 ref={answerButtonRef}
                 type="button"
@@ -214,11 +222,12 @@ export function ClarificationRequestMessage({
                 {t("task:answerAsNewMessage")}
               </Button>
             )}
-            {canAnswerAsNewMessage && isAnswering && (
+            {offersNewMessageAnswer && isAnswering && (
               <div ref={answerScopeRef} className="mt-3 -ml-3 border-l border-border/60 pl-3">
                 <ClarificationInputOverlay
                   messages={messages}
                   mode="late"
+                  retainLateDraft
                   onLateAnswer={onLateAnswer}
                   initialAnswers={lateAnswerState?.snapshot?.answers ?? lateAnswerSnapshot?.answers}
                   lateAnswerState={lateAnswerState}

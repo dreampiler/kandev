@@ -6,11 +6,13 @@ import { defaultState } from "@/lib/state/default-state";
 import { expectCompactWarning } from "./task-confirm-dialog.test-helpers";
 
 const mockGetSubtaskCount = vi.fn();
+const mockGetTaskArchivePreflight = vi.fn();
 const ARCHIVE_CONFIRM_TEST_ID = "archive-confirm";
 const CLEANUP_EFFECTS_TEST_ID = "task-cleanup-effects";
 
 vi.mock("@/lib/api", () => ({
   getSubtaskCount: (...args: unknown[]) => mockGetSubtaskCount(...args),
+  getTaskArchivePreflight: (...args: unknown[]) => mockGetTaskArchivePreflight(...args),
 }));
 
 import { TaskArchiveConfirmDialog } from "./task-archive-confirm-dialog";
@@ -75,11 +77,29 @@ function DisableArchiveConfirmationButton() {
 beforeEach(() => {
   mockGetSubtaskCount.mockReset();
   mockGetSubtaskCount.mockResolvedValue({ count: 0 });
+  mockGetTaskArchivePreflight.mockReset();
+  mockGetTaskArchivePreflight.mockResolvedValue({ repositories: [], blocked_subtasks: 0 });
 });
 
 afterEach(cleanup);
 
 describe("TaskArchiveConfirmDialog presentation", () => {
+  it("describes the dialog with the cleanup warning", () => {
+    renderDialog(
+      <TaskArchiveConfirmDialog
+        open
+        onOpenChange={() => {}}
+        taskId="task-1"
+        executorType="worktree"
+        onConfirm={() => {}}
+      />,
+    );
+
+    const describedBy = screen.getByRole("alertdialog").getAttribute("aria-describedby");
+    const description = document.getElementById(describedBy ?? "");
+    expect(description?.textContent).toContain("Archiving deletes Git worktrees");
+  });
+
   it("contains long confirmation content in a scrolling body with touch-safe actions", () => {
     renderDialog(
       <TaskArchiveConfirmDialog
@@ -123,8 +143,12 @@ describe("TaskArchiveConfirmDialog presentation", () => {
     );
 
     expect(screen.getByTestId(CLEANUP_EFFECTS_TEST_ID).textContent).toMatch(
-      /local changes are deleted on archive/i,
+      /deletes Git worktrees and local changes/i,
     );
+    const toggle = screen.getByRole("button", { name: "What happens to branches?" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByTestId("task-cleanup-notes").textContent).toMatch(
       /Unpublished local branches remain available/i,
     );
@@ -257,12 +281,10 @@ describe("TaskArchiveConfirmDialog direct outcome", () => {
       />,
     );
 
-    expect(screen.getByTestId("task-confirmation-outcome").textContent).toMatch(
-      /Archive [“"]?My task[”"]?\./i,
+    expect(screen.getByRole("alertdialog", { name: "Archive “My task”?" })).toBeTruthy();
+    expect(screen.getByTestId(CLEANUP_EFFECTS_TEST_ID).textContent).toContain(
+      "stops running agent sessions",
     );
-    expect(screen.getByTestId(CLEANUP_EFFECTS_TEST_ID).tagName).toBe("UL");
-    expect(screen.getByTestId(CLEANUP_EFFECTS_TEST_ID).querySelectorAll("li")).toHaveLength(2);
-    expect(screen.getByTestId("task-cleanup-notes").tagName).toBe("DIV");
     expect(screen.queryByText(/Are you sure/i)).toBeNull();
   });
 });
@@ -282,19 +304,30 @@ describe("TaskArchiveConfirmDialog cleanup copy", () => {
     expect(screen.getByText(/directly in your repo/i)).toBeTruthy();
   });
 
-  it("renders conditional worktree cleanup and branch retention copy", () => {
-    renderDialog(
-      <TaskArchiveConfirmDialog
-        open
-        onOpenChange={() => {}}
-        taskTitle="My task"
-        taskId="task-1"
-        executorType="worktree"
-        onConfirm={() => {}}
-      />,
+  it("resets the recursive selection on retarget, loss of eligibility and reopen", () => {
+    const onConfirm = vi.fn();
+    const view = (taskId: string, open = true, total = 1) => (
+      <StateProvider initialState={{}}>
+        <TaskArchiveConfirmDialog
+          open={open}
+          taskId={taskId}
+          onOpenChange={() => {}}
+          onConfirm={onConfirm}
+          subtaskClassification={{ status: "resolved", total }}
+        />
+      </StateProvider>
     );
-    expect(screen.getByText(/local changes are deleted on archive/i)).toBeTruthy();
-    expect(screen.getByText(/Unpublished local branches remain available/i)).toBeTruthy();
+    const { rerender } = render(view("a"));
+    for (const next of [view("b"), view("b", true, 0), view("b", false)]) {
+      fireEvent.click(screen.getByRole("checkbox"));
+      expect(screen.getByText("Includes nested subtasks.")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Archive all" })).toBeTruthy();
+      rerender(next);
+      rerender(view("b"));
+      expect(screen.getByText("Subtasks will stay active.")).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Archive task" }));
+    expect(onConfirm).toHaveBeenCalledWith({ cascade: false });
   });
 
   it("warns about sandbox destruction for sprites executor", () => {
@@ -468,4 +501,36 @@ describe("TaskArchiveConfirmDialog still-working guard", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(screen.queryByTestId(WARNING_TESTID)).toBeNull();
   });
+});
+
+describe("TaskArchiveConfirmDialog archive impact preflight", () => {
+  it.each(["pending", "failed"] as const)(
+    "keeps Archive available while the impact request is %s",
+    async (status) => {
+      if (status === "pending") {
+        mockGetTaskArchivePreflight.mockReturnValue(new Promise(() => undefined));
+      } else {
+        mockGetTaskArchivePreflight.mockRejectedValue(new Error("preflight unavailable"));
+      }
+      const onConfirm = vi.fn();
+      renderDialog(
+        <TaskArchiveConfirmDialog
+          open
+          onOpenChange={() => {}}
+          taskTitle="My task"
+          taskId="task-1"
+          executorType="worktree"
+          confirmTestId={ARCHIVE_CONFIRM_TEST_ID}
+          onConfirm={onConfirm}
+        />,
+      );
+
+      await waitFor(() => expect(mockGetTaskArchivePreflight).toHaveBeenCalledWith("task-1"));
+      const confirm = screen.getByTestId(ARCHIVE_CONFIRM_TEST_ID);
+      await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(confirm);
+      await waitFor(() => expect(onConfirm).toHaveBeenCalledWith({ cascade: false }));
+      expect(onConfirm).toHaveBeenCalledOnce();
+    },
+  );
 });

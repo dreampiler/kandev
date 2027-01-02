@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,9 +23,9 @@ import (
 // HistoryRepository is the task-owned persistence surface used by the shared
 // history-compaction policy. It never spans Git I/O in a SQL transaction.
 type HistoryRepository interface {
-	ListTurnHistoryRetentionCandidates(ctx context.Context, cutoff, now time.Time, limit int) ([]*models.TurnHistoryRetentionCandidate, error)
-	ListTurnHistoryRetentionCandidatesPage(ctx context.Context, cutoff, now time.Time, afterTaskID string, limit int) ([]*models.TurnHistoryRetentionCandidate, string, error)
-	ExpireTurnHistory(ctx context.Context, changeSetIDs []string, cutoff time.Time, reason models.TurnChangeReason, now time.Time) (models.TurnHistoryExpiryResult, error)
+	ListTurnHistoryRetentionCandidates(ctx context.Context, cutoff, now time.Time, scope models.TurnHistoryScope, limit int) ([]*models.TurnHistoryRetentionCandidate, error)
+	ListTurnHistoryRetentionCandidatesPage(ctx context.Context, cutoff, now time.Time, scope models.TurnHistoryScope, afterTaskID string, limit int) ([]*models.TurnHistoryRetentionCandidate, string, error)
+	ExpireTurnHistory(ctx context.Context, changeSetIDs []string, cutoff time.Time, scope models.TurnHistoryScope, reason models.TurnChangeReason, now time.Time) (models.TurnHistoryExpiryResult, error)
 	ListExpiredTurnHistoryRepositories(ctx context.Context, limit int) ([]*models.TurnRepositoryChangeSet, error)
 	ListTurnRepositoryPreservationReady(ctx context.Context, limit int) ([]*models.TurnRepositoryChangeSet, error)
 	ListTurnRepositoryPreservationReadyPage(ctx context.Context, afterID string, limit int) ([]*models.TurnRepositoryChangeSet, string, error)
@@ -66,6 +65,15 @@ type HistoryCleanupResult struct {
 // Analyze returns the bounded inventory for one cutoff. It pages the task
 // cohort to completion up to a fixed safety bound.
 func (s *HistoryService) Analyze(ctx context.Context, cutoff time.Time) (models.TurnHistoryInventory, error) {
+	return s.AnalyzeScope(ctx, cutoff, models.TurnHistoryScopeInactive)
+}
+
+// AnalyzeScope returns the bounded inventory for one explicit cohort scope.
+func (s *HistoryService) AnalyzeScope(
+	ctx context.Context,
+	cutoff time.Time,
+	scope models.TurnHistoryScope,
+) (models.TurnHistoryInventory, error) {
 	inventory := models.TurnHistoryInventory{}
 	if s == nil || s.repository == nil {
 		return inventory, errors.New("history compaction is not configured")
@@ -74,7 +82,7 @@ func (s *HistoryService) Analyze(ctx context.Context, cutoff time.Time) (models.
 	tasks := make(map[string]struct{})
 	after := ""
 	for page := 0; page < 50; page++ {
-		rows, next, err := s.repository.ListTurnHistoryRetentionCandidatesPage(ctx, cutoff, now, after, 200)
+		rows, next, err := s.repository.ListTurnHistoryRetentionCandidatesPage(ctx, cutoff, now, scope, after, 200)
 		if err != nil {
 			return inventory, err
 		}
@@ -108,12 +116,23 @@ func (s *HistoryService) CompactOnce(
 	reason models.TurnChangeReason,
 	limit int,
 ) (HistoryCleanupResult, error) {
+	return s.CompactOnceScope(ctx, cutoff, models.TurnHistoryScopeInactive, reason, limit)
+}
+
+// CompactOnceScope expires one bounded candidate batch in the given scope.
+func (s *HistoryService) CompactOnceScope(
+	ctx context.Context,
+	cutoff time.Time,
+	scope models.TurnHistoryScope,
+	reason models.TurnChangeReason,
+	limit int,
+) (HistoryCleanupResult, error) {
 	result := HistoryCleanupResult{}
 	if s == nil || s.repository == nil {
 		return result, errors.New("history compaction is not configured")
 	}
 	now := s.now().UTC()
-	candidates, err := s.collectCandidateBatch(ctx, cutoff, now, limit)
+	candidates, err := s.collectCandidateBatch(ctx, cutoff, now, scope, limit)
 	if err != nil {
 		return result, err
 	}
@@ -130,7 +149,7 @@ func (s *HistoryService) CompactOnce(
 		if reason == "" {
 			reason = models.TurnChangeReasonExpiredAge
 		}
-		expired, expireErr := s.repository.ExpireTurnHistory(ctx, ids, cutoff, reason, now)
+		expired, expireErr := s.repository.ExpireTurnHistory(ctx, ids, cutoff, scope, reason, now)
 		if expireErr != nil {
 			return result, expireErr
 		}
@@ -141,7 +160,7 @@ func (s *HistoryService) CompactOnce(
 	if err := s.cleanupOwnedRefs(ctx, &result); err != nil {
 		return result, err
 	}
-	remaining, remainingErr := s.remainingWork(ctx, cutoff, now)
+	remaining, remainingErr := s.remainingWork(ctx, cutoff, now, scope)
 	if remainingErr != nil {
 		return result, remainingErr
 	}
@@ -150,11 +169,11 @@ func (s *HistoryService) CompactOnce(
 }
 
 func (s *HistoryService) collectCandidateBatch(
-	ctx context.Context, cutoff, now time.Time, limit int,
+	ctx context.Context, cutoff, now time.Time, scope models.TurnHistoryScope, limit int,
 ) ([]*models.TurnHistoryRetentionCandidate, error) {
 	after := ""
 	for page := 0; page < 50; page++ {
-		rows, next, err := s.repository.ListTurnHistoryRetentionCandidatesPage(ctx, cutoff, now, after, limit)
+		rows, next, err := s.repository.ListTurnHistoryRetentionCandidatesPage(ctx, cutoff, now, scope, after, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -169,14 +188,14 @@ func (s *HistoryService) collectCandidateBatch(
 	return nil, nil
 }
 
-func (s *HistoryService) hasHistoryCandidates(ctx context.Context, cutoff, now time.Time) (bool, error) {
-	rows, err := s.collectCandidateBatch(ctx, cutoff, now, 1)
+func (s *HistoryService) hasHistoryCandidates(ctx context.Context, cutoff, now time.Time, scope models.TurnHistoryScope) (bool, error) {
+	rows, err := s.collectCandidateBatch(ctx, cutoff, now, scope, 1)
 	return len(rows) > 0, err
 }
 
-func (s *HistoryService) remainingWork(ctx context.Context, cutoff, now time.Time) (int64, error) {
+func (s *HistoryService) remainingWork(ctx context.Context, cutoff, now time.Time, scope models.TurnHistoryScope) (int64, error) {
 	remaining := int64(0)
-	present, err := s.hasHistoryCandidates(ctx, cutoff, now)
+	present, err := s.hasHistoryCandidates(ctx, cutoff, now, scope)
 	if err != nil {
 		return 0, err
 	}
@@ -210,11 +229,16 @@ func (s *HistoryService) remainingWork(ctx context.Context, cutoff, now time.Tim
 // HasWork reports whether either history category still has candidates. It is
 // read-only so backup verification can be skipped for genuinely empty batches.
 func (s *HistoryService) HasWork(ctx context.Context, cutoff time.Time) (bool, error) {
+	return s.HasWorkScope(ctx, cutoff, models.TurnHistoryScopeInactive)
+}
+
+// HasWorkScope reports whether the scoped history cohort still has candidates.
+func (s *HistoryService) HasWorkScope(ctx context.Context, cutoff time.Time, scope models.TurnHistoryScope) (bool, error) {
 	if s == nil || s.repository == nil {
 		return false, errors.New("history compaction is not configured")
 	}
 	now := s.now().UTC()
-	present, err := s.hasHistoryCandidates(ctx, cutoff, now)
+	present, err := s.hasHistoryCandidates(ctx, cutoff, now, scope)
 	if err != nil {
 		return false, err
 	}
@@ -455,9 +479,8 @@ func EncodedReceipt(row models.TurnRepositoryChangeSet) (ArchiveReceipt, error) 
 	return receipt, nil
 }
 
-const historyBackupVersion = 2
-
-// HistoryBackupSource is one self-contained pack in a retention backup.
+// HistoryBackupSource is one retained turn in a retention backup. From version 3
+// PackSHA256 names a shared pack; version 2 also describes its own pack here.
 type HistoryBackupSource struct {
 	PackFile       string   `json:"pack_file"`
 	PackSHA256     string   `json:"pack_sha256"`
@@ -483,58 +506,13 @@ type HistoryBackupManifest struct {
 	InventoryDigest string                `json:"inventory_digest"`
 	Complete        bool                  `json:"complete"`
 	Sources         []HistoryBackupSource `json:"sources"`
+	// Packs and Unavailable exist from version 3.
+	Packs       []HistoryBackupPack        `json:"packs,omitempty"`
+	Unavailable []HistoryBackupUnavailable `json:"unavailable,omitempty"`
 }
 
 func historyBackupDir(snapshotPath string) string {
 	return snapshotPath + ".history"
-}
-
-// PublishRetentionBackup writes a complete, self-contained checkpoint sidecar
-// bound to one database image. Sources are paged to completion.
-func (s *HistoryService) PublishRetentionBackup(ctx context.Context, snapshotPath, databaseSHA256 string) error {
-	if s == nil || s.repository == nil || !s.store.Enabled() {
-		return nil
-	}
-	dir := historyBackupDir(snapshotPath)
-	stage, err := os.MkdirTemp(filepath.Dir(snapshotPath), ".history-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.RemoveAll(stage) }()
-	manifest := HistoryBackupManifest{
-		Version: historyBackupVersion, CreatedAt: s.now().UTC(),
-		DatabaseSHA256: databaseSHA256, Complete: true,
-	}
-	rows, err := loadSnapshotHistoryRows(ctx, snapshotPath)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		source, sourceErr := s.publishBackupSource(ctx, stage, row)
-		if sourceErr != nil {
-			return sourceErr
-		}
-		manifest.Sources = append(manifest.Sources, source)
-	}
-	sortHistoryBackupSources(manifest.Sources)
-	manifest.InventoryDigest = historyInventoryDigest(manifest)
-	encoded, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(stage, "manifest.json"), encoded, 0o600); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(dir); err != nil {
-		return err
-	}
-	return os.Rename(stage, dir)
-}
-
-func sortHistoryBackupSources(sources []HistoryBackupSource) {
-	sort.Slice(sources, func(i, j int) bool {
-		return historySourceKey(sources[i]) < historySourceKey(sources[j])
-	})
 }
 
 func historySourceKey(source HistoryBackupSource) string {
@@ -543,11 +521,13 @@ func historySourceKey(source HistoryBackupSource) string {
 
 func historyInventoryDigest(manifest HistoryBackupManifest) string {
 	canonical := struct {
-		Version        int                   `json:"version"`
-		DatabaseSHA256 string                `json:"database_sha256"`
-		Complete       bool                  `json:"complete"`
-		Sources        []HistoryBackupSource `json:"sources"`
-	}{manifest.Version, manifest.DatabaseSHA256, manifest.Complete, manifest.Sources}
+		Version        int                        `json:"version"`
+		DatabaseSHA256 string                     `json:"database_sha256"`
+		Complete       bool                       `json:"complete"`
+		Sources        []HistoryBackupSource      `json:"sources"`
+		Packs          []HistoryBackupPack        `json:"packs,omitempty"`
+		Unavailable    []HistoryBackupUnavailable `json:"unavailable,omitempty"`
+	}{manifest.Version, manifest.DatabaseSHA256, manifest.Complete, manifest.Sources, manifest.Packs, manifest.Unavailable}
 	encoded, _ := json.Marshal(canonical)
 	return sha256Hex(encoded)
 }
@@ -577,10 +557,13 @@ func (s *HistoryService) VerifyRetentionBackup(ctx context.Context, snapshotPath
 			return err
 		}
 	}
-	if err := verifyHistoryManifestBinding(manifest, databaseSHA256, len(inventory)); err != nil {
+	if err := verifyHistoryManifestBinding(manifest, databaseSHA256, inventory); err != nil {
 		return err
 	}
-	return s.verifyHistoryBackupPacks(ctx, dir, manifest, inventory)
+	if manifest.Version == historyBackupVersionPerTurn {
+		return s.verifyTurnPacks(ctx, dir, manifest)
+	}
+	return s.verifyRepositoryPacks(ctx, dir, manifest)
 }
 
 type snapshotHistorySource struct {
@@ -653,46 +636,20 @@ func isLegacySnapshotSchemaError(err error) bool {
 	return strings.Contains(message, "no such column") || strings.Contains(message, "no such table")
 }
 
-func (s *HistoryService) publishBackupSource(ctx context.Context, stage string, row *models.TurnRepositoryChangeSet) (HistoryBackupSource, error) {
-	var pack []byte
-	var objects []string
-	var startTree, endTree, receiptDigest string
-	if row.ContentSource == models.TurnChangeSourceGitCommon {
-		var exportErr error
-		pack, objects, startTree, endTree, exportErr = s.store.ExportPackAt(ctx, row.SourceGitDir,
-			row.StartCommitOID, row.EndCommitOID, row.StartTreeOID, row.EndTreeOID)
-		if exportErr != nil {
-			return HistoryBackupSource{}, exportErr
-		}
-		receiptDigest = sha256Hex([]byte("common:" + row.SourceGitDir))
-	} else {
-		receipt, err := decodeArchiveReceipt(row.PreservationReceipt)
-		if err != nil {
-			return HistoryBackupSource{}, err
-		}
-		var exportErr error
-		pack, objects, startTree, endTree, exportErr = s.store.ExportPack(ctx, receipt)
-		if exportErr != nil {
-			return HistoryBackupSource{}, exportErr
-		}
-		receiptDigest = sha256Hex([]byte(row.PreservationReceipt))
+// verifyHistoryManifestBinding requires the covered and unavailable turns to
+// equal the database image's inventory exactly.
+func verifyHistoryManifestBinding(manifest HistoryBackupManifest, databaseSHA256 string, inventory []snapshotHistorySource) error {
+	receipts := make(map[string]string, len(inventory))
+	for _, source := range manifest.Sources {
+		receipts[historySourceKey(source)] = source.ReceiptDigest
 	}
-	digest := sha256Hex(pack)
-	packFile := digest + ".pack"
-	if err := os.WriteFile(filepath.Join(stage, packFile), pack, 0o600); err != nil {
-		return HistoryBackupSource{}, err
+	for _, turn := range manifest.Unavailable {
+		receipts[historySourceKey(HistoryBackupSource{
+			ChangeSetID: turn.ChangeSetID, CheckoutID: turn.CheckoutID, RepositoryID: turn.RepositoryID,
+		})] = turn.ReceiptDigest
 	}
-	return HistoryBackupSource{
-		PackFile: packFile, PackSHA256: digest, ReceiptDigest: receiptDigest,
-		ObjectCount: int64(len(objects)), Bytes: int64(len(pack)),
-		ChangeSetID: row.TurnChangeSetID, CheckoutID: row.CheckoutID, RepositoryID: row.RepositoryID,
-		ContentSource: string(row.ContentSource), HashAlgorithm: row.HashAlgorithm, StartCommitOID: row.StartCommitOID, StartTreeOID: startTree,
-		EndCommitOID: row.EndCommitOID, EndTreeOID: endTree, Objects: objects,
-	}, nil
-}
-
-func verifyHistoryManifestBinding(manifest HistoryBackupManifest, databaseSHA256 string, inventoryCount int) error {
-	if len(manifest.Sources) != inventoryCount {
+	total := len(manifest.Sources) + len(manifest.Unavailable)
+	if total != len(inventory) || len(receipts) != total {
 		return fmt.Errorf("retention backup checkpoint inventory is incomplete")
 	}
 	if manifest.DatabaseSHA256 != databaseSHA256 || !manifest.Complete {
@@ -701,21 +658,16 @@ func verifyHistoryManifestBinding(manifest HistoryBackupManifest, databaseSHA256
 	if historyInventoryDigest(manifest) != manifest.InventoryDigest {
 		return fmt.Errorf("retention checkpoint inventory changed")
 	}
+	for _, expected := range inventory {
+		if digest, ok := receipts[expected.key]; !ok || digest != expected.receiptDigest {
+			return fmt.Errorf("retention backup checkpoint inventory does not match the database image")
+		}
+	}
 	return nil
 }
 
-func (s *HistoryService) verifyHistoryBackupPacks(
-	ctx context.Context, dir string, manifest HistoryBackupManifest, inventory []snapshotHistorySource,
-) error {
-	byKey := make(map[string]HistoryBackupSource, len(manifest.Sources))
+func (s *HistoryService) verifyTurnPacks(ctx context.Context, dir string, manifest HistoryBackupManifest) error {
 	for _, source := range manifest.Sources {
-		byKey[historySourceKey(source)] = source
-	}
-	for _, expected := range inventory {
-		source, ok := byKey[expected.key]
-		if !ok || source.ReceiptDigest != expected.receiptDigest {
-			return fmt.Errorf("retention backup checkpoint inventory does not match the database image")
-		}
 		if filepath.Base(source.PackFile) != source.PackFile || !strings.HasSuffix(source.PackFile, ".pack") {
 			return fmt.Errorf("retention checkpoint pack path is invalid")
 		}
@@ -763,6 +715,9 @@ func (s *HistoryService) RestoreRetentionBackup(ctx context.Context, snapshotPat
 	if err != nil {
 		return nil
 	}
+	if manifest.Version != historyBackupVersionPerTurn {
+		return s.restoreRepositoryPacks(ctx, dir, manifest)
+	}
 	for _, source := range manifest.Sources {
 		pack, readErr := os.ReadFile(filepath.Join(dir, source.PackFile))
 		if readErr != nil {
@@ -804,7 +759,7 @@ func readHistoryBackupManifest(dir string) (HistoryBackupManifest, error) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return HistoryBackupManifest{}, err
 	}
-	if manifest.Version != historyBackupVersion {
+	if manifest.Version != historyBackupVersion && manifest.Version != historyBackupVersionPerTurn {
 		return HistoryBackupManifest{}, fmt.Errorf("unsupported history backup manifest version")
 	}
 	return manifest, nil

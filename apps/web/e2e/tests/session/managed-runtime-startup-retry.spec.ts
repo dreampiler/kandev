@@ -29,6 +29,7 @@ test.describe("managed runtime startup retry", () => {
         startupMode: "transient",
         launchId,
         hostSubprocess: true,
+        mockAgentACPV2: true,
       });
       profileId = prepared.profile.id;
       hostFixturePath = prepared.hostFixturePath ?? "";
@@ -101,6 +102,7 @@ test.describe("managed runtime startup retry", () => {
         startupMode: "repeat-failure",
         launchId,
         hostSubprocess: true,
+        mockAgentACPV2: true,
       });
       profileId = prepared.profile.id;
       hostFixturePath = prepared.hostFixturePath ?? "";
@@ -157,7 +159,7 @@ test.describe("managed runtime startup retry", () => {
       );
       await expect(card).not.toContainText("agent process exited");
       await expect(card.getByTestId("managed-runtime-npm-retry-button")).toHaveCount(1);
-      await expect(card.locator("details")).not.toHaveAttribute("open");
+      await expect(card.locator("details")).toHaveCount(0);
       expect(fs.readFileSync(managedRuntimeStartupAttemptFile(launchId), "utf8").trim()).toBe("2");
       expect(sessions.map((candidate) => candidate.id)).toContain(task.session_id);
     } finally {
@@ -184,6 +186,7 @@ test.describe("managed runtime startup retry", () => {
         startupMode: "permanent",
         launchId,
         hostSubprocess: true,
+        mockAgentACPV2: true,
       });
       profileId = prepared.profile.id;
       hostFixturePath = prepared.hostFixturePath ?? "";
@@ -250,6 +253,7 @@ test.describe("managed runtime startup retry", () => {
         startupMode: "transient",
         launchId,
         hostSubprocess: true,
+        mockAgentACPV2: true,
       });
       profileId = prepared.profile.id;
       hostFixturePath = prepared.hostFixturePath ?? "";

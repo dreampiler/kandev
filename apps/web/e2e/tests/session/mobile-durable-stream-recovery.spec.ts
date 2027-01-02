@@ -2,12 +2,21 @@ import { expect } from "@playwright/test";
 import { test } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 import { assertNoDocumentHorizontalOverflow } from "../../helpers/layout-assertions";
-import { attachGatewayTrafficCapture } from "../../helpers/ws-traffic";
 import { routeSessionEntryRecovery } from "../../helpers/session-entry-recovery";
 import { assertDeliveryRecoveryGeometry } from "../../helpers/delivery-recovery-controls";
 import type { SeedData } from "../../fixtures/test-base";
 import type { ApiClient } from "../../helpers/api-client";
 import { verifyNativeResumeClearsRecoveryNotice } from "../../helpers/native-resume-notice";
+
+import { verifyStartupRecoveryBar } from "../../helpers/startup-recovery-bar";
+
+test("keeps the draft and blocks sending throughout the startup recovery states", async ({
+  testPage,
+  apiClient,
+  seedData,
+}) => {
+  await verifyStartupRecoveryBar(testPage, apiClient, seedData);
+});
 
 test("native resume clears the uncertain notice on a phone after reload", async ({
   testPage,
@@ -58,11 +67,10 @@ test("keeps uncertain delivery recovery usable on a phone", async ({
   apiClient,
   seedData,
 }) => {
-  const capture = attachGatewayTrafficCapture(testPage);
   const { task, sessionId } = await seedUncertainDeliverySession(apiClient, seedData);
   const proxy = await routeSessionEntryRecovery(testPage);
   proxy.holdResponses("session.recover", { sessionId });
-  proxy.rejectResponsesUntilReleased("session.stop", "Stop was refused", { sessionId });
+  proxy.rejectNextRequest("session.stop", "Stop was refused", { sessionId });
 
   await testPage.goto(`/t/${task.id}`);
   const session = new SessionPage(testPage);
@@ -102,18 +110,7 @@ test("keeps uncertain delivery recovery usable on a phone", async ({
   await testPage.setViewportSize({ width: 1024, height: 900 });
   expect(await testPage.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
   await assertDeliveryRecoveryGeometry(testPage);
-  await expect
-    .poll(
-      () =>
-        capture.frames.some(
-          (frame) =>
-            frame.direction === "sent" &&
-            frame.action === "session.stop" &&
-            frame.sessionId === sessionId,
-        ),
-      { timeout: 10_000, message: "mobile Stop must remain reachable during recovery" },
-    )
-    .toBe(true);
+  expect(proxy.requestCount("session.stop")).toBe(1);
 
   await assertNoDocumentHorizontalOverflow(testPage, "mobile durable stream recovery");
 });

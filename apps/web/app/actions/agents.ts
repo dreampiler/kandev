@@ -185,6 +185,8 @@ export async function createAgentProfileAction(
     provider_kind?: string;
     provider_base_url?: string;
     provider_api_key_secret_id?: string;
+    provider_api_key_workspace_slot_id?: string;
+    provider_api_key_workspace_provided?: boolean;
     env_vars?: ProfileEnvVar[];
     dynamic?: DynamicProfilePayload;
   } & ProfilePermissions,
@@ -224,7 +226,10 @@ export async function updateAgentProfileAction(
     provider_kind?: string;
     provider_base_url?: string;
     provider_api_key_secret_id?: string;
+    provider_api_key_workspace_slot_id?: string;
+    provider_api_key_workspace_provided?: boolean;
     env_vars?: ProfileEnvVar[];
+    removed_workspace_secret_slot_ids?: string[];
     dynamic?: DynamicProfilePayload;
   },
   force = false,
@@ -245,10 +250,19 @@ export async function updateAgentProfileAction(
  * existing `agent.profile.created` WS notification also picks the copy up in
  * every open settings surface.
  */
-export async function duplicateAgentProfileAction(id: string): Promise<AgentProfile> {
+export type DuplicateProfilePayload = {
+  /** Applied to the copy only; the source keeps its saved values. */
+  changes?: Parameters<typeof updateAgentProfileAction>[1];
+  mcp_config?: Parameters<typeof updateAgentProfileMcpConfigAction>[1];
+};
+
+export async function duplicateAgentProfileAction(
+  id: string,
+  payload?: DuplicateProfilePayload,
+): Promise<AgentProfile> {
   const raw = await agentSettingsRequest<unknown>(
     `${apiBaseUrl}/api/v1/agent-profiles/${id}/duplicate`,
-    { method: "POST" },
+    { method: "POST", ...(payload && { body: JSON.stringify(payload) }) },
   );
   return normalizeAgentProfile(raw);
 }

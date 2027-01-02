@@ -6,12 +6,20 @@ import (
 	"time"
 )
 
+func TestNormalizeTaskPRUpdatedAtMatchesDatabasePrecision(t *testing.T) {
+	input := time.Date(2026, 12, 30, 12, 0, 0, 123456789, time.FixedZone("offset", 3600))
+	want := time.Date(2026, 12, 30, 11, 0, 0, 123456000, time.UTC)
+	if got := normalizeTaskPRUpdatedAt(input); !got.Equal(want) || got.Location() != time.UTC {
+		t.Fatalf("normalizeTaskPRUpdatedAt() = %s, want %s", got, want)
+	}
+}
+
 func TestTaskPRSourceFreshSchemaRoundTrips(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	for _, source := range []string{TaskPRSourceWatch, TaskPRSourceURLLink} {
+	for _, source := range []string{TaskPRSourceWatch, TaskPRSourceURLLink, TaskPRSourceObservation} {
 		t.Run(source, func(t *testing.T) {
 			id := "source-" + source
 			if err := store.CreateTaskPR(ctx, &TaskPR{

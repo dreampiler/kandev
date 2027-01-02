@@ -59,12 +59,28 @@ func (a *turnServiceAdapter) CompleteTurn(ctx context.Context, turnID string) er
 	return a.svc.CompleteTurn(ctx, turnID)
 }
 
+func (a *turnServiceAdapter) MarkTurnLifecycleOnlyAndComplete(
+	ctx context.Context,
+	sessionID, turnID, reason string,
+) error {
+	return a.svc.MarkTurnLifecycleOnlyAndComplete(ctx, sessionID, turnID, reason)
+}
+
 func (a *turnServiceAdapter) CompleteTurnWithConfigurationResult(
 	ctx context.Context,
 	turnID string,
 	result *streams.ConfigurationCommandResult,
 ) error {
 	return a.svc.CompleteTurnWithConfigurationResult(ctx, turnID, result)
+}
+
+func (a *turnServiceAdapter) CompleteTurnWithOutcome(
+	ctx context.Context,
+	turnID string,
+	result *streams.ConfigurationCommandResult,
+	disposition streams.ReplyDisposition,
+) error {
+	return a.svc.CompleteTurnWithOutcome(ctx, turnID, result, disposition)
 }
 
 func (a *turnServiceAdapter) GetTurn(ctx context.Context, turnID string) (*models.Turn, error) {

@@ -24,11 +24,24 @@ import type {
   MessageTimeDisplay,
   MCPTaskAgentProfileDefault,
   StartupPage,
+  QuickChatLastUsedApi,
 } from "@/lib/types/http-user-settings";
+import type { SessionDetailsTrigger } from "@/lib/types/system";
 
 export type UserSettingsData = Omit<Partial<UserSettings>, "workspace_id"> & {
   workspace_id?: string;
 };
+
+function defaultEditorSettings() {
+  return {
+    lspAutoStartLanguages: [],
+    lspAutoInstallLanguages: [],
+    lspServerConfigs: {},
+    markdownPreviewByDefault: true,
+    markdownPreviewWidth: "compact" as const,
+    lspStatusLocation: "toolbar" as const,
+  };
+}
 
 /** Builds a fresh UserSettingsState with default values. */
 export function createDefaultUserSettings(): UserSettingsState {
@@ -36,6 +49,8 @@ export function createDefaultUserSettings(): UserSettingsState {
     revision: null,
     workspaceId: null,
     workflowId: null,
+    workflowFilterIds: [],
+    selectionWorkspaceId: null,
     kanbanViewMode: null,
     startupPage: "task_overview",
     repositoryIds: [],
@@ -49,11 +64,14 @@ export function createDefaultUserSettings(): UserSettingsState {
     escapeCancelsAgent: false,
     chatSubmitKey: "cmd_enter",
     reviewAutoMarkOnScroll: true,
+    changesPanelShowIgnored: false,
+    filesPanelShowIgnored: true,
     confirmTaskArchive: true,
     preventAutoStartAgentOnOpen: false,
     unreadDivider: false,
     unreadTaskDot: false,
     unreadTaskDotHideDelaySeconds: 2,
+    showMediumPriorityIcon: false,
     agentGeneratedTaskTitles: true,
     promptSuggestions: false,
     autoFocusNewTasks: true,
@@ -68,15 +86,12 @@ export function createDefaultUserSettings(): UserSettingsState {
     showTurnChangedFiles: true,
     showReleaseNotification: true,
     releaseNotesLastSeenVersion: null,
-    lspAutoStartLanguages: [],
-    lspAutoInstallLanguages: [],
-    lspServerConfigs: {},
-    markdownPreviewByDefault: true,
-    lspStatusLocation: "toolbar",
+    ...defaultEditorSettings(),
     savedLayouts: [],
     sidebarViews: [],
     sidebarViewsByWorkspace: {},
     sidebarLayoutsByWorkspace: {},
+    officeTaskFiltersByWorkspace: {},
     sidebarActiveViewId: null,
     sidebarDraft: null,
     threadViews: [DEFAULT_THREAD_VIEW],
@@ -91,8 +106,10 @@ export function createDefaultUserSettings(): UserSettingsState {
       agentProfileId: null,
       executorProfileId: null,
       workflowIdsByWorkspace: {},
+      workspaceSourcesByWorkspace: {},
       synced: false,
     },
+    quickChatLastUsedByWorkspace: {},
     jiraSavedViews: undefined,
     jiraTaskPresets: undefined,
     githubSavedPresets: undefined,
@@ -107,7 +124,7 @@ export function createDefaultUserSettings(): UserSettingsState {
     changesPanelLayout: "tree",
     lastSeenDisplay: "absolute",
     messageTimeDisplay: "relative",
-    systemMetricsDisplay: { showInTopbar: false, simplified: false },
+    systemMetricsDisplay: defaultSystemMetricsDisplay(),
     appStatusBarEnabled: false,
     sidebarFastActionsEnabled: false,
     sidebarNewTaskStyle: "simple",
@@ -119,6 +136,7 @@ export function createDefaultUserSettings(): UserSettingsState {
     hiddenWorkflowStepIds: {},
     workflowIdsWithAutoHideEmptySteps: [],
     kanbanSort: DEFAULT_KANBAN_SORT,
+    repositoryPickerSort: "recent",
     kanbanPriorityFilterTokens: [],
     loaded: false,
   };
@@ -162,16 +180,61 @@ export function parseStartupPage(value: string | undefined): StartupPage {
   return value === "last_task" || value === "threads" ? value : "task_overview";
 }
 
+function parseMarkdownPreviewWidth(value: string): UserSettingsState["markdownPreviewWidth"] {
+  return value === "wide" || value === "full" ? value : "compact";
+}
+
 /** Parses the LSP status location, defaulting to "toolbar". */
 export function parseLspStatusLocation(value: string | undefined): LspStatusLocation {
   return value === "status_bar" ? "status_bar" : "toolbar";
 }
 
-/** Parses the system metrics display fields with defaults. */
-export function parseSystemMetricsDisplay(value: UserSettingsData["system_metrics_display"]) {
+function defaultSystemMetricsDisplay(): UserSettingsState["systemMetricsDisplay"] {
   return {
-    showInTopbar: value?.show_in_topbar ?? false,
-    simplified: value?.simplified ?? false,
+    showInTopbar: false,
+    simplified: false,
+    sessionVisibility: "active",
+    indicator: "labels",
+    rings: true,
+    values: true,
+    sessionDetailsTrigger: "click",
+    collectAllSessions: true,
+  };
+}
+
+function resolvedIndicator(
+  value: UserSettingsData["system_metrics_display"],
+  simplified: boolean,
+): NonNullable<UserSettingsState["systemMetricsDisplay"]["indicator"]> {
+  if (value?.indicator) return value.indicator;
+  return simplified ? "icons" : "labels";
+}
+
+function flag(value: boolean | undefined, fallback: boolean): boolean {
+  return value ?? fallback;
+}
+
+function parseSessionDetailsTrigger(
+  value: SessionDetailsTrigger | undefined,
+): SessionDetailsTrigger {
+  return value === "hover" ? "hover" : "click";
+}
+
+/** Parses the system metrics display fields with defaults. */
+export function parseSystemMetricsDisplay(
+  value: UserSettingsData["system_metrics_display"],
+): UserSettingsState["systemMetricsDisplay"] {
+  const simplified = flag(value?.simplified, false);
+  return {
+    showInTopbar: flag(value?.show_in_topbar, false),
+    simplified,
+    sessionVisibility: value?.session_visibility ?? "active",
+    labels: value?.labels ?? undefined,
+    indicator: resolvedIndicator(value, simplified),
+    rings: flag(value?.rings, !simplified),
+    values: flag(value?.values, true),
+    sessionDetailsTrigger: parseSessionDetailsTrigger(value?.session_details_trigger),
+    collectAllSessions: flag(value?.collect_all_sessions, true),
   };
 }
 
@@ -234,7 +297,8 @@ export function taskCreateLastUsedHasValue(
     value?.branch ||
     value?.agent_profile_id ||
     value?.executor_profile_id ||
-    Object.keys(value?.workflow_ids_by_workspace ?? {}).length > 0,
+    Object.keys(value?.workflow_ids_by_workspace ?? {}).length > 0 ||
+    Object.keys(value?.workspace_sources_by_workspace ?? {}).length > 0,
   );
 }
 
@@ -246,8 +310,26 @@ function parseTaskCreateLastUsed(value: UserSettingsData["task_create_last_used"
     agentProfileId: value?.agent_profile_id || null,
     executorProfileId: value?.executor_profile_id || null,
     workflowIdsByWorkspace: value?.workflow_ids_by_workspace ?? {},
+    workspaceSourcesByWorkspace: value?.workspace_sources_by_workspace ?? {},
     synced: taskCreateLastUsedHasValue(value),
   };
+}
+
+function parseQuickChatLastUsedByWorkspace(
+  value: Record<string, QuickChatLastUsedApi> | undefined,
+) {
+  if (!value) return {};
+  return Object.fromEntries(
+    Object.entries(value).map(([workspaceId, setup]) => [
+      workspaceId,
+      {
+        agentProfileId: setup.agent_profile_id || null,
+        executorId: setup.executor_id || null,
+        executorProfileId: setup.executor_profile_id || null,
+        workspaceSources: setup.workspace_sources ?? [],
+      },
+    ]),
+  );
 }
 
 /** Returns current when value is undefined, otherwise maps it. */
@@ -269,6 +351,10 @@ function buildIdentityFields(s: UserSettingsData, current: UserSettingsState) {
   return {
     workspaceId: mapNullableString(s.workspace_id, current.workspaceId),
     workflowId: mapNullableString(s.workflow_filter_id, current.workflowId),
+    workflowFilterIds: s.workflow_filter_ids ?? current.workflowFilterIds,
+    selectionWorkspaceId: mapNullableString(s.workspace_id, current.selectionWorkspaceId),
+    officeTaskFiltersByWorkspace:
+      s.office_task_filters_by_workspace ?? current.officeTaskFiltersByWorkspace,
     kanbanViewMode: mapNullableString(s.kanban_view_mode, current.kanbanViewMode),
     repositoryIds: s.repository_ids ?? current.repositoryIds,
     tasksListSort: mapDefined(s.tasks_list_sort, current.tasksListSort, parseTasksListSort),
@@ -287,6 +373,13 @@ function buildIdentityFields(s: UserSettingsData, current: UserSettingsState) {
   };
 }
 
+function buildIgnoredFilesFields(s: UserSettingsData, current: UserSettingsState) {
+  return {
+    changesPanelShowIgnored: s.changes_panel_show_ignored ?? current.changesPanelShowIgnored,
+    filesPanelShowIgnored: s.files_panel_show_ignored ?? current.filesPanelShowIgnored,
+  };
+}
+
 /** Maps behavior-related API fields onto state, falling back to current values. */
 function buildBehaviorFields(s: UserSettingsData, current: UserSettingsState) {
   return {
@@ -294,11 +387,13 @@ function buildBehaviorFields(s: UserSettingsData, current: UserSettingsState) {
     escapeCancelsAgent: s.escape_cancels_agent ?? current.escapeCancelsAgent,
     chatSubmitKey: s.chat_submit_key ?? current.chatSubmitKey,
     reviewAutoMarkOnScroll: s.review_auto_mark_on_scroll ?? current.reviewAutoMarkOnScroll,
+    ...buildIgnoredFilesFields(s, current),
     confirmTaskArchive: s.confirm_task_archive ?? current.confirmTaskArchive,
     preventAutoStartAgentOnOpen:
       s.prevent_auto_start_agent_on_open ?? current.preventAutoStartAgentOnOpen,
     unreadDivider: s.unread_divider ?? current.unreadDivider,
     unreadTaskDot: s.unread_task_dot ?? current.unreadTaskDot,
+    showMediumPriorityIcon: s.show_medium_priority_icon ?? current.showMediumPriorityIcon,
     unreadTaskDotHideDelaySeconds:
       s.unread_task_dot_hide_delay_seconds ?? current.unreadTaskDotHideDelaySeconds,
     agentGeneratedTaskTitles: s.agent_generated_task_titles ?? current.agentGeneratedTaskTitles,
@@ -392,6 +487,11 @@ export function buildCoreFields(
       current.taskCreateLastUsed,
       parseTaskCreateLastUsed,
     ),
+    quickChatLastUsedByWorkspace: mapDefined(
+      s.quick_chat_last_used_by_workspace,
+      current.quickChatLastUsedByWorkspace,
+      parseQuickChatLastUsedByWorkspace,
+    ),
     jiraSavedViews: mapDefined(s.jira_saved_views, current.jiraSavedViews, (value) => value),
     jiraTaskPresets: mapDefined(s.jira_task_presets, current.jiraTaskPresets, (value) => value),
     githubSavedPresets: mapDefined(
@@ -426,6 +526,11 @@ export function buildCoreFields(
     workflowIdsWithAutoHideEmptySteps:
       s.workflow_ids_with_auto_hide_empty_steps ?? current.workflowIdsWithAutoHideEmptySteps,
     kanbanSort: mapDefined(s.kanban_sort, current.kanbanSort, parseKanbanSort),
+    repositoryPickerSort: mapDefined(
+      s.repository_picker_sort,
+      current.repositoryPickerSort,
+      (value) => (value === "alphabetical" || value === "frequent" ? value : "recent"),
+    ),
     kanbanPriorityFilterTokens: mapDefined(
       s.kanban_priority_filter_tokens,
       current.kanbanPriorityFilterTokens,
@@ -445,6 +550,11 @@ export function buildLspFields(
     lspAutoStartLanguages: s?.lsp_auto_start_languages ?? current.lspAutoStartLanguages,
     lspAutoInstallLanguages: s?.lsp_auto_install_languages ?? current.lspAutoInstallLanguages,
     lspServerConfigs: s?.lsp_server_configs ?? current.lspServerConfigs,
+    markdownPreviewWidth: mapDefined(
+      s?.markdown_preview_width,
+      current.markdownPreviewWidth ?? "compact",
+      parseMarkdownPreviewWidth,
+    ),
     markdownPreviewByDefault:
       s?.markdown_preview_by_default ?? current.markdownPreviewByDefault ?? true,
     lspStatusLocation:

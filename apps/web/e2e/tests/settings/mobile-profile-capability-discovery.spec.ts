@@ -3,6 +3,7 @@ import type { BrowserContext, Page } from "@playwright/test";
 import type { PrAssetCapture } from "../../helpers/pr-asset-capture";
 import {
   approveRuntimeUpdateInOtherTab,
+  checkInlineProfileDiscovery,
   createProfileWithCatalog,
   expectWrapperRetry,
   installProfileRuntimeObservationFixture,
@@ -10,6 +11,7 @@ import {
   observeProfileDiscoveryRequests,
   readProfileProbeEvidence,
 } from "../../helpers/profile-capability-discovery";
+import { openProfileRow } from "../../helpers/agent-profile-page";
 
 async function expectMobileModelSettings(page: Page, capture: PrAssetCapture) {
   await expect(page.getByTestId("profile-runtime-info")).toHaveCount(0);
@@ -30,6 +32,7 @@ async function editRuntimeDraft(page: Page): Promise<string> {
   const selector = page.getByTestId("model-config-trigger");
   await expect(selector).toHaveText("Mock Fast");
   const selectedBefore = (await selector.textContent()) ?? "";
+  await openProfileRow(page, "profile-env-vars-row", { touch: true });
   await page.getByTestId("env-var-row-0").locator("input").nth(1).fill("mobile-runtime-draft");
   await expect(page.getByTestId("profile-capability-status")).toHaveAttribute(
     "data-status",
@@ -98,12 +101,31 @@ async function expectNarrowFinePointerRefresh(page: Page, agentName: string, pro
     await expect(action).toBeVisible();
     const bounds = await action.boundingBox();
     expect(bounds?.height).toBeGreaterThanOrEqual(44);
+    const model = finePage.getByRole("button", { name: "Profile start model settings" });
+    const mode = finePage.getByTestId("profile-mode-field").getByRole("combobox");
+    await expect(model).toHaveCSS("height", "44px");
+    await expect(mode).toHaveCSS("height", "44px");
+    expect((await mode.boundingBox())!.y).toBeGreaterThan((await model.boundingBox())!.y);
+    await finePage.setViewportSize({ width: 769, height: 852 });
+    await expect(action).toHaveCSS("height", "28px");
+    await expect(model).toHaveCSS("height", "28px");
+    await expect(mode).toHaveCSS("height", "28px");
+    const modelBox = await model.boundingBox();
+    expect((await mode.boundingBox())!.y).toBeGreaterThanOrEqual(modelBox!.y + modelBox!.height);
   } finally {
     await fineContext.close();
   }
 }
 
 test.describe("Mobile profile capability discovery", () => {
+  test("checks saved fields inline and recovers on retry", async ({
+    testPage,
+    apiClient,
+    prCapture,
+  }) => {
+    await checkInlineProfileDiscovery(testPage, apiClient, prCapture, true);
+  });
+
   test("keeps native runtime details out of profile model settings", async ({
     testPage,
     apiClient,
@@ -279,6 +301,7 @@ test.describe("Mobile profile capability discovery", () => {
         0,
       );
       expect(modeBounds!.y).toBeGreaterThanOrEqual(modelBounds!.y + modelBounds!.height);
+      await openProfileRow(testPage, "profile-env-vars-row", { touch: true });
       await testPage.getByTestId("env-var-row-0").locator("input").nth(1).fill("mobile-draft");
       await expect(testPage.getByTestId("profile-capability-status")).toHaveAttribute(
         "data-status",
@@ -290,8 +313,9 @@ test.describe("Mobile profile capability discovery", () => {
         testPage.getByRole("button", { name: /^Save( changes)?$/i }).first(),
       ).toBeEnabled();
 
+      await openProfileRow(testPage, "profile-cli-flags-row", { touch: true });
       await testPage.getByTestId("cli-flag-flag-0").fill("--profile-catalog=mobile-draft-cli");
-      await testPage.getByTestId("profile-advanced-options-trigger").tap();
+      await openProfileRow(testPage, "profile-command-prefix-row", { touch: true });
       await testPage.getByTestId("command-prefix-input").fill(commandPrefix);
       await refresh.tap();
       await expect(testPage.getByTestId("profile-capability-status")).toHaveAttribute(

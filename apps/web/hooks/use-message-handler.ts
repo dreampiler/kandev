@@ -27,6 +27,7 @@ import {
 } from "@/lib/prompts/expand-prompt-references";
 import {
   deriveSessionInputMode,
+  hasReplaceableTurn,
   type SessionInputMode,
 } from "./domains/session/session-input-mode";
 import { t } from "@/lib/i18n";
@@ -43,6 +44,7 @@ import {
   selectTaskStatusSummary,
 } from "@/lib/task-status-summary";
 import { collectTaskStatusSummaryCandidates } from "@/hooks/domains/task/use-task-status-summary";
+import { isSessionSubmissionBlocked } from "@/lib/session-recovery-flow";
 
 export { sendMessageRequest } from "./message-request";
 
@@ -249,6 +251,8 @@ async function deliverComposedMessage({
   previewFeedbackRefs,
   contextFilesMeta,
   inputMode,
+  sendNow,
+  expectedTurnId,
   queue,
   storeApi,
   clientAdmissionId,
@@ -264,6 +268,8 @@ async function deliverComposedMessage({
   previewFeedbackRefs: TaskPreviewFeedbackRef[];
   contextFilesMeta: ReturnType<typeof buildContextFilesMetadata>;
   inputMode: SessionInputMode;
+  sendNow?: boolean;
+  expectedTurnId?: string;
   queue: ReturnType<typeof useQueue>["queue"];
   storeApi: ReturnType<typeof useAppStoreApi>;
   clientAdmissionId: string;
@@ -289,6 +295,8 @@ async function deliverComposedMessage({
         ...(previewFeedbackRefs.length > 0 ? { previewFeedbackRefs } : {}),
         ...(contextFilesMeta ? { contextFilesMeta } : {}),
         ...(observedTurnErrorStamp ? { observedTurnErrorStamp } : {}),
+        sendNow,
+        expectedTurnId,
       });
       if (!accepted) {
         return false;
@@ -467,6 +475,10 @@ async function sendComposedMessage(payload: ChatSubmitPayload, context: Composed
     console.error(error.message);
     throw error;
   }
+  const expectedTurnId = storeApi.getState().turns.activeBySession[resolvedSessionId] ?? undefined;
+  if (isSessionSubmissionBlocked(storeApi.getState().taskSessions.items[resolvedSessionId])) {
+    return false;
+  }
 
   const { finalMessage, allContextFiles } = buildFinalMessageForSubmit({
     payload,
@@ -516,6 +528,8 @@ async function sendComposedMessage(payload: ChatSubmitPayload, context: Composed
     if (pendingAdmissionRef.current === admission) pendingAdmissionRef.current = null;
     return "sent" as const;
   }
+  const hasPendingClarification =
+    context.getHasPendingClarification?.() ?? context.hasPendingClarification;
   const delivered = await deliverComposedMessage({
     payload,
     taskId,
@@ -523,12 +537,18 @@ async function sendComposedMessage(payload: ChatSubmitPayload, context: Composed
     finalMessage,
     modelToSend,
     planModeEnabled: context.planModeEnabled,
-    hasPendingClarification:
-      context.getHasPendingClarification?.() ?? context.hasPendingClarification,
+    hasPendingClarification,
     planCommentRefs,
     previewFeedbackRefs,
     contextFilesMeta,
-    inputMode,
+    // Read live: a turn that ended meanwhile leaves nothing to replace. The queue
+    // holds the message until the running turn has stopped.
+    ...(payload.sendNow &&
+    expectedTurnId &&
+    !hasPendingClarification &&
+    hasReplaceableTurn(storeApi.getState().taskSessions.items[resolvedSessionId])
+      ? { inputMode: "queue" as const, sendNow: true, expectedTurnId }
+      : { inputMode }),
     queue: context.queue,
     storeApi,
     clientAdmissionId: admission.id,

@@ -62,6 +62,12 @@ func Provide(log *logger.Logger, codexAppServerEnabled ...bool) (*Registry, func
 			}
 			configureMockAgent(reg, agents.CopilotACPAgentID, log)
 		}
+		if err := registerAntigravityMockAgent(reg, log); err != nil {
+			return nil, nil, err
+		}
+		if err := registerOMPMockAgent(reg, log); err != nil {
+			return nil, nil, err
+		}
 		if strings.EqualFold(os.Getenv("KANDEV_E2E_MOCK"), "true") &&
 			strings.EqualFold(os.Getenv("KANDEV_E2E_MOCK_DEVIN"), "true") {
 			// Browser coverage needs a disposable Devin settings identity. The
@@ -111,6 +117,39 @@ func Provide(log *logger.Logger, codexAppServerEnabled ...bool) (*Registry, func
 	return reg, func() error { return nil }, nil
 }
 
+func registerAntigravityMockAgent(reg *Registry, log *logger.Logger) error {
+	if !strings.EqualFold(os.Getenv("KANDEV_E2E_MOCK"), "true") ||
+		!strings.EqualFold(os.Getenv("KANDEV_E2E_MOCK_ANTIGRAVITY"), "true") {
+		return nil
+	}
+	// Browser coverage needs Antigravity's curated profile settings without a native install.
+	agent := agents.NewMockAgentWithID(agents.AntigravityACPAgentID, "Antigravity ACP Agent", "Antigravity")
+	agent.SetDisplayOrder(1003)
+	if err := reg.Register(agent); err != nil {
+		return err
+	}
+	configureMockAgent(reg, agents.AntigravityACPAgentID, log)
+	return nil
+}
+
+func registerOMPMockAgent(reg *Registry, log *logger.Logger) error {
+	if !strings.EqualFold(os.Getenv("KANDEV_E2E_MOCK"), "true") ||
+		!strings.EqualFold(os.Getenv("KANDEV_E2E_MOCK_OMP"), "true") {
+		return nil
+	}
+	// Browser coverage needs the OMP identity that selects its background job
+	// tracking, without a native install or provider key.
+	const id = "omp-acp"
+	agent := agents.NewMockAgentWithID(id, "Oh My Pi ACP Agent", "omp")
+	// Keep the disposable identity out of the default-profile seed.
+	agent.SetDisplayOrder(1004)
+	if err := reg.Register(agent); err != nil {
+		return err
+	}
+	configureMockAgent(reg, id, log)
+	return nil
+}
+
 // validateMockProviders logs an error if any provider listed in the raw
 // comma-separated string is missing from the registry after
 // registerExtraMockProviders. A missing provider means the routing
@@ -144,6 +183,7 @@ func registerRealProvidersProber(reg *Registry, log *logger.Logger) {
 		return reg.resolveProviderCommand(ctx, providerID)
 	}
 	probe := routingerr.NewACPProbe(resolver, log)
+	probe.Admit = func() (func(), error) { return reg.executionPolicy.Admit("local") }
 	for _, id := range RoutableProviderIDs {
 		// Skip ids that are not actually loaded (e.g. an agent type
 		// that was removed from LoadDefaults but still appears in the
@@ -192,6 +232,7 @@ func (r *Registry) resolveProviderCommand(
 			}
 			opts.PreferNativeBinary = true
 			opts.NativeRuntimeVersion = native.Version
+			opts.NativeRuntimeVersionEvidence = native.Version
 		}
 	}
 	cmd := ag.BuildCommand(opts)

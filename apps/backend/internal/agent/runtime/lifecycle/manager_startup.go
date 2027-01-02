@@ -12,11 +12,17 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/kandev/kandev/internal/agent/agents"
+	"github.com/kandev/kandev/internal/agent/remoteauth"
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	runtimeenv "github.com/kandev/kandev/internal/agent/runtime/environment"
 	"github.com/kandev/kandev/internal/agent/runtime/routingerr"
 	"github.com/kandev/kandev/internal/common/appctx"
 	"github.com/kandev/kandev/internal/events"
+	"github.com/kandev/kandev/internal/executors/authmode"
+	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
+	"github.com/kandev/kandev/internal/secrets"
+	"github.com/kandev/kandev/internal/sysprompt"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -33,10 +39,16 @@ func (m *Manager) contributionPreflightTimeout() time.Duration {
 // resume or fresh launch path. profileInfo may be nil — see routePassthrough's
 // contract.
 func (m *Manager) startPassthroughExecution(ctx context.Context, execution *AgentExecution, profileInfo *AgentProfileInfo) error {
-	if execution.isResumedSession {
+	if execution.isResumedSession && execution.initialPromptInput.Load() == nil {
 		// Startup retains its observed execution; terminal reconnects separately
 		// resolve whichever execution currently owns the session.
-		return m.resumePassthroughExecution(ctx, execution, "")
+		if err := m.resumePassthroughExecution(ctx, execution, ""); err != nil {
+			return err
+		}
+		if prompt := execution.officeWakePrompt.Load(); prompt != nil {
+			return m.dispatchPassthroughOfficeWake(ctx, execution, prompt)
+		}
+		return nil
 	}
 	if profileInfo == nil {
 		// Snapshot-driven routing leaves profileInfo nil so we resolve fresh
@@ -86,6 +98,11 @@ func (m *Manager) routePassthrough(ctx context.Context, execution *AgentExecutio
 	return true, profileInfo
 }
 
+// ErrAgentStartupInterruptedByShutdown marks an agent start result that this
+// manager's shutdown cancelled. Executors treat it as teardown evidence, not a
+// genuine startup fault, and leave the session eligible for recovery.
+var ErrAgentStartupInterruptedByShutdown = errors.New("agent startup interrupted by manager shutdown")
+
 // StartAgentProcess configures and starts the agent subprocess for an execution.
 // This must be called after Launch() to actually start the agent (e.g., auggie, codex).
 // The command is built internally based on the execution's agent profile.
@@ -93,6 +110,9 @@ func (m *Manager) StartAgentProcess(ctx context.Context, executionID string) err
 	execution, exists := m.executionStore.Get(executionID)
 	if !exists {
 		return fmt.Errorf("execution %q not found", executionID)
+	}
+	if execution.SessionID != "" {
+		execution.workspaceHandedOff.Store(true)
 	}
 	// New authenticated process effects require the retained execution to
 	// satisfy its selected runtime.
@@ -117,7 +137,14 @@ func (m *Manager) StartAgentProcess(ctx context.Context, executionID string) err
 	_, err := m.doCoalescedExecution(ctx, "agent-start:"+executionID, func(sharedCtx context.Context) (interface{}, error) {
 		startupCtx, release := agentStartupContext(ctx, sharedCtx)
 		defer release()
-		return nil, m.startAgentProcess(startupCtx, executionID)
+		err := m.startAgentProcess(startupCtx, executionID)
+		// Identify manager cancellation inside the shared operation so every
+		// waiter receives the same evidence and a waiter leaving early cannot
+		// manufacture it. A live manager keeps ordinary cancellation handling.
+		if err != nil && errors.Is(err, context.Canceled) && m.managerStopped() {
+			return nil, errors.Join(ErrAgentStartupInterruptedByShutdown, err)
+		}
+		return nil, err
 	})
 	return err
 }
@@ -127,11 +154,18 @@ func (m *Manager) startAgentProcess(ctx context.Context, executionID string) (re
 	if !exists {
 		return fmt.Errorf("execution %q not found", executionID)
 	}
+	releaseAdmission, err := m.executionPolicy.Admit(executionPolicyType(execution))
+	if err != nil {
+		return err
+	}
+	defer releaseAdmission()
 	startupDisposition := execution.startupDispositionSnapshot()
+	startupInput := execution.initialPromptInput.Load()
 	defer func() {
 		if retErr != nil {
-			_, _, onInitialPromptFailure := execution.takeInitialPromptDispatchCallbacks()
-			if onInitialPromptFailure != nil {
+			_, _, onInitialPromptFailure, matched := execution.takeInitialPromptDispatchCallbacksForInput(startupInput)
+			execution.takeInitialPromptCompletionCallback()
+			if matched && onInitialPromptFailure != nil {
 				onInitialPromptFailure()
 			}
 			if startupDisposition == AgentStartupReattachedExisting {
@@ -229,13 +263,15 @@ func (m *Manager) startAgentProcess(ctx context.Context, executionID string) (re
 		return fmt.Errorf("agentctl not ready: %w", err)
 	}
 	var taskDescription, agentDisplayName string
+	var attachments []MessageAttachment
 	if !reuseExisting {
 		err = m.preflightRemoteContributionPushes(operationCtx, execution)
 		if err != nil {
 			m.updateExecutionError(executionID, "contribution push preflight failed: "+err.Error())
 			return err
 		}
-		taskDescription = getTaskDescriptionFromMetadata(execution)
+		taskDescription, attachments, _ = execution.acpStartupInput()
+		taskDescription = initialPromptWithEnvironmentFailure(execution, taskDescription)
 		agentDisplayName = m.resolveAgentDisplayName(operationCtx, execution)
 	}
 
@@ -254,6 +290,10 @@ func (m *Manager) startAgentProcess(ctx context.Context, executionID string) (re
 	var bootCommand string
 	var mcpOperation *preparedMCPOperation
 	if reuseExisting {
+		if execution.initialPromptInput.Load() != nil {
+			execution.remoteInstanceLifecycleMu.Unlock()
+			return fmt.Errorf("initial prompt cannot be delivered while reattaching to an existing agent session")
+		}
 		m.logger.Info("reattaching to existing agent session without ACP initialization",
 			zap.String("execution_id", executionID),
 			zap.String("task_id", execution.TaskID))
@@ -265,7 +305,7 @@ func (m *Manager) startAgentProcess(ctx context.Context, executionID string) (re
 			zap.String("execution_id", executionID),
 			zap.String("task_id", execution.TaskID),
 			zap.String("agent_command", execution.AgentCommand),
-			zap.String("acp_session_id", execution.ACPSessionID))
+			zap.String("acp_session_id", execution.ACPSessionID()))
 
 		agentConfig, resolveErr := m.getAgentConfigForExecution(execution)
 		if resolveErr != nil {
@@ -290,10 +330,39 @@ func (m *Manager) startAgentProcess(ctx context.Context, executionID string) (re
 	}
 	execution.remoteInstanceLifecycleMu.Unlock()
 
-	if err := m.initializeAgentSession(operationCtx, execution, bootCommand, agentDisplayName, taskDescription, mcpOperation); err != nil {
+	if err := m.initializeAgentSession(operationCtx, execution, bootCommand, agentDisplayName, taskDescription, attachments, mcpOperation); err != nil {
 		return routingerr.NewAgentStartupFailure(routingerr.PhaseSessionInit, execution.AgentID, err)
 	}
 	return nil
+}
+
+func initialPromptWithEnvironmentFailure(execution *AgentExecution, prompt string) string {
+	if execution == nil || execution.isResumedSession || execution.PrepareResult == nil {
+		return prompt
+	}
+	failures := make([]sysprompt.EnvironmentFailure, 0)
+	for _, step := range execution.PrepareResult.Steps {
+		if step.Warning == "" || (step.Kind != PrepareStepKindPrepareScript && step.Kind != "environment_setup") {
+			continue
+		}
+		failures = append(failures, sysprompt.EnvironmentFailure{
+			Name:         step.Name,
+			Kind:         step.EnvironmentSetupKind,
+			RepositoryID: step.EnvironmentSetupRepositoryID,
+			ExitCode:     step.ExitCode,
+			TimedOut:     strings.Contains(strings.ToLower(step.Warning), "timed out"),
+			Output:       step.WarningDetail,
+		})
+	}
+	if len(failures) == 0 {
+		return prompt
+	}
+	canReadSetup := execution.McpProfile != nil && execution.McpProfile.HasCapability(mcpprofile.CapabilityEnvironmentSetup)
+	context := sysprompt.FormatEnvironmentFailureContext(failures, canReadSetup)
+	if prompt == "" {
+		return context
+	}
+	return context + "\n\n" + prompt
 }
 
 func (m *Manager) preflightRemoteContributionPushes(ctx context.Context, execution *AgentExecution) error {
@@ -322,6 +391,13 @@ func (m *Manager) preflightRemoteContributionPushes(ctx context.Context, executi
 	sort.Strings(keys)
 	for _, key := range keys {
 		result, err := client.GitPushPreflight(preflightCtx, key, agentctl.PushOptions{})
+		// The HTTP client can return a successful response at the same time the
+		// shared budget expires. Check the budget after the request as well as
+		// relying on request cancellation so a late response cannot extend the
+		// operation beyond its single deadline.
+		if err == nil {
+			err = preflightCtx.Err()
+		}
 		if err != nil {
 			return &BootstrapFailure{
 				Operation: bootstrapOperation(execution),
@@ -526,8 +602,12 @@ func (m *Manager) finalizeBootMessage(execution *AgentExecution, msg *models.Mes
 // buildEnvForExecution builds environment variables for any runtime.
 // This is the unified method used by the runtime interface.
 func (m *Manager) buildEnvForExecution(ctx context.Context, executionID string, req *LaunchRequest, agentConfig agents.Agent, profileInfo *AgentProfileInfo) (map[string]string, error) {
+	ctx = m.launchSecretContext(ctx, req)
 	if req.EnvironmentFinalized {
-		env := cloneStringMap(req.Env)
+		env := envWithoutCopilotSelector(req.Env)
+		if req.LLMProxy != nil {
+			filterProviderEnvByKeys(env, proxyLaunchStripKeys(req, agentConfig), nil)
+		}
 		if err := spillLargeWakePayloadEnv(env, req.WorkspacePath, m.logger.Zap()); err != nil {
 			return nil, err
 		}
@@ -544,24 +624,58 @@ func (m *Manager) buildEnvForExecution(ctx context.Context, executionID string, 
 		return env, nil
 	}
 
-	env := make(map[string]string)
-
-	// Copy request environment
-	for k, v := range req.Env {
-		env[k] = v
+	env := envWithoutCopilotSelector(req.Env)
+	if env == nil {
+		env = make(map[string]string)
 	}
 
 	// partial=true: a broken secret reference on one profile env var drops that
 	// var (with a warn log) rather than blanking the agent's whole environment
 	// at session launch (AC-004.1). Required keys (the OpenAI-compatible
 	// provider key) are checked fail-closed upstream in resolveProviderGatewayAuth.
-	if profileInfo != nil {
-		if err := m.mergeAgentProfileEnvFromInfoWithPartial(ctx, profileInfo, env, true); err != nil {
+	mergeProfileInfo := profileInfo
+	if req.LLMProxy != nil {
+		mergeProfileInfo = proxyProfileInfo(profileInfo, agentConfig)
+	} else if req.AgentAuthMode == authmode.Executor {
+		mergeProfileInfo = executorModeProfileInfo(profileInfo, agentConfig)
+	}
+	mergeProfileInfo = profileWithoutCopilotSelector(mergeProfileInfo)
+	if mergeProfileInfo != nil {
+		if err := m.mergeAgentProfileEnvFromInfoWithPartial(ctx, mergeProfileInfo, env, true); err != nil {
 			return nil, fmt.Errorf("resolve agent profile environment: %w", err)
 		}
 	} else {
 		if err := m.mergeAgentProfileEnvWithPartial(ctx, executionProfileID(req), env, true); err != nil {
 			return nil, fmt.Errorf("resolve agent profile environment: %w", err)
+		}
+	}
+
+	var selectedDefinitions []runtimeenv.Definition
+	var selectedDefinitionsErr error
+	if req.LLMProxy == nil {
+		selectedDefinitions, selectedDefinitionsErr = m.selectedProviderDefinitions(ctx, req, agentConfig)
+		if selectedDefinitionsErr != nil {
+			return nil, selectedDefinitionsErr
+		}
+	}
+	if len(selectedDefinitions) > 0 {
+		use := secrets.WorkspaceSecretUse{
+			TaskID:      req.TaskID,
+			SessionID:   req.SessionID,
+			ActorUserID: launchActorUserID(ctx),
+		}
+		selectedValues, _, resolveErr := runtimeenv.Resolve(ctx, selectedDefinitions,
+			func(ctx context.Context, definition runtimeenv.Definition) (string, error) {
+				return m.resolveEnvironmentDefinitionForUse(ctx, definition, use)
+			})
+		if resolveErr != nil {
+			return nil, fmt.Errorf("resolve selected authentication bindings: %w", resolveErr)
+		}
+		for key, value := range selectedValues {
+			if existing, ok := env[key]; ok && existing != value {
+				return nil, fmt.Errorf("environment key %q has conflicting selected and profile values", key)
+			}
+			env[key] = value
 		}
 	}
 
@@ -584,16 +698,24 @@ func (m *Manager) buildEnvForExecution(ctx context.Context, executionID string, 
 	}
 
 	// Add required credentials from agent config
-	if m.credsMgr != nil && agentConfig != nil {
+	if req.AgentAuthMode != authmode.Executor && req.LLMProxy == nil && m.credsMgr != nil && agentConfig != nil {
 		for _, credKey := range agentConfig.Runtime().RequiredEnv {
 			if value, err := m.credsMgr.GetCredentialValue(ctx, credKey); err == nil && value != "" {
 				env[credKey] = value
 			}
 		}
 	}
+	if req.LLMProxy != nil {
+		filterProviderEnvByKeys(env, proxyLaunchStripKeys(req, agentConfig), nil)
+	} else if req.AgentAuthMode == authmode.Executor {
+		filterProviderEnvByKeys(env, remoteauth.ProviderEnvKeys(agentConfig),
+			providerEnvKeyPrefixesForMode(agentConfig, req.AgentAuthMode, nil))
+	}
 	if req.managedGoCachePath != "" {
 		env["GOCACHE"] = req.managedGoCachePath
 	}
+	stripCopilotAppGrantSelector(env)
+	setTaskArtifactsEnv(env, req.ExecutorType, req.WorkspacePath)
 
 	if err := spillLargeWakePayloadEnv(env, req.WorkspacePath, m.logger.Zap()); err != nil {
 		return nil, err

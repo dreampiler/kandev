@@ -14,7 +14,9 @@ test("saves both PR event selectors and opens their help by touch", async ({
   const settings = new WorkflowSettingsPage(testPage);
   await settings.goto(seedData.workspaceId);
   const card = await settings.findWorkflowCard(workflow.name);
-  await settings.selectStep(card, "Acceptance", true);
+  const panel = await settings.selectStep(card, "Acceptance", true);
+  const merged = await settings.addEventRule(panel, "a PR is merged", true);
+  const closed = await settings.addEventRule(panel, "a PR is closed", true);
 
   for (const [event, helpText] of [
     ["pr-merged", "Runs once when every pull request linked to the task is merged."],
@@ -32,14 +34,10 @@ test("saves both PR event selectors and opens their help by touch", async ({
     await expect(drawer).not.toBeVisible();
   }
 
-  await card.getByTestId(`${accept.id}-pr-merged-transition-select`).tap();
-  await testPage.getByRole("option", { name: "Move to specific step" }).tap();
-  await card.getByTestId(`${accept.id}-pr-merged-step-select`).tap();
+  await merged.tap();
   await testPage.getByRole("option", { name: "Shipped", exact: true }).tap();
-  await card.getByTestId(`${accept.id}-pr-closed-transition-select`).tap();
-  await testPage.getByRole("option", { name: "Move to previous step" }).tap();
-  const unsaved = (await apiClient.listWorkflowSteps(workflow.id)).steps;
-  expect(unsaved.find((step) => step.id === accept.id)?.events?.on_pr_merged).toBeUndefined();
+  await closed.tap();
+  await testPage.getByRole("option", { name: "previous step", exact: true }).tap();
   await settings.saveChanges(true);
   const saved = (await apiClient.listWorkflowSteps(workflow.id)).steps;
   expect(saved.find((step) => step.id === accept.id)?.events).toMatchObject({
@@ -49,10 +47,12 @@ test("saves both PR event selectors and opens their help by touch", async ({
   await settings.goto(seedData.workspaceId);
   const reloaded = await settings.findWorkflowCard(workflow.name);
   await settings.selectStep(reloaded, "Acceptance", true);
-  await expect(reloaded.getByTestId(`${accept.id}-pr-merged-step-select`)).toContainText("Shipped");
-  await expect(reloaded.getByTestId(`${accept.id}-pr-closed-transition-select`)).toContainText(
-    "Move to previous step",
-  );
+  await expect(
+    reloaded.getByRole("combobox", { name: "Destination for a PR is merged" }),
+  ).toContainText("Shipped");
+  await expect(
+    reloaded.getByRole("combobox", { name: "Destination for a PR is closed" }),
+  ).toContainText("previous step");
   await assertNoDocumentHorizontalOverflow(testPage, "phone PR event settings");
 });
 
@@ -107,8 +107,9 @@ for (const outcome of ["merged", "closed"] as const) {
     };
     await apiClient.mockGitHubAssociateTaskPR({ ...linked, state: "open" });
     await testPage.goto("/tasks?group=workflow_step");
+    const list = testPage.getByTestId("mobile-tasks-list-scroll");
     await expect(
-      testPage.getByTestId("tasks-list").getByText(`Phone task ${outcome}`, { exact: true }),
+      list.getByTestId("sidebar-task-item").filter({ hasText: `Phone task ${outcome}` }),
     ).toBeVisible();
     const at = new Date().toISOString();
     await apiClient.mockGitHubAssociateTaskPR({
@@ -137,8 +138,12 @@ for (const outcome of ["merged", "closed"] as const) {
       outcome === "merged" ? "COMPLETED" : "WAITING_FOR_INPUT",
     );
     await testPage.reload();
-    const section = testPage.getByTestId("tasks-list-section").filter({ hasText: target.name });
-    await expect(section.getByText(`Phone task ${outcome}`, { exact: true })).toBeVisible();
+    await expect(
+      list.getByTestId("sidebar-group-header").filter({ hasText: target.name }),
+    ).toBeVisible();
+    await expect(
+      list.getByTestId("sidebar-task-item").filter({ hasText: `Phone task ${outcome}` }),
+    ).toBeVisible();
     await assertNoDocumentHorizontalOverflow(testPage, "phone PR workflow outcome");
   });
 }

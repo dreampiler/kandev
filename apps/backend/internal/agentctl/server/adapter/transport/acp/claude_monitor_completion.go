@@ -2,7 +2,9 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +17,7 @@ type claudeMonitorReaderState struct {
 	cancel        context.CancelFunc
 	generation    atomic.Uint64
 	activePrompts int
+	launches      map[string]struct{}
 	admittedAt    time.Time
 	started       bool
 }
@@ -40,18 +43,40 @@ func (s *claudeMonitorSettlement) sendBackgroundWork(a *Adapter) {
 }
 
 func (a *Adapter) beginClaudeMonitorPrompt(sessionID string) *claudeMonitorReaderState {
-	generation, existing, eligible := a.claudeMonitorReaderAdmission(sessionID)
-	if !eligible {
-		return nil
-	}
-	state := a.reuseClaudeMonitorReader(sessionID, existing, generation)
-	if state == nil {
-		state = a.createClaudeMonitorReader(sessionID, generation)
-	}
+	state := a.acquireClaudeMonitorReader(sessionID, "")
 	if state != nil && a.hasActiveClaudeMonitors(sessionID) {
 		a.startClaudeMonitorCompletionReader(sessionID, state)
 	}
 	return state
+}
+
+// A follow-up launch owns the append cursor until its registration or failure.
+func (s *claudeMonitorReaderState) acquire(toolID string) {
+	if toolID == "" {
+		s.activePrompts++
+	} else {
+		if s.launches == nil {
+			s.launches = make(map[string]struct{})
+		}
+		s.launches[toolID] = struct{}{}
+	}
+}
+
+func (a *Adapter) acquireClaudeMonitorReader(sessionID, toolID string) *claudeMonitorReaderState {
+	generation, existing, eligible := a.claudeMonitorReaderAdmission(sessionID)
+	if !eligible {
+		return nil
+	}
+	if existing != nil && existing.generation.Load() == generation {
+		a.mu.Lock()
+		if a.claudeMonitorReaders[sessionID] == existing && !a.closed && a.nativeGeneration == generation {
+			existing.acquire(toolID)
+			a.mu.Unlock()
+			return existing
+		}
+		a.mu.Unlock()
+	}
+	return a.createClaudeMonitorReader(sessionID, generation, toolID)
 }
 
 func (a *Adapter) claudeMonitorReaderAdmission(sessionID string) (uint64, *claudeMonitorReaderState, bool) {
@@ -59,7 +84,7 @@ func (a *Adapter) claudeMonitorReaderAdmission(sessionID string) (uint64, *claud
 		return 0, nil, false
 	}
 	name, version := a.connectedAgentIdentity()
-	if name != claudeMonitorEvidenceBridgeName || version != claudeMonitorEvidenceBridgeBuild {
+	if !verifiedClaudeMonitorEvidenceBridge(a.agentID, name, version) {
 		return 0, nil, false
 	}
 	a.mu.RLock()
@@ -73,24 +98,7 @@ func (a *Adapter) claudeMonitorReaderAdmission(sessionID string) (uint64, *claud
 	return generation, state, true
 }
 
-func (a *Adapter) reuseClaudeMonitorReader(
-	sessionID string,
-	state *claudeMonitorReaderState,
-	generation uint64,
-) *claudeMonitorReaderState {
-	if state == nil || state.generation.Load() != generation {
-		return nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.claudeMonitorReaders[sessionID] != state || a.closed || a.nativeGeneration != generation {
-		return nil
-	}
-	state.activePrompts++
-	return state
-}
-
-func (a *Adapter) createClaudeMonitorReader(sessionID string, generation uint64) *claudeMonitorReaderState {
+func (a *Adapter) createClaudeMonitorReader(sessionID string, generation uint64, toolID string) *claudeMonitorReaderState {
 	now := time.Now().UTC()
 	reader, err := newClaudeMonitorCompletionReader(a.cfg.ClaudeConfigDir, a.cfg.WorkDir, sessionID, now)
 	if err != nil {
@@ -98,8 +106,9 @@ func (a *Adapter) createClaudeMonitorReader(sessionID string, generation uint64)
 	}
 	readerCtx, cancel := context.WithCancel(a.lifetimeCtx)
 	state := &claudeMonitorReaderState{
-		reader: reader, ctx: readerCtx, cancel: cancel, activePrompts: 1, admittedAt: now,
+		reader: reader, ctx: readerCtx, cancel: cancel, admittedAt: now,
 	}
+	state.acquire(toolID)
 	state.generation.Store(generation)
 	a.mu.Lock()
 	if a.closed || a.sessionID != sessionID || a.nativeGeneration != generation {
@@ -109,7 +118,7 @@ func (a *Adapter) createClaudeMonitorReader(sessionID string, generation uint64)
 		return nil
 	}
 	if previous := a.claudeMonitorReaders[sessionID]; previous != nil && previous.generation.Load() == generation {
-		previous.activePrompts++
+		previous.acquire(toolID)
 		a.mu.Unlock()
 		cancel()
 		_ = reader.Close()
@@ -165,17 +174,23 @@ func (a *Adapter) endClaudeMonitorPrompt(sessionID string, completedPrompt *clau
 	if state.activePrompts > 0 {
 		state.activePrompts--
 	}
-	closeReader := false
-	if state.activePrompts == 0 && len(a.activeMonitors[sessionID]) == 0 {
+	reader := a.releaseIdleClaudeMonitorReaderLocked(sessionID, state)
+	a.mu.Unlock()
+	if reader != nil {
+		_ = reader.Close()
+	}
+}
+
+func (a *Adapter) releaseIdleClaudeMonitorReaderLocked(sessionID string, state *claudeMonitorReaderState) *claudeMonitorCompletionReader {
+	if state.activePrompts == 0 && len(state.launches) == 0 && len(a.activeMonitors[sessionID]) == 0 {
 		delete(a.claudeMonitorReaders, sessionID)
 		delete(a.pendingClaudeMonitorCompletions, sessionID)
 		state.cancel()
-		closeReader = !state.started
+		if !state.started {
+			return state.reader
+		}
 	}
-	a.mu.Unlock()
-	if closeReader {
-		_ = state.reader.Close()
-	}
+	return nil
 }
 
 func (a *Adapter) runClaudeMonitorCompletionReader(ctx context.Context, sessionID string, state *claudeMonitorReaderState) {
@@ -219,7 +234,7 @@ func (a *Adapter) claudeMonitorReaderNeeded(sessionID string, state *claudeMonit
 	if a.claudeMonitorReaders[sessionID] != state || a.nativeGeneration != state.generation.Load() || a.closed {
 		return false
 	}
-	if state.activePrompts > 0 || len(a.activeMonitors[sessionID]) > 0 {
+	if state.activePrompts > 0 || len(state.launches) > 0 || len(a.activeMonitors[sessionID]) > 0 {
 		return true
 	}
 	delete(a.claudeMonitorReaders, sessionID)
@@ -333,7 +348,8 @@ func (a *Adapter) registerClaudeMonitorCompletionFromReader(
 func (a *Adapter) validClaudeMonitorCompletion(sessionID string, completion claudeMonitorCompletion) bool {
 	name, version := a.connectedAgentIdentity()
 	return verifiedClaudeMonitorEvidenceBridge(a.agentID, name, version) && completion.SessionID == sessionID &&
-		completion.TaskID != "" && completion.ToolUseID != "" && completion.State.IsTerminal() &&
+		completion.TaskID != "" && completion.State.IsTerminal() &&
+		(completion.ToolUseID != "" || completion.State == streams.RunStateEnded) &&
 		!completion.FinishedAt.IsZero()
 }
 
@@ -341,6 +357,13 @@ func (a *Adapter) applyClaudeMonitorCompletionLocked(
 	sessionID string,
 	completion claudeMonitorCompletion,
 ) *claudeMonitorSettlement {
+	// Expiry has no tool ID and must never be queued for a future registration.
+	if completion.ToolUseID == "" {
+		completion.ToolUseID = a.activeMonitors[sessionID][completion.TaskID]
+		if completion.ToolUseID == "" {
+			return nil
+		}
+	}
 	key := claudeMonitorCompletionKey{taskID: completion.TaskID, toolUseID: completion.ToolUseID}
 	if _, done := a.completedClaudeMonitorCompletions[sessionID][key]; done {
 		return nil
@@ -360,13 +383,118 @@ func (a *Adapter) applyClaudeMonitorCompletionLocked(
 	return a.settleClaudeMonitorLocked(sessionID, completion, payload)
 }
 
+func recognizeTaskStopCompletedTaskID(
+	meta map[string]any,
+	rawOutput, rawInput any,
+	payload *streams.NormalizedPayload,
+) (string, bool) {
+	if !isTaskStopMeta(meta) {
+		return "", false
+	}
+	claudeCode, _ := meta["claudeCode"].(map[string]any)
+	toolResponse, _ := claudeCode["toolResponse"].(map[string]any)
+	responseTaskID := taskStopTaskID(toolResponse)
+	outputTaskID := taskStopOutputTaskID(rawOutput)
+	if responseTaskID != "" && outputTaskID != "" && responseTaskID != outputTaskID {
+		return "", false
+	}
+	taskID := responseTaskID
+	if taskID == "" {
+		taskID = outputTaskID
+	}
+	if taskID == "" {
+		return "", false
+	}
+	inputTaskID, consistentInput := taskStopInputTaskID(rawInput, payload)
+	if !consistentInput || (inputTaskID != "" && inputTaskID != taskID) {
+		return "", false
+	}
+	return taskID, true
+}
+
+func taskStopInputTaskID(rawInput any, payload *streams.NormalizedPayload) (string, bool) {
+	frameTaskID := taskStopTaskID(rawInput)
+	payloadTaskID := ""
+	if payload != nil && payload.Generic() != nil {
+		args, _ := payload.Generic().Input.(map[string]any)
+		if args != nil {
+			rawArgs, _ := args["raw_input"].(map[string]any)
+			payloadTaskID = taskStopTaskID(rawArgs)
+			if payloadTaskID == "" {
+				payloadTaskID = taskStopTaskID(args)
+			}
+		}
+	}
+	if frameTaskID != "" && payloadTaskID != "" && frameTaskID != payloadTaskID {
+		return "", false
+	}
+	if frameTaskID != "" {
+		return frameTaskID, true
+	}
+	return payloadTaskID, true
+}
+
+func taskStopOutputTaskID(rawOutput any) string {
+	switch output := rawOutput.(type) {
+	case map[string]any, map[string]string:
+		return taskStopTaskID(output)
+	case string:
+		var decoded map[string]any
+		if json.Unmarshal([]byte(output), &decoded) == nil {
+			return taskStopTaskID(decoded)
+		}
+	case json.RawMessage:
+		var decoded map[string]any
+		if json.Unmarshal(output, &decoded) == nil {
+			return taskStopTaskID(decoded)
+		}
+	}
+	return ""
+}
+
+func taskStopTaskID(value any) string {
+	var taskID string
+	switch object := value.(type) {
+	case map[string]any:
+		taskID, _ = object["task_id"].(string)
+	case map[string]string:
+		taskID = object["task_id"]
+	}
+	return strings.TrimSpace(taskID)
+}
+
+func (a *Adapter) settleTrackedMonitorFromTaskStopLocked(sessionID, taskID string) *claudeMonitorSettlement {
+	if sessionID == "" || sessionID != a.sessionID || taskID == "" {
+		return nil
+	}
+	toolCallID, tracked := a.activeMonitors[sessionID][taskID]
+	if !tracked {
+		return nil
+	}
+	payload := a.activeToolCalls[toolCallID]
+	completion := claudeMonitorCompletion{
+		SessionID:  sessionID,
+		TaskID:     taskID,
+		ToolUseID:  toolCallID,
+		State:      streams.RunStateInterrupted,
+		FinishedAt: time.Now().UTC(),
+	}
+	if !payloadMatchesClaudeMonitorCompletion(payload, completion) {
+		return nil
+	}
+	return a.settleClaudeMonitorLocked(sessionID, completion, payload)
+}
+
 func (a *Adapter) holdPendingClaudeMonitorCompletionLocked(
 	sessionID string,
 	key claudeMonitorCompletionKey,
 	completion claudeMonitorCompletion,
 ) {
 	state := a.claudeMonitorReaders[sessionID]
-	if state == nil || state.generation.Load() != a.nativeGeneration || state.activePrompts == 0 {
+	if state == nil || state.generation.Load() != a.nativeGeneration {
+		return
+	}
+	if _, launching := state.launches[key.toolUseID]; !launching && state.activePrompts == 0 {
 		return
 	}
 	pending := a.pendingClaudeMonitorCompletions[sessionID]
@@ -386,7 +514,8 @@ func payloadMatchesClaudeMonitorCompletion(payload *streams.NormalizedPayload, c
 }
 
 func verifiedClaudeMonitorEvidenceBridge(agentID, agentName, agentVersion string) bool {
-	return agentID == claudeAgentID && agentName == claudeMonitorEvidenceBridgeName && agentVersion == claudeMonitorEvidenceBridgeBuild
+	return agentID == claudeAgentID && agentName == claudeMonitorEvidenceBridgeName &&
+		stableClaudeMonitorVersion(agentVersion, verifiedClaudeTerminalBridgeFloor)
 }
 
 func (a *Adapter) settleClaudeMonitorLocked(
@@ -406,7 +535,7 @@ func (a *Adapter) settleClaudeMonitorLocked(
 	markMonitorEnded(payload, string(completion.State))
 	delete(a.activeToolCalls, completion.ToolUseID)
 	a.dropMonitorByToolCallIDLocked(sessionID, completion.ToolUseID)
-	a.forgetPromptHandoffToolLocked(completion.ToolUseID)
+	a.forgetToolCallLineageLocked(completion.ToolUseID)
 	observation := claudeMonitorRunObservation(sessionID, completion, payload)
 	toolStatus, _ := claudeMonitorToolStatus(completion.State)
 	return &claudeMonitorSettlement{
@@ -448,10 +577,7 @@ func claudeMonitorRunObservation(
 	if work == nil {
 		return nil
 	}
-	title := monitorCommandFromPayload(payload)
-	if title == "" {
-		title = monitorToolName
-	}
+	title := monitorTitleFromPayload(payload)
 	observation := &streams.WorkloadRunObservation{
 		SessionID:    sessionID,
 		WorkID:       completion.TaskID,

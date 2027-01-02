@@ -30,9 +30,43 @@ import (
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/secrets"
+	"github.com/kandev/kandev/internal/sysprompt"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
+
+func TestApplyAgentProjectInstructionsAddsCurrentWorkspaceAndRefreshesMetadata(t *testing.T) {
+	req := &LaunchRequest{
+		TaskDescription: sysprompt.InjectAgentProjectInstructions(
+			"Implement the change",
+			sysprompt.AgentProjectInstructions("coordinator", "/old/context", "/old/repo", []string{"/old/repo"}),
+		),
+		Metadata: map[string]interface{}{"task_description": "stale"},
+		ProjectWorkspace: &ProjectWorkspaceAccess{
+			ContextPath:             "/kandev/agent-projects/project/context",
+			Tier:                    "coordinator",
+			RepositoryWorktreePaths: []string{"/tasks/project/api", "/tasks/project/web"},
+		},
+	}
+
+	err := applyAgentProjectInstructions(req, "/tasks/project/api")
+
+	require.NoError(t, err)
+	require.Contains(t, req.TaskDescription, `"/kandev/agent-projects/project/context"`)
+	require.Contains(t, req.TaskDescription, `"/tasks/project/api"`)
+	require.Contains(t, req.TaskDescription, `"/tasks/project/web"`)
+	require.Contains(t, req.TaskDescription, "create_agent_project_worker_kandev")
+	require.Contains(t, req.TaskDescription, "index.md")
+	require.Contains(t, req.TaskDescription, "If index.md is missing")
+	require.Contains(t, req.TaskDescription, "maintain index links and descriptions")
+	require.NotContains(t, req.TaskDescription, "/old/context")
+	require.Equal(t, req.TaskDescription, req.Metadata["task_description"])
+}
+
+func TestApplyAgentProjectInstructionsRequiresAProjectTier(t *testing.T) {
+	req := &LaunchRequest{ProjectWorkspace: &ProjectWorkspaceAccess{ContextPath: "/context"}}
+	require.ErrorContains(t, applyAgentProjectInstructions(req, "/repo"), "agent project tier is unavailable")
+}
 
 // resumeTestAgent is a minimal agent with a BuildCommand that respects the
 // Resume helper (--resume <session_id>) so we can verify buildAgentCommand
@@ -272,6 +306,19 @@ func TestBuildAgentCommand_CLIFlagsAppended(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "copilot --acp", cmds.initial)
 	})
+}
+
+func TestProjectWorkspaceLaunchRequiresSupportedACPAgent(t *testing.T) {
+	req := &LaunchRequest{ProjectWorkspace: &ProjectWorkspaceAccess{ContextPath: "/context"}}
+	if err := validateProjectWorkspaceAgent(req, nil, &cliFlagTestAgent{}); err == nil {
+		t.Fatal("project launch accepted an agent without additional-directory support")
+	}
+	if err := validateProjectWorkspaceAgent(req, nil, agents.NewClaudeACP()); err != nil {
+		t.Fatalf("project launch rejected supported Claude ACP: %v", err)
+	}
+	if err := validateProjectWorkspaceAgent(req, &AgentProfileInfo{CLIPassthrough: true}, agents.NewClaudeACP()); err == nil {
+		t.Fatal("project launch accepted a passthrough profile without ACP root grants")
+	}
 }
 
 func TestBuildAgentCommand_CommandPrefix(t *testing.T) {
@@ -775,99 +822,6 @@ func TestExecutionProfileIDFallsBackToOfficeProfile(t *testing.T) {
 	req.ExecutionProfileID = "profile-2"
 	if got := executionProfileID(req); got != "profile-2" {
 		t.Fatalf("executionProfileID = %q, want profile-2", got)
-	}
-}
-
-func TestConcreteExecutionProfileIgnoresLegacyRouteFlagsAndEnv(t *testing.T) {
-	req := &LaunchRequest{
-		ExecutionProfileID: "claude-profile",
-		Env:                map[string]string{"PROFILE_ENV": "profile"},
-		RouteOverride: &RouteOverride{
-			ExecutionProfileID: "claude-profile",
-			Flags:              []string{"--legacy-route-flag"},
-			Env:                map[string]string{"PROFILE_ENV": "route", "ROUTE_ONLY": "value"},
-		},
-	}
-
-	flags := appendRouteOverrideFlags([]string{"--profile-flag"}, req)
-	if len(flags) != 1 || flags[0] != "--profile-flag" {
-		t.Fatalf("flags = %v, want execution profile flags only", flags)
-	}
-	if err := mergeRouteOverrideEnv(req); err != nil {
-		t.Fatalf("mergeRouteOverrideEnv() error = %v", err)
-	}
-	if req.Env["PROFILE_ENV"] != "profile" {
-		t.Fatalf("PROFILE_ENV = %q, want execution profile value", req.Env["PROFILE_ENV"])
-	}
-	if _, ok := req.Env["ROUTE_ONLY"]; ok {
-		t.Fatalf("legacy route env leaked into concrete execution profile: %v", req.Env)
-	}
-}
-
-func TestLegacyRouteStillAppliesFlagsAndEnv(t *testing.T) {
-	req := &LaunchRequest{
-		Env: map[string]string{"BASE": "value"},
-		RouteOverride: &RouteOverride{
-			Flags: []string{"--legacy-route-flag"},
-			Env:   map[string]string{"ROUTE_ONLY": "value"},
-		},
-	}
-
-	flags := appendRouteOverrideFlags([]string{"--profile-flag"}, req)
-	if len(flags) != 2 || flags[1] != "--legacy-route-flag" {
-		t.Fatalf("flags = %v, want legacy route flag appended", flags)
-	}
-	if err := mergeRouteOverrideEnv(req); err != nil {
-		t.Fatalf("mergeRouteOverrideEnv() error = %v", err)
-	}
-	if req.Env["ROUTE_ONLY"] != "value" {
-		t.Fatalf("legacy route env missing: %v", req.Env)
-	}
-}
-
-func TestLegacyRouteComposesIndexedGitConfig(t *testing.T) {
-	req := &LaunchRequest{
-		Env: map[string]string{
-			"GIT_CONFIG_COUNT":   "1",
-			"GIT_CONFIG_KEY_0":   "core.hooksPath",
-			"GIT_CONFIG_VALUE_0": "/opt/locstat/hooks",
-		},
-		RouteOverride: &RouteOverride{Env: map[string]string{
-			"GIT_CONFIG_COUNT":   "1",
-			"GIT_CONFIG_KEY_0":   gitHubCredentialHelperConfigKey,
-			"GIT_CONFIG_VALUE_0": "!agentctl git-credential",
-		}},
-	}
-
-	if err := mergeRouteOverrideEnv(req); err != nil {
-		t.Fatalf("mergeRouteOverrideEnv() error = %v", err)
-	}
-
-	if got := req.Env["GIT_CONFIG_COUNT"]; got != "2" {
-		t.Fatalf("GIT_CONFIG_COUNT = %q, want 2", got)
-	}
-	if got := req.Env["GIT_CONFIG_KEY_0"]; got != "core.hooksPath" {
-		t.Fatalf("GIT_CONFIG_KEY_0 = %q, want base entry", got)
-	}
-	if got := req.Env["GIT_CONFIG_VALUE_0"]; got != "/opt/locstat/hooks" {
-		t.Fatalf("GIT_CONFIG_VALUE_0 = %q, want base value", got)
-	}
-	if got := req.Env["GIT_CONFIG_KEY_1"]; got != gitHubCredentialHelperConfigKey {
-		t.Fatalf("GIT_CONFIG_KEY_1 = %q, want route entry", got)
-	}
-	if got := req.Env["GIT_CONFIG_VALUE_1"]; got != "!agentctl git-credential" {
-		t.Fatalf("GIT_CONFIG_VALUE_1 = %q, want route value", got)
-	}
-}
-
-func TestLegacyRouteRejectsMalformedIndexedGitConfig(t *testing.T) {
-	req := &LaunchRequest{RouteOverride: &RouteOverride{Env: map[string]string{
-		"GIT_CONFIG_COUNT": "1",
-		"GIT_CONFIG_KEY_0": "core.hooksPath",
-	}}}
-
-	if err := mergeRouteOverrideEnv(req); err == nil {
-		t.Fatal("mergeRouteOverrideEnv() error = nil, want malformed Git config error")
 	}
 }
 
@@ -1450,37 +1404,6 @@ func TestLaunch_UsesPreparedWorkspacePathForWorktree(t *testing.T) {
 		"worktree runtime must receive the path returned by preparation")
 }
 
-func TestLaunch_PublishesPrepareCompletionOnLegacyRouteEnvError(t *testing.T) {
-	log := newTestLogger()
-	eventBus := &MockEventBusWithTracking{}
-	execRegistry := NewExecutorRegistry(log)
-	execRegistry.Register(&MockExecutor{name: executor.NameStandalone})
-	mgr := NewManager(
-		newTestRegistry(), eventBus, execRegistry,
-		&MockCredentialsManager{}, &MockProfileResolver{}, nil,
-		ExecutorFallbackWarn, "", log,
-	)
-	cleanupManagerStopCh(t, mgr)
-
-	_, err := mgr.Launch(context.Background(), &LaunchRequest{
-		TaskID:         "task-route-env-error",
-		SessionID:      "session-route-env-error",
-		AgentProfileID: "profile-1",
-		ExecutorType:   string(models.ExecutorTypeLocal),
-		IsEphemeral:    true,
-		RouteOverride: &RouteOverride{Env: map[string]string{
-			"GIT_CONFIG_COUNT": "1",
-			"GIT_CONFIG_KEY_0": "core.hooksPath",
-		}},
-	})
-	require.ErrorContains(t, err, "compose legacy route environment")
-
-	completed := prepareCompletedPayloads(eventBus)
-	require.Len(t, completed, 1)
-	require.False(t, completed[0].Success)
-	require.Contains(t, completed[0].ErrorMessage, "compose legacy route environment")
-}
-
 func prepareCompletedPayloads(eventBus *MockEventBusWithTracking) []*PrepareCompletedEventPayload {
 	eventBus.mu.Lock()
 	defer eventBus.mu.Unlock()
@@ -1732,7 +1655,7 @@ func TestLaunch_PromotesWorkspaceOnlyExecution(t *testing.T) {
 	require.GreaterOrEqual(t, len(got.AgentArgs), 2, "promotion must populate structured argv")
 	require.Equal(t, []string{"/opt/wrapper dir/wrapper", "--"}, got.LaunchWrapper.Argv,
 		"promotion must preserve the separate wrapper token containing spaces")
-	require.Equal(t, "acp-session-abc", got.ACPSessionID, "ACPSessionID must be carried over from the request")
+	require.Equal(t, "acp-session-abc", got.ACPSessionID(), "ACPSessionID must be carried over from the request")
 	require.True(t, got.isResumedSession, "isResumedSession must be set when PreviousExecutionID is non-empty")
 }
 
@@ -2362,8 +2285,8 @@ func TestLaunch_RollsBackWhenTaskCleanupBeginsDuringRegistration(t *testing.T) {
 	close(reader.release)
 
 	err := <-errCh
-	if err == nil || !strings.Contains(err.Error(), "cleanup is active") {
-		t.Fatalf("Launch error = %v, want active-cleanup validation", err)
+	if !errors.Is(err, ErrTaskCleanupActive) {
+		t.Fatalf("Launch error = %v, want typed active-cleanup validation", err)
 	}
 	if got := backend.stopCount.Load(); got != 1 {
 		t.Fatalf("StopInstance called %d times, want 1", got)
@@ -2578,10 +2501,10 @@ func TestLaunch_PersistsDockerRuntimeSecrets(t *testing.T) {
 		t.Fatalf("Launch returned error: %v", err)
 	}
 
-	if got := mgr.revealRuntimeSecret(context.Background(), execution.MetadataSnapshot(), MetadataKeyAuthTokenSecret); got != "agentctl-token" {
+	if got := mgr.revealRuntimeSecret(context.Background(), buildRunningFromExecution(execution, nil), MetadataKeyAuthTokenSecret); got != "agentctl-token" {
 		t.Fatalf("revealed auth token = %q, want agentctl-token", got)
 	}
-	if got := mgr.revealRuntimeSecret(context.Background(), execution.MetadataSnapshot(), MetadataKeyBootstrapNonceSecret); got != "bootstrap-nonce" {
+	if got := mgr.revealRuntimeSecret(context.Background(), buildRunningFromExecution(execution, nil), MetadataKeyBootstrapNonceSecret); got != "bootstrap-nonce" {
 		t.Fatalf("revealed bootstrap nonce = %q, want bootstrap-nonce", got)
 	}
 }

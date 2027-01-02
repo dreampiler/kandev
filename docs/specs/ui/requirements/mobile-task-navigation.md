@@ -20,7 +20,7 @@ Mobile users need the same task controls as desktop without relying on long pres
 #### Acceptance criteria
 
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.1:** Task action controls are visible and touch-reachable on mobile.
-- **AC-UI-MOBILE-TASK-NAVIGATION-001.2:** Mobile task actions preserve desktop capabilities, including same-workflow **Move to**, cross-workflow **Change workflow...**, linking, pinning, renaming, coloring, archiving, and deleting when those actions are available on desktop.
+- **AC-UI-MOBILE-TASK-NAVIGATION-001.2:** Mobile task actions preserve desktop capabilities, including **Move to** with same-workflow **Workflow step**, cross-workflow **Different workflow...**, and cross-workspace **Different workspace...**, linking, pinning, renaming, coloring, archiving, and deleting when those actions are available on desktop.
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.3:** Context and dropdown action menus below 640px stay within the viewport, use bottom-sheet presentation, contain their own vertical overflow, respect the bottom safe area, and provide touch targets at least 44px high.
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.4:** Mobile Kanban renders one focused workflow and one focused step at a time when the user has several workflows.
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.5:** Workflow is a primary mobile Kanban navigation dimension, not a setting hidden in the secondary display menu. The current workflow and step are always visible together in the board navigation control, including when only one workflow exists.
@@ -31,6 +31,71 @@ Mobile users need the same task controls as desktop without relying on long pres
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.10:** When a user enters or leaves a submenu, the menu hierarchy shall retain one backdrop without adding another darkening or blur layer for each submenu. An enclosing drawer shall retain its own existing backdrop and remain usable after the menu closes.
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.11:** When the root menu closes, its backdrop shall fade with the sheet's exit motion and leave no visible layer afterward. Unmounting or leaving the bottom-sheet viewport range shall remove the backdrop immediately. Outside-tap dismissal, Escape, focus return, action selection, and any existing non-modal interaction shall retain their current behavior. Opening or dismissing the native Sessions row action menu shall perform no session lifecycle, primary-session, deletion, or handoff mutation. A separate explicit menu-item selection shall invoke the existing action for that row exactly once.
 - **AC-UI-MOBILE-TASK-NAVIGATION-001.12:** The backdrop treatment shall apply consistently to task and non-task dropdown/context bottom sheets, including workspace selection, session options, file actions, and topbar overflow. At widths of 640px and above, those menus shall retain their existing anchored presentation without a new menu backdrop.
+
+### REQ-UI-MOBILE-TASK-NAVIGATION-002: Back closes the open overlay
+
+**Intent:** Let the browser Back gesture dismiss what is on screen before it
+leaves the page.
+
+#### Acceptance criteria
+
+- **AC-UI-MOBILE-TASK-NAVIGATION-002.1:** On phone, with the task context
+  drawer, task switcher, navigation menu or task creation dialog open, browser
+  Back (including edge swipe) shall close the topmost one and keep the route.
+- **AC-UI-MOBILE-TASK-NAVIGATION-002.2:** Closing an overlay by any other means,
+  or navigating from inside it, shall leave no extra history step: one Back then
+  goes to the previous page.
+
+### REQ-UI-MOBILE-TASK-NAVIGATION-003: Show the created task on the board
+
+**Intent:** Keep a newly started task visible.
+
+#### Acceptance criteria
+
+- **AC-UI-MOBILE-TASK-NAVIGATION-003.1:** When a task is created from the phone
+  board, auto-focus is enabled and creation does not navigate elsewhere, the
+  board shall show the step that holds the new task, including when the task
+  moves to another step as its agent starts.
+- **AC-UI-MOBILE-TASK-NAVIGATION-003.2:** With auto-focus disabled, or after the
+  user changes step or workflow, the board shall not move on its own.
+
+### REQ-UI-MOBILE-TASK-NAVIGATION-004: Readable state and touch targets
+
+**Intent:** Make task state and controls legible and tappable on phone.
+
+#### Acceptance criteria
+
+- **AC-UI-MOBILE-TASK-NAVIGATION-004.1:** A session waiting for the next message
+  with no pending approval or question shall be labelled "Ready" in the phone
+  session list.
+- **AC-UI-MOBILE-TASK-NAVIGATION-004.2:** When the phone creation dialog disables
+  its primary action, the reason shall be visible as text without hover.
+- **AC-UI-MOBILE-TASK-NAVIGATION-004.3:** The setup log's expand and details
+  controls and the task overview button shall have touch targets of at least
+  44px without drawing larger controls.
+
+### REQ-UI-MOBILE-TASK-NAVIGATION-005: Compact, even phone controls
+
+**Intent:** Keep phone screens calm and consistent while taps stay easy. Sizes
+follow [control sizing](control-sizing.md).
+
+#### Acceptance criteria
+
+- **AC-UI-MOBILE-TASK-NAVIGATION-005.1:** On phone, the permission Approve and Deny actions, the turn card's
+  Open diff action, the session list's New session action and the clarification
+  header and Send actions shall draw faces no taller than 36px inside tap
+  targets of at least 44px. Clarification header icons shall have no resting
+  filled background.
+- **AC-UI-MOBILE-TASK-NAVIGATION-005.2:** The phone board step navigator shall show workflow and step on one
+  line, with the selector and both step arrows drawn at the same 36px height.
+  Long names shall truncate without horizontal page scroll at 320px.
+- **AC-UI-MOBILE-TASK-NAVIGATION-005.3:** The phone board's Select tasks control shall stay visible without a
+  border or fill until selection is active.
+- **AC-UI-MOBILE-TASK-NAVIGATION-005.4:** The phone navigation menu header shall give the workspace name the
+  free width; sidebar customization shall be an icon button with the same
+  accessible name.
+- **AC-UI-MOBILE-TASK-NAVIGATION-005.5:** The phone Changes toolbar shall keep equal space on both sides, and
+  no icon shall touch or cross the screen edge from 320px.
 
 ## Menu backdrop design
 
@@ -53,7 +118,7 @@ Mobile users need the same task controls as desktop without relying on long pres
 ## What
 
 - Task action controls are visible and touch-reachable on mobile.
-- Mobile task actions preserve desktop capabilities, including same-workflow **Move to**, cross-workflow **Change workflow...**, linking, pinning, renaming, coloring, archiving, and deleting when those actions are available on desktop.
+- Mobile task actions preserve desktop capabilities, including **Move to** with same-workflow **Workflow step**, cross-workflow **Different workflow...**, and cross-workspace **Different workspace...**, linking, pinning, renaming, coloring, archiving, and deleting when those actions are available on desktop.
 - Context and dropdown action menus below 640px stay within the viewport, use bottom-sheet presentation, contain their own vertical overflow, respect the bottom safe area, and provide touch targets at least 44px high.
 - Mobile Kanban renders one focused workflow and one focused step at a time when the user has several workflows.
 - Workflow is a primary mobile Kanban navigation dimension, not a setting hidden in the secondary display menu. The current workflow and step are always visible together in the board navigation control, including when only one workflow exists.

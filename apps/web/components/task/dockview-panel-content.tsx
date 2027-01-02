@@ -1,11 +1,13 @@
 "use client";
 
+import { selectSessionTabTitle } from "./session-tab-title";
 import { TaskGraphPanel } from "@/components/task-graph/task-graph-panel";
+import { WorkflowUsagePanel } from "@/components/task/usage/workflow-usage-panel";
 import React, { useCallback, useEffect } from "react";
 import { MRDetailPanelComponent } from "@/components/gitlab/mr-detail-panel";
 import { CanvasHostRoute } from "@/components/settings/canvas-host-route";
 import { ReviewDetailPanelComponent } from "./review-detail-panel";
-import { useAppStore } from "@/components/state-provider";
+import { useAppStore, useAppStoreApi } from "@/components/state-provider";
 import { useFeature } from "@/hooks/domains/features/use-feature";
 import { useSessionChangesCount } from "@/hooks/domains/session/use-session-changes-count";
 import type { ReviewSource } from "@/hooks/domains/session/use-review-sources";
@@ -34,9 +36,15 @@ import { TaskChangesPanel } from "./task-changes-panel";
 import { TaskChatPanel } from "./task-chat-panel";
 import { TaskPlanPanel } from "./task-plan-panel";
 import { TerminalPanel } from "./terminal-panel";
-import { TodosContent } from "./todos-panel-content";
+import { NativeTodosContent } from "./todos-panel-content";
+import { EnvironmentPanel } from "./environment/environment-panel";
+import { TaskEnvironmentSetupSlot } from "./environment-setup/setup-panel";
 import { VscodePanel } from "./vscode-panel";
 import { BackgroundWorkPanel } from "./chat/background-work/background-work-panel";
+import { SubagentDetailPanel } from "./chat/subagents/agent-detail-panel";
+import { AgentsPanel } from "./chat/subagents/agents-panel";
+import { SubscriptionsPanel } from "./subscriptions/subscriptions-panel";
+import { useRemovalChatBlocked } from "./dockview-session-removal-focus";
 import { useTranslation } from "react-i18next";
 
 /** Resolve the chat panel's tab title: the session's agent label when present,
@@ -48,24 +56,13 @@ export function resolveChatPanelTitle(
   return agentLabel || translate("task:panelAgent");
 }
 
-/** Derive the chat session's label (user session name, then profile label)
+/** Derive the chat session's live tab label
  *  and push it as the panel title, re-running on locale changes. */
 function useChatSessionTitle(panelId: string, sessionId: string | null) {
   const { t } = useTranslation();
-  const agentLabel = useAppStore((state) => {
-    if (!sessionId) return null;
-    const session = state.taskSessions.items[sessionId];
-    // User-supplied session name wins over the derived profile label,
-    // matching the session tab title precedence (resolveSessionTabTitle).
-    if (session?.name) return session.name;
-    if (!session?.agent_profile_id) return null;
-    const profile = state.agentProfiles.items.find(
-      (p: { id: string }) => p.id === session.agent_profile_id,
-    );
-    if (!profile) return null;
-    const parts = profile.label.split(" \u2022 ");
-    return parts[1] || parts[0] || profile.label;
-  });
+  const agentLabel = useAppStore((state) =>
+    sessionId ? selectSessionTabTitle(state, sessionId) : null,
+  );
   // `t` is a dependency: a locale switch changes the title with no change to
   // the panel or the label, and without it the tab keeps the old language.
   useEffect(() => {
@@ -84,12 +81,16 @@ function ChatContent({
   params: Record<string, unknown>;
   workspaceId?: string | null;
 }) {
+  const appStore = useAppStoreApi();
+  const api = useDockviewStore((state) => state.api);
+  const blocked = useRemovalChatBlocked(api, appStore, panelId);
   const paramSessionId = params?.sessionId as string | undefined;
   const storeSessionId = useAppStore((state) => state.tasks.activeSessionId);
   const sessionId = paramSessionId ?? storeSessionId;
   const taskId = useAppStore((state) => state.tasks.activeTaskId);
   const isVisible = usePanelActive(panelId);
-  const { openFile } = useFileEditors(isVisible);
+  const detailVisible = isVisible && !blocked;
+  const { openFile } = useFileEditors(detailVisible);
   const addDiffViewerPanel = useDockviewStore((state) => state.addDiffViewerPanel);
   const setSelectedDiff = useDockviewStore((state) => state.setSelectedDiff);
   const isPassthrough = useAppStore((state) =>
@@ -104,29 +105,36 @@ function ChatContent({
     [addDiffViewerPanel, setSelectedDiff],
   );
 
-  if (isPassthrough) {
-    return (
-      <PanelRoot>
-        <PanelBody padding={false} scroll={false}>
-          <PassthroughToolbar sessionId={sessionId} taskId={taskId} />
-        </PanelBody>
-      </PanelRoot>
-    );
-  }
   return (
-    <TaskChatPanel
-      sessionId={sessionId}
-      taskId={sessionId ? taskId : null}
-      workspaceId={workspaceId}
-      statusTaskId={taskId}
-      onOpenFile={openFile}
-      onOpenHistoricalDiff={handleOpenHistoricalDiff}
-      onOpenFileAtLine={openFile}
-      hideSessionsDropdown
-      isVisible={isVisible}
-      detailActive={isVisible}
-      panelId={panelId}
-    />
+    <div className={blocked ? "hidden" : "contents"} aria-hidden={blocked || undefined}>
+      {isPassthrough ? (
+        <PanelRoot>
+          <PanelBody padding={false} scroll={false}>
+            <PassthroughToolbar
+              sessionId={sessionId}
+              taskId={taskId}
+              isVisible={detailVisible}
+              detailActive={detailVisible}
+              panelId={panelId}
+            />
+          </PanelBody>
+        </PanelRoot>
+      ) : (
+        <TaskChatPanel
+          sessionId={sessionId}
+          taskId={sessionId ? taskId : null}
+          workspaceId={workspaceId}
+          statusTaskId={taskId}
+          onOpenFile={openFile}
+          onOpenHistoricalDiff={handleOpenHistoricalDiff}
+          onOpenFileAtLine={openFile}
+          hideSessionsDropdown
+          isVisible={detailVisible}
+          detailActive={detailVisible}
+          panelId={panelId}
+        />
+      )}
+    </div>
   );
 }
 
@@ -249,6 +257,16 @@ function PlanContent() {
   return <TaskPlanPanel taskId={taskId} visible />;
 }
 
+function EnvironmentSetupContent() {
+  const taskId = useAppStore((state) => state.tasks.activeTaskId);
+  return <TaskEnvironmentSetupSlot taskId={taskId} />;
+}
+
+function SubscriptionsContent({ params }: { params: Record<string, unknown> }) {
+  const taskId = useAppStore((state) => state.tasks.activeTaskId);
+  return <SubscriptionsPanel key={String(params.watchingRequest ?? "")} taskId={taskId} />;
+}
+
 function CanvasContent({ params }: { params: Record<string, unknown> }) {
   const enabled = useFeature("canvases");
   if (!enabled) return null;
@@ -301,7 +319,10 @@ const PANEL_RENDERERS: Record<string, PanelRenderer> = {
   browser: (panelId, params) => <BrowserPanel panelId={panelId} params={params} />,
   vscode: (panelId) => <VscodePanel panelId={panelId} />,
   plan: () => <PlanContent />,
-  todos: () => <TodosContent />,
+  todos: () => <NativeTodosContent />,
+  environment: (panelId) => <EnvironmentPanel panelId={panelId} />,
+  "environment-setup": () => <EnvironmentSetupContent />,
+  subscriptions: (_panelId, params) => <SubscriptionsContent params={params} />,
   canvas: (_panelId, params) => <CanvasContent params={params} />,
   "pr-detail": (panelId, params) => (
     <ReviewDetailPanelComponent panelId={panelId} params={params} />
@@ -324,7 +345,10 @@ const PANEL_RENDERERS: Record<string, PanelRenderer> = {
     />
   ),
   "background-work": (panelId, params) => <BackgroundWorkPanel panelId={panelId} params={params} />,
+  subagent: (panelId, params) => <SubagentDetailPanel panelId={panelId} params={params} />,
+  subagents: () => <AgentsPanel />,
   "task-graph": () => <TaskGraphPanel />,
+  "workflow-usage": () => <WorkflowUsagePanel />,
 };
 
 /** Render a dockview panel's portal content by looking up its (alias-resolved)

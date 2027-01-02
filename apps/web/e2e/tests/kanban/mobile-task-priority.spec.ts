@@ -1,3 +1,8 @@
+import {
+  closePhoneTaskCreationOptions,
+  openPhoneTaskCreationOptions,
+  phoneTaskCreationAction,
+} from "../../helpers/create-task-dialog";
 import { test, expect } from "../../fixtures/test-base";
 import { KanbanPage } from "../../pages/kanban-page";
 import { MobileKanbanPage } from "../../pages/mobile-kanban-page";
@@ -33,6 +38,9 @@ test.describe("Mobile kanban — task priority", () => {
       "aria-label",
       "Priority Critical",
     );
+    await expect(card.getByTestId("kanban-card-priority-indicator").locator("svg")).toHaveClass(
+      /tabler-icon-chevrons-up/,
+    );
     const menuTrigger = card.getByRole("button", { name: "More options" });
     const menuTriggerBox = await menuTrigger.boundingBox();
     expect(menuTriggerBox).not.toBeNull();
@@ -44,22 +52,21 @@ test.describe("Mobile kanban — task priority", () => {
     await mobile.mobileFab.click();
     const dialog = testPage.getByTestId("create-task-dialog");
     await expect(dialog).toBeVisible();
-    await dialog.getByTestId("task-create-advanced-settings-trigger").click();
-    await waitForFiniteAnimations(dialog);
-    const select = dialog.getByTestId("task-create-priority-select");
+    const options = await openPhoneTaskCreationOptions(testPage);
+    const select = options.getByTestId("task-create-priority-select");
     await expect(select).toContainText("Medium");
     const selectBox = await select.boundingBox();
     expect(selectBox).not.toBeNull();
     expect(selectBox!.height).toBeGreaterThanOrEqual(44);
-    const priorityInfo = dialog.getByTestId("task-create-priority-setting-info");
+    const priorityInfo = options.getByTestId("task-create-priority-setting-info");
     const priorityInfoBox = await priorityInfo.boundingBox();
     expect(priorityInfoBox).not.toBeNull();
     expect(priorityInfoBox!.width).toBeGreaterThanOrEqual(44);
     expect(priorityInfoBox!.height).toBeGreaterThanOrEqual(44);
     await priorityInfo.tap();
-    await expect(testPage.locator('[data-slot="drawer-description"]')).toContainText(
-      "Priority shows how urgent this task is on the board.",
-    );
+    await expect(
+      testPage.getByText("Priority shows how urgent this task is on the board.", { exact: true }),
+    ).toContainText("Priority shows how urgent this task is on the board.");
     await testPage.keyboard.press("Escape");
     await select.click();
     const listbox = testPage.getByRole("listbox");
@@ -70,12 +77,11 @@ test.describe("Mobile kanban — task priority", () => {
     expect(highOptionBox!.height).toBeGreaterThanOrEqual(44);
     await highOption.click();
     await expect(select).toContainText("High");
+    await closePhoneTaskCreationOptions(options);
     await testPage.getByTestId("task-title-input").fill("Mobile Priority Create Task");
     await testPage.getByTestId("task-description-input").fill("verifies mobile submitted priority");
-    // Below `sm`, the split "start task" button collapses to two full-width
-    // buttons instead of a button+dropdown pair (submit-start-agent-chevron
-    // is `hidden sm:flex`), so the alt action has no separate testid here.
-    await testPage.getByRole("button", { name: "Create only", exact: true }).click();
+    const createOnly = await phoneTaskCreationAction(dialog, "create-only", "click");
+    await createOnly.click();
     await expect(dialog).toHaveCount(0);
 
     const createdCard = kanban.taskCardByTitle("Mobile Priority Create Task");

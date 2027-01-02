@@ -18,7 +18,7 @@ import type { TaskCreateLaunchPreview } from "./task-create-dialog-launch-previe
 import type { PluginComposerSlotProps } from "@/lib/plugins/types";
 
 import { TaskCreateDialogTaskCreatedContext } from "./task-create-dialog-task-created";
-const TOAST_MESSAGE_TEST_ID = "toast-message";
+const ATTACHMENT_ERROR_TEST_ID = "task-attachment-error";
 const LAUNCH_PREVIEW_TOGGLE_TEST_ID = "task-create-launch-preview-toggle";
 const DESCRIPTION_INPUT_TEST_ID = "task-description-input";
 const ORIGINAL_PROMPT = "keep this prompt";
@@ -490,7 +490,7 @@ describe("TaskFormInputs plugin composer action — at-cursor splice", () => {
 });
 
 describe("TaskFormInputs attachment feedback", () => {
-  it("shows one count-limit toast when Strict Mode replays an attachment-limit update", async () => {
+  it("shows one count-limit warning when Strict Mode replays an attachment-limit update", async () => {
     vi.mocked(processFile).mockImplementation(async (file) => ({
       id: file.name,
       data: "",
@@ -515,14 +515,14 @@ describe("TaskFormInputs attachment feedback", () => {
       },
     });
 
-    const warning = await screen.findByTestId(TOAST_MESSAGE_TEST_ID);
+    const warning = await screen.findByTestId(ATTACHMENT_ERROR_TEST_ID);
     expect(warning.textContent).toContain("Attachment limit reached");
     expect(warning.textContent).toContain(`You can attach up to ${MAX_FILES} files.`);
-    expect(screen.getAllByTestId(TOAST_MESSAGE_TEST_ID)).toHaveLength(1);
+    expect(screen.getAllByTestId(ATTACHMENT_ERROR_TEST_ID)).toHaveLength(1);
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it("shows a total-size toast when pasted attachments exceed the aggregate limit", async () => {
+  it("shows a total-size warning when pasted attachments exceed the aggregate limit", async () => {
     vi.mocked(processFile).mockImplementation(async (file) => ({
       id: file.name,
       data: "",
@@ -548,7 +548,7 @@ describe("TaskFormInputs attachment feedback", () => {
       },
     });
 
-    const warning = await screen.findByTestId(TOAST_MESSAGE_TEST_ID);
+    const warning = await screen.findByTestId(ATTACHMENT_ERROR_TEST_ID);
     expect(warning.textContent).toContain("Attachment limit reached");
     expect(warning.textContent).toContain(
       `Attachments can total up to ${formatBytes(MAX_TOTAL_SIZE)}.`,
@@ -568,7 +568,7 @@ describe("TaskFormInputs attachment feedback", () => {
       },
     });
 
-    const warning = await screen.findByTestId(TOAST_MESSAGE_TEST_ID);
+    const warning = await screen.findByTestId(ATTACHMENT_ERROR_TEST_ID);
     expect(warning.textContent).toContain("Attachment is too large");
     expect(warning.textContent).toContain(
       `copied-image.png is ${formatBytes(MAX_FILE_SIZE + 1)}. The maximum file size is ${formatBytes(MAX_FILE_SIZE)}.`,
@@ -589,10 +589,53 @@ describe("TaskFormInputs attachment feedback", () => {
       },
     });
 
-    const warning = await screen.findByTestId(TOAST_MESSAGE_TEST_ID);
+    const warning = await screen.findByTestId(ATTACHMENT_ERROR_TEST_ID);
     expect(warning.textContent).toContain("Pasted image couldn’t be attached");
     expect(warning.textContent).toContain(
       "The browser didn’t provide image data. Save the image, then attach the file instead.",
     );
+  });
+});
+
+describe.each([
+  ["textarea", false],
+  ["reference editor", true],
+])("TaskFormInputs plugin draft commands in the %s", (_name, promptReferencesEnabled) => {
+  const setup = (initial: string) =>
+    renderTaskFormInputs(initial, false, null, promptReferencesEnabled);
+
+  it("runs several commands in one callback and undoes them in order", async () => {
+    const { ref } = setup("");
+    const { composer } = lastPluginSlotProps();
+    const values: Array<string | undefined> = [];
+    await act(async () => {
+      composer.insertText("one");
+      composer.insertLineBreak?.();
+      composer.insertText("two");
+      values.push(ref.current?.getValue());
+      composer.clear?.();
+      values.push(ref.current?.getValue());
+      composer.undo?.();
+      values.push(ref.current?.getValue());
+      composer.undo?.();
+      values.push(ref.current?.getValue());
+    });
+    expect(values).toEqual(["one\ntwo", "", "one\ntwo", "one\n"]);
+
+    await act(async () => {
+      composer.insertText("three");
+    });
+    expect(ref.current?.getValue()).toBe("one\nthree");
+  });
+
+  it("leaves a draft alone once the host replaced it", async () => {
+    const { ref } = setup("draft");
+    const { composer } = lastPluginSlotProps();
+    await act(async () => {
+      composer.clear?.();
+    });
+    await act(async () => ref.current?.setValue(""));
+    expect(composer.undo?.()).toEqual({ status: "nothing" });
+    expect(ref.current?.getValue()).toBe("");
   });
 });

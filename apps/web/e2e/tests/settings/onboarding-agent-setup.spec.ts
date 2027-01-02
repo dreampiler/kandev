@@ -1,3 +1,5 @@
+import type { Locator, Page } from "@playwright/test";
+import type { ListAvailableAgentsResponse } from "@/lib/types/http";
 import { injectLatency } from "../../helpers/causal-waits";
 import { test, expect } from "../../fixtures/test-base";
 import {
@@ -5,31 +7,230 @@ import {
   observeProfileDiscoveryRequests,
 } from "../../helpers/profile-capability-discovery";
 
+const MAX_TAB_STEPS = 80;
+
+/** Presses Tab from the current focus until the target has focus, so the real focus order is tested. */
+async function tabUntilFocused(page: Page, target: Locator) {
+  for (let step = 0; step < MAX_TAB_STEPS; step += 1) {
+    if (await target.evaluate((el) => el === el.ownerDocument.activeElement)) break;
+    await page.keyboard.press("Tab");
+  }
+  await expect(target).toBeFocused();
+}
+
+async function openOnboardingWithAuthRequired(page: Page, error?: string) {
+  await page.route("**/api/v1/agents/available", async (route) => {
+    const response = await route.fetch();
+    const payload = (await response.json()) as ListAvailableAgentsResponse;
+    await route.fulfill({
+      response,
+      json: {
+        ...payload,
+        agents: payload.agents.map((agent) =>
+          agent.name === "mock-agent"
+            ? {
+                ...agent,
+                model_config: {
+                  ...agent.model_config,
+                  supports_dynamic_models: false,
+                  status: "auth_required",
+                  error,
+                },
+              }
+            : agent,
+        ),
+      },
+    });
+  });
+  await page.addInitScript(() => localStorage.removeItem("kandev.onboarding.completed"));
+  await page.goto("/");
+  const dialog = page.getByRole("dialog", { name: "Your agents" });
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  const signIn = dialog.getByTestId("host-setup-sign-in-mock-agent");
+  await expect(signIn).toBeVisible();
+  return signIn;
+}
+
+async function readOnboardingMotion(dialog: Locator) {
+  return dialog.evaluate((node) => {
+    // The responsive close unmounts immediately. Probe the compiled closed
+    // styles without waiting for animation events.
+    const closed = node.cloneNode(false) as HTMLElement;
+    closed.removeAttribute("id");
+    closed.setAttribute("aria-hidden", "true");
+    closed.dataset.state = "closed";
+    closed.style.visibility = "hidden";
+    node.after(closed);
+    try {
+      const enter = getComputedStyle(node);
+      const exit = getComputedStyle(closed);
+      return {
+        enterAnimation: enter.animationName,
+        enterOpacity: enter.getPropertyValue("--tw-enter-opacity").trim(),
+        enterScale: Number(enter.getPropertyValue("--tw-enter-scale")),
+        exitAnimation: exit.animationName,
+        exitOpacity: exit.getPropertyValue("--tw-exit-opacity").trim(),
+        exitScale: Number(exit.getPropertyValue("--tw-exit-scale")),
+      };
+    } finally {
+      closed.remove();
+    }
+  });
+}
+
+function unavailable(agents: object[]) {
+  return agents.map((agent) => ({ ...agent, available: false }));
+}
+
+/** Rewrites availability broadcasts in a newline-batched gateway message. */
+function withNothingInstalled(message: string): string {
+  return message
+    .split("\n")
+    .map((frame) => {
+      if (!frame.includes('"agent.available.updated"')) return frame;
+      const event = JSON.parse(frame) as { payload: { agents: object[] } };
+      event.payload.agents = unavailable(event.payload.agents);
+      return JSON.stringify(event);
+    })
+    .join("\n");
+}
+
 test.describe("Onboarding agent setup", () => {
+  for (const reducedMotion of ["no-preference", "reduce"] as const) {
+    // @covers AC-UI-FIRST-RUN-DIALOG-002.1, AC-UI-FIRST-RUN-DIALOG-002.2
+    test(`respects motion preferences in the first-run tour (${reducedMotion})`, async ({
+      testPage,
+      prCapture,
+    }) => {
+      await testPage.emulateMedia({ reducedMotion });
+      const viewport = { width: 1280, height: 900 };
+      await testPage.setViewportSize(viewport);
+      await testPage.addInitScript(() => localStorage.removeItem("kandev.onboarding.completed"));
+      await testPage.goto("/");
+
+      const dialog = testPage.getByRole("dialog", { name: "Your agents" });
+      await expect(dialog).toBeVisible();
+      const scale = reducedMotion === "reduce" ? 1 : 0.95;
+      expect(await readOnboardingMotion(dialog)).toEqual({
+        enterAnimation: "enter",
+        enterOpacity: "0",
+        enterScale: scale,
+        exitAnimation: "exit",
+        exitOpacity: "0",
+        exitScale: scale,
+      });
+
+      const stepDot = dialog.getByTestId("onboarding-step-dot").first();
+      const agent = dialog.getByRole("button", { name: /^Mock Mock Fast\b/ });
+      const chevron = agent.getByTestId("onboarding-agent-chevron");
+      if (reducedMotion === "reduce") {
+        await expect(stepDot).toHaveCSS("transition-duration", "0s");
+        await expect(chevron).toHaveCSS("transition-duration", "0s");
+        await prCapture.screenshot("first-run-reduced-motion-desktop");
+      } else {
+        await expect(stepDot).toHaveCSS("transition-property", "width, background-color");
+        await expect(chevron).toHaveCSS("transition-property", /\brotate\b/);
+      }
+
+      await agent.click();
+      await expect(agent).toHaveAttribute("aria-expanded", "true");
+      await dialog.getByRole("button", { name: "Next", exact: true }).click();
+      await expect(testPage.getByRole("dialog", { name: "Executors" })).toBeVisible();
+      await testPage.getByRole("button", { name: "Back", exact: true }).click();
+      await expect(dialog).toBeVisible();
+      await testPage.setViewportSize({ ...viewport, width: 767 });
+      await expect(dialog).toHaveCount(0);
+      await expect(testPage.getByTestId("mobile-kanban-layout")).toBeVisible();
+
+      await testPage.setViewportSize(viewport);
+      await dialog.getByRole("button", { name: "Skip", exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+    });
+  }
+
+  test("opens the install catalog from a first run with no installed agents", async ({
+    testPage,
+    prCapture,
+  }) => {
+    await testPage.route("**/api/v1/agents/available", async (route) => {
+      try {
+        const requestHeaders = route.request().headers();
+        const response = await fetch(route.request().url(), {
+          headers: {
+            ...(requestHeaders.accept ? { accept: requestHeaders.accept } : {}),
+            ...(requestHeaders.cookie ? { cookie: requestHeaders.cookie } : {}),
+          },
+        });
+        const payload = (await response.json()) as { agents: object[] };
+        await route.fulfill({
+          status: response.status,
+          contentType: "application/json",
+          json: {
+            ...payload,
+            agents: unavailable(payload.agents),
+          },
+        });
+      } catch {
+        await route.abort().catch(() => {});
+      }
+    });
+    // A probe broadcast carries the real catalog, so it must report nothing installed too.
+    await testPage.routeWebSocket(/\/ws$/, (socket) => {
+      socket.connectToServer().onMessage((message) => {
+        socket.send(typeof message === "string" ? withNothingInstalled(message) : message);
+      });
+    });
+    await testPage.addInitScript(() => localStorage.removeItem("kandev.onboarding.completed"));
+    await testPage.goto("/");
+    const dialog = testPage.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: "Your agents" })).toBeVisible();
+    const install = dialog.getByRole("link", { name: "Install agents" });
+    await expect(install).toBeInViewport();
+    await prCapture.screenshot("empty-agent-step");
+    await install.click();
+    await expect(testPage.getByRole("heading", { name: "Browse available agents" })).toBeVisible();
+    await expect(testPage.getByTestId("install-button-mock-agent")).toBeEnabled();
+    await expect(dialog).toHaveCount(0);
+    expect(
+      await testPage.evaluate(() => localStorage.getItem("kandev.onboarding.completed")),
+    ).toBeNull();
+  });
+
   // @covers AC-AGENTS-FIRST-RUN-SETUP-001.5
   test("bounds a long agent catalog on tall and short viewports while navigation stays fixed", async ({
     testPage,
   }) => {
     await testPage.setViewportSize({ width: 1280, height: 1200 });
     await testPage.route("**/api/v1/agents/available", async (route) => {
-      const response = await route.fetch();
-      const payload = await response.json();
-      const mock = payload.agents.find((agent: { name: string }) => agent.name === "mock-agent");
-      expect(mock).toBeTruthy();
-      await route.fulfill({
-        response,
-        json: {
-          ...payload,
-          agents: [
-            mock,
-            ...Array.from({ length: 20 }, (_, i) => ({
-              ...mock,
-              name: `catalog-agent-${i}`,
-              display_name: `Catalog agent ${i + 1}`,
-            })),
-          ],
-        },
-      });
+      try {
+        const requestHeaders = route.request().headers();
+        const response = await fetch(route.request().url(), {
+          headers: {
+            ...(requestHeaders.accept ? { accept: requestHeaders.accept } : {}),
+            ...(requestHeaders.cookie ? { cookie: requestHeaders.cookie } : {}),
+          },
+        });
+        const payload = (await response.json()) as { agents: { name: string }[] };
+        const mock = payload.agents.find((agent: { name: string }) => agent.name === "mock-agent");
+        expect(mock).toBeTruthy();
+        await route.fulfill({
+          status: response.status,
+          contentType: "application/json",
+          json: {
+            ...payload,
+            agents: [
+              mock,
+              ...Array.from({ length: 20 }, (_, i) => ({
+                ...mock,
+                name: `catalog-agent-${i}`,
+                display_name: `Catalog agent ${i + 1}`,
+              })),
+            ],
+          },
+        });
+      } catch {
+        await route.abort().catch(() => {});
+      }
     });
     await testPage.addInitScript(() => localStorage.removeItem("kandev.onboarding.completed"));
     await testPage.goto("/");
@@ -37,7 +238,7 @@ test.describe("Onboarding agent setup", () => {
     await expect(dialog.getByRole("button", { name: /Catalog agent 20/ })).toHaveCount(1);
     await expect.poll(async () => (await dialog.boundingBox())?.height).toBeLessThanOrEqual(720);
     const body = dialog.getByTestId("onboarding-agent-body");
-    const heading = dialog.getByRole("heading", { name: "AI Agents" });
+    const heading = dialog.getByRole("heading", { name: "Your agents" });
     const next = dialog.getByRole("button", { name: "Next" });
     const before = { heading: await heading.boundingBox(), next: await next.boundingBox() };
     expect(await body.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
@@ -75,7 +276,9 @@ test.describe("Onboarding agent setup", () => {
     try {
       await testPage.addInitScript(() => localStorage.removeItem("kandev.onboarding.completed"));
       await testPage.goto("/");
-      const trigger = testPage.getByRole("button", { name: /^Mock / });
+      const trigger = testPage.getByRole("button").filter({
+        has: testPage.getByText("Mock", { exact: true }),
+      });
       await trigger.click();
       const selector = testPage.getByRole("button", { name: "Profile start model settings" });
       await expect(testPage.getByTestId("model-config-resolution-loading")).toBeHidden();
@@ -147,6 +350,8 @@ test.describe("Onboarding agent setup", () => {
       );
       await testPage.getByRole("option", { name: "Mock Smart", exact: true }).click();
       await expect(testPage.getByTestId("model-config-resolution-loading")).toBeVisible();
+      await expect(selector).toHaveAttribute("aria-busy", "true");
+      await expect(selector).toHaveAttribute("data-loading", "true");
       const next = testPage.getByRole("button", { name: "Next" });
       await expect(next).toBeDisabled();
       await expect(testPage.getByRole("button", { name: "Skip" })).toBeEnabled();
@@ -236,7 +441,7 @@ test.describe("Onboarding agent setup", () => {
       await testPage.goto("/");
       const dialog = testPage.getByRole("dialog");
       await expect(dialog).toBeVisible({ timeout: 15_000 });
-      await expect(testPage.getByRole("heading", { name: "AI Agents" })).toBeVisible();
+      await expect(testPage.getByRole("heading", { name: "Your agents" })).toBeVisible();
 
       // Expand mock agent
       const mockRowTrigger = testPage.getByRole("button", { name: /^Mock / });
@@ -345,5 +550,56 @@ test.describe("Onboarding agent setup", () => {
         cli_passthrough: profile.cliPassthrough,
       });
     }
+  });
+
+  test("shows one Sign in button for a signed-out agent with its detail on hover and focus", async ({
+    testPage,
+  }) => {
+    const signIn = await openOnboardingWithAuthRequired(testPage);
+    const dialog = testPage.getByRole("dialog", { name: "Your agents" });
+    await expect(dialog.getByRole("heading", { name: "Sign in to use" })).toBeVisible();
+    await expect(signIn).toHaveAccessibleName("Sign in: Mock");
+    await expect(signIn).toHaveText("Sign in");
+    const group = dialog.getByTestId("onboarding-agent-group-mock-agent");
+    await expect(group).toHaveAttribute("data-readiness-group", "sign-in");
+    await expect(group.getByTestId("onboarding-agent-setup-fields")).toHaveCount(0);
+    await expect(group.getByTestId("onboarding-agent-chevron")).toHaveCount(0);
+    await expect(dialog.getByText("No auth", { exact: true })).toHaveCount(0);
+
+    const detailId = await signIn.getAttribute("aria-describedby");
+    expect(detailId).toBeTruthy();
+    await expect(testPage.locator(`[id="${detailId}"]`)).toHaveText("Authentication required");
+    await signIn.hover();
+    await expect(testPage.getByRole("tooltip")).toHaveText("Authentication required");
+    await testPage.getByRole("heading", { name: "Your agents" }).hover();
+    await expect(testPage.getByRole("tooltip")).toBeHidden();
+    await tabUntilFocused(testPage, signIn);
+    await expect(testPage.getByRole("tooltip")).toHaveText("Authentication required");
+  });
+
+  test("shows provider error detail on the Sign in button tooltip and description", async ({
+    testPage,
+  }) => {
+    const error = "Sign in to the Mock agent.";
+    const signIn = await openOnboardingWithAuthRequired(testPage, error);
+    const detailId = await signIn.getAttribute("aria-describedby");
+    expect(detailId).toBeTruthy();
+    await expect(testPage.locator(`[id="${detailId}"]`)).toHaveText(error);
+    await signIn.hover();
+    await expect(testPage.getByRole("tooltip")).toHaveText(error);
+  });
+
+  test("does not expand a signed-out row on a touch tap", async ({ tabletTestPage }) => {
+    const error = "Sign in to the Mock agent to continue setup.";
+    const signIn = await openOnboardingWithAuthRequired(tabletTestPage, error);
+    const dialog = tabletTestPage.getByRole("dialog", { name: "Your agents" });
+    const group = dialog.getByTestId("onboarding-agent-group-mock-agent");
+    expect((await signIn.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await group.tap({ position: { x: 24, y: 20 } });
+    await expect(group).toHaveAttribute("data-readiness-group", "sign-in");
+    await expect(group.getByTestId("onboarding-agent-setup-fields")).toHaveCount(0);
+    await expect(group.getByTestId("onboarding-agent-chevron")).toHaveCount(0);
+    const detailId = await signIn.getAttribute("aria-describedby");
+    await expect(tabletTestPage.locator(`[id="${detailId}"]`)).toHaveText(error);
   });
 });

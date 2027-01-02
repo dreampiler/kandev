@@ -13,7 +13,7 @@ first subprocess before opening a fresh ACP v1 connection. See the
 
 The `acp` transport is split by concern across `adapter_*.go` files: `adapter.go` (core/lifecycle), `adapter_session.go` (initialize/new/load/resume/close), `adapter_prompt.go` (prompt/cancel), `adapter_updates.go` (`session/update` notification fan-out), `adapter_tools.go` (`convertToolCallUpdate` / `convertToolCallResultUpdate` -> normalized payloads), `adapter_permissions.go`, and `adapter_helpers.go`. Agent-specific ACP extensions use the package-private `acpDialect` function table in `dialect.go`; keep observed wire translation in `dialect_<agent>.go`. Dialect hooks return normalized data or request descriptions and never receive `*Adapter` or execute RPCs. Shared capability normalization used by both live sessions and utility probes belongs in `internal/agentctl/acpcompat/`. Tool-call conversion lives in `adapter_tools.go`, not `adapter.go`. See ADR-0043. Session lifecycle transitions are serialized: `NewSession`, `LoadSession`, and `ResetSession` (`session/new` plus the `closeSupersededSessionLocked` cleanup) each run under `Adapter.sessionTransitionMu`, because agentctl dispatches WS requests to the adapter without serialization; any new path that writes `a.sessionID` must hold that mutex for the whole transition, not just the write.
 
-**Prompt handoff and steering are negotiated, not named.** Both the foreground-idle handoff (ADR-0049) and mid-turn steering (ADR-2026-08-04) gate on the agent's `initialize` advertisement `agentCapabilities._meta.claudeCode.promptQueueing`, read once in `prompt_queueing.go` and cached on the adapter — never on `agentID`. A steer transfers the existing prompt-gate token to a human successor while the predecessor `session/prompt` is still open (`adapter_prompt_cancel.go: handOffTurnLocked`), reusing the generation-keyed completion attribution and background-work protection built for handoff. Steering is exposed via the optional `adapter.SteerablePrompter` interface (`PromptSteer` / `SupportsSteering`), so non-steering transports need no change. Delivery is opportunistic: the advertisement asserts the agent accepts a concurrent prompt, not that it folds it — both outcomes must be correct.
+**Prompt handoff and steering are withdrawn.** The foreground-idle handoff (ADR-0049) and mid-turn steering (ADR-2026-08-04) experiments are retired. The adapter has no steering interface or concurrent prompt forwarding. It still reads the agent's `initialize` advertisement `agentCapabilities._meta.claudeCode.promptQueueing` in `prompt_queueing.go` for capability reporting, but it grants no concurrent admission, and the agentctl prompt route always uses the ordinary serialized `Prompt` path. Shared prompt-gate, generation fencing, cancellation and background accounting remain. `supports_steering` stays optional and false for legacy clients.
 
 ### Grok ACP dialect (`dialect_grok.go`)
 
@@ -29,3 +29,17 @@ Grok exposes some model, config, and usage surfaces through implementation-speci
 | Prompt `_meta.usage` | input/output/cache/total plus `reasoningTokens` as `PromptUsage.ThoughtTokens`; sibling flat fields are not whole-turn totals |
 
 Grok ACP currently exposes neither per-turn cost nor subscription quota/reset values. Do not estimate them or treat the optional subscription tier label as usage data.
+
+## Provider-neutral ACP fixes
+
+Fix ACP behavior at the protocol level, for the protocol version that carries
+it (`acp` is v1, `acpv2` is v2). Do not branch on agent ID when the wire data
+can drive the behavior.
+
+- Before fixing, check how each agent on that transport sends the same data.
+- Branch on an agent only for a wire shape or behavior observed in that agent
+  alone. Keep it in a dialect or a narrow helper, and note what was observed.
+- Test the shared path with more than one agent, including an unknown one.
+- State which protocol versions and transports the fix does not cover.
+- Agent releases change often. Do not pin agent versions to special-case a fix;
+  the fix must keep working after an update.

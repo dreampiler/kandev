@@ -601,27 +601,6 @@ func TestExecutionProfileIDPrefersExplicitExecutionProfile(t *testing.T) {
 	}), "a concrete execution profile wins over the Office identity")
 }
 
-func TestApplyRouteOverrideToProfileReplacesOnlyExplicitValues(t *testing.T) {
-	profile := &AgentProfileInfo{AgentName: "claude-acp", Model: "sonnet", Mode: "default"}
-
-	applyRouteOverrideToProfile(profile, &LaunchRequest{RouteOverride: &RouteOverride{Model: "opus"}})
-
-	require.Equal(t, "claude-acp", profile.AgentName, "an empty ProviderID must not clear the profile agent")
-	require.Equal(t, "opus", profile.Model)
-	require.Empty(t, profile.Mode, "routing owns the mode, so it is applied unconditionally")
-}
-
-func TestApplyRouteOverrideToProfileNilInputs(t *testing.T) {
-	profile := &AgentProfileInfo{AgentName: "claude-acp", Mode: "plan"}
-
-	applyRouteOverrideToProfile(nil, &LaunchRequest{RouteOverride: &RouteOverride{ProviderID: "codex"}})
-	applyRouteOverrideToProfile(profile, nil)
-	applyRouteOverrideToProfile(profile, &LaunchRequest{})
-
-	require.Equal(t, "claude-acp", profile.AgentName)
-	require.Equal(t, "plan", profile.Mode, "no override means no mutation at all")
-}
-
 func TestRuntimeEnvFromMetadataAcceptsBothShapes(t *testing.T) {
 	require.Empty(t, runtimeEnvFromMetadata(nil))
 	require.Empty(t, runtimeEnvFromMetadata(map[string]interface{}{}))
@@ -699,6 +678,24 @@ func TestGetTaskDescriptionFromMetadataDoesNotReplayInitialPromptOnResume(t *tes
 
 	require.Empty(t, getTaskDescriptionFromMetadata(exec),
 		"a resumed execution must wait for its caller's prompt instead of replaying the original launch prompt")
+}
+
+func TestResumedOfficeWakeDeliversCurrentPromptOnce(t *testing.T) {
+	req := &LaunchRequest{CausingRunID: "new-run", PreviousExecutionID: "previous", TaskDescription: "follow-up"}
+	exec := &AgentExecution{isResumedSession: true}
+	exec.setMetadataValue("task_description", "old prompt")
+	exec.officeWakePrompt.Store(req.resumedOfficeWakePrompt())
+	previous := exec.officeWakePrompt.Load()
+	require.Equal(t, "follow-up", exec.acpStartupPrompt())
+	require.Equal(t, "follow-up", exec.acpStartupPrompt(), "failed startup retains the wake")
+	exec.officeWakePrompt.Store(req.resumedOfficeWakePrompt())
+	exec.officeWakePrompt.CompareAndSwap(previous, nil)
+	require.Equal(t, "follow-up", exec.acpStartupPrompt(), "an old callback cannot clear the new wake")
+	exec.officeWakePrompt.CompareAndSwap(exec.officeWakePrompt.Load(), nil)
+	require.Empty(t, exec.acpStartupPrompt())
+	req.CausingRunID = ""
+	exec.officeWakePrompt.Store(req.resumedOfficeWakePrompt())
+	require.Nil(t, exec.officeWakePrompt.Load())
 }
 
 func TestPrepareProgressRecorderMergeFillsOnlyBlankSlots(t *testing.T) {

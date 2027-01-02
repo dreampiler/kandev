@@ -1,3 +1,4 @@
+import { switchMobileTaskView } from "../helpers/mobile-task-views";
 import { expect, test } from "../fixtures/test-base";
 import type { SeedData } from "../fixtures/test-base";
 import type { Page } from "@playwright/test";
@@ -149,7 +150,7 @@ test.describe("touch panel toolbars", () => {
     const warning = changes.getByTestId("header-remote-contribution-warning");
     await expect(warning).toBeVisible();
     const review = changes.getByRole("button", { name: "Review", exact: true });
-    const overflow = changes.getByTestId("panel-header-overflow");
+    const overflow = changes.getByTestId("changes-view-settings");
     for (const control of [review, warning, overflow]) {
       await expect
         .poll(() =>
@@ -181,15 +182,15 @@ test.describe("touch panel toolbars", () => {
     await createToolbarTask(testPage, apiClient, seedData, "Phone Changes overflow");
     const git = new GitHelper(seedData.repositoryPath, makeGitEnv(backend.tmpDir));
     git.createFile("phone-toolbar-actions.ts", "export const phoneToolbarActions = true;\n");
-    await testPage
-      .getByRole("navigation")
-      .getByRole("button", { name: /Changes$/ })
-      .tap();
+    await switchMobileTaskView(testPage, /Changes$/);
     const changes = testPage.getByTestId("mobile-changes-panel");
     const diff = changes.getByRole("button", { name: "Diff", exact: true });
-    const overflow = changes.getByTestId("panel-header-overflow");
+    const overflow = changes.getByTestId("changes-view-settings");
     await expect(diff).toBeVisible({ timeout: 15_000 });
-    await expect(overflow).toHaveCount(0);
+    await expect(changes.getByTestId("changes-panel-toolbar")).not.toHaveAttribute(
+      "data-panel-overflow",
+      "true",
+    );
     await expect(changes.getByRole("button", { name: "Review", exact: true })).toBeVisible();
     await expect(changes.getByTestId("changes-request-walkthrough")).toBeVisible();
     await prCapture.screenshot("changes-inline-actions", {
@@ -226,7 +227,7 @@ test.describe("touch panel toolbars", () => {
     await testPage.context().grantPermissions(["clipboard-read", "clipboard-write"]);
 
     await createToolbarTask(testPage, apiClient, seedData, "Phone copy path icon alignment");
-    await testPage.getByRole("button", { name: "Files", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Files");
     await expect(testPage.getByTestId("file-tree-scroll")).toBeVisible();
 
     const filesPanel = testPage.getByTestId("files-panel");
@@ -267,7 +268,7 @@ test.describe("touch panel toolbars", () => {
     expect(await testPage.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
 
     const session = await createToolbarTask(testPage, apiClient, seedData, "Panel toolbar phone");
-    await testPage.getByRole("button", { name: "Files", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Files");
     await expect(testPage.getByTestId("file-tree-scroll")).toBeVisible();
     await expectTouchHeaders(testPage, "390px Files");
     await expectTouchControls(testPage, "390px Files");
@@ -277,13 +278,13 @@ test.describe("touch panel toolbars", () => {
     expect((await searchButton.boundingBox())?.height).toBeGreaterThanOrEqual(44);
     await expectNoOverflow(testPage, "390px Files");
 
-    await testPage.getByRole("button", { name: /Changes/ }).tap();
+    await switchMobileTaskView(testPage, /Changes$/);
     await expect(testPage.getByTestId("mobile-changes-panel")).toBeVisible();
     await expectTouchHeaders(testPage, "390px Changes");
     await expectTouchControls(testPage, "390px Changes");
     await expectNoOverflow(testPage, "390px Changes");
 
-    await testPage.getByRole("button", { name: "Chat", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Chat");
     await expect(session.activeChat()).toBeVisible();
   });
 
@@ -296,7 +297,7 @@ test.describe("touch panel toolbars", () => {
     await testPage.setViewportSize({ width: 767, height: 900 });
     await createToolbarTask(testPage, apiClient, seedData, "Panel toolbar coarse boundaries");
     await expect(testPage.getByTestId("mobile-task-layout")).toBeVisible();
-    await testPage.getByRole("button", { name: "Files", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Files");
     await expect(testPage.getByTestId("file-tree-scroll")).toBeVisible();
     await expectTouchHeaders(testPage, "767px Files");
     await expectTouchControls(testPage, "767px Files");

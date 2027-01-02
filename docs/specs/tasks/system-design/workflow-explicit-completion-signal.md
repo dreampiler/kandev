@@ -19,7 +19,7 @@ orders record validation. Existing diagnostics and advancement policy remain.
 
 | Requirement | Design sections |
 | --- | --- |
-| REQ-TASKS-WORKFLOW-EXPLICIT-COMPLETION-SIGNAL-001 | Applicability response; Durable output-turn attribution |
+| REQ-TASKS-WORKFLOW-EXPLICIT-COMPLETION-SIGNAL-001 | Applicability response, durable output-turn attribution, and asynchronous ACP turn settlement |
 | REQ-TASKS-WORKFLOW-EXPLICIT-COMPLETION-SIGNAL-003 | Diagnostic response; Entry-bound completion; Verification |
 
 ## Applicability response (`advances`/`note`)
@@ -283,6 +283,57 @@ changes tool visibility, creates a user message, or moves a task to recover.
 self-wake completion and fresh-turn recovery for older/unattributed turns or
 revisited steps. No new UI or screenshots are required.
 
+## Asynchronous ACP turn settlement
+
+AC-001.6 uses the [native ACP readiness boundary](../../platform/system-design/session-recovery-convergence.md#native-async-turn-ownership).
+The adapter emits `async_turn_idle` when a native output turn ends. Lifecycle
+identifies that event as a live asynchronous completion in `agent.ready`.
+It carries the existing stream, session incarnation, harness generation, and
+sequence. This classification requires zero prompt generation and an empty
+submission ID. Dispatched prompts use the submission-bound workflow effect.
+
+`handleAgentReady` captures the active turn before it contends for the
+per-session guard. It rechecks the turn and prompt reservation under that
+guard. The asynchronous path requires a canonical output turn from the
+terminal's session, incarnation, generation, and stream. Its first output
+sequence must precede the terminal sequence. An earlier terminal for that
+stream cannot close or complete a successor turn.
+
+After `completeTurnForTaskSessionCheckedOwned` closes the captured turn, the
+readiness handler applies its existing precedence for deferred moves,
+clarifications, and queued input. At the workflow decision point, it reads
+the current task entry and pending signal. The immediate reconciliation
+requires all of the following:
+
+- The task belongs to a signal-gated Kanban step. The session belongs to that
+  task. The captured turn is the session's latest turn and is closed.
+- The turn's immutable step and entry match the task's current entry. The
+  pending agent signal identifies the same turn, step, and entry.
+- The existing readiness, cancellation, and workflow eligibility checks pass.
+
+Evaluate the exact signal through the existing turn-completion engine and
+signal guard. Carry the expected signal ID and entry through evaluation and
+commit. The asynchronous terminal authorizes evaluation through the
+closed turn. The pending signal authorizes the move. This path uses the
+existing signal receipt and task transition ledger as its durable proof.
+The guard carries the closed turn ID for this path and checks it against the
+latest turn under the existing task lock at commit. This check also protects
+against native output projection during evaluation. Turn creation and the
+move use the same task boundary and lock order.
+
+The move transaction compares the entry and signal ID, and records the
+matching receipt. The winning transition or destination queue admission
+controls entry dispatch through the existing workflow lifecycle. A replay,
+later turn, or new entry gives the old terminal no authority to alter a
+successor signal or dispatch its entry actions.
+
+If the terminal or signal evidence is unavailable, the normal readiness and
+signal recovery paths own settlement. The pending signal stays available to
+the subscriber or watchdog under its own eligibility rules. Journal-less or
+legacy terminals without a delivery stream ID and sequence deliberately do not
+take the immediate path. Office stall handling and the general reconciliation
+rules for earlier accepted signals remain governed by their existing contracts.
+
 ## Verification
 
 Handler tests use the SQLite-backed existing fixtures. They reproduce Review to
@@ -313,3 +364,102 @@ compares it with the compiled `on_turn_complete` actions.
 - [Applicability response package](../../../plans/office-assignment-step-eligibility/plan.md)
 
 - [Fallback output-turn repair package](../../../plans/agent-delivery-turn-step-stamp/plan.md)
+- [Asynchronous workflow completion fix plan](../../../plans/async-workflow-step-completion/plan.md)
+
+## Effective completion guidance
+
+REQ-TASKS-WORKFLOW-EXPLICIT-COMPLETION-SIGNAL-001 .7 through .10 governs guidance.
+Keep .3 and resolveStepCompletionAdvances configuration-only for compatibility.
+AdvancesOnTurnComplete alone cannot prove reachability. Preserve explicit
+call validation, receipts, clarification and cancellation guards, independent
+completion effects and the existing step ownership checks.
+
+### Separate work from progression
+
+In `sysprompt.CompletionContext`, put the scope before the mode switch so
+the owner signal return and unavailable fallback both receive it. For example,
+"Follow the user's request regardless of the current step. This guidance
+replaces earlier generated workflow progression rules only." Keep step names
+as context. For manual Analysis, append "Manual progression. The user controls
+step changes. Do not call step_complete_kandev." Omit instructions to answer
+and wait. An implementation request can proceed in Analysis without moving
+the task. Doing that work alone does not satisfy a signal gate.
+
+### Resolve before rendering
+
+Use one model decision for prompt generation and signal-dependent waiting for
+a move. Evaluate the engine's ordered candidates against the same workflow
+revision. Skip approval-only moves for automatic selection, preserve guarded
+fallthrough and stop at an unguarded blocking self-target. Resolve next and
+previous by workflow order and explicit IDs within that workflow. Missing
+neighbors at either edge, deleted targets and self-moves cannot advance.
+Never scan past an action the engine would select and stop on. With several
+valid guarded alternatives, omit a unique destination unless proven. Distinguish
+an absent edge from a failed lookup. The latter withholds the directive and
+reports unavailable policy without guessing. No change to transition execution.
+
+- Reachable turn-completion move with the flag set means explicit signal.
+  Without it, report automatic evaluation. Describe configured PR state, CI,
+  thread and human approval requirements in either case. A signal requests
+  evaluation and never overrides a condition. With no reachable move, a
+  signal-gated `disable_plan_mode` action still waits for an explicit signal;
+  direct only the verified owner to signal and do not imply task advancement.
+  Conditions, approval-only moves and event-driven actions alone never request
+  a signal. Retain their independent validation and errors.
+- If only event-driven movement remains, identify the trigger (including PR,
+  approval or child completion) and say to withhold the signal. For mixed
+  policies mention those events separately from turn completion.
+- Otherwise use final for a confirmed IsFinalStep with no onward action,
+  including a dangling last-step next move. Use manual elsewhere, including
+  a first-step previous move with no alternative. Final position does not
+  declare task success. The user controls manual movement.
+- Before directing a signal, apply the same route, session, entry, owner epoch
+  and invocation checks as stepCompletionOwnerMessage through a shared read-only
+  helper. Preserve the existing unassigned-step rules. A known mismatch says
+  "Another session owns this step. Do not signal completion." During Review
+  the implementer may repair and reply, while only the reviewer receives
+  completion instructions. An unverified required route says ownership is
+  unavailable and withholds the signal. Never manufacture a route or change
+  owners. The handler rechecks authority at call time.
+
+### Dispatch boundary
+
+Move generated completion guidance out of the first-turn-only branches in
+message_handlers.go and injectAutoStartRuntimeContext. Keep the remaining
+full context for existing startup/reset cases and conditional tool discovery
+for stable Task and Office registration. Inject a short policy-only block into
+the outbound copy at lifecycle.SessionManager.callAgentctlPrompt after resume
+composition, on_turn_start transitions and admission. Direct, queued, peer,
+resumed and automatic prompts converge via dispatchPrompt. The separate
+dispatchSteerLocked path calls the same sender with the live generation.
+Leave passthrough stdin, config and external modes unchanged. Preserve slash
+commands verbatim on ordinary sends and steering. A command does not consume
+pending resume context. Include the generated prefix in the outbound text for
+older executors. Identify it separately on the authenticated agent.prompt
+request so current helpers omit exactly that prefix from submission identity.
+Keep user text, attachments and steer intent in the hash. Signal-gated
+`disable_plan_mode` cleanup still waits, even without a reachable move, so the
+verified owner needs a signal instruction that does not claim advancement.
+
+Supply an orchestrator-owned resolver through the lifecycle wiring. Capture
+the bound entry, generation, submission and session after admission. Prepare
+the immutable policy before taking the steer lifecycle lock, then verify the
+generation and entry at send. Re-resolve on dequeuing and reconnect retry.
+Withhold stale authority on races. Steering cannot create an owner turn.
+Do no blocking store reads inside the lifecycle lock. Keep the block out of
+visible messages, queued bodies and recorded user history. State explicitly
+that this block supersedes prior generated policy. canonicalizeKandevContext
+cannot rewrite model history. Preserve user text and custom instructions.
+Quote names as bounded single-line data, escaping controls and delimiters.
+Keep recovery guidance only for the eligible owner and check prompt budgets.
+
+### Settings
+
+Retain hasCompletionMove for structural editor checks. Add a separate draft
+eligibility selector matching the model with ordered sibling IDs and shared
+test cases. For no move and no policy keep the existing disabled trigger and
+label the saved signal inactive. Keep destination editable unless read-only.
+For approval-only, invalid or self moves disable just the signal option where
+the menu remains available. Preserve policy editing, manual navigation and
+the saved preference across removal, save and restoration. Localize with
+i18next in all locales and document the inactive state. No migration.

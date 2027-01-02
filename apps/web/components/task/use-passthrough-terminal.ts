@@ -1,11 +1,10 @@
 import { useEffect, useCallback, useRef } from "react";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
+import type { Terminal } from "@xterm/xterm";
+import type { FitAddon } from "@xterm/addon-fit";
 import { AttachAddon } from "@xterm/addon-attach";
-import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { getTerminalTheme, TERMINAL_MINIMUM_CONTRAST_RATIO } from "@/lib/theme/terminal-theme";
+import { getTerminalTheme } from "@/lib/theme/terminal-theme";
+import { createTerminal } from "@/lib/terminal/create-terminal";
 import type { ResolvedTheme } from "@/components/theme/app-theme";
 import { startReconnectLoop, teardownWebSocket } from "./ws-reconnect";
 import { matchesShortcut } from "@/lib/keyboard/utils";
@@ -34,6 +33,7 @@ export type TerminalInitOptions = {
 type TerminalKeyHandlerOptions = {
   onToggleBottomTerminal?: () => void;
   sendInput?: (data: string) => void;
+  newlineOnShiftEnter?: boolean;
   /** Ref to keyboard shortcut overrides so the handler always reads the latest value. */
   keyboardShortcutsRef?: React.MutableRefObject<StoredShortcutOverrides | undefined>;
   /** Ref to handler called when Ctrl/Cmd+F is pressed inside the terminal. */
@@ -67,9 +67,24 @@ function handleAppShortcuts(event: KeyboardEvent, options: TerminalKeyHandlerOpt
 }
 
 /** Handles app-level shortcuts and Cmd+Arrow→Home/End mapping for macOS. */
-function createKeyEventHandler(options: TerminalKeyHandlerOptions) {
+export function createKeyEventHandler(options: TerminalKeyHandlerOptions, terminal: Terminal) {
   return (event: KeyboardEvent): boolean => {
     if (handleAppShortcuts(event, options)) return false;
+    if (
+      options.newlineOnShiftEnter &&
+      event.type === "keydown" &&
+      event.key === "Enter" &&
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.isComposing &&
+      event.keyCode !== 229
+    ) {
+      event.preventDefault();
+      terminal.input("\x1b\r");
+      return false;
+    }
     if (isCmdArrowLine(event)) {
       event.preventDefault();
       // Ctrl+A (0x01) = beginning-of-line, Ctrl+E (0x05) = end-of-line
@@ -137,29 +152,15 @@ function initTerminalInstance(
 ) {
   if (refs.isInitializedRef.current || refs.xtermRef.current) return undefined;
   refs.isInitializedRef.current = true;
-  const terminal = new Terminal({
-    allowProposedApi: true,
-    cursorBlink: true,
-    disableStdin: false,
-    convertEol: false,
-    scrollOnUserInput: true,
-    scrollback: 5000,
+  const { terminal, fitAddon } = createTerminal(termContainer, {
     fontSize: options.fontSize || 13,
-    // i18n-exempt: CSS font-family stack, not copy.
+    // i18n-exempt: CSS font-family fallback, not user-facing copy.
     fontFamily: options.fontFamily || 'Menlo, Monaco, "Courier New", monospace',
-    macOptionIsMeta: true,
-    minimumContrastRatio: TERMINAL_MINIMUM_CONTRAST_RATIO,
+    linkHandler: options.linkHandler,
+    clipboard: true,
     theme: getTerminalTheme(termContainer, options.resolvedTheme),
   });
-  const fitAddon = new FitAddon();
-  terminal.loadAddon(fitAddon);
-  const unicode11Addon = new Unicode11Addon();
-  terminal.loadAddon(unicode11Addon);
-  terminal.unicode.activeVersion = "11";
-  const webLinksAddon = new WebLinksAddon(options.linkHandler);
-  terminal.loadAddon(webLinksAddon);
-  terminal.open(termContainer);
-  terminal.attachCustomKeyEventHandler(createKeyEventHandler(options));
+  terminal.attachCustomKeyEventHandler(createKeyEventHandler(options, terminal));
   try {
     fitAddon.fit();
     refs.lastDimensionsRef.current = { cols: terminal.cols, rows: terminal.rows };
@@ -227,9 +228,12 @@ export function useTerminalInit({
   sendInput,
   keyboardShortcutsRef,
   onFindInPanelRef,
+  newlineOnShiftEnter,
 }: TerminalInitHookOptions) {
   const resolvedThemeRef = useRef(resolvedTheme);
   resolvedThemeRef.current = resolvedTheme;
+  const fontOptionsRef = useRef({ fontFamily, fontSize, disableWebgl });
+  fontOptionsRef.current = { fontFamily, fontSize, disableWebgl };
   const refs = {
     xtermRef,
     fitAddonRef,
@@ -255,14 +259,13 @@ export function useTerminalInit({
       if (rect.width >= MIN_WIDTH && rect.height >= MIN_HEIGHT) {
         initTerminalInstance(container, refs, fitAndResize, {
           linkHandler,
-          fontFamily,
-          fontSize,
-          disableWebgl,
+          ...fontOptionsRef.current,
           resolvedTheme: resolvedThemeRef.current,
           onToggleBottomTerminal,
           sendInput,
           keyboardShortcutsRef,
           onFindInPanelRef,
+          newlineOnShiftEnter,
         });
         onReady();
         return true;
@@ -497,7 +500,8 @@ export function useWebSocketConnection({
   onDisconnected,
   manualInputRouting,
   onWsReady,
-}: WebSocketConnectionOptions) {
+}: WebSocketConnectionOptions): () => void {
+  const wakeRef = useRef<(() => void) | null>(null);
   const taskIdRef = useRef(taskId);
 
   useEffect(() => {
@@ -543,7 +547,7 @@ export function useWebSocketConnection({
     log("Resetting terminal buffer for terminal target", connectionKey);
     terminal.reset();
 
-    const stopReconnectLoop = startReconnectLoop({
+    const { stop, wake } = startReconnectLoop({
       sessionId: sessionId ?? undefined,
       environmentId: environmentId ?? undefined,
       wsBaseUrl,
@@ -560,7 +564,11 @@ export function useWebSocketConnection({
       manualInputRouting,
       onWsReady,
     });
-    return () => teardownWebSocket(stopReconnectLoop, attachAddonRef, wsRef);
+    wakeRef.current = wake;
+    return () => {
+      wakeRef.current = null;
+      teardownWebSocket(stop, attachAddonRef, wsRef);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- manualInputRouting/onWsReady should not retrigger reconnect
   }, [
     sessionId,
@@ -579,6 +587,8 @@ export function useWebSocketConnection({
     onConnected,
     onDisconnected,
   ]);
+
+  return useCallback(() => wakeRef.current?.(), []);
 }
 
 /** `new Uint8Array(length)` allocates a plain ArrayBuffer; declare exactly that. */

@@ -1,6 +1,7 @@
+/* eslint-disable max-lines, max-lines-per-function -- Core and plugin shortcut precedence matrix shares one hook fixture. */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderHook, cleanup } from "@testing-library/react";
-import { createElement, type ReactNode } from "react";
+import { renderHook, cleanup, screen } from "@testing-library/react";
+import { createElement, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { StoredShortcutOverrides } from "@/lib/keyboard/shortcut-overrides";
 import type { PluginRecord } from "@/lib/types/plugins";
 import { pluginRegistry } from "@/lib/plugins/registry";
@@ -19,11 +20,16 @@ vi.mock("@/components/state-provider", () => ({
   }),
 }));
 
+vi.mock("@/hooks/use-nav-availability", () => ({
+  useNavIntegrationPolicy: () => ({ hideDisabled: false, scopedWorkspaceId: null }),
+}));
+
 vi.mock("@/hooks/domains/plugins/use-plugins", () => ({
   usePlugins: () => ({ items: mockItems, loaded: true, loading: false, error: null }),
 }));
 
 import { usePluginShortcuts } from "./use-plugin-shortcuts";
+import { closeTaskManager, getTaskManagerDialogState } from "@/lib/state/task-manager-dialog";
 import { useIntegrationShortcuts } from "./use-integration-shortcuts";
 const mockNavigate = vi.fn();
 vi.mock("@/lib/routing/client-router", () => ({
@@ -38,7 +44,19 @@ import { useKeyboardShortcut } from "./use-keyboard-shortcut";
 import type { KeyboardShortcut } from "@/lib/keyboard/constants";
 import { SHORTCUTS } from "@/lib/keyboard/constants";
 
+import { ShortcutTargetProvider, useShortcutTargets } from "@/lib/keyboard/shortcut-targets";
+
 const PLUGIN_ID = "session-cost";
+
+function CanvasFrame() {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const targets = useShortcutTargets();
+  useLayoutEffect(() => {
+    const canvas = frameRef.current?.contentDocument;
+    if (canvas) return targets.addCanvas(canvas);
+  }, [targets]);
+  return createElement("iframe", { title: "Canvas", ref: frameRef });
+}
 
 // @covers AC-PLUGINS-PLUGIN-SHORTCUT-SETTINGS-001.5
 describe("accepted-event core precedence", () => {
@@ -99,7 +117,30 @@ describe("event-specific core reservations", () => {
     vi.restoreAllMocks();
   });
 
-  it("reserves only accepted events and reads remapped and unbound overrides freshly", () => {
+  // @covers AC-TASKS-PALETTE-ACTIONS-002.3
+  it("reserves a custom task action shortcut only on the eligible palette surface", () => {
+    mockOverrides = { PALETTE_TASK_ACTIONS: { key: "j", modifiers: { alt: true } } };
+    mockItems = [
+      makePlugin({ ui: { keybindings: [{ id: "find", default: "alt+j", description: "Find" }] } }),
+    ];
+    const plugin = vi.fn();
+    pluginRegistry.forPlugin(PLUGIN_ID).registerKeybinding("find", plugin);
+    renderHook(() => usePluginShortcuts());
+    const button = document.createElement("button");
+    document.body.append(button);
+    try {
+      button.focus();
+      pressKey("j", { altKey: true });
+      expect(plugin).toHaveBeenCalledTimes(1);
+      button.dataset.paletteActionsScope = "";
+      expect(pressKey("j", { altKey: true }).defaultPrevented).toBe(false);
+      expect(plugin).toHaveBeenCalledTimes(1);
+    } finally {
+      button.remove();
+    }
+  });
+
+  it("applies event-specific core reservations and live overrides inside a canvas", () => {
     mockItems = [
       makePlugin({
         ui: { keybindings: [{ id: "open", default: "mod+q", description: "Open" }] },
@@ -108,21 +149,25 @@ describe("event-specific core reservations", () => {
     mockOverrides = { SEARCH: { key: "q", modifiers: { ctrl: true } } };
     const plugin = vi.fn();
     pluginRegistry.forPlugin(PLUGIN_ID).registerKeybinding("open", plugin);
-    renderHook(() => usePluginShortcuts());
+    renderHook(() => usePluginShortcuts(), {
+      wrapper: ({ children }) =>
+        createElement(ShortcutTargetProvider, null, createElement(CanvasFrame), children),
+    });
 
-    expect(pressKey("q", { ctrlKey: true }).defaultPrevented).toBe(false);
+    const canvas = (screen.getByTitle("Canvas") as HTMLIFrameElement).contentDocument!;
+    expect(pressKey("q", { ctrlKey: true }, canvas.body).defaultPrevented).toBe(false);
     expect(plugin).not.toHaveBeenCalled();
-    expect(pressKey("q", { metaKey: true }).defaultPrevented).toBe(true);
+    expect(pressKey("q", { metaKey: true }, canvas.body).defaultPrevented).toBe(true);
     expect(plugin).toHaveBeenCalledTimes(1);
 
     mockOverrides = { SEARCH: { key: "" as never } };
-    pressKey("q", { ctrlKey: true });
+    pressKey("q", { ctrlKey: true }, canvas.body);
     expect(plugin).toHaveBeenCalledTimes(2);
     mockOverrides = { "plugin:session-cost:open": { key: "" as never } };
-    expect(pressKey("q", { metaKey: true }).defaultPrevented).toBe(false);
+    expect(pressKey("q", { metaKey: true }, canvas.body).defaultPrevented).toBe(false);
     expect(plugin).toHaveBeenCalledTimes(2);
     mockOverrides = {};
-    pressKey("q", { ctrlKey: true });
+    pressKey("q", { ctrlKey: true }, canvas.body);
     expect(plugin).toHaveBeenCalledTimes(3);
   });
 
@@ -160,7 +205,6 @@ function makePlugin(overrides: Partial<PluginRecord> = {}): PluginRecord {
     capabilities: {},
     status: "active",
     install_path: "",
-    signed: true,
     installed_at: "",
     restart_count: 0,
     ...overrides,
@@ -491,6 +535,46 @@ describe("core vs plugin shortcut precedence", () => {
     expect(mockToggleAppSidebar).toHaveBeenCalledTimes(1);
     expect(pluginHandler).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(true);
+  });
+
+  // @covers AC-PLATFORM-RESOURCES-004.2
+  it("routes Task Manager collisions and frees moved or cleared combos without rewriting overrides", () => {
+    closeTaskManager();
+    mockItems = [
+      makePlugin({
+        ui: {
+          keybindings: [{ id: "history", default: "mod+shift+escape", description: "History" }],
+        },
+      }),
+    ];
+    const plugin = vi.fn();
+    pluginRegistry.forPlugin(PLUGIN_ID).registerKeybinding("history", plugin);
+    renderHook(
+      () => {
+        useAppShortcuts();
+        usePluginShortcuts();
+      },
+      { wrapper: commandRegistryWrapper },
+    );
+    const pressNative = () => pressKey("Escape", { ctrlKey: true, shiftKey: true });
+    const event = pressNative();
+    expect(getTaskManagerDialogState().open).toBe(true);
+    expect(plugin).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(true);
+    expect(mockOverrides).toEqual({});
+    closeTaskManager();
+
+    mockOverrides = { TASK_MANAGER: { key: "m", modifiers: { alt: true } } };
+    pressNative();
+    expect(plugin).toHaveBeenCalledTimes(1);
+    pressKey("m", { altKey: true });
+    expect(getTaskManagerDialogState().open).toBe(true);
+    closeTaskManager();
+
+    mockOverrides = { TASK_MANAGER: { key: "" } };
+    pressNative();
+    expect(plugin).toHaveBeenCalledTimes(2);
+    expect(getTaskManagerDialogState().open).toBe(false);
   });
 
   it("still fires the plugin handler for a plugin-only combo (no core shortcut match)", () => {

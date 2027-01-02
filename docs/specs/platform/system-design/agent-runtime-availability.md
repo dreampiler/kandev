@@ -78,10 +78,32 @@ Use existing recovery read timeouts/retries. Network timeout alone is not proces
 A responsive foreign owner, failed authentication, or unverifiable process identity leaves replacement blocked.
 An adopted endpoint can recover its connection without spawning a new process when ownership still matches.
 
+Adopted-server evidence is either terminal or not. Proven exit, a foreign server identity, a rejected
+credential, and a reported process identity that differs from the recorded one are terminal: stop renewal
+and monitoring, retire the binding, and follow containment or blocked recovery. Transport failure and
+unverified ownership are not terminal. They suspend the binding (AC-PLATFORM-AGENT-RUNTIME-AVAILABILITY-002.8):
+publish unavailable with not_responding and refuse new leases, new HTTP requests, and new WebSocket
+connections, but keep the epoch, existing leases, open streams, renewal, and monitoring. Requests over
+already open streams are still sent. A request sent before the suspension keeps its result, so an
+instance the server created is not discarded. No recovery episode starts and no session is reconciled as lost.
+A later healthy observation publishes the same epoch as available.
+
+A server that answers again is proven, not trusted on its reported values: anything holding the endpoint
+can repeat them. Monitoring and renewal of an adopted server send a fresh ownership challenge
+(AC-EXECUTORS-CONTROL-OWNERSHIP-001.10) before each request that carries the credential. A wrong proof is
+a foreign owner; an unanswered challenge is a transport failure. The server is healthy only while the
+operating system also reports the recorded process alive; a proven exit is terminal even when the
+endpoint still answers. When adoption could record no process identity, there is no process to inspect: the server
+identity, which is new on each launch, and the ownership proof then identify the same server, and no
+process exit can be proven or contained.
+
 Persist or reuse an owner-scoped process identity record for controlled child cleanup.
 Identify installation, execution, runtime epoch, OS process birth identity, and process group/job where supported.
 A PID or port alone cannot authorize termination. Revalidate identity at the kill boundary.
-Windows keeps the existing suspended-start Job Object path.
+Windows keeps the existing suspended-start Job Object path. The launcher names that kill-on-close job `Local\kandev-agentctl-<uuid>`, records the name in the agentctl process identity, and passes it to the child in `KANDEV_INTERNAL_WINDOWS_JOB_NAME` (Windows launches only; any inherited copy is removed). At startup agentctl takes the name and removes the variable from its environment before it starts any process, so agents, scripts, and a nested agentctl never inherit the outer job name; agentctl records the taken name in its own identity only after `IsProcessInJob` confirms membership.
+The original server counts as gone when `Inspect` reports `StateExited` (the PID no longer opens, or the process has an exit time) or `StateReused` (the PID now belongs to a process with a different creation time). Then `OwnedSessionTerminated` opens the named job and reports termination when it has no active process or no longer exists; `TerminateOwnedSession` terminates the remaining job members and waits. A reused PID does not weaken this proof, because the named job contains only the original server and its descendants. A live owner, unknown state, legacy identity without a job name, foreign name, or unreadable job stays unverified (AC-PLATFORM-AGENT-RUNTIME-AVAILABILITY-002.7).
+
+The job lives in the `Local\` namespace of the Windows session that started agentctl. The proof assumes the backend that reads the identity runs in that same Windows session, as the launcher and its restarted backend do. A reader in another session (for example a backend moved to a service in session 0) would get `ERROR_FILE_NOT_FOUND` for a live job and report termination; Kandev does not support moving a backend between Windows sessions with live runtimes.
 Linux retains parent-death handling and verifies remaining owned children; do not assume SIGTERM killed every descendant.
 macOS/BSD needs explicit owned-process-group containment after confirmed server death.
 If evidence is absent, preserve the process and block the affected session rather than killing an unrelated process.
@@ -151,7 +173,7 @@ Office budget/provenance rules, automation guards, queue claims, Send Now, steer
 
 Extend the existing boot and `system.agent_runtime.status_changed` payload with boot_id, revision, runtime_epoch, recovery_id, and retry_allowed.
 Public fields contain no token, endpoint secret, OS identity, or provider stderr.
-Use bounded reasons such as agentctl_exited, ownership_unverified, start_failed, and recovery_exhausted.
+Use bounded reasons such as agentctl_exited, ownership_unverified, start_failed, and recovery_exhausted. A suspended binding publishes not_responding, which is never a retirement reason.
 Within one boot, clients accept only increasing revisions; changed boot identity resets comparison through authoritative hydration.
 Delayed HTTP responses cannot overwrite a newer WebSocket revision.
 

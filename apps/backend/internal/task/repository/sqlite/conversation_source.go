@@ -415,7 +415,10 @@ func buildConversationMessagePageQuery(
 		query += " AND task_id = ?"
 		args = append(args, *req.TaskID)
 	}
-	if len(req.Authors) > 0 {
+	switch {
+	case userOnlyConversationAuthors(req.Authors):
+		query += " AND " + userAuthorFilterSQL
+	case len(req.Authors) > 0:
 		placeholders := make([]string, len(req.Authors))
 		for index, author := range req.Authors {
 			placeholders[index] = "?"
@@ -439,9 +442,21 @@ func buildConversationMessagePageQuery(
 	return query, args
 }
 
+func userOnlyConversationAuthors(authors []string) bool {
+	if len(authors) == 0 {
+		return false
+	}
+	for _, author := range authors {
+		if author != string(models.MessageAuthorUser) {
+			return false
+		}
+	}
+	return true
+}
+
 func buildConversationTurnPageQuery(driver string, req models.ConversationTurnPageRequest, cursorStarted time.Time, cursorID string, limit int) (string, []interface{}) {
 	query := `
-		SELECT id, task_session_id, task_id, execution_profile_id, route_generation,
+		SELECT id, task_session_id, task_id, execution_profile_id, route_generation, usage_binding_id,
 		       started_at, completed_at, metadata, created_at, updated_at
 		FROM task_session_turns turn_row
 		WHERE turn_row.task_session_id = ? AND ` + turnHistoryPredicate(driver, "turn_row")

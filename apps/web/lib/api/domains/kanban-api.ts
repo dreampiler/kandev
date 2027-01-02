@@ -1,8 +1,26 @@
 import { usesSavedSidebarDisclosure } from "@/lib/sidebar/sidebar-disclosure-query";
+import { applyTaskListParams, type TaskListParams } from "./task-list-params";
 import type { BuiltinMCPInitialPreferences } from "@/lib/types/builtin-mcp";
 import type { RepositoryCheckoutOptions } from "@/lib/types/repository-checkout-options";
 import { fetchJson, type ApiRequestOptions } from "../client";
 import { getBackendConfig } from "@/lib/config";
+import type { TaskDeletePreflightResponse } from "./task-delete-preflight-api";
+import type { UnarchiveTaskResponse } from "./task-unarchive-api";
+export { getTaskArchivePreflight } from "./task-archive-preflight-api";
+export type {
+  TaskDeletePreflightResponse,
+  TaskDeletePreflightScope,
+  TaskDeletePreflightTaskScope,
+  TaskDeleteScopeFolder,
+  TaskDeleteScopeLocation,
+  TaskDeleteScopeRepository,
+} from "./task-delete-preflight-api";
+export type {
+  BranchRecovery,
+  UnarchiveTaskResponse,
+  UnarchiveWorkspaceRecovery,
+} from "./task-unarchive-api";
+export type { TaskArchivePreflightResponse } from "./task-archive-preflight-api";
 import type {
   WorkflowSnapshot,
   ListWorkflowsResponse,
@@ -10,6 +28,7 @@ import type {
   CreateTaskResponse,
   AttachTaskWorkspaceSourcesRequest,
   AttachTaskWorkspaceSourcesResponse,
+  WorkspaceSourceRequest,
   WorkspaceRepositoryPlacementPreview,
   Task,
   SidebarTaskQuery,
@@ -19,6 +38,9 @@ import type {
   MoveTaskResponse,
   ReorderBand,
   ReorderStepTasksResponse,
+  TaskTransferCompatibility,
+  TaskTransferReceipt,
+  TaskTransferRequest,
 } from "@/lib/types/http";
 
 // Workflow operations
@@ -37,7 +59,10 @@ export async function listWorkflows(
 }
 
 export async function fetchWorkflowSnapshot(workflowId: string, options?: ApiRequestOptions) {
-  return fetchJson<WorkflowSnapshot>(`/api/v1/workflows/${workflowId}/snapshot`, options);
+  return fetchJson<WorkflowSnapshot>(
+    `/api/v1/workflows/${workflowId}/snapshot?view=summary`,
+    options,
+  );
 }
 
 export async function reorderWorkflows(
@@ -92,10 +117,15 @@ export async function createTask(
       provider_repo_id?: string;
       provider_owner?: string;
       provider_name?: string;
+      checkout_source?: "remote_origin";
+      expected_origin?: string;
       fresh_branch?: boolean;
+      new_branch_name?: string;
       confirm_discard?: boolean;
       consented_dirty_files?: string[];
     }>;
+    /** Presence-aware ordered folders and repositories for task creation. */
+    workspace_sources?: WorkspaceSourceRequest[];
     state?: Task["state"];
     start_agent?: boolean;
     prepare_session?: boolean;
@@ -157,6 +187,7 @@ export async function createTask(
 export async function updateTask(
   taskId: string,
   payload: {
+    flag_note?: string;
     title?: string;
     description?: string;
     position?: number;
@@ -278,12 +309,6 @@ export type DeleteTaskParams = {
   confirmationId?: string;
 };
 
-export type TaskDeletePreflightResponse = {
-  workspace_inspection?: "complete" | "unknown" | "not_requested";
-  requires_discard_consent: boolean;
-  confirmation_id: string;
-};
-
 export async function getTaskDeletePreflight(
   taskIds: string[],
   cascade: boolean,
@@ -386,6 +411,8 @@ export type MoveTaskPayload = {
   position?: number;
   entry_options?: WorkflowMoveEntryOptions | null;
   workflow_change?: WorkflowChangePayload | null;
+  /** Omitted keeps a saved choice, nonempty chooses one, "" clears it. */
+  step_agent_profile_id?: string;
   completion_override?: TaskCompletionMoveOverride | null;
 };
 
@@ -422,6 +449,19 @@ export type WorkflowMovePreviewModelValue = {
   config_options?: Record<string, string>;
 };
 
+export type WorkflowStepAgentMode = "choice" | "follows_initial" | "follows_step" | "none";
+export type WorkflowStepAgentBaselineSource = "step" | "workflow_default" | "none";
+
+export type WorkflowMovePreviewStepAgent = {
+  mode: WorkflowStepAgentMode;
+  effective_profile_id?: string;
+  has_saved_choice: boolean;
+  baseline_profile_id?: string;
+  baseline_source: WorkflowStepAgentBaselineSource;
+  source_step_id?: string;
+  source_step_name?: string;
+};
+
 export type WorkflowMovePreviewResponse = {
   task_id: string;
   workflow_step_id: string;
@@ -453,6 +493,7 @@ export type WorkflowMovePreviewResponse = {
   source_disposition: WorkflowMovePreviewSourceDisposition;
   dispatch: WorkflowMovePreviewDispatch;
   notices?: Array<{ code: string; params?: Record<string, string> }>;
+  step_agent?: WorkflowMovePreviewStepAgent;
 };
 
 /**
@@ -489,6 +530,36 @@ export async function moveTask(
     ...options,
     init: { method: "POST", body: JSON.stringify(requestPayload), ...(options?.init ?? {}) },
   });
+}
+
+/**
+ * Moves one task to another workspace through the audited transfer command.
+ * Resending the identical body (same idempotency key) checks the result of
+ * that one operation; it never creates a second transfer.
+ */
+export async function transferTask(
+  taskId: string,
+  body: TaskTransferRequest,
+  options?: ApiRequestOptions,
+): Promise<{ receipt: TaskTransferReceipt }> {
+  return fetchJson<{ receipt: TaskTransferReceipt }>(`/api/v1/tasks/${taskId}/transfer`, {
+    ...options,
+    cache: "no-store",
+    init: { method: "POST", body: JSON.stringify(body), ...(options?.init ?? {}) },
+  });
+}
+
+/** Destination steps whose saved settings match the task's current step; advisory. */
+export async function fetchTaskTransferCompatibility(
+  taskId: string,
+  workspaceId: string,
+  options?: ApiRequestOptions,
+): Promise<TaskTransferCompatibility> {
+  const query = new URLSearchParams({ workspace_id: workspaceId });
+  return fetchJson<TaskTransferCompatibility>(
+    `/api/v1/tasks/${taskId}/transfer-compatibility?${query.toString()}`,
+    { ...options, cache: "no-store" },
+  );
 }
 
 export async function previewWorkflowMove(
@@ -559,31 +630,19 @@ export async function fetchTaskByExternalId(
 
 export async function archiveTask(
   taskId: string,
-  params?: { cascade?: boolean },
+  params?: { cascade?: boolean; expectedWorkflowId?: string; expectedUpdatedAt?: string },
   options?: ApiRequestOptions,
 ) {
-  const query = params?.cascade ? "?cascade=true" : "";
-  return fetchJson<void>(`/api/v1/tasks/${taskId}/archive${query}`, {
+  const query = new URLSearchParams();
+  if (params?.cascade) query.set("cascade", "true");
+  if (params?.expectedWorkflowId) query.set("expected_workflow_id", params.expectedWorkflowId);
+  if (params?.expectedUpdatedAt) query.set("expected_updated_at", params.expectedUpdatedAt);
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  return fetchJson<void>(`/api/v1/tasks/${taskId}/archive${suffix}`, {
     ...options,
     init: { method: "POST", ...(options?.init ?? {}) },
   });
 }
-
-export type BranchRecovery = {
-  task_id: string;
-  repository_id: string;
-  branch: string;
-  status: "local" | "remote" | "missing";
-};
-
-export type UnarchiveTaskResponse = {
-  success: boolean;
-  cascade_id: string;
-  unarchived_ids: string[];
-  skipped_ids: string[];
-  affected_group_ids: string[];
-  recovery: BranchRecovery[];
-};
 
 export async function unarchiveTask(taskId: string, options?: ApiRequestOptions) {
   return fetchJson<UnarchiveTaskResponse>(`/api/v1/tasks/${taskId}/unarchive`, {
@@ -598,30 +657,12 @@ export async function getSubtaskCount(taskId: string, options?: ApiRequestOption
 
 export async function listTasksByWorkspace(
   workspaceId: string,
-  params: {
-    page?: number;
-    pageSize?: number;
-    query?: string;
-    includeArchived?: boolean;
-    onlyArchived?: boolean;
-    commandPanelVisible?: boolean;
-    workflowId?: string | null;
-    repositoryId?: string | null;
-    sort?: string;
-  } = {},
+  params: TaskListParams = {},
   options?: ApiRequestOptions,
 ) {
   const baseUrl = options?.baseUrl ?? getBackendConfig().apiBaseUrl;
   const url = new URL(`${baseUrl}/api/v1/workspaces/${workspaceId}/tasks`);
-  if (params.page) url.searchParams.set("page", String(params.page));
-  if (params.pageSize) url.searchParams.set("page_size", String(params.pageSize));
-  if (params.query) url.searchParams.set("query", params.query);
-  if (params.includeArchived) url.searchParams.set("include_archived", "true");
-  if (params.onlyArchived) url.searchParams.set("only_archived", "true");
-  if (params.commandPanelVisible) url.searchParams.set("command_panel_visible", "true");
-  if (params.workflowId) url.searchParams.set("workflow_id", params.workflowId);
-  if (params.repositoryId) url.searchParams.set("repository_id", params.repositoryId);
-  if (params.sort) url.searchParams.set("sort", params.sort);
+  applyTaskListParams(url, params);
   return fetchJson<ListTasksResponse>(url.toString(), options);
 }
 
@@ -630,16 +671,19 @@ export async function querySidebarTasks(
   query: SidebarTaskQuery,
   options?: ApiRequestOptions,
 ) {
-  return fetchJson<SidebarTaskPageResponse>(`/api/v1/workspaces/${workspaceId}/sidebar/query`, {
-    ...options,
-    init: {
-      method: "POST",
-      body: JSON.stringify(
-        usesSavedSidebarDisclosure(query)
-          ? { ...query, collapsed_group_keys: [] }
-          : { ...query, disclosure_view_id: undefined },
-      ),
-      ...(options?.init ?? {}),
+  return fetchJson<SidebarTaskPageResponse>(
+    `/api/v1/workspaces/${workspaceId}/sidebar/query?view=summary`,
+    {
+      ...options,
+      init: {
+        method: "POST",
+        body: JSON.stringify(
+          usesSavedSidebarDisclosure(query)
+            ? { ...query, collapsed_group_keys: [] }
+            : { ...query, disclosure_view_id: undefined },
+        ),
+        ...(options?.init ?? {}),
+      },
     },
-  });
+  );
 }

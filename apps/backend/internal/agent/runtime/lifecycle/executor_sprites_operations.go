@@ -21,11 +21,20 @@ import (
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agent/runtime/lifecycle/skill"
 	"github.com/kandev/kandev/internal/common/constants"
+	"github.com/kandev/kandev/internal/common/instructionrefs"
 	"github.com/kandev/kandev/internal/scriptengine"
+	"github.com/kandev/kandev/internal/task/models"
 )
 
 // validSlugRe matches slugs that are safe for use in shell commands and file paths.
 var validSlugRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+type spriteOutputWriter func([]byte)
+
+func (w spriteOutputWriter) Write(data []byte) (int, error) {
+	w(data)
+	return len(data), nil
+}
 
 func spriteProjectSkillDir(metadata map[string]interface{}) string {
 	manifestJSON := getMetadataString(metadata, MetadataKeySkillManifestJSON)
@@ -45,19 +54,37 @@ func spriteProjectSkillDir(metadata map[string]interface{}) string {
 }
 
 // createSprite creates a new sprite via the API (explicit POST, not lazy).
-func (r *SpritesExecutor) createSprite(ctx context.Context, client *sprites.Client, name string) (*sprites.Sprite, error) {
+func (r *SpritesExecutor) createSprite(
+	ctx context.Context,
+	client *sprites.Client,
+	token, name string,
+	metadata map[string]interface{},
+) (*sprites.Sprite, error) {
+	config, configured, err := spriteResourceConfig(metadata)
+	if err != nil {
+		return nil, err
+	}
 	stepCtx, cancel := context.WithTimeout(ctx, spriteStepTimeout)
 	defer cancel()
 
 	r.logger.Debug("creating sprite via API", zap.String("sprite", name))
-	sprite, err := client.CreateSprite(stepCtx, name, nil)
+	var sprite *sprites.Sprite
+	if configured {
+		sprite, err = r.createSpriteWithResources(stepCtx, client, token, name, config)
+	} else {
+		sprite, err = client.CreateSprite(stepCtx, name, nil)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to create sprite: %w", err)
+		createErr := fmt.Errorf("failed to create sprite: %w", safeSpriteProviderError(err))
+		if isDefiniteSpriteCreateRefusal(err) {
+			return nil, &definiteSpriteCreateRefusalError{cause: createErr}
+		}
+		return nil, createErr
 	}
 	return sprite, nil
 }
 
-func (r *SpritesExecutor) uploadAgentctl(ctx, helperCtx context.Context, sprite *sprites.Sprite, onProgress PrepareProgressCallback) error {
+func (r *SpritesExecutor) uploadAgentctl(ctx, helperCtx context.Context, sprite *sprites.Sprite, backend spriteBackend, token string, onProgress PrepareProgressCallback) error {
 	binaryPath, err := r.agentctlResolver.ResolveLinuxBinaryContext(helperCtx, onProgress)
 	if err != nil {
 		return fmt.Errorf("agentctl binary not found: %w", err)
@@ -73,16 +100,54 @@ func (r *SpritesExecutor) uploadAgentctl(ctx, helperCtx context.Context, sprite 
 
 	r.logger.Debug("uploading agentctl binary", zap.Int("size_bytes", len(data)))
 
-	// Upload via sprites filesystem API (HTTP PUT, much faster than stdin pipe for large binaries).
-	if err := r.writeFileWithRetry(stepCtx, sprite, "/usr/local/bin/agentctl", data, 0o755); err != nil {
+	if err := r.writeGzipFileWithRetry(stepCtx, token, sprite, backend, "/usr/local/bin", "/usr/local/bin/agentctl", data, 0o755); err != nil {
 		return fmt.Errorf("failed to upload agentctl: %w", err)
 	}
 
 	// Verify the binary is present and executable.
-	if _, err := sprite.CommandContext(stepCtx, "test", "-x", "/usr/local/bin/agentctl").Output(); err != nil {
-		return fmt.Errorf("agentctl verification failed: %w", err)
+	if _, err := r.runSpriteCommandOutput(stepCtx, token, sprite, backend, "test", "-x", "/usr/local/bin/agentctl"); err != nil {
+		return &spriteControllerProbeError{cause: err}
 	}
 	return nil
+}
+
+type spriteControllerProbeError struct{ cause error }
+
+func (e *spriteControllerProbeError) Error() string { return "agent controller verification failed" }
+
+func (e *spriteControllerProbeError) Unwrap() error { return e.cause }
+
+type spriteSkillManifest struct {
+	Skills []struct {
+		Slug    string `json:"Slug"`
+		Content string `json:"Content"`
+		Files   []struct {
+			Path    string `json:"Path"`
+			Content string `json:"Content"`
+		} `json:"Files"`
+	} `json:"Skills"`
+	Instructions []struct {
+		Filename string `json:"Filename"`
+		Content  string `json:"Content"`
+	} `json:"Instructions"`
+	WorkspaceSlug   string `json:"WorkspaceSlug"`
+	AgentID         string `json:"AgentID"`
+	AgentTypeID     string `json:"AgentTypeID"`
+	ProjectSkillDir string `json:"ProjectSkillDir"`
+}
+
+// parseSpriteSkillManifest returns nil when the launch has no manifest, as for
+// normal kanban tasks.
+func parseSpriteSkillManifest(req *ExecutorCreateRequest) (*spriteSkillManifest, error) {
+	raw := getMetadataString(req.Metadata, MetadataKeySkillManifestJSON)
+	if raw == "" {
+		return nil, nil
+	}
+	var manifest spriteSkillManifest
+	if err := json.Unmarshal([]byte(raw), &manifest); err != nil {
+		return nil, fmt.Errorf("unmarshal skill manifest: %w", err)
+	}
+	return &manifest, nil
 }
 
 // uploadSkillFiles uploads office skill and instruction files to a sprite.
@@ -92,38 +157,18 @@ func (r *SpritesExecutor) uploadAgentctl(ctx, helperCtx context.Context, sprite 
 // Skills are written into the sprite's worktree at
 // /workspace/<ProjectSkillDir>/kandev-<slug>/SKILL.md so the agent CLI's
 // project-skill discovery picks them up natively. Instruction files
-// (e.g. AGENTS.md) stay in the runtime tree at
-// /root/.kandev/runtime/<ws>/instructions/<agentID>/, mirroring the host.
+// (e.g. AGENTS.md) stay in the readable runtime tree at
+// /usr/local/libexec/kandev/runtime/<ws>/instructions/<agentID>/.
 func (r *SpritesExecutor) uploadSkillFiles(
 	ctx context.Context,
 	sprite *sprites.Sprite,
 	req *ExecutorCreateRequest,
+	backend spriteBackend,
+	token string,
 ) error {
-	manifestJSON := getMetadataString(req.Metadata, MetadataKeySkillManifestJSON)
-	if manifestJSON == "" {
-		return nil // No-op for normal kanban tasks.
-	}
-
-	var manifest struct {
-		Skills []struct {
-			Slug    string `json:"Slug"`
-			Content string `json:"Content"`
-			Files   []struct {
-				Path    string `json:"Path"`
-				Content string `json:"Content"`
-			} `json:"Files"`
-		} `json:"Skills"`
-		Instructions []struct {
-			Filename string `json:"Filename"`
-			Content  string `json:"Content"`
-		} `json:"Instructions"`
-		WorkspaceSlug   string `json:"WorkspaceSlug"`
-		AgentID         string `json:"AgentID"`
-		AgentTypeID     string `json:"AgentTypeID"`
-		ProjectSkillDir string `json:"ProjectSkillDir"`
-	}
-	if err := json.Unmarshal([]byte(manifestJSON), &manifest); err != nil {
-		return fmt.Errorf("unmarshal skill manifest: %w", err)
+	manifest, err := parseSpriteSkillManifest(req)
+	if err != nil || manifest == nil {
+		return err
 	}
 
 	stepCtx, cancel := context.WithTimeout(ctx, spriteUploadTimeout)
@@ -137,7 +182,7 @@ func (r *SpritesExecutor) uploadSkillFiles(
 	// Wipe any kandev-* skills from a previous session and append the
 	// git-exclude pattern. Both are best-effort: a sprite without git
 	// init in /workspace just keeps the script's failures non-fatal.
-	r.cleanSpriteKandevSkills(stepCtx, sprite, projectSkillDir)
+	r.cleanSpriteKandevSkills(stepCtx, token, sprite, backend, projectSkillDir)
 
 	// Upload each skill into /workspace/<projectSkillDir>/<skill.DirName(slug)>/SKILL.md.
 	// skill.DirName is not injective (a "kandev-"-prefixed slug and its
@@ -160,40 +205,67 @@ func (r *SpritesExecutor) uploadSkillFiles(
 		claimedDirs[dirName] = sk.Slug
 		skillRoot := fmt.Sprintf("/workspace/%s/%s", projectSkillDir, dirName)
 		skillPath := skillRoot + "/SKILL.md"
-		if err := r.writeFileWithRetry(stepCtx, sprite, skillPath, []byte(sk.Content), 0o644); err != nil {
-			r.logger.Warn("failed to upload skill file",
-				zap.String("slug", sk.Slug), zap.Error(err))
+		if err := r.writeFileWithRetry(stepCtx, token, sprite, backend, spritesWorkspacePath, skillPath, []byte(sk.Content), 0o644); err != nil {
+			return fmt.Errorf("upload skill file %q: %w", skillPath, err)
 		}
 		for _, file := range sk.Files {
 			rel, ok := cleanSpriteSkillFilePath(file.Path)
 			if !ok {
 				continue
 			}
-			if err := r.writeFileWithRetry(stepCtx, sprite, skillRoot+"/"+rel, []byte(file.Content), 0o644); err != nil {
-				r.logger.Warn("failed to upload skill support file",
-					zap.String("slug", sk.Slug),
-					zap.String("path", rel),
-					zap.Error(err))
+			path := skillRoot + "/" + rel
+			if err := r.writeFileWithRetry(stepCtx, token, sprite, backend, spritesWorkspacePath, path, []byte(file.Content), 0o644); err != nil {
+				return fmt.Errorf("upload skill support file %q: %w", path, err)
 			}
 		}
 	}
 
-	r.ensureSpriteGitExclude(stepCtx, sprite, projectSkillDir)
+	r.ensureSpriteGitExclude(stepCtx, token, sprite, backend, projectSkillDir)
 
-	// Upload instruction files into the runtime tree (unchanged layout).
-	for _, instr := range manifest.Instructions {
-		path := fmt.Sprintf("/root/.kandev/runtime/%s/instructions/%s/%s",
-			manifest.WorkspaceSlug, manifest.AgentID, instr.Filename)
-		if err := r.writeFileWithRetry(stepCtx, sprite, path, []byte(instr.Content), 0o644); err != nil {
-			r.logger.Warn("failed to upload instruction file",
-				zap.String("filename", instr.Filename), zap.Error(err))
-		}
+	if err := r.uploadManifestInstructions(stepCtx, sprite, manifest, backend, token); err != nil {
+		return err
 	}
 
 	r.logger.Debug("uploaded skill files to sprite",
 		zap.Int("skills", len(manifest.Skills)),
 		zap.Int("instructions", len(manifest.Instructions)),
 		zap.String("project_skill_dir", projectSkillDir))
+	return nil
+}
+
+// uploadInstructionFiles delivers the launch manifest's instruction files and
+// nothing else. A retained sandbox can predate the path that prompts reference,
+// so a reconnect refreshes the files without touching the workspace.
+func (r *SpritesExecutor) uploadInstructionFiles(
+	ctx context.Context,
+	sprite *sprites.Sprite,
+	req *ExecutorCreateRequest,
+	backend spriteBackend,
+	token string,
+) error {
+	manifest, err := parseSpriteSkillManifest(req)
+	if err != nil || manifest == nil {
+		return err
+	}
+	stepCtx, cancel := context.WithTimeout(ctx, spriteUploadTimeout)
+	defer cancel()
+	return r.uploadManifestInstructions(stepCtx, sprite, manifest, backend, token)
+}
+
+func (r *SpritesExecutor) uploadManifestInstructions(
+	ctx context.Context,
+	sprite *sprites.Sprite,
+	manifest *spriteSkillManifest,
+	backend spriteBackend,
+	token string,
+) error {
+	for _, instr := range manifest.Instructions {
+		path := fmt.Sprintf("%s/%s/instructions/%s/%s",
+			instructionrefs.SpritesRuntimeBase, manifest.WorkspaceSlug, manifest.AgentID, instr.Filename)
+		if err := r.writeFileWithRetry(ctx, token, sprite, backend, "/usr/local/libexec", path, []byte(instr.Content), 0o644); err != nil {
+			return fmt.Errorf("upload instruction file %q: %w", path, err)
+		}
+	}
 	return nil
 }
 
@@ -214,9 +286,9 @@ func cleanSpriteSkillFilePath(p string) (string, bool) {
 // cleanSpriteKandevSkills removes any kandev-* directories left over from
 // a previous session in the sprite's worktree. Best-effort: failures are
 // logged at debug because a fresh sprite has no skills dir to clean.
-func (r *SpritesExecutor) cleanSpriteKandevSkills(ctx context.Context, sprite *sprites.Sprite, projectSkillDir string) {
+func (r *SpritesExecutor) cleanSpriteKandevSkills(ctx context.Context, token string, sprite *sprites.Sprite, backend spriteBackend, projectSkillDir string) {
 	script := fmt.Sprintf("rm -rf /workspace/%s/kandev-* 2>/dev/null || true", projectSkillDir)
-	if _, err := sprite.CommandContext(ctx, "bash", "-c", script).Output(); err != nil {
+	if _, err := r.runSpriteCommandOutput(ctx, token, sprite, backend, "bash", "-c", script); err != nil {
 		r.logger.Debug("clean kandev skills in sprite (non-fatal)", zap.Error(err))
 	}
 }
@@ -224,7 +296,7 @@ func (r *SpritesExecutor) cleanSpriteKandevSkills(ctx context.Context, sprite *s
 // ensureSpriteGitExclude appends "<projectSkillDir>/kandev-*" to
 // /workspace/.git/info/exclude inside the sprite. Best-effort: a sprite
 // without a git-initialised /workspace is fine.
-func (r *SpritesExecutor) ensureSpriteGitExclude(ctx context.Context, sprite *sprites.Sprite, projectSkillDir string) {
+func (r *SpritesExecutor) ensureSpriteGitExclude(ctx context.Context, token string, sprite *sprites.Sprite, backend spriteBackend, projectSkillDir string) {
 	pattern := projectSkillDir + "/kandev-*"
 	// Resolve gitdir for both regular repos (.git is a dir) and linked
 	// worktrees (.git is a file with "gitdir: ..."). Then idempotently
@@ -240,7 +312,7 @@ fi
 mkdir -p "$gitdir/info"
 grep -qxF '` + pattern + `' "$gitdir/info/exclude" 2>/dev/null || echo '` + pattern + `' >> "$gitdir/info/exclude"
 `
-	if _, err := sprite.CommandContext(ctx, "bash", "-c", script).Output(); err != nil {
+	if _, err := r.runSpriteCommandOutput(ctx, token, sprite, backend, "bash", "-c", script); err != nil {
 		r.logger.Debug("ensure git exclude in sprite (non-fatal)", zap.Error(err))
 	}
 }
@@ -251,75 +323,142 @@ func (r *SpritesExecutor) runPrepareScript(
 	ctx context.Context,
 	sprite *sprites.Sprite,
 	req *ExecutorCreateRequest,
+	backend spriteBackend,
+	token string,
 	onOutput func(string),
 ) error {
+	_, err := r.runPrepareScriptWithResult(ctx, sprite, req, backend, token, onOutput)
+	return err
+}
+
+func (r *SpritesExecutor) runPrepareScriptWithResult(
+	ctx context.Context,
+	sprite *sprites.Sprite,
+	req *ExecutorCreateRequest,
+	backend spriteBackend,
+	token string,
+	onOutput func(string),
+) (scriptRunResult, error) {
 	script, err := r.resolvePrepareScript(req)
 	if err != nil {
-		return err
+		return scriptRunResult{}, err
 	}
 	if script == "" {
 		r.logger.Debug("no prepare script configured, skipping")
-		return nil
+		return scriptRunResult{}, nil
 	}
-
-	stepCtx, cancel := context.WithTimeout(preparationContext(ctx), constants.SetupScriptTimeout)
-	defer cancel()
+	requiredScript, err := r.resolveRequiredPrepareScript(req)
+	if err != nil {
+		return scriptRunResult{}, err
+	}
 
 	r.logger.Debug("running prepare script")
-	cmd := sprite.CommandContext(stepCtx, "bash", "-c", script)
-	cmd.Env = r.buildSpriteEnv(req.Env, req.AgentctlStartupConfig)
-
-	stdout, err := cmd.StdoutPipe()
+	env := r.buildSpriteEnv(req.Env, req.AgentctlStartupConfig)
+	if req.StateLayout == string(models.TaskSessionStateLayoutDurableStateV1) {
+		env = append(env, "AGENTCTL_AUTH_TOKEN="+getMetadataString(req.Metadata, MetadataKeySpritesControlToken))
+	}
+	prepareInvocation, requiredInvocation, err := newScriptRunnerInvocations(
+		script, requiredScript, "bash", constants.SetupScriptTimeout,
+	)
 	if err != nil {
-		return fmt.Errorf("failed to get stdout pipe: %w", err)
+		return scriptRunResult{}, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("failed to get stderr pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start prepare script: %w", err)
-	}
-
-	// Stream stdout and stderr concurrently (io.MultiReader is sequential,
-	// which blocks stderr until stdout EOF — bad for git progress output).
-	var outputBuf strings.Builder
-	var outputMu sync.Mutex
-	emitOutput := func(chunk []byte) {
-		outputMu.Lock()
-		outputBuf.Write(chunk)
-		if onOutput != nil {
-			onOutput(lastLines(outputBuf.String(), spriteOutputMaxLines))
+	progress := &spritePrepareProgressCollector{onOutput: onOutput}
+	run := func(runCtx context.Context, command string) (string, error) {
+		callback := progress.callbackFor(command, prepareInvocation.confirmCommand, requiredInvocation.confirmCommand)
+		if command == prepareInvocation.confirmCommand || command == requiredInvocation.confirmCommand {
+			output, runErr := r.runSpriteCommandCombinedStreaming(runCtx, token, sprite, backend, req, callback, "bash", "-c", command)
+			return string(output), runErr
 		}
-		outputMu.Unlock()
+		output, runErr := r.runSpriteLauncher(runCtx, token, sprite, backend, req, env, []string{"bash", "-c", command}, callback)
+		return string(output), runErr
 	}
+	result, runErr := runScriptWithRequiredInvocations(
+		preparationContext(ctx), prepareInvocation, requiredInvocation, run,
+	)
+	if runErr != nil {
+		return result, prepareScriptFailureError(runErr)
+	}
+	return result, nil
+}
 
-	var wg sync.WaitGroup
-	readStream := func(rd io.Reader) {
-		defer wg.Done()
-		buf := make([]byte, 4096)
-		for {
-			n, readErr := rd.Read(buf)
-			if n > 0 {
-				emitOutput(buf[:n])
-			}
-			if readErr != nil {
+type spritePrepareOutputStream struct {
+	mu       sync.Mutex
+	output   bytes.Buffer
+	req      *ExecutorCreateRequest
+	onOutput func(string)
+}
+
+type spritePrepareProgressCollector struct {
+	mu       sync.Mutex
+	runs     int
+	prepare  string
+	required string
+	onOutput func(string)
+}
+
+func (c *spritePrepareProgressCollector) callbackFor(command string, confirmCommands ...string) func(string) {
+	for _, confirmCommand := range confirmCommands {
+		if command == confirmCommand {
+			return nil
+		}
+	}
+	if c.onOutput == nil {
+		return nil
+	}
+	c.mu.Lock()
+	required := c.runs > 0
+	c.runs++
+	c.mu.Unlock()
+	return func(output string) {
+		c.mu.Lock()
+		if required {
+			c.required = output
+		} else {
+			c.prepare = output
+		}
+		combined := strings.TrimSpace(c.prepare + "\n" + c.required)
+		c.mu.Unlock()
+		if combined != "" {
+			c.onOutput(combined)
+		}
+	}
+}
+
+func (s *spritePrepareOutputStream) Write(data []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.output.Write(data); err != nil {
+		return 0, err
+	}
+	if s.onOutput != nil {
+		if output := spritePrepareProgress(s.output.String(), s.req); output != "" {
+			s.onOutput(output)
+		}
+	}
+	return len(data), nil
+}
+
+func (s *spritePrepareOutputStream) Bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.output.Bytes()...)
+}
+
+func spritePrepareProgress(raw string, req *ExecutorCreateRequest) string {
+	output := stripPrepareANSI(raw)
+	if spriteHostLogin(req) && req.Env["GH_TOKEN"] != "" {
+		secret := req.Env["GH_TOKEN"]
+		output = strings.ReplaceAll(output, secret, "[REDACTED]")
+		// Hold a trailing fragment until the next chunk disambiguates it.
+		for length := min(len(secret)-1, len(output)); length > 0; length-- {
+			if strings.HasSuffix(output, secret[:length]) {
+				output = output[:len(output)-length]
 				break
 			}
 		}
 	}
-	wg.Add(2)
-	go readStream(stdout)
-	go readStream(stderr)
-
-	waitErr := cmd.Wait()
-	wg.Wait() // ensure all output is collected
-
-	if waitErr != nil {
-		return fmt.Errorf("prepare script failed: %w\n%s", waitErr, lastLines(outputBuf.String(), spriteOutputMaxLines))
-	}
-	return nil
+	return lastLines(output, spriteOutputMaxLines)
 }
 
 // resolvePrepareScript builds the resolved prepare script using scriptengine.
@@ -357,10 +496,20 @@ func (r *SpritesExecutor) resolvePrepareScript(req *ExecutorCreateRequest) (stri
 	}
 
 	installScripts := r.collectAgentInstallScripts(req)
+	injector := injectGitHubTokenIntoCloneURL
+	if spriteHostLogin(req) {
+		injector = spriteCloneURL
+		script = strings.ReplaceAll(script, "{{kandev.agentctl.start}}", "(\nunset GH_TOKEN GITHUB_TOKEN\n{{kandev.agentctl.start}}\n)")
+	}
 
 	resolver := scriptengine.NewResolver().
+		WithStatic(map[string]string{"repository.clone_url": "''"}).
 		WithProvider(scriptengine.WorkspaceProvider(spritesWorkspacePath)).
 		WithProvider(scriptengine.AgentctlProvider(r.agentctlPort, spritesWorkspacePath)).
+		WithProvider(func() map[string]string {
+			// The upload already verified the root-owned executable before user setup.
+			return map[string]string{"kandev.agentctl.install": "test -x /usr/local/bin/agentctl"}
+		}).
 		WithProvider(scriptengine.GitIdentityProvider(req.Metadata)).
 		WithProvider(scriptengine.GitHubAuthProvider(req.Env)).
 		WithProvider(scriptengine.AgentInstallProvider(installScripts)).
@@ -375,10 +524,25 @@ func (r *SpritesExecutor) resolvePrepareScript(req *ExecutorCreateRequest) (stri
 			req.Metadata,
 			req.Env,
 			getGitRemoteURL,
-			injectGitHubTokenIntoCloneURL,
+			injector,
 		))
 
-	return resolver.Resolve(script), nil
+	if req.StateLayout == string(models.TaskSessionStateLayoutDurableStateV1) &&
+		getMetadataString(req.Metadata, MetadataKeySpritesControlToken) == "" {
+		token, err := generateBootstrapNonce()
+		if err != nil {
+			return "", err
+		}
+		if req.Metadata == nil {
+			req.Metadata = map[string]interface{}{}
+		}
+		req.Metadata[MetadataKeySpritesControlToken] = token
+	}
+	resolved := resolver.Resolve(script)
+	if exports := spritesDurableStateEnv(req); exports != "" {
+		resolved = exports + "\n" + resolved
+	}
+	return resolved, nil
 }
 
 // collectAgentInstallScripts extracts agent IDs from the executor profile metadata
@@ -438,31 +602,57 @@ func extractAgentID(methodID string) string {
 
 // createAgentInstance creates a per-instance server on the agentctl control server
 // running inside the sprite. Returns the port of the per-instance server.
+func spritesAgentctlCreateRequest(req *ExecutorCreateRequest) (agentctl.CreateInstanceRequest, error) {
+	instanceReq := agentctlInstanceRequest(req, spritesWorkspacePath)
+	journalPath, err := spritesAgentctlJournalPath(req)
+	if err != nil {
+		return agentctl.CreateInstanceRequest{}, err
+	}
+	if spriteHostLogin(req) && !selectedCheckoutIsPullRequest(req.Metadata) {
+		instanceReq.Env, err = spriteGitLoginEnv(instanceReq.Env)
+		if err != nil {
+			return agentctl.CreateInstanceRequest{}, fmt.Errorf("compose Sprite Git configuration: %w", err)
+		}
+	}
+	// Sprite images choose Node.js from the working directory, so the repository
+	// must not decide which one starts the agent.
+	instanceReq.IsolateAgentNode = true
+	instanceReq.DurableJournalPath = journalPath
+	instanceReq.DurableJournalInitialize = cloneBoolPointer(req.DurableJournalInitialize)
+	return instanceReq, nil
+}
+
 func (r *SpritesExecutor) createAgentInstance(
 	ctx context.Context,
+	token string,
 	sprite *sprites.Sprite,
+	backend spriteBackend,
 	req *ExecutorCreateRequest,
 ) (*agentctl.CreateInstanceResponse, error) {
-	instanceReq := agentctlInstanceRequest(req, spritesWorkspacePath)
+	instanceReq, err := spritesAgentctlCreateRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.prepareSpritePush(ctx, token, sprite, backend, req); err != nil {
+		return nil, err
+	}
+	stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	if err := requireBuiltinRemoteHelper(stepCtx, req, func(ctx context.Context) ([]byte, error) {
+		return r.runSpriteCommandOutput(ctx, token, sprite, backend, "curl", "-sf", fmt.Sprintf("http://localhost:%d/identity", r.agentctlPort))
+	}); err != nil {
+		return nil, err
+	}
+
+	instanceReq.RichOutputPublication = req.RichOutputPublication
 	reqJSON, err := json.Marshal(instanceReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal instance request: %w", err)
 	}
 
-	stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	if err := requireBuiltinRemoteHelper(stepCtx, req, func(ctx context.Context) ([]byte, error) {
-		return sprite.CommandContext(ctx, "curl", "-sf", fmt.Sprintf("http://localhost:%d/identity", r.agentctlPort)).Output()
-	}); err != nil {
-		return nil, err
-	}
-
-	cmd := sprite.CommandContext(stepCtx, "sh", "-c",
-		fmt.Sprintf("curl -sf -X POST http://localhost:%d/api/v1/instances -H 'Content-Type: application/json' -d @-",
-			r.agentctlPort))
-	cmd.Stdin = bytes.NewReader(reqJSON)
-	out, err := cmd.Output()
+	out, err := r.runSpriteCommandInput(stepCtx, token, sprite, backend, "sh", bytes.NewReader(reqJSON), "-c",
+		fmt.Sprintf("curl -sf -X POST http://localhost:%d/api/v1/instances -H 'Content-Type: application/json' -d @-", r.agentctlPort))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create agent instance: %w", err)
 	}
@@ -483,12 +673,15 @@ func (r *SpritesExecutor) createAgentInstance(
 }
 
 func agentctlInstanceRequest(req *ExecutorCreateRequest, workspacePath string) agentctl.CreateInstanceRequest {
-	return agentctl.CreateInstanceRequest{
+	agentEnv := selectedCheckoutAgentEnv(req.Env, req.Metadata)
+	delete(agentEnv, spriteAccountTokenEnv)
+	request := agentctl.CreateInstanceRequest{
 		ID:                    req.InstanceID,
 		ScopedMCPRoutes:       true,
 		WorkspacePath:         workspacePath,
 		SessionID:             req.SessionID,
 		TaskID:                req.TaskID,
+		WorkspaceID:           req.WorkspaceID,
 		Protocol:              req.Protocol,
 		CodexAppServerEnabled: req.CodexAppServerEnabled,
 		AgentType:             agentTypeFromReq(req),
@@ -500,23 +693,37 @@ func agentctlInstanceRequest(req *ExecutorCreateRequest, workspacePath string) a
 		McpMode:                    req.McpMode,
 		PromptSuggestions:          req.PromptSuggestions,
 		CopilotNativeSessionEvents: req.CopilotNativeSessionEvents,
+		SessionNotices:             req.SessionNotices,
 		McpProviders:               req.McpProviders,
 		McpProfile:                 req.McpProfile,
 		NamespacesMCPToolsByServer: namespacesMCPToolsByServerFromReq(req),
 		RequiresProcessKill:        requiresProcessKillFromReq(req),
 		OfflineBudgetMinutes:       offlineBudgetFromMetadata(req.Metadata),
-		StripEnv:                   stripEnvFromReq(req),
+		StripEnv:                   spriteStripEnvFromReq(req),
 		ProviderGatewayAuth:        req.ProviderGatewayAuth,
 		BaseBranches:               getMetadataStringMap(req.Metadata, MetadataKeyBaseBranches),
 		RemoteContributions:        req.RemoteContributions,
 		ContributionDestinations:   req.ContributionDestinations,
 		ComparisonTargets:          req.ComparisonTargets,
 		DeliveryStreamID:           req.DeliveryStreamID,
+		DeliveryJournalSetAsideID:  req.DeliveryJournalSetAsideID,
 		DeliveryIncarnationID:      req.DeliveryIncarnationID,
 		DeliveryHarnessGeneration:  req.DeliveryHarnessGeneration,
-		Env:                        selectedCheckoutAgentEnv(req.Env, req.Metadata),
+		Env:                        agentEnv,
 		OpenCodePluginRuntime:      req.OpenCodePluginRuntime,
 	}
+	applyAgentAuthPolicyToCreateRequest(&request, req)
+	return request
+}
+
+func spriteStripEnvFromReq(req *ExecutorCreateRequest) []string {
+	stripEnv := append([]string(nil), stripEnvFromReq(req)...)
+	for _, key := range stripEnv {
+		if key == spriteAccountTokenEnv {
+			return stripEnv
+		}
+	}
+	return append(stripEnv, spriteAccountTokenEnv)
 }
 
 type spriteReconnectInstanceControl interface {
@@ -527,14 +734,16 @@ type spriteReconnectInstanceControl interface {
 type liveSpriteReconnectInstanceControl struct {
 	executor *SpritesExecutor
 	sprite   *sprites.Sprite
+	token    string
+	backend  spriteBackend
 }
 
 func (c liveSpriteReconnectInstanceControl) Delete(ctx context.Context, instanceID string) error {
-	return c.executor.deleteAgentInstance(ctx, c.sprite, instanceID)
+	return c.executor.deleteAgentInstance(ctx, c.token, c.sprite, c.backend, instanceID)
 }
 
 func (c liveSpriteReconnectInstanceControl) Create(ctx context.Context, req *ExecutorCreateRequest) (*agentctl.CreateInstanceResponse, error) {
-	return c.executor.createAgentInstance(ctx, c.sprite, req)
+	return c.executor.createAgentInstance(ctx, c.token, c.sprite, c.backend, req)
 }
 
 func replaceSpriteReconnectInstance(
@@ -551,15 +760,15 @@ func replaceSpriteReconnectInstance(
 
 func (r *SpritesExecutor) deleteAgentInstance(
 	ctx context.Context,
+	token string,
 	sprite *sprites.Sprite,
+	backend spriteBackend,
 	instanceID string,
 ) error {
 	stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := sprite.CommandContext(stepCtx, "sh", "-c",
-		fmt.Sprintf("curl -sf -X DELETE http://localhost:%d/api/v1/instances/%s",
-			r.agentctlPort, url.PathEscape(instanceID)))
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := r.runSpriteCommandCombined(stepCtx, token, sprite, backend, "sh", "-c",
+		fmt.Sprintf("curl -sf -X DELETE http://localhost:%d/api/v1/instances/%s", r.agentctlPort, url.PathEscape(instanceID))); err != nil {
 		return fmt.Errorf("delete agent instance for GitHub credential refresh: %w (output: %s)", err, string(out))
 	}
 	return nil
@@ -569,10 +778,12 @@ func (r *SpritesExecutor) deleteAgentInstance(
 // previously created instance is still running. Returns its port if found.
 func (r *SpritesExecutor) getExistingInstancePort(
 	ctx context.Context,
+	token string,
 	sprite *sprites.Sprite,
+	backend spriteBackend,
 	instanceID string,
 ) (int, error) {
-	info, err := r.getExistingInstanceInfo(ctx, sprite, instanceID)
+	info, err := r.getExistingInstanceInfo(ctx, token, sprite, backend, instanceID)
 	if err != nil {
 		return 0, err
 	}
@@ -581,7 +792,9 @@ func (r *SpritesExecutor) getExistingInstancePort(
 
 func (r *SpritesExecutor) getExistingInstanceInfo(
 	ctx context.Context,
+	token string,
 	sprite *sprites.Sprite,
+	backend spriteBackend,
 	instanceID string,
 ) (*agentctl.InstanceInfo, error) {
 	if instanceID == "" {
@@ -590,17 +803,16 @@ func (r *SpritesExecutor) getExistingInstanceInfo(
 
 	stepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-
-	proxy, err := sprite.ProxyPort(stepCtx, 0, r.agentctlPort)
+	proxy, err := r.createPortForwardingSession(stepCtx, token, sprite, backend, sprite.Name(), r.agentctlPort)
 	if err != nil {
 		return nil, fmt.Errorf("open Sprite agentctl proxy for instance %s: %w", instanceID, err)
 	}
-	defer func() { _ = proxy.Close() }()
-	if proxy.LocalAddr() == nil {
+	defer r.closeProxySession(proxy)
+	if proxy.localPort <= 0 {
 		return nil, fmt.Errorf("sprite agentctl proxy for instance %s has no local address", instanceID)
 	}
 
-	requestURL := fmt.Sprintf("http://%s/api/v1/instances/%s", proxy.LocalAddr(), url.PathEscape(instanceID))
+	requestURL := fmt.Sprintf("http://127.0.0.1:%d/api/v1/instances/%s", proxy.localPort, url.PathEscape(instanceID))
 	request, err := http.NewRequestWithContext(stepCtx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create instance lookup request: %w", err)
@@ -613,6 +825,9 @@ func (r *SpritesExecutor) getExistingInstanceInfo(
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: %q", agentctl.ErrInstanceNotFound, instanceID)
+		}
 		return nil, fmt.Errorf("instance %s lookup returned HTTP %d", instanceID, response.StatusCode)
 	}
 	const maxInstanceInfoBytes = 64 * 1024
@@ -638,35 +853,50 @@ func (r *SpritesExecutor) getExistingInstanceInfo(
 	return &info, nil
 }
 
+const (
+	spriteAgentStatusReady   = "ready"
+	spriteAgentStatusRunning = "running"
+	spriteAgentStatusStopped = "stopped"
+)
+
 // isAgentSubprocessRunning checks whether the agent subprocess (e.g., Claude Code)
 // is still alive inside an existing agentctl instance by querying the status endpoint.
 func (r *SpritesExecutor) isAgentSubprocessRunning(
 	ctx context.Context,
+	token string,
 	sprite *sprites.Sprite,
+	backend spriteBackend,
 	instancePort int,
 ) bool {
+	status, err := r.spriteAgentSubprocessStatus(ctx, token, sprite, backend, instancePort)
+	if err != nil {
+		return false
+	}
+	alive := status == spriteAgentStatusRunning || status == spriteAgentStatusReady
+	r.logger.Debug("checked agent subprocess status",
+		zap.Int("instance_port", instancePort),
+		zap.String("agent_status", status),
+		zap.Bool("alive", alive))
+	return alive
+}
+
+func (r *SpritesExecutor) spriteAgentSubprocessStatus(ctx context.Context, token string, sprite *sprites.Sprite, backend spriteBackend, instancePort int) (string, error) {
 	statusCmd := fmt.Sprintf("curl -sf http://localhost:%d/api/v1/status", instancePort)
 	stepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	out, err := sprite.CommandContext(stepCtx, "sh", "-c", statusCmd).Output()
+	out, err := r.runSpriteCommandOutput(stepCtx, token, sprite, backend, "sh", "-c", statusCmd)
 	if err != nil {
-		return false
+		return "", err
 	}
 
 	var status struct {
 		AgentStatus string `json:"agent_status"`
 	}
-	if json.Unmarshal(out, &status) != nil {
-		return false
+	if err := json.Unmarshal(out, &status); err != nil {
+		return "", err
 	}
-
-	alive := status.AgentStatus == "running" || status.AgentStatus == "ready"
-	r.logger.Debug("checked agent subprocess status",
-		zap.Int("instance_port", instancePort),
-		zap.String("agent_status", status.AgentStatus),
-		zap.Bool("alive", alive))
-	return alive
+	return status.AgentStatus, nil
 }
 
 func agentTypeFromReq(req *ExecutorCreateRequest) string {
@@ -713,20 +943,30 @@ func stripEnvFromReq(req *ExecutorCreateRequest) []string {
 	return rt.StripEnv
 }
 
-func (r *SpritesExecutor) waitForHealth(ctx context.Context, sprite *sprites.Sprite) error {
+func (r *SpritesExecutor) waitForHealth(ctx context.Context, sprite *sprites.Sprite, backend spriteBackend, token string) error {
 	deadline := time.Now().Add(spriteHealthTimeout)
 	healthURL := fmt.Sprintf("http://localhost:%d/health", r.agentctlPort)
 
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		out, err := sprite.CommandContext(checkCtx, "curl", "-sf", healthURL).Output()
+		out, err := r.runSpriteCommandOutput(checkCtx, token, sprite, backend, "curl", "-sf", healthURL)
 		cancel()
 
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err == nil && len(out) > 0 {
 			r.logger.Debug("agentctl is healthy in sprite")
 			return nil
 		}
-		time.Sleep(spriteHealthRetryWait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(spriteHealthRetryWait):
+		}
 	}
 	return fmt.Errorf("agentctl did not become healthy within %v", spriteHealthTimeout)
 }

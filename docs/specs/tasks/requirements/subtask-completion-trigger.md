@@ -91,6 +91,61 @@ The [completion design](../system-design/subtask-completion-success-policy.md)
 defines this amendment. The [fix package](../../../plans/children-completed-success-policy/plan.md)
 records implementation and validation work.
 
+### REQ-TASKS-SUBTASK-COMPLETION-TRIGGER-004: Parent conversation selection
+
+**Intent:** A parent can delegate a review to a second session and still
+continue coordinating its children in the primary conversation.
+
+#### Acceptance criteria
+
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-004.1:** When the parent's primary
+  session is active, `on_children_completed` shall use it as the source for
+  parent actions and transition history, even if another active session
+  started later. Active sessions are in `CREATED`, `STARTING`, `RUNNING` or
+  `WAITING_FOR_INPUT`.
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-004.2:** When the destination admits
+  the move immediately and keeps the current conversation, the active primary
+  shall remain primary and receive that destination's prompt or context reset.
+  A newer helper shall receive neither. A configured switch shall still follow
+  the [workflow recipient rules](workflow-profile-session-lifecycle.md). A
+  deferred WIP admission keeps its existing recipient rules after the move and
+  its transition history are committed against the selected primary; its later
+  entry can use a different active session.
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-004.3:** If no active session is
+  primary, the trigger shall use the most recently started active session.
+  An idle or finished primary shall not displace an active session.
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-004.4:** If there are no active
+  sessions or the active sessions cannot be read, the trigger shall skip
+  the parent without creating a session, taking actions or consuming the
+  completion cycle. A later eligible event can retry.
+
+See [parent session selection and commit](../system-design/subtask-completion-parent-commit.md).
+
+### REQ-TASKS-SUBTASK-COMPLETION-TRIGGER-005: Parent move during an active turn
+
+**Intent:** Moving a busy parent must not cost it the work it is doing or the
+next step's prompt. This addresses
+[issue #6189](https://github.com/kdlbs/kandev/issues/6189).
+
+#### Acceptance criteria
+
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-005.1:** When `on_children_completed`
+  moves a parent whose conversation is in an active turn to a step that admits
+  it immediately, keeps that conversation without a context reset, and has
+  `on_enter: auto_start_agent`, the move shall apply immediately and the active
+  turn shall continue. The system shall not stop the agent or prompt it
+  mid-turn, however long the turn lasts.
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-005.2:** The destination step's prompt
+  shall be delivered exactly once after that turn ends, including when the turn
+  ends while the prompt is being queued or the child completion is delivered
+  twice. The end of the earlier turn shall not complete the destination step,
+  whether or not the prompt is queued yet and with queue auto-run on or off.
+- **AC-TASKS-SUBTASK-COMPLETION-TRIGGER-005.3:** When the parent has no active
+  turn, the destination step's prompt shall be sent without waiting for another
+  turn to end, even if the stored session state still reads as running.
+
+See [busy parent wake](../system-design/subtask-completion-busy-parent-wake.md).
+
 ## Migrated source detail
 
 The following source detail includes the successful-child amendment. Existing
@@ -130,7 +185,7 @@ orchestration logic into the parent prompt instead of the workflow system.
   event for the new completion cycle.
 - The trigger considers direct children only. Grandchildren complete their own
   parent before any higher-level parent can react.
-- Parent tasks with no active or primary session do not auto-create a session
+- Parent tasks with no active session do not auto-create a session
   for this event; the event is skipped and logged.
 - Existing workflows that do not configure `on_children_completed` behave
   unchanged.
@@ -259,7 +314,7 @@ This feature adds no new permission boundary.
   is logged. A later child state transition can retry the check.
 - If step completion persistence fails, that move does not supply a successful
   child outcome. The parent continues to evaluate committed task state.
-- If the parent has no active or primary session, no new parent session is
+- If the parent has no active session, no new parent session is
   created. The skip is logged at debug/info level.
 - If an `auto_start_agent` action fires while the parent session is still in a
   turn, the step prompt is queued instead of failing the launch. The message
@@ -333,7 +388,13 @@ This feature adds no new permission boundary.
   counted direct child becomes `COMPLETED`, **THEN** the parent is not prompted mid-turn and
   receives the step prompt exactly once after that turn ends.
 
-- **GIVEN** a parent has no active or primary session, **WHEN** all direct
+- **GIVEN** a parent step moves to a Report step on `on_children_completed`,
+  Report has `on_enter: auto_start_agent`, and the parent is running a turn,
+  **WHEN** the last counted direct child becomes `COMPLETED`, **THEN** the parent
+  moves to Report, its turn runs to its natural end, and it then receives the
+  Report prompt exactly once.
+
+- **GIVEN** a parent has no active session, **WHEN** all direct
   children become `COMPLETED`, **THEN** no session is created automatically and the
   skip is logged.
 
@@ -352,3 +413,5 @@ This feature adds no new permission boundary.
 - [Parent transition commit](../../../plans/children-completed-parent-commit/plan.md)
 - [Busy parent wake](../../../plans/children-completed-busy-parent-wake/plan.md)
 - [Successful children policy](../../../plans/children-completed-success-policy/plan.md)
+- [Parent session selection](../../../plans/children-completed-primary-session/plan.md)
+- [Parent move during an active turn](../../../plans/busy-parent-move-auto-start/plan.md)

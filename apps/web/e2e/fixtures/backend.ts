@@ -8,6 +8,11 @@ import { prepareCompactRuntimeFixture, type CompactRuntimeFixture } from "./comp
 import { E2E_DOCKER_SCOPE } from "./docker-probe";
 import { dwell } from "../helpers/causal-waits";
 import { killProcessGroup } from "./process-group";
+import {
+  observeBrowserFixture,
+  SOURCE_COVERAGE_TIMEOUT_MS,
+  SourceCoverageController,
+} from "./source-coverage";
 import { writeGitShimLauncher } from "./git-shim-launcher";
 import { backendPorts } from "../helpers/backend-ports";
 
@@ -383,14 +388,33 @@ function spawnBackendProcess(
  * directory. Browser traffic hits that same backend, which serves the
  * Vite assets and route-aware boot payload.
  */
-export const backendFixture = base.extend<object, { backend: BackendContext }>({
+export const backendFixture = base.extend<
+  { sourceCoverage: SourceCoverageController },
+  { backend: BackendContext }
+>({
+  browser: async ({ browser: originalBrowser }, use) => {
+    observeBrowserFixture(originalBrowser);
+    await use(originalBrowser);
+  },
+  sourceCoverage: [
+    async ({ backend }, use, testInfo) => {
+      const controller = new SourceCoverageController({ backendFrontendUrl: backend.frontendUrl });
+      try {
+        await use(controller);
+      } finally {
+        await controller.finalize(testInfo);
+      }
+    },
+    { auto: true, timeout: SOURCE_COVERAGE_TIMEOUT_MS },
+  ],
   backend: [
     async ({ browserName: _browserName }, use, workerInfo) => {
       const { backendPort, standaloneAgentctlPort, agentctlPortBase, agentctlPortMax } =
         backendPorts(E2E_PORT_OFFSET, workerInfo);
       const frontendPort = backendPort;
+      // Use the canonical spelling for paths shared with the backend and Git.
       const tmpDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), `kandev-e2e-${workerInfo.workerIndex}-`),
+        path.join(fs.realpathSync(os.tmpdir()), `kandev-e2e-${workerInfo.workerIndex}-`),
       );
       const processLogPath = path.join(tmpDir, "backend-process.log");
       const backendLogPath = path.join(tmpDir, ".kandev", "logs", "backend-logs.log");
@@ -481,9 +505,8 @@ export const backendFixture = base.extend<object, { backend: BackendContext }>({
           // KANDEV_FEATURES_OFFICE, AGENTCTL_AUTO_APPROVE_PERMISSIONS,
           // KANDEV_PLAN_COALESCE_WINDOW_MS, etc. We don't re-set those
           // here. KANDEV_MOCK_PROVIDERS stays opt-in per-spec because it
-          // changes agent counts; the five office-routing-* specs pass
-          // it to backend.restart() when needed (see
-          // registry.RoutableProviderIDs).
+          // changes agent counts; focused provider specs pass it to
+          // backend.restart() when needed (see registry.RoutableProviderIDs).
           KANDEV_E2E_MOCK: "true",
           KANDEV_DOCKER_ENABLED: dockerEnabled ? "true" : "false",
           // Container-backed projects run from a standard package with only a
@@ -631,9 +654,9 @@ export const backendFixture = base.extend<object, { backend: BackendContext }>({
 //     ambiguous. The caller restores one canonical PATH after sanitizing.
 //   - Service-install markers — a host's managed service identity must not make
 //     the source-built e2e backend appear eligible for managed updates.
-//   - Remote helper paths — container-backed tests must exercise the standard
-//     package cache path, never an inherited helper override.
-function sanitizeInheritedEnv(env: Record<string, string>): Record<string, string> {
+//   - Remote helper paths and bundle directory — native backends resolve the
+//     built helpers, and compact fixtures set their own bundle directory.
+export function sanitizeInheritedEnv(env: Record<string, string>): Record<string, string> {
   const cleaned = { ...env };
   delete cleaned.GH_TOKEN;
   delete cleaned.GITHUB_TOKEN;
@@ -642,6 +665,7 @@ function sanitizeInheritedEnv(env: Record<string, string>): Record<string, strin
     "KANDEV_SERVICE_MODE",
     "KANDEV_SERVICE_MANAGER",
     "KANDEV_INSTALL_KIND",
+    "KANDEV_BUNDLE_DIR",
     "KANDEV_SERVICE_METADATA",
   ]) {
     delete cleaned[key];

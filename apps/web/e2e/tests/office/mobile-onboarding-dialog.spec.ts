@@ -7,7 +7,9 @@ import { test, expect } from "../../fixtures/test-base";
 test.describe("First-run onboarding availability — mobile", () => {
   test("keeps the tour off phones without consuming it, including resize transitions", async ({
     testPage,
+    prCapture,
   }) => {
+    await testPage.emulateMedia({ reducedMotion: "reduce" });
     // Undo the test-base init script that pre-marks onboarding completed —
     // otherwise the dialog never opens on `/`.
     await testPage.addInitScript(() => {
@@ -26,13 +28,14 @@ test.describe("First-run onboarding availability — mobile", () => {
     await testPage.setViewportSize({ width: 768, height: 851 });
     await expect(dialog).toBeVisible();
     expect((await dialog.boundingBox())!.height).toBeLessThanOrEqual(720);
-    await expect(testPage.getByRole("heading", { name: "AI Agents" })).toBeVisible();
+    await expect(testPage.getByRole("heading", { name: "Your agents" })).toBeVisible();
     expect(
       await testPage.evaluate(() => localStorage.getItem("kandev.onboarding.completed")),
     ).toBeNull();
 
     const agentTrigger = testPage.getByRole("button", { name: /^Mock / });
     await expect(agentTrigger).toBeVisible();
+    await prCapture.screenshot("first-run-reduced-motion-tablet");
     await agentTrigger.tap();
     const agentRow = testPage.getByTestId("onboarding-agent-setup-fields");
     await expect(agentRow).toBeVisible();

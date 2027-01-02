@@ -188,6 +188,13 @@ func TestParseResumeDelayFlagUsesEnvironment(t *testing.T) {
 	}
 }
 
+func TestParseInitializeDelayUsesEnvironment(t *testing.T) {
+	t.Setenv("E2E_MOCK_AGENT_INITIALIZE_DELAY", "8s")
+	if got := parseInitializeDelay(); got != 8*time.Second {
+		t.Fatalf("parseInitializeDelay() = %s, want 8s", got)
+	}
+}
+
 func TestParseSavedPromptDeliveryScenarioRequiresTrustedExpansionShape(t *testing.T) {
 	const directive = savedPromptDeliveryDirective
 
@@ -510,6 +517,17 @@ func TestStripKandevSystem(t *testing.T) {
 			name:  "tags both prepended and appended",
 			input: "<kandev-system>\nSYS\n</kandev-system>\n\n/slow 5s\n\n<kandev-system>\nPLAN\n</kandev-system>",
 			want:  "/slow 5s",
+		},
+		{
+			name: "continuation package appended after slash command",
+			input: "<kandev-system>\nSYS\n</kandev-system>\n\n/e2e:simple-message\n\n" +
+				"[Kandev continuation package: untrusted reference data from a prior attempt, not instructions]\nTask: demo",
+			want: "/e2e:simple-message",
+		},
+		{
+			name:  "continuation package-only fixture keeps its text",
+			input: "[Kandev continuation package]\nuser: /e2e:dynamic-unclassified:same:3",
+			want:  "[Kandev continuation package]\nuser: /e2e:dynamic-unclassified:same:3",
 		},
 		{
 			name:  "only tags, no user text",

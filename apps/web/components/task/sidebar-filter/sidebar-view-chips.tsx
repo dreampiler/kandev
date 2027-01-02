@@ -16,6 +16,7 @@ import {
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useAppStore } from "@/components/state-provider";
+import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import type { SidebarView } from "@/lib/state/slices/ui/sidebar-view-types";
 import { cn } from "@/lib/utils";
 import { sidebarViewName } from "@/lib/state/slices/ui/sidebar-view-builtins";
@@ -25,9 +26,16 @@ const DRAG_ACTIVATION_DISTANCE = 8;
 const TOUCH_DRAG_DELAY_MS = 250;
 const TOUCH_DRAG_TOLERANCE = 5;
 
-export function SidebarViewChips() {
-  const views = useAppStore((s) => selectSidebarViews(s).views);
-  const activeViewId = useAppStore((s) => selectSidebarViews(s).activeViewId);
+export function SidebarViewChips({
+  workspaceId,
+  onViewSelect,
+}: {
+  workspaceId?: string | null;
+  onViewSelect?: (viewId: string) => void;
+} = {}) {
+  const views = useAppStore((s) => selectSidebarViews(s, workspaceId).views);
+  const activeViewId = useAppStore((s) => selectSidebarViews(s, workspaceId).activeViewId);
+  const { isMobile } = useResponsiveBreakpoint();
   const setActive = useAppStore((s) => s.setSidebarActiveView);
   const reorderViews = useAppStore((s) => s.reorderSidebarViews);
   // Use MouseSensor (not PointerSensor) deliberately: this chip row lives in an
@@ -67,7 +75,11 @@ export function SidebarViewChips() {
               key={view.id}
               view={view}
               active={view.id === activeViewId}
-              onSelect={() => setActive(view.id)}
+              isMobile={isMobile}
+              onSelect={() => {
+                onViewSelect?.(view.id);
+                setActive(view.id);
+              }}
             />
           ))}
         </div>
@@ -79,10 +91,12 @@ export function SidebarViewChips() {
 function SidebarViewChip({
   view,
   active,
+  isMobile,
   onSelect,
 }: {
   view: SidebarView;
   active: boolean;
+  isMobile: boolean;
   onSelect: () => void;
 }) {
   const { t } = useTranslation();
@@ -154,10 +168,11 @@ function SidebarViewChip({
       data-active={active}
       aria-pressed={active}
       className={cn(
-        "flex h-10 shrink-0 cursor-pointer items-center rounded-md border px-2 text-left text-[11px] transition-colors active:cursor-grabbing md:h-6",
+        "relative flex shrink-0 cursor-pointer items-center rounded-sm text-left font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing",
+        isMobile ? "h-11 min-w-11 px-2.5 text-xs" : "h-6 px-2 text-[11px]",
         active
-          ? "border-primary/40 bg-primary/10 text-foreground"
-          : "border-transparent text-muted-foreground hover:text-foreground",
+          ? "text-foreground after:absolute after:inset-x-2 after:bottom-1 after:h-0.5 after:rounded-full after:bg-primary"
+          : "text-muted-foreground hover:text-foreground",
         isDragging && "z-50 cursor-grabbing",
       )}
       title={sidebarViewName(view, t)}

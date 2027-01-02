@@ -120,10 +120,10 @@ func TestStartSessionForWorkflowStepRejectsProfileMismatchBeforePrompt(t *testin
 // Executor reaches AgentManager.LaunchAgent. This models workspace-preparation
 // failures, which do not trigger the executor's launch-failure callback.
 type taskEnvironmentFailureRepo struct {
-	*sqliterepo.Repository
-	err    error
-	called chan struct{}
-	once   sync.Once
+	Repository *sqliterepo.Repository
+	err        error
+	called     chan struct{}
+	once       sync.Once
 }
 
 func (r *taskEnvironmentFailureRepo) GetTaskEnvironmentByTaskID(_ context.Context, _ string) (*models.TaskEnvironment, error) {
@@ -433,7 +433,7 @@ func newCoordinatorStopTestService(
 	}
 	exec.SetOnSessionStateTransition(svc.transitionTaskSessionState)
 	exec.SetOnExecutionCleanupClaim(svc.claimForcedExecutionCleanup)
-	exec.SetOnExecutionStopOwnerRegistration(svc.RegisterExecutionStopOwner)
+	exec.SetOnExecutionStopOwnerRegistration(svc.registerExecutionStopOwnerWithRollback)
 	return svc
 }
 
@@ -1079,11 +1079,30 @@ func TestCancelAgent_TriggersConfiguredTurnComplete(t *testing.T) {
 	session, err := repo.GetTaskSession(ctx, "session-cancel-enabled")
 	require.NoError(t, err)
 	assert.Equal(t, models.TaskSessionStateWaitingForInput, session.State)
+	hold, err := decodeWakeupHoldMetadata(session.Metadata[models.SessionMetaKeyWakeupHold])
+	require.NoError(t, err)
+	assert.Equal(t, models.WakeupHoldStateHeld, hold.State)
 
 	// A retry after the first cancel must not evaluate the destination as a
 	// second completion transition.
 	require.NoError(t, svc.CancelAgent(ctx, "session-cancel-enabled"))
 	task, err = repo.GetTask(ctx, "task-cancel-enabled")
+	require.NoError(t, err)
+	assert.Equal(t, "step2", task.WorkflowStepID)
+}
+
+func TestCancelledAgentWorkflowWithoutHoldTriggersConfiguredTurnComplete(t *testing.T) {
+	ctx := context.Background()
+	repo := setupTestRepo(t)
+	taskID, sessionID := "task-cancel-no-hold", "session-cancel-no-hold"
+	seedSession(t, repo, taskID, sessionID, "step1")
+	session, err := repo.GetTaskSession(ctx, sessionID)
+	require.NoError(t, err)
+	svc := createEngineService(t, repo, cancelCompletionStepGetter(true, true), &mockAgentManager{})
+
+	svc.reconcileCancelledAgentWorkflow(ctx, session, true)
+
+	task, err := repo.GetTask(ctx, taskID)
 	require.NoError(t, err)
 	assert.Equal(t, "step2", task.WorkflowStepID)
 }
@@ -1306,6 +1325,9 @@ func TestCancelAgent_SurvivesCallerCancellationDuringWaitingRetry(t *testing.T) 
 	session, err := repo.GetTaskSession(context.Background(), sessionID)
 	require.NoError(t, err)
 	assert.Equal(t, models.TaskSessionStateWaitingForInput, session.State)
+	hold, err := decodeWakeupHoldMetadata(session.Metadata[models.SessionMetaKeyWakeupHold])
+	require.NoError(t, err)
+	assert.Equal(t, models.WakeupHoldStateHeld, hold.State)
 	activeTurn, err := turnService.GetActiveTurn(context.Background(), sessionID)
 	require.NoError(t, err)
 	assert.Nil(t, activeTurn)
@@ -1583,6 +1605,9 @@ func TestCancelAgent_SurvivesCallerCancellationAfterAdmission(t *testing.T) {
 	session, err := repo.GetTaskSession(context.Background(), sessionID)
 	require.NoError(t, err)
 	assert.Equal(t, models.TaskSessionStateWaitingForInput, session.State)
+	hold, err := decodeWakeupHoldMetadata(session.Metadata[models.SessionMetaKeyWakeupHold])
+	require.NoError(t, err)
+	assert.Equal(t, models.WakeupHoldStateHeld, hold.State)
 }
 
 // TestCancelAgent_DeduplicatesConcurrentCalls covers the impatient-user case:
@@ -3791,9 +3816,6 @@ func TestStartCreatedSession_MissingRemoteRefPersistsTypedRecoveryError(t *testi
 	if got := sessionMessageCount(messages); got != 0 {
 		t.Fatalf("typed launch failure created legacy guidance messages: %d", got)
 	}
-	if _, suppressed := svc.suppressToast.Load("session1"); suppressed {
-		t.Fatal("typed launch failure must not suppress the pointer toast")
-	}
 	requirePersistedSessionLaunchError(t, repo, "session1")
 }
 
@@ -3834,9 +3856,6 @@ func TestStartCreatedSession_MissingRemoteRefDoesNotDuplicateTypedRecoveryError(
 	if got := sessionMessageCount(messages); got != 0 {
 		t.Fatalf("typed launch failure created legacy guidance messages: %d", got)
 	}
-	if _, suppressed := svc.suppressToast.Load("session1"); suppressed {
-		t.Fatal("typed launch failure must not suppress the pointer toast")
-	}
 	requirePersistedSessionLaunchError(t, repo, "session1")
 	failedSession, err := repo.GetTaskSession(ctx, "session1")
 	require.NoError(t, err)
@@ -3870,10 +3889,10 @@ func TestPrepareTaskSession_WorkspaceLaunchFailureRecovery(t *testing.T) {
 		taskRepo := newMockTaskRepo()
 		taskRepo.tasks[taskID] = newTask()
 		agentMgr := &mockAgentManager{}
-		exec := withTestCapabilities(executor.NewExecutor(agentMgr, failureRepo, testLogger(), executor.ExecutorConfig{}))
+		exec := withTestCapabilities(executor.NewExecutor(agentMgr, newRepoDouble(failureRepo), testLogger(), executor.ExecutorConfig{}))
 		svc := &Service{
 			logger:             testLogger(),
-			repo:               failureRepo,
+			repo:               newRepoDouble(failureRepo),
 			workflowStepGetter: newMockStepGetter(),
 			taskRepo:           taskRepo,
 			agentManager:       agentMgr,
@@ -3899,9 +3918,6 @@ func TestPrepareTaskSession_WorkspaceLaunchFailureRecovery(t *testing.T) {
 			defer taskRepo.mu.Unlock()
 			return taskRepo.updatedStates[taskID] == v1.TaskStateFailed
 		}, time.Second, 10*time.Millisecond, "expected early launch failure to mark the task FAILED")
-		if _, suppressed := svc.suppressToast.Load(sessionID); suppressed {
-			t.Fatal("typed launch failure must not suppress the pointer toast")
-		}
 		if got := sessionMessageCount(messages); got != 0 {
 			t.Fatalf("typed launch failure created legacy guidance messages: %d", got)
 		}
@@ -3918,10 +3934,10 @@ func TestPrepareTaskSession_WorkspaceLaunchFailureRecovery(t *testing.T) {
 		taskRepo := newMockTaskRepo()
 		taskRepo.tasks[taskID] = newTask()
 		agentMgr := &mockAgentManager{}
-		exec := withTestCapabilities(executor.NewExecutor(agentMgr, failureRepo, testLogger(), executor.ExecutorConfig{}))
+		exec := withTestCapabilities(executor.NewExecutor(agentMgr, newRepoDouble(failureRepo), testLogger(), executor.ExecutorConfig{}))
 		svc := &Service{
 			logger:             testLogger(),
-			repo:               failureRepo,
+			repo:               newRepoDouble(failureRepo),
 			workflowStepGetter: newMockStepGetter(),
 			taskRepo:           taskRepo,
 			agentManager:       agentMgr,
@@ -4007,10 +4023,10 @@ func TestPrepareTaskSession_TransientWorkspaceFailureDoesNotRetryAgent(t *testin
 	taskRepo := newMockTaskRepo()
 	taskRepo.tasks[taskID] = &v1.Task{ID: taskID, WorkspaceID: "ws1", WorkflowID: "wf1", State: v1.TaskStateInProgress}
 	agentMgr := &mockAgentManager{}
-	exec := withTestCapabilities(executor.NewExecutor(agentMgr, failureRepo, testLogger(), executor.ExecutorConfig{}))
+	exec := withTestCapabilities(executor.NewExecutor(agentMgr, newRepoDouble(failureRepo), testLogger(), executor.ExecutorConfig{}))
 	svc := &Service{
 		logger:             testLogger(),
-		repo:               failureRepo,
+		repo:               newRepoDouble(failureRepo),
 		workflowStepGetter: newMockStepGetter(),
 		taskRepo:           taskRepo,
 		agentManager:       agentMgr,
@@ -4302,10 +4318,10 @@ func TestStartCreatedSession_PersistsEarlyCredentialFailure(t *testing.T) {
 		Title: "Test Task", Description: "start", State: v1.TaskStateScheduling,
 	}
 	agentMgr := &mockAgentManager{}
-	exec := withTestCapabilities(executor.NewExecutor(agentMgr, failureRepo, testLogger(), executor.ExecutorConfig{}))
+	exec := withTestCapabilities(executor.NewExecutor(agentMgr, newRepoDouble(failureRepo), testLogger(), executor.ExecutorConfig{}))
 	svc := &Service{
 		logger:             testLogger(),
-		repo:               failureRepo,
+		repo:               newRepoDouble(failureRepo),
 		workflowStepGetter: newMockStepGetter(),
 		taskRepo:           taskRepo,
 		agentManager:       agentMgr,
@@ -4651,6 +4667,7 @@ func TestStartCreatedSession_EmptyProfileFallsBackToWorkflowDefault(t *testing.T
 	stepGetter := newMockStepGetter()
 	stepGetter.steps["step1"] = &wfmodels.WorkflowStep{ID: "step1", WorkflowID: "wf1"}
 	stepGetter.workflowAgentProfileID = "wf-default-profile"
+	setWorkflowDefaultProfile(t, repo, "wf1", "wf-default-profile")
 
 	taskRepo := newMockTaskRepo()
 	taskRepo.tasks["task1"] = &v1.Task{ID: "task1", Title: "Test Task", State: v1.TaskStateInProgress}
@@ -4852,8 +4869,8 @@ func TestIssue1884_StepProfileSignalGateStaysInTaskMode(t *testing.T) {
 	prompt := messages.userMessages[0].content
 	assert.Contains(t, prompt, "KANDEV MCP TOOLS")
 	assert.NotContains(t, prompt, "KANDEV OFFICE MCP TOOLS")
-	assert.Contains(t, prompt, "step_complete_kandev")
-	assert.Contains(t, prompt, "use the client's tool search/discovery with the canonical name")
+	assert.NotContains(t, prompt, "step_complete_kandev")
+	assert.NotContains(t, prompt, "use the client's tool search/discovery with the canonical name")
 
 	agentMgr.mu.Lock()
 	mcpModeCalls := append([]sessionModeCall(nil), agentMgr.mcpModeCalls...)
@@ -4924,6 +4941,8 @@ type mockAgentMessage struct {
 }
 
 func (m *mockMessageCreator) CreateUserMessage(_ context.Context, taskID, content, sessionID, turnID string, metadata map[string]interface{}) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.userMessageErr != nil {
 		return m.userMessageErr
 	}
@@ -4992,7 +5011,7 @@ func (m *mockMessageCreator) CreateCompletedUserMessageIdempotent(
 	return nil
 }
 
-func (m *mockMessageCreator) CreateAgentMessage(_ context.Context, taskID, content, sessionID, turnID string) error {
+func (m *mockMessageCreator) CreateAgentMessage(_ context.Context, taskID, content, sessionID, turnID, _ string) error {
 	m.agentMessages = append(m.agentMessages, mockAgentMessage{taskID, content, sessionID, turnID})
 	m.agentMessageWrites++
 	return nil
@@ -5151,7 +5170,7 @@ func (m *mockMessageCreator) GetPermissionResolutionAudit(ctx context.Context, t
 	return nil, nil
 }
 
-func (m *mockMessageCreator) CreateAgentMessageStreaming(_ context.Context, _, _, content, _, _ string) error {
+func (m *mockMessageCreator) CreateAgentMessageStreaming(_ context.Context, _, _, content, _, _, _ string) error {
 	m.agentStreamWrites++
 	m.agentStreamTexts = append(m.agentStreamTexts, content)
 	return nil
@@ -5163,7 +5182,7 @@ func (m *mockMessageCreator) AppendAgentMessage(_ context.Context, _, content st
 	return nil
 }
 
-func (m *mockMessageCreator) CreateThinkingMessageStreaming(context.Context, string, string, string, string, string) error {
+func (m *mockMessageCreator) CreateThinkingMessageStreaming(context.Context, string, string, string, string, string, string) error {
 	m.thinkingWrites++
 	return nil
 }
@@ -5290,7 +5309,7 @@ func TestRecordInitialMessage_DoesNotChangeSessionState(t *testing.T) {
 	svc := createTestService(repo, newMockStepGetter(), newMockTaskRepo())
 	svc.messageCreator = mc
 
-	svc.recordInitialMessage(ctx, "task1", "session1", "hello world", false, false, nil)
+	svc.recordInitialMessage(ctx, "task1", "session1", "hello world", false, false, true, nil)
 
 	// Session state must remain STARTING — recordInitialMessage should not modify state.
 	session, err := repo.GetTaskSession(ctx, "session1")
@@ -5308,6 +5327,9 @@ func TestRecordInitialMessage_DoesNotChangeSessionState(t *testing.T) {
 	if mc.userMessages[0].content != "hello world" {
 		t.Fatalf("expected message content %q, got %q", "hello world", mc.userMessages[0].content)
 	}
+	if mc.userMessages[0].metadata[models.MessageMetaKeyDirectUserInput] != true {
+		t.Fatalf("expected direct-user marker on human initial message, got %v", mc.userMessages[0].metadata)
+	}
 }
 
 func TestPostLaunchCreated_SkipMessage_DoesNotChangeSessionState(t *testing.T) {
@@ -5317,7 +5339,7 @@ func TestPostLaunchCreated_SkipMessage_DoesNotChangeSessionState(t *testing.T) {
 
 	svc := createTestService(repo, newMockStepGetter(), newMockTaskRepo())
 
-	svc.postLaunchCreated(ctx, "task1", "session1", "prompt", true, false, false, nil)
+	svc.postLaunchCreated(ctx, "task1", "session1", "prompt", true, false, false, false, nil)
 
 	// Session state must remain STARTING when skipMessage=true.
 	session, err := repo.GetTaskSession(ctx, "session1")
@@ -5338,7 +5360,7 @@ func TestPostLaunchCreated_WithMessage_DoesNotChangeSessionState(t *testing.T) {
 	svc := createTestService(repo, newMockStepGetter(), newMockTaskRepo())
 	svc.messageCreator = mc
 
-	svc.postLaunchCreated(ctx, "task1", "session1", "hello", false, false, false, nil)
+	svc.postLaunchCreated(ctx, "task1", "session1", "hello", false, false, false, true, nil)
 
 	// Session state must remain STARTING — postLaunchCreated delegates to
 	// recordInitialMessage which only creates the message.
@@ -5352,6 +5374,9 @@ func TestPostLaunchCreated_WithMessage_DoesNotChangeSessionState(t *testing.T) {
 
 	if len(mc.userMessages) != 1 {
 		t.Fatalf("expected 1 user message, got %d", len(mc.userMessages))
+	}
+	if mc.userMessages[0].metadata[models.MessageMetaKeyDirectUserInput] != true {
+		t.Fatalf("expected direct-user marker on human initial message, got %v", mc.userMessages[0].metadata)
 	}
 }
 
@@ -5368,13 +5393,16 @@ func TestPostLaunchCreated_AutoStart_SetsMetadata(t *testing.T) {
 	// recorded user message so HasUserAuthoredMessage skips it. This
 	// asserts the metadata wiring in recordInitialMessage directly —
 	// the broader behavior is tested in cmd/kandev TestHasUserAuthoredMessage.
-	svc.postLaunchCreated(ctx, "task1", "session1", "auto-started by workflow", false, false, true, nil)
+	svc.postLaunchCreated(ctx, "task1", "session1", "auto-started by workflow", false, false, true, false, nil)
 
 	if len(mc.userMessages) != 1 {
 		t.Fatalf("expected 1 user message, got %d", len(mc.userMessages))
 	}
 	if mc.userMessages[0].metadata["auto_start"] != true {
 		t.Fatalf("expected auto_start=true in metadata, got %v", mc.userMessages[0].metadata)
+	}
+	if mc.userMessages[0].metadata[models.MessageMetaKeyDirectUserInput] == true {
+		t.Fatalf("automatic launch was marked as direct user input: %v", mc.userMessages[0].metadata)
 	}
 }
 
@@ -5387,7 +5415,7 @@ func TestPostLaunchCreated_PlanMode_SetsMetadata(t *testing.T) {
 	svc := createTestService(repo, newMockStepGetter(), newMockTaskRepo())
 	svc.messageCreator = mc
 
-	svc.postLaunchCreated(ctx, "task1", "session1", "plan this", false, true, false, nil)
+	svc.postLaunchCreated(ctx, "task1", "session1", "plan this", false, true, false, true, nil)
 
 	// User message should have plan_mode metadata.
 	if len(mc.userMessages) != 1 {
@@ -5553,7 +5581,7 @@ func TestStartCreatedSession_ReplacesOfficeContextForSignalGatedTask(t *testing.
 	require.Len(t, messages.userMessages, 1)
 	content := messages.userMessages[0].content
 	assert.Contains(t, content, "KANDEV MCP TOOLS")
-	assert.Contains(t, content, "step_complete_kandev")
+	assert.NotContains(t, content, "step_complete_kandev")
 	assert.NotContains(t, content, "KANDEV OFFICE MCP TOOLS")
 	assert.NotContains(t, content, "wrong-task")
 	assert.Equal(t, 1, strings.Count(content, sysprompt.TagStart))
@@ -5795,6 +5823,7 @@ func TestStartTaskWithLaunchContextPassesCausingRunID(t *testing.T) {
 		},
 	}
 	svc := createTestServiceWithScheduler(repo, newMockStepGetter(), taskRepo, agentMgr)
+	svc.SetTurnService(newServiceBackedMessageCreator(repo).svc)
 	_, err = svc.StartTaskWithLaunchContext(ctx, task.ID, "profile-1", executor.LaunchContext{
 		CausingRunID: "office-run-1",
 		Prompt:       "Run the Office step",
@@ -5802,6 +5831,11 @@ func TestStartTaskWithLaunchContextPassesCausingRunID(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, launchReq)
 	require.Equal(t, "office-run-1", launchReq.CausingRunID)
+	require.NotEmpty(t, launchReq.TurnID)
+	turn, err := repo.GetTurn(ctx, launchReq.TurnID)
+	require.NoError(t, err)
+	require.NotNil(t, turn)
+	require.Equal(t, launchReq.SessionID, turn.TaskSessionID)
 }
 
 func TestStartTaskRecordsDirectWorkflowSourceBindingBeforeLaunch(t *testing.T) {
@@ -8010,100 +8044,6 @@ func TestCanRestoreWorkspace(t *testing.T) {
 				t.Errorf("canRestoreWorkspace() = %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-// --- GetTaskSessionStatus: NeedsWorkspaceRestore ---
-
-func TestGetTaskSessionStatus_NeedsWorkspaceRestore_TerminalWithWorktree(t *testing.T) {
-	ctx := context.Background()
-	repo := setupTestRepo(t)
-
-	seedTaskAndSession(t, repo, "task1", "session1", models.TaskSessionStateCompleted)
-
-	// Add worktree to session
-	now := time.Now().UTC()
-	if err := repo.CreateTaskEnvironment(ctx, &models.TaskEnvironment{
-		ID: "env1", TaskID: "task1", ExecutorType: "worktree",
-		WorkspacePath: "/tmp", Status: models.TaskEnvironmentStatusReady,
-	}); err != nil {
-		t.Fatalf("CreateTaskEnvironment: %v", err)
-	}
-	if err := repo.CreateTaskEnvironmentRepo(ctx, &models.TaskEnvironmentRepo{
-		ID:                "wt1",
-		TaskEnvironmentID: "env1",
-		WorktreeID:        "wid1",
-		RepositoryID:      "repo1",
-		WorktreePath:      "/tmp/worktrees/session1",
-		WorktreeBranch:    "feature/test",
-		CreatedAt:         now,
-	}); err != nil {
-		t.Fatalf("failed to create worktree: %v", err)
-	}
-
-	taskRepo := newMockTaskRepo()
-	agentMgr := &mockAgentManager{repoForExecutionLookup: repo}
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), taskRepo, agentMgr)
-	svc.executor = withTestCapabilities(executor.NewExecutor(agentMgr, repo, testLogger(), executor.ExecutorConfig{}))
-
-	resp, err := svc.GetTaskSessionStatus(ctx, "task1", "session1")
-	if err != nil {
-		t.Fatalf("GetTaskSessionStatus returned error: %v", err)
-	}
-	if !resp.NeedsWorkspaceRestore {
-		t.Fatal("expected NeedsWorkspaceRestore=true for terminal session with worktree")
-	}
-	if resp.NeedsResume {
-		t.Fatal("expected NeedsResume=false for terminal session")
-	}
-}
-
-func TestGetTaskSessionStatus_NeedsWorkspaceRestore_TerminalWithoutWorktree(t *testing.T) {
-	ctx := context.Background()
-	repo := setupTestRepo(t)
-
-	seedTaskAndSession(t, repo, "task1", "session1", models.TaskSessionStateCompleted)
-
-	taskRepo := newMockTaskRepo()
-	agentMgr := &mockAgentManager{repoForExecutionLookup: repo}
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), taskRepo, agentMgr)
-	svc.executor = withTestCapabilities(executor.NewExecutor(agentMgr, repo, testLogger(), executor.ExecutorConfig{}))
-
-	resp, err := svc.GetTaskSessionStatus(ctx, "task1", "session1")
-	if err != nil {
-		t.Fatalf("GetTaskSessionStatus returned error: %v", err)
-	}
-	if resp.NeedsWorkspaceRestore {
-		t.Fatal("expected NeedsWorkspaceRestore=false for terminal session without worktree")
-	}
-}
-
-func TestGetTaskSessionStatus_NeedsWorkspaceRestore_RepositorylessEnvironment(t *testing.T) {
-	ctx := context.Background()
-	repo := setupTestRepo(t)
-
-	seedTaskAndSession(t, repo, "task1", "session1", models.TaskSessionStateCompleted)
-	if err := repo.CreateTaskEnvironment(ctx, &models.TaskEnvironment{
-		ID: "env1", TaskID: "task1", ExecutorType: "local",
-		WorkspacePath: "/tmp/task1", Status: models.TaskEnvironmentStatusReady,
-	}); err != nil {
-		t.Fatalf("CreateTaskEnvironment: %v", err)
-	}
-
-	taskRepo := newMockTaskRepo()
-	agentMgr := &mockAgentManager{repoForExecutionLookup: repo}
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), taskRepo, agentMgr)
-	svc.executor = withTestCapabilities(executor.NewExecutor(agentMgr, repo, testLogger(), executor.ExecutorConfig{}))
-
-	resp, err := svc.GetTaskSessionStatus(ctx, "task1", "session1")
-	if err != nil {
-		t.Fatalf("GetTaskSessionStatus returned error: %v", err)
-	}
-	if !resp.NeedsWorkspaceRestore {
-		t.Fatal("expected NeedsWorkspaceRestore=true for a repository-less retained environment")
-	}
-	if resp.WorktreePath == nil || *resp.WorktreePath != "/tmp/task1" {
-		t.Fatalf("WorktreePath = %v, want canonical workspace path", resp.WorktreePath)
 	}
 }
 

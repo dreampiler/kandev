@@ -118,7 +118,6 @@ func provideWorktreeManager(dbPool *db.Pool, cfg *config.Config, log *logger.Log
 			},
 		})
 	}
-	taskSvc.SetSSHTaskDirReclaimer(newSSHTaskDirReclaimerAdapter(log))
 
 	// Wire script message handler with adapters
 	taskSvcAdapter := &taskServiceAdapter{svc: taskSvc}
@@ -150,6 +149,10 @@ func (a *environmentDestroyerAdapter) DestroyKubernetesEnvironment(ctx context.C
 	return a.lifecycle.DestroyKubernetesEnvironment(ctx, env)
 }
 
+func (a *environmentDestroyerAdapter) ResetKubernetesSandbox(ctx context.Context, env *models.TaskEnvironment) error {
+	return a.lifecycle.ResetKubernetesSandbox(ctx, env)
+}
+
 func (a *environmentDestroyerAdapter) DestroyPluginExecutorEnvironment(ctx context.Context, env *models.TaskEnvironment) error {
 	return a.lifecycle.DestroyPluginExecutorEnvironment(ctx, env)
 }
@@ -164,6 +167,14 @@ func (a *environmentDestroyerAdapter) DestroyContainer(ctx context.Context, env 
 
 func (a *environmentDestroyerAdapter) DestroySandbox(ctx context.Context, sandboxID, executionID string) error {
 	return a.lifecycle.DestroySandbox(ctx, sandboxID, executionID)
+}
+
+func (a *environmentDestroyerAdapter) DestroySandboxWithMetadata(
+	ctx context.Context,
+	sandboxID, executionID string,
+	metadata map[string]interface{},
+) error {
+	return a.lifecycle.DestroySandboxWithMetadata(ctx, sandboxID, executionID, metadata)
 }
 
 func (a *environmentDestroyerAdapter) DestroyWorktree(ctx context.Context, worktreeID string) error {

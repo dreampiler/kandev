@@ -12,11 +12,14 @@ const { terminal, listeners, sendInput, searchState, restoration } = vi.hoisted(
     return { dispose: () => listeners.delete(listener) };
   };
   const terminal = {
+    options: { fontFamily: "Mono", fontSize: 13 },
+    unicode: { activeVersion: "" },
     buffer: { active: { type: "normal", viewportY: 5, baseY: 20 }, onBufferChange: subscribe },
     loadAddon: vi.fn(),
     open: vi.fn(),
     write: vi.fn(),
     dispose: vi.fn(),
+    clearTextureAtlas: vi.fn(),
     attachCustomKeyEventHandler: vi.fn(),
     onScroll: subscribe,
     onWriteParsed: subscribe,
@@ -50,6 +53,11 @@ vi.mock("@xterm/addon-web-links", () => ({
     return {};
   }),
 }));
+vi.mock("@xterm/addon-unicode11", () => ({
+  Unicode11Addon: vi.fn(function () {
+    return {};
+  }),
+}));
 vi.mock("@/components/state-provider", () => ({
   useAppStore: (selector: (state: unknown) => unknown) =>
     selector({
@@ -58,6 +66,7 @@ vi.mock("@/components/state-provider", () => ({
       userSettings: {},
       shell: { outputs: {} },
       environmentIdBySessionId: {},
+      sessionAgentctl: { itemsBySessionId: {} },
     }),
   useAppStoreApi: () => ({ getState: () => ({}) }),
 }));
@@ -106,6 +115,7 @@ vi.mock("./use-passthrough-terminal", async () => {
       useEffect(() => {
         if (isTerminalReady) onConnected();
       }, [isTerminalReady]);
+      return () => {};
     },
     useSendResize: () => vi.fn(),
     useSendInput: () => sendInput,

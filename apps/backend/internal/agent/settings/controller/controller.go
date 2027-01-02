@@ -18,8 +18,10 @@ import (
 	"github.com/kandev/kandev/internal/agent/managedruntime"
 	"github.com/kandev/kandev/internal/agent/mcpconfig"
 	"github.com/kandev/kandev/internal/agent/registry"
+	"github.com/kandev/kandev/internal/agent/settings/models"
 	"github.com/kandev/kandev/internal/agent/settings/store"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/executors/policy"
 	"github.com/kandev/kandev/internal/secrets"
 	ws "github.com/kandev/kandev/pkg/websocket"
 	"go.uber.org/zap"
@@ -48,6 +50,7 @@ var (
 	ErrAgentAlreadyExists                   = errors.New("agent already exists")
 	ErrAgentProfileNotFound                 = errors.New("agent profile not found")
 	ErrAgentMcpUnsupported                  = errors.New("mcp not supported by agent")
+	ErrInvalidCLIFlags                      = errors.New("invalid CLI flags")
 	ErrModelRequired                        = errors.New("model is required for agent profiles")
 	ErrProfileOrderStale                    = errors.New("profile order is stale")
 	ErrProfileOrderUnsupported              = errors.New("profile order unsupported")
@@ -70,11 +73,14 @@ var (
 	ErrDynamicProfileCandidate              = errors.New("invalid dynamic profile candidate")
 	ErrDynamicProfileVersionConflict        = store.ErrDynamicProfileVersionConflict
 	ErrDynamicProfileDuplicationUnsupported = errors.New("dynamic profile duplication is not supported")
+	ErrDuplicateProfileChangesDynamic       = errors.New("changes.dynamic is not supported on profile duplication")
 )
 
 type Controller struct {
+	executionPolicy                *policy.Policy
 	repo                           store.Repository
 	accountBlockReleaser           AccountBlockReleaser
+	accountBlockStateReader        AccountBlockStateReader
 	routingCircuitReader           RoutingCircuitReader
 	discovery                      *discovery.Registry
 	agentRegistry                  *registry.Registry
@@ -93,6 +99,8 @@ type Controller struct {
 	copilotPluginKey               []byte
 	copilotPluginRandom            io.Reader
 	hostUtility                    hostUtilityProvider
+	copilotGrantProbe              CopilotGrantProbeResolver
+	workspaceAuthorizer            func(context.Context, string) error
 	jobStore                       *JobStore
 	updateJobStore                 *AgentUpdateJobStore
 	runtimeUpdater                 RuntimeUpdater
@@ -102,6 +110,7 @@ type Controller struct {
 	hub                            JobBroadcaster
 	logger                         *logger.Logger
 	secretStore                    secrets.SecretStore
+	orgSecrets                     OrgSecretAuthority
 	runtimeUpdateStatusMu          sync.Mutex
 	runtimeUpdateStatusCache       map[string]runtimeUpdateStatusCacheEntry
 	runtimeUpdateStatusNow         func() time.Time
@@ -340,7 +349,7 @@ func (c *Controller) SetHostUtility(h *hostutility.Manager) {
 	}
 	c.SetRuntimeUpdater(&hostRuntimeUpdater{
 		host:     h,
-		executor: execDirectCommandExecutor{},
+		executor: execDirectCommandExecutor{policy: c.executionPolicy},
 		logger:   c.logger,
 	})
 }
@@ -393,6 +402,7 @@ func (c *Controller) SetJobBroadcaster(hub JobBroadcaster) {
 		c.hostCLIInstallSucceeded(agentName)
 		c.logger.Info("install succeeded", zap.String("agent", agentName))
 	}, c.maintenance)
+	c.jobStore.executionPolicy = c.executionPolicy
 	c.initializeUpdateJobStore()
 }
 
@@ -443,13 +453,15 @@ func (c *Controller) adoptProbedModel(
 	if caps.CurrentModelID == "" {
 		return
 	}
-	adopter, ok := c.repo.(store.AgentProfileModelAdopter)
+	replacer, ok := c.repo.(store.AgentProfileModelReplacer)
 	if !ok {
 		c.logger.Debug("profile store cannot adopt a probed model",
 			zap.String("profile_id", profileID))
 		return
 	}
-	updated, err := adopter.UpdateAgentProfileModelIfEmpty(ctx, profileID, caps.CurrentModelID)
+	updated, err := replacer.ReplaceAgentProfileModel(ctx, profileID, models.ProfileModelReplacement{
+		Field: models.ProfileModelStart, Model: caps.CurrentModelID,
+	})
 	if err != nil {
 		c.logger.Debug("adopting the probed model failed",
 			zap.String("profile_id", profileID), zap.Error(err))
@@ -460,8 +472,8 @@ func (c *Controller) adoptProbedModel(
 	}
 }
 
-// broadcastProfileUpdated tells settings clients that background model
-// adoption changed a profile. Custom ACP profiles are global today, but keep
+// broadcastProfileUpdated tells settings clients that a background model
+// change saved a profile. Custom ACP profiles are global today, but keep
 // workspace routing here so this path cannot leak a scoped profile if the
 // creation flow gains workspace ownership later.
 func (c *Controller) broadcastProfileUpdated(ctx context.Context, profileID string) {
@@ -471,7 +483,7 @@ func (c *Controller) broadcastProfileUpdated(ctx context.Context, profileID stri
 	profile, err := c.repo.GetAgentProfile(ctx, profileID)
 	if err != nil || profile == nil {
 		if err != nil {
-			c.logger.Debug("loading adopted profile for broadcast failed",
+			c.logger.Debug("loading changed profile for broadcast failed",
 				zap.String("profile_id", profileID), zap.Error(err))
 		}
 		return
@@ -488,7 +500,7 @@ func (c *Controller) broadcastProfileUpdated(ctx context.Context, profileID stri
 		"inference_capable": inferenceCapable,
 	})
 	if err != nil {
-		c.logger.Debug("building adopted profile broadcast failed",
+		c.logger.Debug("building changed profile broadcast failed",
 			zap.String("profile_id", profileID), zap.Error(err))
 		return
 	}
@@ -519,6 +531,7 @@ func (c *Controller) initializeUpdateJobStore() {
 		c.BroadcastAvailableAgents,
 		c.managedRuntimeSelections,
 	)
+	c.updateJobStore.executionPolicy = c.executionPolicy
 	c.updateJobStore.SetStatusInvalidator(c.invalidateRuntimeUpdateStatusForJob)
 	if reader, ok := c.managedRuntimeSelections.(managedruntime.OpenCodeSelectionReader); ok {
 		c.updateJobStore.SetOpenCodeSelectionReader(reader)
@@ -537,7 +550,8 @@ func (c *Controller) BroadcastAvailableAgents() {
 	if c.hub == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Must exceed the discovery sweep budget (15s) so a sweep started here publishes.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	resp, err := c.ListAvailableAgents(ctx)
 	if err != nil {
@@ -552,4 +566,14 @@ func (c *Controller) BroadcastAvailableAgents() {
 		return
 	}
 	c.hub.Broadcast(msg)
+}
+
+func (m *Controller) SetExecutionPolicy(p *policy.Policy) {
+	m.executionPolicy = p
+	if m.jobStore != nil {
+		m.jobStore.executionPolicy = p
+	}
+	if m.updateJobStore != nil {
+		m.updateJobStore.executionPolicy = p
+	}
 }

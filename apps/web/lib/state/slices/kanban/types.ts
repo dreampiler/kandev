@@ -12,6 +12,9 @@ import type {
   WorkflowProfileSessionStartPolicy,
   WorkflowSessionTarget,
   WorkflowAgentOverrides,
+  WorkflowCompletionConditions,
+  WorkflowEarlyStopPolicy,
+  WorkflowProfileSnapshot,
 } from "@/lib/types/http";
 import type { TaskStatusSummary } from "@/lib/types/task-status-summary";
 import type { BeginTaskRemovalInput, TaskRemovalState } from "@/lib/state/task-removal";
@@ -75,6 +78,8 @@ export type KanbanState = {
     profile_session_end_policy?: WorkflowProfileSessionEndPolicy;
     disable_unclassified_fallback?: boolean;
     complete_task_on_enter?: boolean;
+    completion_conditions?: WorkflowCompletionConditions | null;
+    early_stop?: WorkflowEarlyStopPolicy | null;
     cancel_triggers_turn_complete?: boolean;
     /** Maximum concurrent tasks allowed in this step. 0 or undefined means unlimited. */
     wip_limit?: number;
@@ -106,10 +111,20 @@ export type KanbanState = {
     workflowId: string;
     workflowStepId: string;
     workflowAgentOverrides?: WorkflowAgentOverrides;
+    workflowProfileSnapshot?: WorkflowProfileSnapshot;
     title: string;
     /** Card identifier (e.g. "KAN-42"); shown in place of the title where the UI calls for it. */
     identifier?: string;
     description?: string;
+    /**
+     * Record completeness: "full" only from a confirmed canonical read,
+     * "summary" from a bounded list projection, and "partial" from an
+     * event-only WebSocket stub.
+     */
+    projection?: "full" | "summary" | "partial";
+    /** True when a summary description was truncated at the 512-rune cap. */
+    descriptionTruncated?: boolean;
+    flagNote?: string;
     autopilot?: boolean;
     priority?: TaskPriority;
     origin?: TaskOrigin | string;
@@ -154,6 +169,8 @@ export type KanbanState = {
     foregroundActivity?: ForegroundActivity | null;
     /** True when the task's session was mid-turn when the backend died. */
     interrupted?: boolean;
+    /** Opaque identity for the currently visible restart warning. */
+    interruptionStamp?: string;
     /** Monotonic client generation for explicit interruption-marker updates. */
     interruptedGeneration?: number;
     /** True when a workflow step's auto_start_agent on_enter action failed to
@@ -281,6 +298,11 @@ export type SidebarArchivedTasksState = {
 
 export type WorkflowsState = {
   taskWorkflowCoverage?: TaskWorkflowCoverage;
+  /**
+   * Workspace whose `items` were fetched with hidden workflows included. The
+   * map holds one entry and is replaced wholesale with `items`.
+   */
+  hiddenLoadedByWorkspaceId?: Record<string, boolean>;
   items: Array<{
     id: string;
     workspaceId: string;
@@ -291,6 +313,7 @@ export type WorkflowsState = {
     agent_profile_id?: string;
     source?: string;
     source_path?: string;
+    auto_approve_fork_ci?: boolean;
     hidden?: boolean;
     /**
      * Phase 2 (ADR-0004) UX hint. Read by `<TaskMetaRail>` to choose the
@@ -385,12 +408,16 @@ export type KanbanSliceActions = {
   ) => void;
   requestWorkspaceContextRefresh: (resetRetryCycle?: boolean) => void;
   setActiveWorkflow: (workflowId: string | null) => void;
-  setWorkflows: (workflows: WorkflowsState["items"], coverage?: TaskWorkflowCoverage) => void;
+  setWorkflows: (
+    workflows: WorkflowsState["items"],
+    coverage?: TaskWorkflowCoverage,
+    options?: { hiddenIncluded?: boolean; workspaceId?: string | null },
+  ) => void;
   reorderWorkflowItems: (workflowIds: string[]) => void;
   setActiveTask: (taskId: string) => void;
   /** Automatic task selection that must not invalidate a user navigation revision. */
   setActiveTaskAuto: (taskId: string) => void;
-  setActiveSession: (taskId: string, sessionId: string) => void;
+  setActiveSession: (taskId: string, sessionId: string, options?: { remember?: boolean }) => void;
   // setActiveSessionAuto updates the active session without creating or
   // clearing a user pin. Callers that intentionally override a pin must clear
   // it explicitly after checking no non-terminal manual pin should be preserved.

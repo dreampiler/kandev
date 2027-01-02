@@ -1,8 +1,9 @@
+/* eslint-disable max-lines -- task navigation reads own the generation-scoped request and recovery lifecycle. */
 import { useSyncExternalStore } from "react";
 import type { StoreApi } from "zustand";
 import { ApiError } from "@/lib/api/client";
 import { isTemporaryReadError } from "@/lib/api/temporary-read-error";
-import { fetchTask, listTaskSessions } from "@/lib/api";
+import { fetchTask } from "@/lib/api";
 import { getBackendConfig } from "@/lib/config";
 import { toKanbanTask } from "@/lib/kanban/map-task";
 import {
@@ -12,12 +13,18 @@ import {
 import {
   abortError,
   loadNavigationAttempt,
-  raceAbort,
   type LoadTaskNavigationIdentity,
 } from "@/lib/state/task-navigation-attempt";
-import { getTaskSessionReads, type TaskSessionReads } from "@/lib/state/task-session-reads";
+import {
+  getTaskSessionReads,
+  readTaskNavigationMembership,
+  reconcileTaskNavigationMembership,
+  type TaskSessionReads,
+} from "@/lib/state/task-session-reads";
 import type { Task, TaskSessionsResponse } from "@/lib/types/http";
 import type { AppState } from "./store";
+import { captureTaskNavigationSelection } from "./task-navigation-selection";
+import type { HydrationOptions } from "./hydration/hydrator";
 
 export type TaskNavigationIdentity = {
   task: Task;
@@ -29,6 +36,8 @@ export type TaskNavigationContext = {
   readonly ownerToken: object;
   readonly identity: string;
   readonly generation: number;
+  readonly selectionAtStart?: HydrationOptions["taskSelectionAtRequestStart"];
+  readonly requestedSessionId?: string;
 };
 
 export type TaskNavigationReadSnapshot = {
@@ -69,6 +78,14 @@ function readKey(generation: number, taskId: string) {
 
 export function isTaskNavigationAbort(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * An abort that the read's owner did not request comes from the browser, which ends the requests of
+ * a page that is being left. It says nothing about the task, so it counts as a network failure.
+ */
+function asInterruptedRead(error: unknown): unknown {
+  return isTaskNavigationAbort(error) ? new TypeError("Task navigation read interrupted") : error;
 }
 
 export function isTemporaryTaskNavigationError(error: unknown): boolean {
@@ -345,14 +362,15 @@ export class TaskNavigationReads {
     cycle: number;
     cycleExpired: boolean;
   }): { kind: "fatal"; error: unknown } | { kind: "retry"; error: unknown; delayMs: number } {
-    const { record, controller, error, attempt, cycle, cycleExpired } = args;
+    const { record, controller, attempt, cycle, cycleExpired } = args;
     if (cycleExpired) {
       return { kind: "fatal", error: this.publishCycleDeadline(record, attempt, cycle) };
     }
-    if (controller.signal.aborted || isTaskNavigationAbort(error)) {
+    if (controller.signal.aborted) {
       return { kind: "fatal", error: abortError() };
     }
     this.assertCurrent(record, controller.signal);
+    const error = asInterruptedRead(args.error);
     const temporary = isTemporaryTaskNavigationError(error);
     if (!temporary || attempt === RETRY_DELAYS_MS.length) {
       this.publish(record, {
@@ -445,35 +463,42 @@ async function fetchTaskNavigationIdentity(
   taskId: string,
   signal: AbortSignal,
   sessionReads: TaskSessionReads,
-  scopeIsCurrent: () => boolean,
+  options: { scopeIsCurrent: () => boolean; requestedSessionId?: string },
 ): Promise<TaskNavigationIdentity> {
+  const { scopeIsCurrent } = options;
   // The HTTP attempt owns reconciliation; joined and cached callers do not publish again.
   const overviewReadId = store.getState().beginTaskOverviewRead();
+  const release = sessionReads.retain(taskId);
   try {
     const taskRequest = fetchTask(taskId, { cache: "no-store", init: { signal } });
-    const release = sessionReads.retain(taskId);
-    const sessionList = raceAbort(
-      sessionReads.read(taskId, (readSignal) =>
-        listTaskSessions(taskId, { cache: "no-store", init: { signal: readSignal } }),
-      ),
-      signal,
-    ).finally(release);
-    const [task, sessionResponse] = await Promise.all([
+    const [task, firstMembership] = await Promise.all([
       taskRequest,
-      sessionList.then(
-        (allSessionsResponse) => ({ allSessionsResponse, sessionListUnavailable: false }),
-        (error) => {
-          if (isTaskNavigationAbort(error) || signal.aborted) throw abortError();
-          return { allSessionsResponse: { sessions: [], total: 0 }, sessionListUnavailable: true };
-        },
-      ),
+      readTaskNavigationMembership(sessionReads, taskId, signal, scopeIsCurrent),
     ]);
+    const membership = await reconcileTaskNavigationMembership(
+      task,
+      firstMembership,
+      sessionReads,
+      signal,
+      options,
+    );
     if (signal.aborted || !scopeIsCurrent()) throw abortError();
     if (isCurrentTaskDetailRead(store, taskId)) {
-      store.getState().retainTaskOverviews("detail", [toKanbanTask(task)], overviewReadId);
+      store
+        .getState()
+        .retainTaskOverviews(
+          "detail",
+          [toKanbanTask(task, { defaultProjection: "full" })],
+          overviewReadId,
+        );
     }
-    return { task, ...sessionResponse };
+    return {
+      task,
+      allSessionsResponse: membership.allSessionsResponse,
+      sessionListUnavailable: membership.sessionListUnavailable,
+    };
   } finally {
+    release();
     store.getState().finishTaskOverviewRead(overviewReadId);
   }
 }
@@ -523,7 +548,10 @@ function getTaskNavigationOwner(store: StoreApi<AppState>): NavigationReadOwner 
       owners.get(store) === nextOwner && storeIdentity(store.getState()) === identity;
     nextOwner.reads = new TaskNavigationReads(
       (taskId, signal) =>
-        fetchTaskNavigationIdentity(store, taskId, signal, sessionReads, scopeIsCurrent),
+        fetchTaskNavigationIdentity(store, taskId, signal, sessionReads, {
+          scopeIsCurrent,
+          requestedSessionId: nextOwner.navigationContext?.context.requestedSessionId,
+        }),
       scopeIsCurrent,
     );
     owner = nextOwner;
@@ -536,6 +564,7 @@ export function beginTaskNavigation(
   store: StoreApi<AppState>,
   owner: object,
   routeKey: string,
+  requestedSessionId?: string,
 ): TaskNavigationContext {
   const readOwner = getTaskNavigationOwner(store);
   const generation = readOwner.reads.beginNavigation(owner, routeKey);
@@ -551,6 +580,8 @@ export function beginTaskNavigation(
     ownerToken: readOwner.token,
     identity: readOwner.identity,
     generation,
+    selectionAtStart: captureTaskNavigationSelection(store),
+    requestedSessionId,
   });
   readOwner.navigationContext = { navigationOwner: owner, routeKey, context };
   return context;

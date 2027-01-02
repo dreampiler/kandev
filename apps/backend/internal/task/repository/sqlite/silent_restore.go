@@ -242,10 +242,14 @@ func validSilentRestoreCheckpointRecovery(
 	checkpoint *models.SilentRestoreCheckpoint,
 ) bool {
 	recovery := checkpoint.SourceRecovery
-	return recovery.SessionID == attempt.SessionID && recovery.IncarnationID == attempt.IncarnationID &&
-		recovery.HarnessGeneration == attempt.ExpectedGeneration && recovery.SubmissionID != "" &&
-		recovery.StreamID != "" && (recovery.Phase == models.AgentDeliveryRecoveryUncertain ||
-		recovery.Phase == models.AgentDeliveryRecoveryReconnecting)
+	common := recovery.SessionID == attempt.SessionID && recovery.IncarnationID == attempt.IncarnationID &&
+		recovery.HarnessGeneration == attempt.ExpectedGeneration &&
+		(recovery.Phase == models.AgentDeliveryRecoveryUncertain ||
+			recovery.Phase == models.AgentDeliveryRecoveryReconnecting)
+	if silentRestoreRestartSynthesizedSource(*checkpoint) {
+		return common
+	}
+	return common && recovery.SubmissionID != "" && recovery.StreamID != ""
 }
 
 func validSilentRestoreCheckpointGeneration(
@@ -262,11 +266,39 @@ func validSilentRestoreCheckpointBlock(
 	checkpoint *models.SilentRestoreCheckpoint,
 ) bool {
 	block := checkpoint.SourceBlock
-	return block.ID != "" && block.SessionID == attempt.SessionID &&
+	common := block.ID != "" && block.SessionID == attempt.SessionID &&
 		block.IncarnationID == attempt.IncarnationID && block.ExpectedGeneration == attempt.ExpectedGeneration &&
-		block.State == models.RecoveryBlockOpen && block.ConsumerReference == silentRestoreConsumerReference &&
+		block.State == models.RecoveryBlockOpen && block.ConsumerReference == silentRestoreConsumerReference
+	if silentRestoreRestartSynthesizedSource(*checkpoint) {
+		return common && block.DeliverySubmissionID == "" && block.DeliveryStreamID == ""
+	}
+	return common &&
 		block.DeliverySubmissionID == checkpoint.SourceRecovery.SubmissionID &&
 		block.DeliveryStreamID == checkpoint.SourceRecovery.StreamID
+}
+
+func silentRestoreRestartSynthesizedSource(checkpoint models.SilentRestoreCheckpoint) bool {
+	return silentRestoreRestartSourceBlockMatches(checkpoint) &&
+		silentRestoreRestartRecoveryMatches(checkpoint.SourceRecovery)
+}
+
+func silentRestoreRestartSourceBlockMatches(checkpoint models.SilentRestoreCheckpoint) bool {
+	block, recovery := checkpoint.SourceBlock, checkpoint.SourceRecovery
+	return block.ID != "" && block.SessionID == recovery.SessionID &&
+		block.IncarnationID == recovery.IncarnationID &&
+		block.ExpectedGeneration == recovery.HarnessGeneration &&
+		block.State == models.RecoveryBlockOpen &&
+		block.ConsumerReference == silentRestoreConsumerReference &&
+		block.Reason == deliveryUnresolvedWorkReason &&
+		block.DeliverySubmissionID == "" && block.DeliveryStreamID == ""
+}
+
+func silentRestoreRestartRecoveryMatches(recovery models.AgentDeliveryRecovery) bool {
+	return recovery.SubmissionID != "" && recovery.StreamID == "" &&
+		recovery.AgentExecutionID == "" && recovery.PromptGeneration == 0 &&
+		recovery.HistoryGap == nil && recovery.Reconstruction == nil &&
+		(recovery.Phase == models.AgentDeliveryRecoveryUncertain ||
+			recovery.Phase == models.AgentDeliveryRecoveryReconnecting)
 }
 
 // CompareAndSwapSilentRestoreCheckpoint advances the candidate lifecycle
@@ -409,10 +441,12 @@ func (r *Repository) CommitSilentRestore(ctx context.Context, commit *models.Sil
 	if valid, err := r.validateHistoryGapCursorTx(ctx, tx, commit.Checkpoint.SourceRecovery); err != nil || !valid {
 		return false, err
 	}
-
 	now := commit.CompletedAt
 	if now.IsZero() {
 		now = r.nowUTC()
+	}
+	if err := r.reconcileACPFirstSilentRestoreSubmissionsTx(ctx, tx, commit.Checkpoint, now); err != nil {
+		return false, err
 	}
 	generation := commit.Generation
 	generation.CreatedAt = now
@@ -429,6 +463,13 @@ func (r *Repository) CommitSilentRestore(ctx context.Context, commit *models.Sil
 	if valid, err := completeSilentRestoreAttemptTx(
 		ctx, tx, r.db.Rebind, commit.AttemptID, evidence.attempt, evidence.checkpointJSON, commit.Checkpoint, now,
 	); err != nil || !valid {
+		return false, err
+	}
+	if err := r.restoreFailedNativeSessionStateTx(ctx, tx, &models.NativeResumeDeliveryEvidence{
+		SessionID: commit.Checkpoint.SourceRecovery.SessionID, IncarnationID: commit.Checkpoint.SourceRecovery.IncarnationID,
+		HarnessGeneration: generation.Generation, ExecutionID: commit.Checkpoint.CandidateExecutionID,
+		NativeSessionID: generation.NativeSessionID,
+	}, now); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -609,7 +650,10 @@ func readSilentRestoreSessionTx(
 		return nil, metadataRaw, false, err
 	}
 	if !validSilentRestoreSessionRecovery(recovery, exists, checkpoint) {
-		return nil, metadataRaw, false, nil
+		if exists || !validACPFirstSilentRestoreRecovery(checkpoint.SourceRecovery) {
+			return nil, metadataRaw, false, nil
+		}
+		recovery = checkpoint.SourceRecovery
 	}
 	return &silentRestoreSessionRow{taskID: taskID, state: state, metadata: metadata, current: recovery}, metadataRaw, true, nil
 }
@@ -631,7 +675,16 @@ func validSilentRestoreSessionRecovery(
 	exists bool,
 	checkpoint models.SilentRestoreCheckpoint,
 ) bool {
-	return exists && sameAgentDeliveryRecovery(recovery, checkpoint.SourceRecovery) &&
+	if !exists {
+		return false
+	}
+	return sameAgentDeliveryRecovery(recovery, checkpoint.SourceRecovery) &&
+		(recovery.Phase == models.AgentDeliveryRecoveryUncertain ||
+			recovery.Phase == models.AgentDeliveryRecoveryReconnecting)
+}
+
+func validACPFirstSilentRestoreRecovery(recovery models.AgentDeliveryRecovery) bool {
+	return recovery.SessionID != "" && recovery.IncarnationID != "" && recovery.HarnessGeneration > 0 &&
 		(recovery.Phase == models.AgentDeliveryRecoveryUncertain ||
 			recovery.Phase == models.AgentDeliveryRecoveryReconnecting)
 }
@@ -736,11 +789,16 @@ func validSilentRestoreBlockTx(
 		}
 		return false, err
 	}
-	return sameSessionRecoveryBlock(block, checkpoint.SourceBlock) &&
-		block.State == models.RecoveryBlockOpen && block.ConsumerReference == silentRestoreConsumerReference &&
-		block.DeliverySubmissionID == checkpoint.SourceRecovery.SubmissionID &&
-		block.DeliveryStreamID == checkpoint.SourceRecovery.StreamID &&
-		block.ExpectedGeneration == checkpoint.SourceRecovery.HarnessGeneration, nil
+	if !sameSessionRecoveryBlock(block, checkpoint.SourceBlock) ||
+		block.State != models.RecoveryBlockOpen || block.ConsumerReference != silentRestoreConsumerReference ||
+		block.ExpectedGeneration != checkpoint.SourceRecovery.HarnessGeneration {
+		return false, nil
+	}
+	if silentRestoreRestartSynthesizedSource(checkpoint) {
+		return block.DeliverySubmissionID == "" && block.DeliveryStreamID == "", nil
+	}
+	return block.DeliverySubmissionID == checkpoint.SourceRecovery.SubmissionID &&
+		block.DeliveryStreamID == checkpoint.SourceRecovery.StreamID, nil
 }
 
 func validSilentRestoreCandidateExecutionTx(
@@ -769,6 +827,11 @@ func validSilentRestoreSubmissionTx(
 	driver string,
 	checkpoint models.SilentRestoreCheckpoint,
 ) (bool, error) {
+	submissionID := checkpoint.SourceRecovery.SubmissionID
+	synthesized := silentRestoreRestartSynthesizedSource(checkpoint)
+	if submissionID == "" {
+		return !synthesized, nil
+	}
 	query := `SELECT state FROM agent_delivery_submissions
 		WHERE id = ? AND session_id = ? AND incarnation_id = ? AND harness_generation = ?`
 	if dialect.IsPostgres(driver) {
@@ -776,12 +839,35 @@ func validSilentRestoreSubmissionTx(
 	}
 	var state models.DeliverySubmissionState
 	err := tx.QueryRowxContext(ctx, tx.Rebind(query),
-		checkpoint.SourceRecovery.SubmissionID, checkpoint.SourceRecovery.SessionID,
+		submissionID, checkpoint.SourceRecovery.SessionID,
 		checkpoint.SourceRecovery.IncarnationID, checkpoint.SourceRecovery.HarnessGeneration).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		if synthesized {
+			return false, nil
+		}
+		// ACP-first recovery can settle a missing canonical submission.
+		return true, nil
 	}
-	return err == nil && !isTerminalAgentDeliverySubmission(state), err
+	if err != nil {
+		return false, err
+	}
+	return !isTerminalAgentDeliverySubmission(state), nil
+}
+
+// reconcileACPFirstSilentRestoreSubmissionsTx turns stale same-generation work
+// into interrupted_unknown before the restored snapshot is published. It never
+// fabricates completion or cancellation.
+func (r *Repository) reconcileACPFirstSilentRestoreSubmissionsTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	checkpoint models.SilentRestoreCheckpoint,
+	completedAt time.Time,
+) error {
+	proof := &models.NativeResumeDeliveryEvidence{
+		SessionID: checkpoint.SourceRecovery.SessionID, IncarnationID: checkpoint.SourceRecovery.IncarnationID,
+		HarnessGeneration: checkpoint.SourceRecovery.HarnessGeneration,
+	}
+	return r.transitionACPFirstSubmissionsTx(ctx, tx, proof, completedAt)
 }
 
 func writeSilentRestoreRecoveryTx(
@@ -834,6 +920,10 @@ func resolveSilentRestoreBlockTx(
 	completedAt time.Time,
 ) (bool, error) {
 	block := checkpoint.SourceBlock
+	expectedSubmissionID, expectedStreamID := checkpoint.SourceRecovery.SubmissionID, checkpoint.SourceRecovery.StreamID
+	if silentRestoreRestartSynthesizedSource(checkpoint) {
+		expectedSubmissionID, expectedStreamID = block.DeliverySubmissionID, block.DeliveryStreamID
+	}
 	result, err := tx.ExecContext(ctx, rebind(`UPDATE session_recovery_blocks
 		SET state = ?, authorized_action = ?, updated_at = ?, resolved_at = ?
 		WHERE id = ? AND session_id = ? AND incarnation_id = ? AND expected_generation = ?
@@ -846,8 +936,8 @@ func resolveSilentRestoreBlockTx(
 		  )`),
 		models.RecoveryBlockResolved, models.SilentRestoreAction, completedAt, completedAt,
 		block.ID, block.SessionID, block.IncarnationID, block.ExpectedGeneration, block.Reason,
-		models.RecoveryBlockOpen, silentRestoreConsumerReference, checkpoint.SourceRecovery.SubmissionID,
-		checkpoint.SourceRecovery.StreamID, block.SessionID, block.IncarnationID,
+		models.RecoveryBlockOpen, silentRestoreConsumerReference, expectedSubmissionID,
+		expectedStreamID, block.SessionID, block.IncarnationID,
 		models.RecoveryBlockOpen, block.ID)
 	if err != nil {
 		return false, err

@@ -12,6 +12,8 @@ import (
 	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/agent/runtime/routingerr"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/events"
+	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/orchestrator/messagequeue"
 	"github.com/kandev/kandev/internal/orchestrator/watcher"
 	"github.com/kandev/kandev/internal/task/models"
@@ -23,13 +25,18 @@ func (s *Service) handleAgentTurnFailed(ctx context.Context, data watcher.AgentE
 		return
 	}
 	data = s.withPromptAttemptEvidence(data)
+	if s.prepareCopilotGrantRecovery(ctx, data) {
+		defer s.retireCopilotGrantProcess(data.AgentExecutionID)
+	}
 	if data.DynamicRouteAttempt ||
 		(s.activeContinuationFailureOwns(data.SessionID) && !retainedCapacityFailureOwns(data)) {
 		// Non-capacity continuation failures belong to the existing recovery
 		// owner, which preserves continuation evidence and manual replay
 		// policy. Capacity episodes keep retained-turn settlement so their
 		// retry budget and capacity projection stay intact.
-		s.handleAgentFailed(ctx, data)
+		if s.handleAgentFailed(ctx, data) {
+			s.acknowledgeRetainedTurnFailure(data)
+		}
 		return
 	}
 	if !s.currentRetainedTurnFailureAttempt(data.SessionID, data.AgentExecutionID, data.PromptGeneration) {
@@ -61,22 +68,56 @@ func (s *Service) handleAgentTurnFailed(ctx context.Context, data watcher.AgentE
 	}
 	if task.IsFromOffice {
 		releaseGuard()
-		s.handleAgentFailed(ctx, data)
+		if s.handleAgentFailed(ctx, data) {
+			s.acknowledgeRetainedTurnFailure(data)
+		}
 		return
 	}
 	if !s.currentRetainedTurnFailureAttempt(data.SessionID, data.AgentExecutionID, data.PromptGeneration) {
 		return
 	}
-	if s.settleRetainedTurnFailure(ctx, data, session) {
-		settleCtx := withSettledDeliverySessionStateGuardHeld(context.WithoutCancel(ctx))
-		s.settleFailedDeliveryWorkflowOutcome(settleCtx, data)
+	if data.TurnID == "" {
+		data.TurnID, _ = s.peekActiveTurnID(ctx, data.SessionID)
+	}
+	handled, settleErr, manualAction := s.handleLowDiskStorageStop(ctx, data, session)
+	if handled {
 		releaseGuard()
+		if settleErr != nil {
+			if manualAction {
+				s.notifyLowDiskResumeManualAction(context.WithoutCancel(ctx), data)
+			}
+			s.logger.Warn("retained low-disk turn failure remains fenced until terminal settlement completes",
+				zap.String("session_id", data.SessionID), zap.String("execution_id", data.AgentExecutionID),
+				zap.Uint64("prompt_generation", data.PromptGeneration), zap.Error(settleErr))
+			return
+		}
 		s.acknowledgeRetainedTurnFailure(data)
-	} else {
+		s.drainQueuedMessageForPromptableSession(context.WithoutCancel(ctx), data.SessionID)
+		if manualAction {
+			s.notifyLowDiskResumeManualAction(context.WithoutCancel(ctx), data)
+		}
+		return
+	}
+	notify, settled := s.settleRetainedTurnFailure(ctx, data, session)
+	if !settled {
 		s.logger.Warn("retained turn failure settlement did not complete; successor admission remains fenced",
 			zap.String("session_id", data.SessionID), zap.String("execution_id", data.AgentExecutionID),
 			zap.Uint64("prompt_generation", data.PromptGeneration))
+		return
 	}
+	settleCtx := withSettledDeliverySessionStateGuardHeld(context.WithoutCancel(ctx))
+	settleErr = s.settleFailedDeliveryWorkflowOutcome(settleCtx, data)
+	releaseGuard()
+	if notify != nil {
+		notify(ctx)
+	}
+	if settleErr != nil {
+		s.logger.Warn("retained turn failure workflow settlement did not complete; successor admission remains fenced",
+			zap.String("session_id", data.SessionID), zap.String("execution_id", data.AgentExecutionID),
+			zap.Uint64("prompt_generation", data.PromptGeneration), zap.Error(settleErr))
+		return
+	}
+	s.acknowledgeRetainedTurnFailure(data)
 }
 
 func retainedCapacityFailureOwns(data watcher.AgentEventData) bool {
@@ -149,27 +190,35 @@ func (s *Service) handleAutomationOwnedTurnFailure(
 	// Automation owns terminal turn handling and concurrency-slot release.
 	// Reuse that owner under the identity guard instead of parking the
 	// failure in interactive Chat state.
-	dispatch := s.handleAgentFailedLocked(ctx, data)
+	dispatch, settled, _ := s.handleAgentFailedLocked(ctx, data)
 	releaseGuard()
-	s.settleFailedDeliveryWorkflowOutcome(context.WithoutCancel(ctx), data)
+	settleErr := s.settleFailedDeliveryWorkflowOutcome(context.WithoutCancel(ctx), data)
+	if settled && settleErr == nil {
+		s.acknowledgeRetainedTurnFailure(data)
+	} else {
+		s.logger.Warn("automation retained failure settlement did not complete; successor admission remains fenced",
+			zap.String("session_id", data.SessionID), zap.String("execution_id", data.AgentExecutionID),
+			zap.Uint64("prompt_generation", data.PromptGeneration), zap.Error(settleErr))
+	}
 	if dispatch != nil {
 		s.startAgentFailureRecovery(dispatch)
 	}
 	return true
 }
 
+// A retry owns settlement without a notification. Callers deliver only after releasing the session guard.
 func (s *Service) settleRetainedTurnFailure(
 	ctx context.Context,
 	data watcher.AgentEventData,
 	session *models.TaskSession,
-) bool {
+) (func(context.Context), bool) {
 	priorRetry, priorAttempt, priorStarted, priorStop := s.retainedRetryProgress(data.SessionID, s.classifyKanbanFailure(data).Code)
 	if s.handleTransientFailure(ctx, data) {
 		// handleTransientFailure has already accepted durable ownership of this
 		// generation. Its timer can finish and retire the entry before this call
 		// returns, so do not re-read the session-wide retry map as an ownership
 		// test here.
-		return true
+		return nil, true
 	}
 	if priorRetry {
 		data.RecoveryAttemptsStarted = priorStarted
@@ -198,7 +247,7 @@ func (s *Service) settleRetainedTurnFailure(
 			zap.String("task_id", data.TaskID), zap.String("session_id", data.SessionID),
 			zap.String("execution_id", data.AgentExecutionID), zap.Uint64("prompt_generation", data.PromptGeneration),
 			zap.Error(err))
-		return false
+		return nil, false
 	}
 	inputState, inputOutcome := retainedFailureManagedInputDisposition(data)
 	if err := s.settleManagedInputTurn(
@@ -207,35 +256,54 @@ func (s *Service) settleRetainedTurnFailure(
 		s.logger.Warn("failed to settle managed input after provider turn failure",
 			zap.String("task_id", data.TaskID), zap.String("session_id", data.SessionID),
 			zap.String("turn_id", failedTurnID), zap.Error(err))
-		return false
+		return nil, false
 	}
 	messageID, err := s.persistRetainedTurnFailureMessage(ctx, data, failedTurnID, recoveryReason)
 	if err != nil {
 		s.logger.Warn("failed to persist retained provider turn failure",
 			zap.String("task_id", data.TaskID), zap.String("session_id", data.SessionID),
 			zap.String("turn_id", failedTurnID), zap.Error(err))
-		return false
+		return nil, false
 	}
 	if err := s.recordTaskTurnErrorAttention(ctx, data, failedTurnID, messageID); err != nil {
 		s.logger.Warn("failed to record task turn-error attention",
 			zap.String("task_id", data.TaskID), zap.String("session_id", data.SessionID),
 			zap.String("turn_id", failedTurnID), zap.Error(err))
-		return false
+		return nil, false
 	}
-	if err := s.completeTurnForTaskSessionCheckedOwned(ctx, data.TaskID, data.SessionID, failedTurnID); err != nil {
+	if err := s.completeTurnForTaskSessionCheckedOwned(withCompletionEventTime(ctx, data.EventTime), data.TaskID, data.SessionID, failedTurnID); err != nil {
 		s.logger.Warn("failed to complete retained provider turn",
 			zap.String("task_id", data.TaskID), zap.String("session_id", data.SessionID),
 			zap.String("turn_id", failedTurnID), zap.Error(err))
-		return false
+		return nil, false
 	}
 	if _, changed := s.updateTaskSessionStateWithHook(
 		ctx, data.TaskID, data.SessionID, models.TaskSessionStateWaitingForInput, "", false, nil, session,
 	); !changed {
-		return false
+		return nil, false
 	}
 	s.writeTaskReviewState(ctx, data.TaskID, data.SessionID)
 	s.clearPromptAttemptEvidence(data.SessionID, data.AgentExecutionID, data.PromptGeneration)
-	return true
+	return s.turnFailureNotification(data.TaskID, data.SessionID, failedTurnID), true
+}
+
+func (s *Service) turnFailureNotification(taskID, sessionID, turnID string) func(context.Context) {
+	return func(ctx context.Context) {
+		if s.eventBus == nil || taskID == "" || sessionID == "" {
+			return
+		}
+		event := bus.NewEvent(events.TaskSessionTurnFailed, "orchestrator", map[string]any{
+			"task_id": taskID, "session_id": sessionID, "turn_id": turnID,
+		})
+		if err := s.eventBus.Publish(ctx, events.TaskSessionTurnFailed, event); err != nil {
+			s.logger.Warn("failed to publish turn failure", zap.String("task_id", taskID), zap.String("session_id", sessionID), zap.String("turn_id", turnID), zap.Error(err))
+		}
+	}
+}
+
+func (s *Service) turnFailureSessionNeedsInput(ctx context.Context, sessionID string) bool {
+	session, err := s.repo.GetTaskSession(ctx, sessionID)
+	return err == nil && session != nil && session.State == models.TaskSessionStateWaitingForInput
 }
 
 func (s *Service) acknowledgeRetainedTurnFailure(data watcher.AgentEventData) {
@@ -328,7 +396,7 @@ func (s *Service) persistRetainedTurnFailureMessage(
 		return "", fmt.Errorf("turn failure message creator is unavailable")
 	}
 	message := retainedTurnFailureMessage(data)
-	classified := routingerr.Classify(data.ProviderError.RoutingInput(routingerr.PhasePromptSend, data.AgentID, message))
+	classified := s.classifyKanbanFailure(data)
 	metadata := map[string]interface{}{
 		"variant":           "error",
 		"scope":             "turn",
@@ -357,6 +425,7 @@ func (s *Service) persistRetainedTurnFailureMessage(
 	if data.ProviderError != nil && data.ProviderError.Valid() {
 		metadata["provider_error"] = data.ProviderError
 	}
+	applyProviderQuotaMetadata(metadata, data, classified)
 	messageID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf(
 		"session-turn-failure:%s:%s:%d", data.SessionID, data.AgentExecutionID, data.PromptGeneration,
 	))).String()
@@ -396,14 +465,30 @@ func (s *Service) recordTaskTurnErrorAttention(
 		TurnID:      turnID,
 		MessageID:   messageID,
 		OccurredAt:  occurredAt,
-		Message:     retainedTurnFailureMessage(data),
+		Message:     retainedTurnFailureAttentionMessage(data),
 	})
 	return err
 }
 
+// retainedTurnFailureAttentionMessage keeps the task-row preview informative
+// without changing the pairing-stable transcript content. A validated generic
+// ACP foreground diagnostic carries the sanitized provider explanation here.
+func retainedTurnFailureAttentionMessage(data watcher.AgentEventData) string {
+	message := retainedTurnFailureMessage(data)
+	if message != streams.ACPForegroundFailureMessage || data.ProviderError == nil ||
+		!data.ProviderError.Valid() {
+		return message
+	}
+	if details := streams.SanitizeProviderMessage(data.ProviderError.Message); details != "" {
+		return details
+	}
+	return message
+}
+
 func retainedTurnFailureMessage(data watcher.AgentEventData) string {
 	message := data.ErrorMessage
-	if data.ProviderError != nil && data.ProviderError.Valid() {
+	if data.ProviderError != nil && data.ProviderError.Valid() &&
+		data.ErrorMessage != streams.ACPForegroundFailureMessage {
 		message = data.ProviderError.Message
 	}
 	message = streams.SanitizeProviderMessage(message)

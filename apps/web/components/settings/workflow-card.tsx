@@ -37,6 +37,7 @@ import { useWorkflowDuplication } from "@/app/settings/workspace/use-workflow-du
 import { useAppStore } from "@/components/state-provider";
 import { WorkflowCompactRow, type WorkflowReadOnlyReason } from "./workflow-compact-row";
 import { WorkflowCardDisclosureBody, useWorkflowCardDisclosure } from "./workflow-card-disclosure";
+import { WorkflowAdvancedSettings } from "./workflow-advanced-settings";
 
 const TEMP_WORKFLOW_PREFIX = "temp-workflow-";
 
@@ -58,6 +59,8 @@ type WorkflowCardProps = {
     description?: string;
     prompt?: string;
     agent_profile_id?: string;
+    auto_approve_fork_ci?: boolean;
+    auto_approve_fork_ci_touched?: boolean;
   }) => void;
   onDeleteWorkflow: () => Promise<unknown>;
   onDuplicateWorkflow: (steps: WorkflowStep[]) => void;
@@ -69,7 +72,7 @@ type WorkflowCardProps = {
     savedSteps: WorkflowStep[];
     finalizeIdentity: boolean;
   }) => void;
-  onDiscardWorkflow: () => void;
+  onDiscardWorkflow: (savedWorkflow?: Workflow) => void;
 };
 
 function useWorkflowSteps(
@@ -182,7 +185,10 @@ type WorkflowCardBodyProps = {
     description?: string;
     prompt?: string;
     agent_profile_id?: string;
+    auto_approve_fork_ci?: boolean;
+    auto_approve_fork_ci_touched?: boolean;
   }) => void;
+  onAutoApproveForkCIChange: (enabled: boolean) => void;
   workflowLoading: boolean;
   workflowSteps: WorkflowStep[];
   savedWorkflowSteps: WorkflowStep[];
@@ -284,6 +290,7 @@ function WorkflowCardBody({
   workflow,
   savedWorkflow,
   onUpdateWorkflow,
+  onAutoApproveForkCIChange,
   workflowLoading,
   workflowSteps,
   savedWorkflowSteps,
@@ -326,6 +333,12 @@ function WorkflowCardBody({
         readOnly={readOnly}
         onUpdate={(prompt) => onUpdateWorkflow({ prompt })}
       />
+      <WorkflowAdvancedSettings
+        workflow={workflow}
+        savedWorkflow={savedWorkflow}
+        readOnly={readOnly}
+        onUpdate={onAutoApproveForkCIChange}
+      />
       <div className="space-y-2">
         <Label>{t("workflows:workflowSteps")}</Label>
         {workflowLoading ? (
@@ -335,6 +348,7 @@ function WorkflowCardBody({
             steps={workflowSteps}
             savedSteps={savedWorkflowSteps}
             diagnostics={diagnostics}
+            defaultAgentProfileId={workflow.agent_profile_id}
             onUpdateStep={stepActions.handleUpdateWorkflowStep}
             onAddStep={stepActions.handleAddWorkflowStep}
             onRemoveStep={stepActions.handleRemoveWorkflowStep}
@@ -388,6 +402,7 @@ function useWorkflowCardState(props: WorkflowCardProps) {
   });
   const workflowDraft = useWorkflowDraftContributor({
     workflow,
+    savedWorkflow: props.savedWorkflow,
     isWorkflowDirty: props.isWorkflowDirty,
     workflowSteps,
     savedWorkflowSteps,
@@ -482,8 +497,37 @@ function WorkflowCardCompactHeader({
   );
 }
 
-export function WorkflowCard(props: WorkflowCardProps) {
+function WorkflowCardDialogsSection({
+  state,
+  otherWorkflows,
+}: {
+  state: ReturnType<typeof useWorkflowCardState>;
+  otherWorkflows: Workflow[];
+}) {
   const { t } = useTranslation();
+  return (
+    <WorkflowCardDialogs
+      wfDel={state.wfDel}
+      otherWorkflows={otherWorkflows}
+      deleteWorkflowLoading={state.deleteWorkflowRequest.isLoading}
+      wfDeleteHandlers={state.wfDeleteHandlers}
+      exportOpen={state.exportOpen}
+      setExportOpen={state.setExportOpen}
+      exportYaml={state.exportYaml}
+      stepDel={state.stepDel}
+      stepToDeleteName={
+        state.workflowSteps.find((step) => step.id === state.stepDel.stepToDelete)?.name ??
+        t("workflows:selectedStepFallback")
+      }
+      stepsForStepMigration={state.stepsForStepMigration}
+      stepDeleteHandlers={state.stepDeleteHandlers}
+      hasUnsavedChanges={state.hasUnsavedChanges}
+      mutationGuard={state.mutationGuard}
+    />
+  );
+}
+
+export function WorkflowCard(props: WorkflowCardProps) {
   const { workflow, savedWorkflow, otherWorkflows = [], onUpdateWorkflow, compact = false } = props;
   const s = useWorkflowCardState(props);
   const disclosure = useWorkflowCardDisclosure({
@@ -526,6 +570,12 @@ export function WorkflowCard(props: WorkflowCardProps) {
               workflow={workflow}
               savedWorkflow={savedWorkflow}
               onUpdateWorkflow={onUpdateWorkflow}
+              onAutoApproveForkCIChange={(enabled) =>
+                onUpdateWorkflow({
+                  auto_approve_fork_ci: enabled,
+                  auto_approve_fork_ci_touched: true,
+                })
+              }
               workflowLoading={s.workflowLoading}
               workflowSteps={s.workflowSteps}
               savedWorkflowSteps={visibleSavedSteps}
@@ -562,24 +612,7 @@ export function WorkflowCard(props: WorkflowCardProps) {
           </div>
         </CardContent>
       </WorkflowCardDisclosureBody>
-      <WorkflowCardDialogs
-        wfDel={s.wfDel}
-        otherWorkflows={otherWorkflows}
-        deleteWorkflowLoading={s.deleteWorkflowRequest.isLoading}
-        wfDeleteHandlers={s.wfDeleteHandlers}
-        exportOpen={s.exportOpen}
-        setExportOpen={s.setExportOpen}
-        exportYaml={s.exportYaml}
-        stepDel={s.stepDel}
-        stepToDeleteName={
-          s.workflowSteps.find((step) => step.id === s.stepDel.stepToDelete)?.name ??
-          t("workflows:selectedStepFallback")
-        }
-        stepsForStepMigration={s.stepsForStepMigration}
-        stepDeleteHandlers={s.stepDeleteHandlers}
-        hasUnsavedChanges={s.hasUnsavedChanges}
-        mutationGuard={s.mutationGuard}
-      />
+      <WorkflowCardDialogsSection state={s} otherWorkflows={otherWorkflows} />
     </SettingsCard>
   );
 }

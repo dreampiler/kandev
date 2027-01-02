@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,6 +23,10 @@ func (m *Manager) filePreviewStore() *filePreviewPool {
 // PrepareFilePreview selects metadata without reading file content. The backend
 // must obtain user permission before redeeming an external selection token.
 func (m *Manager) PrepareFilePreview(ctx context.Context, path, repo string) (*types.FilePreviewMetadata, error) {
+	return m.PrepareFilePreviewMode(ctx, path, repo, "")
+}
+
+func (m *Manager) PrepareFilePreviewMode(ctx context.Context, path, repo, mode string) (*types.FilePreviewMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -39,7 +44,25 @@ func (m *Manager) PrepareFilePreview(ctx context.Context, path, repo string) (*t
 		return nil, err
 	}
 	defer reserved()
-	preview, err := prepareFilePreview(tracker.workDir, path)
+	previewPath, artifactPath := taskArtifactRelativePath(path)
+	if artifactPath {
+		if _, available := tracker.taskArtifactsRoot(); available {
+			if _, artifactErr := tracker.resolveTaskArtifactPath(path); errors.Is(artifactErr, errPathTraversal) {
+				return nil, errFilePreviewUnavailable
+			}
+		}
+	}
+	preview, err := preparePreviewMode(tracker.workDir, path, mode)
+	if errors.Is(err, errFilePreviewMissing) && artifactPath {
+		previewRoot, available := tracker.taskArtifactsRoot()
+		if !available {
+			return nil, errFilePreviewUnavailable
+		}
+		preview, err = preparePreviewMode(previewRoot, previewPath, mode)
+	}
+	if errors.Is(err, errFilePreviewMissing) {
+		return nil, errFilePreviewUnavailable
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +91,7 @@ func (m *Manager) PrepareFilePreview(ctx context.Context, path, repo string) (*t
 		_ = preview.Close()
 		return nil, err
 	}
-	return &types.FilePreviewMetadata{Token: token, Path: preview.Path, External: preview.External, SizeBytes: preview.Size}, nil
+	return &types.FilePreviewMetadata{ReadMode: mode, Token: token, Path: preview.Path, External: preview.External, SizeBytes: preview.Size}, nil
 }
 
 func checkPreviewExclusions(root, path string, exclusions []string) error {
@@ -109,3 +132,7 @@ func (m *Manager) CopyFilePreview(ctx context.Context, token string, w io.Writer
 
 // CancelFilePreview releases an unused selection or cancels its active transfer.
 func (m *Manager) CancelFilePreview(token string) { m.filePreviewStore().remove(token) }
+
+func (m *Manager) CopyFilePreviewRange(ctx context.Context, token string, w io.Writer, section types.FilePreviewRange) error {
+	return m.filePreviewStore().transfer(ctx, token, w, &section)
+}

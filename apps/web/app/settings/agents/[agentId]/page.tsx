@@ -1,12 +1,13 @@
 "use client";
 
+import { SecretOptionsStatus } from "@/components/settings/secret-options-status";
+
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Link from "@/components/routing/app-link";
 import { useParams, useRouter, useSearchParams } from "@/lib/routing/client-router";
 import { Button } from "@kandev/ui/button";
 import { Card, CardContent } from "@kandev/ui/card";
-import { Separator } from "@kandev/ui/separator";
 import { useToast } from "@/components/toast-provider";
 import { useAgentSaveContributor } from "./agent-save-contributor";
 import { useIsAdmin } from "@/hooks/domains/auth/use-is-admin";
@@ -17,11 +18,14 @@ import type {
   PermissionSetting,
   ModelConfig,
 } from "@/lib/types/http";
-import { buildDefaultPermissions } from "@/lib/agent-permissions";
-import { seedDefaultCLIFlags } from "@/lib/cli-flags";
 import { generateUUID } from "@/lib/utils";
 import { agentProfileId as toAgentProfileId } from "@/lib/types/ids";
-import type { AgentProfileKind } from "@/lib/types/agent-profile";
+import type { AgentProfile } from "@/lib/types/agent-profile";
+import {
+  MIGRATION_SOURCE_PARAM,
+  findMigrationSource,
+  withMigrationDraft,
+} from "@/components/settings/grok-profile-migration";
 import { useAppStore } from "@/components/state-provider";
 import { useAgentCreationStoreSync } from "@/hooks/domains/settings/use-agent-creation-store-sync";
 import { useAvailableAgents } from "@/hooks/domains/settings/use-available-agents";
@@ -32,14 +36,13 @@ import { saveNewAgent, saveExistingAgent, isProfileDirty } from "./agent-save-he
 import type { DraftProfile, DraftAgent, SaveAgentCallbacks } from "./agent-save-helpers";
 import { AgentHeader, ProfilesCard } from "./agent-setup-parts";
 import { isHandledApiError } from "@/lib/api/client";
-import { DEVIN_AGENT_ID, newDevinProfileDefaults } from "@/lib/devin-profile-settings";
-
-const defaultMcpConfig: NonNullable<DraftProfile["mcp_config"]> = {
-  enabled: false,
-  servers: '{\n  "mcpServers": {}\n}',
-  dirty: false,
-  error: null,
-};
+import {
+  buildInitialAgent,
+  cloneAgent,
+  createDraftProfile,
+  defaultMcpConfig,
+  ensureProfiles,
+} from "./agent-draft";
 
 type AgentSetupFormProps = {
   initialAgent: DraftAgent;
@@ -47,59 +50,7 @@ type AgentSetupFormProps = {
   discoveryAgent: AgentDiscovery | undefined;
   onToastError: (error: unknown) => void;
   isCreateMode?: boolean;
-};
-
-const createDraftProfile = (
-  agentId: string,
-  agentName: string,
-  agentDisplayName: string,
-  defaultModel: string,
-  permissionSettings?: Record<string, PermissionSetting>,
-): DraftProfile => {
-  const kind: AgentProfileKind = agentName === "dynamic" ? "dynamic" : "concrete";
-  const devinDefaults = agentName === DEVIN_AGENT_ID ? newDevinProfileDefaults({}) : undefined;
-  return {
-    id: toAgentProfileId(`draft-${generateUUID()}`),
-    kind,
-    dynamic: kind === "dynamic" ? { version: 1, candidates: [] } : undefined,
-    agentId,
-    name: "",
-    agentDisplayName,
-    model: defaultModel,
-    mode: devinDefaults?.mode ?? "",
-    envVars: devinDefaults?.envVars ?? [],
-    ...buildDefaultPermissions(permissionSettings ?? {}),
-    cliPassthrough: false,
-    cursorMcpAuthEnabled: true,
-    cursorPluginsMcpEnabled: true,
-    cliFlags: seedDefaultCLIFlags(permissionSettings ?? {}),
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    isNew: true,
-    mcp_config: { ...defaultMcpConfig },
-  };
-};
-
-const cloneAgent = (agent: Agent): DraftAgent => ({
-  ...agent,
-  workspace_id: agent.workspace_id ?? null,
-  mcp_config_path: agent.mcp_config_path ?? "",
-  profiles: agent.profiles.map((profile) => ({ ...profile })) as DraftProfile[],
-});
-
-const ensureProfiles = (
-  agent: DraftAgent,
-  agentDisplayName: string,
-  defaultModel: string,
-  permissionSettings?: Record<string, PermissionSetting>,
-): DraftAgent => {
-  if (agent.profiles.length > 0) return agent;
-  return {
-    ...agent,
-    profiles: [
-      createDraftProfile(agent.id, agent.name, agentDisplayName, defaultModel, permissionSettings),
-    ],
-  };
+  migrationSource?: AgentProfile | null;
 };
 
 function useAgentFormState(
@@ -337,6 +288,7 @@ function useProfileHandlers(
     const target = document.getElementById(`profile-card-${newProfileId}`);
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.querySelector<HTMLInputElement>('[data-testid="profile-name-input"]')?.focus();
     const timeout = setTimeout(() => setNewProfileId(null), 1200);
     return () => clearTimeout(timeout);
   }, [newProfileId]);
@@ -356,11 +308,16 @@ function AgentSetupForm({
   discoveryAgent,
   onToastError,
   isCreateMode = false,
+  migrationSource,
 }: AgentSetupFormProps) {
   const { t } = useTranslation();
   const router = useRouter();
   const availableAgents = useAvailableAgents().items;
-  const { items: secrets } = useSecrets();
+  const {
+    items: secrets,
+    loading: secretsLoading,
+    failed: secretsFailed,
+  } = useSecrets("global", undefined, undefined, true);
   const { getAgentProfilesVersion, upsertAgent } = useAgentCreationStoreSync();
 
   const {
@@ -417,7 +374,7 @@ function AgentSetupForm({
   const displayName = draftAgent.profiles[0]?.agentDisplayName ?? draftAgent.name;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-4">
       <AgentHeader
         displayName={displayName}
         matchedPath={discoveryAgent?.matched_path}
@@ -426,9 +383,8 @@ function AgentSetupForm({
         showInstallationStatus={draftAgent.name !== "dynamic"}
         onDelete={canManage ? handleDeleteAgent : undefined}
       />
-      <Separator />
+      <SecretOptionsStatus loading={secretsLoading} failed={secretsFailed} />
       <ProfilesCard
-        displayName={displayName}
         isCreateMode={isCreateMode}
         isAgentDirty={isAgentDirty}
         draftAgent={draftAgent}
@@ -438,6 +394,7 @@ function AgentSetupForm({
         permissionSettings={permissionSettings}
         passthroughConfig={passthroughConfig}
         secrets={secrets}
+        migrationSource={migrationSource}
         onAddProfile={handleAddProfile}
         onProfileChange={handleProfileChange}
         onProfileMcpChange={handleProfileMcpChange}
@@ -445,57 +402,6 @@ function AgentSetupForm({
         onToastError={onToastError}
       />
     </div>
-  );
-}
-
-function buildInitialAgent(
-  decodedKey: string,
-  savedAgent: Agent | null,
-  discoveryAgent: AgentDiscovery | undefined,
-  availableAgents: AvailableAgent[],
-  isCreateMode: boolean,
-): DraftAgent | null {
-  if (!decodedKey) return null;
-  const resolve = (name: string) => availableAgents.find((item) => item.name === name);
-  const displayName = (name: string) => resolve(name)?.display_name ?? "";
-  const defaultModel = (name: string) => resolve(name)?.model_config?.default_model ?? "";
-  const permissions = (name: string) => resolve(name)?.permission_settings;
-
-  if (savedAgent) {
-    const agentDraft = isCreateMode
-      ? {
-          ...savedAgent,
-          workspace_id: savedAgent.workspace_id ?? null,
-          mcp_config_path: savedAgent.mcp_config_path ?? "",
-          profiles: [],
-          isNew: false,
-        }
-      : cloneAgent(savedAgent);
-    return ensureProfiles(
-      agentDraft,
-      displayName(savedAgent.name),
-      defaultModel(savedAgent.name),
-      permissions(savedAgent.name),
-    );
-  }
-  if (!discoveryAgent) return null;
-
-  const draft: DraftAgent = {
-    id: `draft-${generateUUID()}`,
-    name: discoveryAgent.name,
-    workspace_id: null,
-    supports_mcp: discoveryAgent.supports_mcp,
-    mcp_config_path: discoveryAgent.mcp_config_path ?? "",
-    profiles: [],
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-    isNew: true,
-  };
-  return ensureProfiles(
-    draft,
-    displayName(draft.name),
-    defaultModel(draft.name),
-    permissions(draft.name),
   );
 }
 
@@ -521,9 +427,19 @@ export default function AgentSetupPage() {
     [decodedKey, savedAgents],
   );
 
+  const sourceProfileId = searchParams.get(MIGRATION_SOURCE_PARAM);
+  const migrationSource = useMemo(
+    () => findMigrationSource(decodedKey, sourceProfileId, savedAgents),
+    [decodedKey, sourceProfileId, savedAgents],
+  );
+
   const initialAgent = useMemo(
-    () => buildInitialAgent(decodedKey, savedAgent, discoveryAgent, availableAgents, isCreateMode),
-    [decodedKey, discoveryAgent, savedAgent, availableAgents, isCreateMode],
+    () =>
+      withMigrationDraft(
+        buildInitialAgent(decodedKey, savedAgent, discoveryAgent, availableAgents, isCreateMode),
+        migrationSource,
+      ),
+    [decodedKey, discoveryAgent, savedAgent, availableAgents, isCreateMode, migrationSource],
   );
 
   if (decodedKey === "codex-app-server" && !nativeCodexAvailable) {
@@ -572,12 +488,13 @@ export default function AgentSetupPage() {
 
   return (
     <AgentSetupForm
-      key={isCreateMode ? `create-${initialAgent.id}` : initialAgent.id}
+      key={isCreateMode ? `create-${initialAgent.id}-${sourceProfileId ?? ""}` : initialAgent.id}
       initialAgent={initialAgent}
       savedAgent={savedAgent}
       discoveryAgent={discoveryAgent}
       onToastError={handleToastError}
       isCreateMode={isCreateMode}
+      migrationSource={migrationSource}
     />
   );
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -56,6 +57,32 @@ func TestRemoteExecutorsResolveExplicitGitHubTokenSecret(t *testing.T) {
 			}
 			if got := req.Env["GITHUB_TOKEN"]; got != "workspace-token" {
 				t.Fatalf("GITHUB_TOKEN = %q, want selected stored secret", got)
+			}
+		})
+	}
+}
+
+func TestRemoteExecutorsIgnoreNullAuthSecretBindings(t *testing.T) {
+	store := &mockSecretStore{store: map[string]string{}}
+	metadata := map[string]interface{}{
+		"remote_auth_secrets": `{"agent:claude-acp:env:ANTHROPIC_API_KEY":null}`,
+	}
+	catalog := remoteauth.BuildCatalogForHost([]agents.Agent{agents.NewClaudeACP()}, "linux", "")
+	tests := []struct {
+		name    string
+		resolve func(context.Context, *ExecutorCreateRequest, remoteauth.Catalog) error
+	}{
+		{name: executorTypeSSH, resolve: (&SSHExecutor{secretStore: store, logger: newTestLogger()}).resolveAuthSecrets},
+		{name: "sprites", resolve: (&SpritesExecutor{secretStore: store, logger: newTestLogger()}).resolveAuthSecrets},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &ExecutorCreateRequest{Metadata: metadata, Env: map[string]string{}}
+			if err := tt.resolve(context.Background(), req, catalog); err != nil {
+				t.Fatalf("resolveAuthSecrets: %v", err)
+			}
+			if len(req.Env) != 0 {
+				t.Fatalf("null binding must stay unselected, got %v", req.Env)
 			}
 		})
 	}
@@ -165,6 +192,18 @@ func TestWrapLoginShell(t *testing.T) {
 		// Newlines inside single-quoted args are valid POSIX shell input.
 		if !strings.Contains(got, "set -e\nmkdir -p /tmp/x") {
 			t.Errorf("WrapLoginShell mangled multiline script: %q", got)
+		}
+	})
+
+	t.Run("fish receives commands with fish quoting", func(t *testing.T) {
+		fish, err := exec.LookPath("fish")
+		if err != nil {
+			t.Skip("fish is unavailable")
+		}
+		command := WrapLoginShell(fish, `printf %s "it's"`)
+		output, err := exec.Command(fish, "-c", command).CombinedOutput()
+		if err != nil || string(output) != "it's" {
+			t.Fatalf("fish command output = %q, err=%v", output, err)
 		}
 	})
 }

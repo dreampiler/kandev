@@ -10,6 +10,7 @@ import {
 import { toast } from "@/lib/toast/sonner";
 import { t } from "@/lib/i18n";
 import { useOptionalAppStoreApi } from "@/components/state-provider";
+import { retryTaskEnvironmentFreshness } from "@/lib/state/task-environment-freshness";
 
 import {
   resetTaskEnvironment,
@@ -18,6 +19,7 @@ import {
   type SSHLiveStatus,
   type TaskEnvironment,
   type TaskEnvironmentLiveResponse,
+  type RemoteExecutionMetricsSnapshot,
 } from "@/lib/api/domains/task-environment-api";
 import { getKubernetesTaskSession } from "@/lib/api/domains/kubernetes-api";
 import { environmentLiveResource } from "./environment-live-resource";
@@ -33,6 +35,7 @@ type LiveEnvironmentState = {
   container: ContainerLiveStatus | null;
   ssh: SSHLiveStatus | null;
   pluginExecutor: PluginExecutorLiveStatus | null;
+  remoteMetrics: RemoteExecutionMetricsSnapshot | null;
   kubernetes: KubernetesEnvironmentStatus;
 };
 
@@ -51,6 +54,7 @@ const EMPTY_ENVIRONMENT_STATE: LiveEnvironmentState = {
   container: null,
   ssh: null,
   pluginExecutor: null,
+  remoteMetrics: null,
   kubernetes: { session: null, loaded: false, error: null },
 };
 
@@ -70,8 +74,8 @@ export function useTaskEnvironment(
     sessionId,
     active,
   );
-  const { isResetting, reset } = useEnvironmentReset(taskId, clear);
-  const { env, container, ssh, pluginExecutor } = state;
+  const { env, container, ssh, pluginExecutor, remoteMetrics } = state;
+  const { isResetting, reset } = useEnvironmentReset(taskId, sessionId, env?.id ?? null, clear);
   const {
     session: kubernetes,
     loaded: kubernetesLoaded,
@@ -96,6 +100,7 @@ export function useTaskEnvironment(
     container,
     ssh,
     pluginExecutor,
+    remoteMetrics,
     kubernetes,
     kubernetesLoaded,
     kubernetesError,
@@ -127,7 +132,7 @@ function useLiveEnvironment(
   const pendingEnrichmentRef = useRef<PendingEnvironmentEnrichment | null>(null);
   const lastStatusRef = useRef<EnvironmentStatusSnapshot | null>(null);
   const hasLoadedRef = useRef(false);
-  const snapshot = useEnvironmentLiveSnapshot(storeOwner, taskId, consumerId, active);
+  const snapshot = useEnvironmentLiveSnapshot(storeOwner, taskId, sessionId, consumerId, active);
   const state = scopedState.scope === requestScope ? scopedState.value : EMPTY_ENVIRONMENT_STATE;
   currentScopeRef.current = requestScope;
 
@@ -181,8 +186,8 @@ function useLiveEnvironment(
         await currentEnrichment.promise;
         return;
       }
-      await environmentLiveResource.refresh(storeOwner, taskId);
-      const response = environmentLiveResource.getSnapshot(storeOwner, taskId).response;
+      await environmentLiveResource.refresh(storeOwner, taskId, sessionId);
+      const response = environmentLiveResource.getSnapshot(storeOwner, taskId, sessionId).response;
       if (response) await loadEnrichedSnapshot(response, () => true);
     } finally {
       if (
@@ -192,13 +197,13 @@ function useLiveEnvironment(
         setRefreshing(false);
       }
     }
-  }, [loadEnrichedSnapshot, requestScope, snapshot.response, storeOwner, taskId]);
+  }, [loadEnrichedSnapshot, requestScope, sessionId, snapshot.response, storeOwner, taskId]);
 
   const clear = useCallback(() => {
     lastStatusRef.current = getEnvironmentStatusSnapshot(null, null);
     setScopedState({ scope: requestScope, value: EMPTY_ENVIRONMENT_STATE });
-    environmentLiveResource.invalidate(storeOwner, taskId);
-  }, [requestScope, storeOwner, taskId]);
+    environmentLiveResource.invalidate(storeOwner, taskId, sessionId);
+  }, [requestScope, sessionId, storeOwner, taskId]);
 
   return {
     state,
@@ -269,7 +274,7 @@ function useEnrichedEnvironmentSnapshot({
             current?.generation !== generation ||
             !current.isCurrent() ||
             currentScopeRef.current !== requestScope ||
-            environmentLiveResource.getSnapshot(storeOwner, taskId).response !== response
+            environmentLiveResource.getSnapshot(storeOwner, taskId, sessionId).response !== response
           ) {
             return;
           }
@@ -307,30 +312,28 @@ function useEnrichedEnvironmentSnapshot({
 function useEnvironmentLiveSnapshot(
   storeOwner: ReturnType<typeof useOptionalAppStoreApi>,
   taskId: string | null | undefined,
+  sessionId: string | null | undefined,
   consumerId: MutableRefObject<symbol>,
   active: boolean,
 ) {
   const subscribe = useCallback(
     (listener: () => void) =>
       taskId
-        ? environmentLiveResource.subscribe(
-            storeOwner,
-            taskId,
-            consumerId.current,
-            listener,
+        ? environmentLiveResource.subscribe(storeOwner, taskId, consumerId.current, listener, {
             active,
-          )
+            sessionId,
+          })
         : () => undefined,
-    [active, storeOwner, taskId],
+    [active, sessionId, storeOwner, taskId],
   );
   const getSnapshot = useCallback(
-    () => environmentLiveResource.getSnapshot(storeOwner, taskId),
-    [storeOwner, taskId],
+    () => environmentLiveResource.getSnapshot(storeOwner, taskId, sessionId),
+    [sessionId, storeOwner, taskId],
   );
   useEffect(() => {
     if (!taskId) return;
-    environmentLiveResource.setActive(storeOwner, taskId, consumerId.current, active);
-  }, [active, storeOwner, taskId]);
+    environmentLiveResource.setActive(storeOwner, taskId, consumerId.current, active, sessionId);
+  }, [active, sessionId, storeOwner, taskId]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
@@ -363,11 +366,29 @@ async function fetchLiveEnvironment(
     container: data.container ?? null,
     ssh: data.ssh ?? null,
     pluginExecutor: data.plugin_executor ?? null,
+    remoteMetrics: data.remote_metrics ?? null,
     kubernetes,
   };
 }
 
-function useEnvironmentReset(taskId: string | null | undefined, clear: () => void) {
+/** A reset replaces the environment, so its saved-change signals and comparison are stale. */
+function invalidateEnvironmentFreshness(
+  store: ReturnType<typeof useOptionalAppStoreApi>,
+  sessionId: string | null | undefined,
+  environmentId: string | null,
+) {
+  if (!store) return;
+  if (environmentId) store.getState().clearTaskEnvironmentApplyPending(environmentId);
+  if (sessionId) void retryTaskEnvironmentFreshness(store, sessionId);
+}
+
+function useEnvironmentReset(
+  taskId: string | null | undefined,
+  sessionId: string | null | undefined,
+  environmentId: string | null,
+  clear: () => void,
+) {
+  const store = useOptionalAppStoreApi();
   const [isResetting, setIsResetting] = useState(false);
 
   const reset = useCallback(
@@ -378,6 +399,7 @@ function useEnvironmentReset(taskId: string | null | undefined, clear: () => voi
         await resetTaskEnvironment(taskId, { push_branch: pushBranch });
         toast.success(t("task:environmentReset"));
         clear();
+        invalidateEnvironmentFreshness(store, sessionId, environmentId);
         return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : t("task:unknownError");
@@ -387,7 +409,7 @@ function useEnvironmentReset(taskId: string | null | undefined, clear: () => voi
         setIsResetting(false);
       }
     },
-    [clear, taskId],
+    [clear, environmentId, sessionId, store, taskId],
   );
   return { isResetting, reset };
 }

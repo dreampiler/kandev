@@ -360,11 +360,6 @@ const SCREENS: Screen[] = [
     anchor: 'main[data-office-route="/office/workspace/activity"]',
   },
   {
-    name: "office — workspace routing",
-    url: "/office/workspace/routing",
-    anchor: 'main[data-office-route="/office/workspace/routing"]',
-  },
-  {
     name: "office — workspace skills",
     url: "/office/workspace/skills",
     anchor: 'main[data-office-route="/office/workspace/skills"]',
@@ -718,8 +713,7 @@ async function findUnlocalizedCopy(
         const owner = element.closest('[data-testid^="secret-row-"]');
         const name = secretNames.get(owner?.getAttribute("data-testid") ?? "");
         if (name && owner) {
-          // The name is the first header's data div, never an action control.
-          const nameElement = owner.querySelector(":scope > div > div > div");
+          const nameElement = owner.querySelector('[data-testid="secret-name"]');
           if (!attribute && element === nameElement && text === name) residue = "";
           // Only a recognized translated frame can identify interpolated data.
           // Bare labels and words ending with the record name remain copy.

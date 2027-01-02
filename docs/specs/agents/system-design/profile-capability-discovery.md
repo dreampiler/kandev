@@ -2,11 +2,13 @@
 status: current
 system: agents
 created: 2026-09-29
-updated: 2026-11-07
+updated: 2027-01-01
 requirements:
   - REQ-AGENTS-PROFILE-DISCOVERY-001
   - REQ-AGENTS-PROFILE-DISCOVERY-002
   - REQ-AGENTS-PROFILE-DISCOVERY-003
+  - REQ-AGENTS-PROFILE-DISCOVERY-004
+  - REQ-AGENTS-PROFILE-DISCOVERY-005
 ---
 
 # Profile capability discovery system design
@@ -31,6 +33,8 @@ These versions describe the reproduction, not a production rule or compatibility
 | REQ-AGENTS-PROFILE-DISCOVERY-001 | API and authority; Launch context; Probe execution    |
 | REQ-AGENTS-PROFILE-DISCOVERY-002 | Cache identity and refresh; Failure and observability |
 | REQ-AGENTS-PROFILE-DISCOVERY-003 | Editor state; Responsive behavior                     |
+| REQ-AGENTS-PROFILE-DISCOVERY-004 | Cache identity and refresh; Editor state; Responsive behavior |
+| REQ-AGENTS-PROFILE-DISCOVERY-005 | Saved login precedence |
 
 ## API and authority
 
@@ -143,6 +147,50 @@ baseline discovery and dependent model-option resolution use that same bounded
 recovery helper. It does not run a general runtime update or select another
 binary.
 
+## Saved login precedence
+
+OpenCode v2 resolves saved credentials before environment keys. After a
+successful `opencode-acp` profile probe, host utility checks the store only when
+the resolved profile environment has a non-empty `OPENCODE_API_KEY` and no
+command prefix is set.
+
+The check runs only when the runtime that the probe launched is proven to be a
+stable OpenCode v2 release that supports credential commands (2.1.2 or later,
+the existing credential-provisioning floor). Identify it from the resolved
+command, not from a second read of the runtime selection, which can change
+during the probe:
+
+- **Managed:** the command matches the managed launcher for the v2 package.
+  Use the exact version in its package spec.
+- **Native:** the command starts the native `opencode` binary. Use the family
+  and version from `DetectOpenCodeNativeRuntime`. The selected family is not
+  proof, because the binary on `PATH` can differ.
+
+OpenCode v1, an older or prerelease v2, a missing version, a detection error, and
+any other command shape mean unknown. Kandev does not run the export command for
+them. One 10-second limit covers both native detection and the export command.
+
+The check replaces the arguments of the resolved ACP command, from `acp` onward,
+with `auth export --standalone`. It therefore uses the same native or managed
+runtime. `--standalone` is required: without it the CLI queries the shared
+background service, which reports that service's login and ignores the profile's
+`XDG_DATA_HOME`. The command uses the profile environment and the existing
+bounded host runner under the same 10-second limit.
+
+Export output contains secrets. Decode only `integrationID` and `active`, then
+discard the output. Never log stdout, stderr, labels, or IDs. An active entry for
+`opencode` or `opencode-go` means the key can be overridden. A Console login uses
+the `opencode` entry and can also serve Go, so the wording is "can use", not
+"uses". Every error means unknown and produces no warning.
+
+`ProfileCapabilityResult` carries `OverriddenEnvKey`, and the probe response
+carries `overridden_env_key` with the value `OPENCODE_API_KEY`, or omits it. The
+existing cache key already includes the profile environment. Refresh bypasses
+the cache and repeats the check.
+
+The editor shows the warning below the model and mode controls while
+`discoveryState` is `ready`. A draft edit makes discovery stale and hides it.
+
 ## Cache identity and refresh
 
 Separate profile observations from the existing agent-wide capability cache.
@@ -175,6 +223,18 @@ Keep literal settings out of module-global cache keys and diagnostics. Use compo
 A cache lookup for a profile must never fall back to `AvailableAgent.model_config` as authoritative profile data.
 Agent-wide results can identify the agent, while the saved model label remains visible during profile discovery.
 
+### Baseline resolution seeding and cache reuse
+
+When `ProbeProfileCapabilities` succeeds (`StatusOK`) with a non-empty `CurrentModelID`, `setProfileCapabilityIfCurrent` also seeds `profileCache.setResolution` under the same `modelGenerationMu` and `profileFlightMu` currency check.
+Seed the resolution entry for `(revision, CurrentModelID, mode="")` and, when `CurrentModeID` is non-empty, also for `(revision, CurrentModelID, mode=CurrentModeID)`, using request keys with empty `ConfigOptions` and the baseline snapshot's resolved options.
+This keeps `DynamicModelsResponse` unchanged while turning the subsequent initial `POST /resolve` for an unchanged default model and mode into an immediate cache hit without spawning a second ACP probe process.
+
+For `AC-AGENTS-PROFILE-DISCOVERY-004.1` and `AC-AGENTS-PROFILE-DISCOVERY-004.2`, `useProfileModelOptions` resolves options by `(launchKey, context_revision, selectedModel, profile.mode)` and omits `profile.config_options` from `buildOptionsRequestKey` and `optionRequest`.
+Selecting a resolved option value or reconciling invalid saved values after a model switch therefore preserves the resolved snapshot and does not start another probe.
+`useProfileModelOptions` keeps a component-local `Map<string, ModelOptionsState>` (scoped to the hook instance, never module-global, and cleared when `profileIdentity`, `launchKey`, or `context_revision` changes) so returning to a previously resolved `(model, mode)` reuses its snapshot immediately with no loading flash.
+Explicit `refreshModelConfig` bypasses the component-local entry for the current key and requests a fresh snapshot.
+`useCandidateModelOptions` omits `refresh: true` when calling `resolveAgentModelConfig` so candidate previews hit `profileCache` and do not advance `profileContextGenerations[baseRevision]` or cause `contextRevisionMismatch` on the active profile.
+
 ## Editor state
 
 `useProfileFormCapabilities` passes the complete launch-settings draft to `useProfileModelCapabilities`.
@@ -190,7 +250,7 @@ A model change can resolve automatically after the launch context has a successf
 
 Use these states: loading, ready, stale, and failed.
 While stale or loading, retain the selected model label and draft values but disable unverified model/option choices.
-Show localized text beside the existing Refresh control. Retry uses the current draft, not a captured older one.
+Show progress in each affected field. Retry uses the current draft, not a captured older one.
 Ignore late responses after navigation, profile switch, launch edit, or newer refresh.
 Replace matching snapshots atomically; do not merge choices from two contexts.
 
@@ -207,7 +267,7 @@ Workflow-only callers retain the existing resolver unless they explicitly carry 
 Reuse the current profile route, selector, refresh button, and status panel.
 The nearest shipped example is `mobile-agent-profile-config-selector.spec.ts` with `ModelConfigSelector`.
 Keep the same model/option hierarchy and shared state on desktop and phone.
-The added status wraps beneath the selector on phones and uses the page's existing scroll owner.
+Hints and recovery actions wrap beneath the corresponding selector on phones and use the page's existing scroll owner.
 Touch actions keep at least 44px targets; fine-pointer controls retain their existing compact dimensions.
 The existing picker owns its internal scrolling, dismissal, and focus return.
 This change does not introduce a new overlay, navigation path, or fixed action region.
@@ -228,6 +288,45 @@ mode-absent rows, stale/loading/error states, keyboard activation, touch targets
 and containment. Full profile configuration and model-option behavior remain
 available. The sizing correction is delivered by
 [Task 04](../../../plans/first-run-agent-setup/task-04-profile-refresh.md).
+
+### Inline selector loading feedback
+
+For 003.6-003.8, distinguish profile discovery from dependent option resolution
+in `profile-capabilities-row.tsx`. Use `discoveryState`, not the combined
+`capabilities.isLoading`, to drive model and optional mode together. Keep
+the shared option-only behavior below for `configIsLoading`. Do not start
+additional requests or alter cache, reconciliation, or save eligibility.
+
+During profile discovery use noninteractive field previews where the triggers
+normally sit. Render known draft values at normal contrast using matching
+display metadata when available, otherwise the actual identifier. Never infer
+a value from the profile name or an unrelated catalog. Use a short skeleton
+only for missing values. Reuse the inline loading affordance with localized
+checking text visible on phones too, no chevron, reduced-motion support and
+one polite announcement for the shared check. Keep the compact Refresh action
+aligned to the fields independently of their hints.
+
+In the profile editor, place `ModelDiscoveryNote` under the model and the
+existing mode description under mode. Preserve provider exceptions and command
+access. Keep `profile-capability-status` and its state observable without a
+visible loading or ready paragraph. For failed discovery, pair field warning
+icons with one visible explanation and Retry wired to `refresh`; preserve
+specific login, installation, policy, stale and model-option recovery paths.
+Do not rely on hover to explain a failure.
+
+Use `PermissionToggleRow`'s existing auto-approval discriminator and checked
+value to show a neutral border, amber triangle and conditional high-risk badge.
+Keep its associated label, warning description, dirty state and switch behavior.
+Limit the restyling to the full profile editor, not compact setup or onboarding.
+
+For `AC-AGENTS-PROFILE-DISCOVERY-004.4` and `AC-AGENTS-PROFILE-DISCOVERY-004.5`, move model-option resolution progress onto `ModelConfigSelectorTrigger` so normal loading creates zero vertical layout shift across profile settings, workflow session configuration, and onboarding:
+
+- Pass `isLoading={configOptionsLoading}` to `ModelConfigSelectorTrigger`.
+- While loading, set `aria-busy="true"` and `data-loading="true"` on the trigger button and apply a restrained primary-accent border and surface tint (`border-primary/50 bg-muted/25 transition-colors duration-150`) that stays distinct from the green `data-settings-dirty` container border and red destructive states.
+- On `variant="field"`, keep the truncated model label on the left and render a trailing inline status indicator (`data-testid="model-config-resolution-loading"`, `role="status"`) containing `<Spinner className="size-3.5 shrink-0 text-primary" />`, localized short text (`agents:loadingModelOptionsShort`, visible from `sm:` upward via `hidden sm:inline`), and a screen-reader label (`agents:resolvingModelOptions` via `sr-only sm:hidden`) before the chevron.
+- On `variant="compact"`, replace `IconChevronDown` with `<Spinner className="size-3.5 shrink-0" />` so compact toolbar width remains stable.
+- `ModelConfigResolutionStatus` returns `null` while loading or probing and remains below the selector exclusively for actionable error and recovery states (`failed`, `auth_required`, `policy_unverified` with Retry).
+- Preserve `settingsControlClassName` height (`28px` desktop fine pointer, at least `44px` phone/coarse pointer), single scroll ownership, zero horizontal document overflow, and `motion-reduce:animate-none` legibility. Inside the open picker (`ModelConfigSelectorContent`), retain the existing selected-row spinner and `model-config-options-loading` row while an uncached model resolves.
 
 ## Failure and observability
 
@@ -260,6 +359,9 @@ A host-only path such as `CODEX_PATH` can still be invalid on a remote executor.
 - [Compact profile refresh delivery](../../../plans/first-run-agent-setup/plan.md)
 - [Generic launch wrapper implementation plan](../../../plans/generic-launch-wrappers/plan.md)
 - [First-draft profile discovery repair](../../../plans/first-draft-profile-discovery/plan.md)
+- [Profile model options caching and inline loading UX](../../../plans/profile-model-options-cache-and-ux/plan.md)
+- [Inline profile checks](../../../plans/profile-inline-checks/plan.md)
+- [OpenCode account separation](../../../plans/opencode-account-separation/plan.md)
 
 A global `CODEX_PATH` workaround cannot describe two differently configured profiles.
 Overwriting the agent-wide cache would leak one profile's catalog into another profile.

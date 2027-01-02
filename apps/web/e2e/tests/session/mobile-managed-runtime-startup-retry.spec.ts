@@ -30,6 +30,7 @@ test("shows startup retry progress on phone and finishes in the same conversatio
       startupMode: "silent-exit",
       launchId,
       hostSubprocess: true,
+      mockAgentACPV2: true,
       retryReleaseFile,
     });
     profileId = prepared.profile.id;
@@ -104,6 +105,7 @@ test("keeps the exhausted startup recovery card touch-safe on phone", async ({
       startupMode: "repeat-failure",
       launchId,
       hostSubprocess: true,
+      mockAgentACPV2: true,
     });
     profileId = prepared.profile.id;
     hostFixturePath = prepared.hostFixturePath ?? "";
@@ -134,7 +136,7 @@ test("keeps the exhausted startup recovery card touch-safe on phone", async ({
     const box = await retry.boundingBox();
     expect(box).not.toBeNull();
     expect(box!.height).toBeGreaterThanOrEqual(44);
-    await expect(card.locator("details")).not.toHaveAttribute("open");
+    await expect(card.locator("details")).toHaveCount(0);
     await expect(testPage.getByRole("dialog")).toHaveCount(0);
     expect(fs.readFileSync(managedRuntimeStartupAttemptFile(launchId), "utf8").trim()).toBe("2");
     await assertNoDocumentHorizontalOverflow(testPage, "phone managed runtime startup failure");

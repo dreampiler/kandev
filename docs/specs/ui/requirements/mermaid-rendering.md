@@ -46,6 +46,30 @@ It contains at least three backticks. The complete diagram must be invalid, and 
 - **AC-UI-MERMAID-RENDERING-002.6:** Superseded or cancelled recovery work shall not publish an earlier diagram or prose. Successful recovery shall not show a transient diagram-error notification from the failed full-source probe.
 - **AC-UI-MERMAID-RENDERING-002.7:** Recovered prose shall use the same Markdown formatting, document reference definitions, and task/file-link context as adjacent chat prose. Existing HTML and URL restrictions shall remain effective.
 
+### REQ-UI-MERMAID-RENDERING-003: Trackpad pinch zoom
+
+**Intent:** Readers can magnify one diagram while keeping nearby text at its current size.
+
+#### Acceptance criteria
+
+- **AC-UI-MERMAID-RENDERING-003.1:** A trackpad pinch over a rendered Mermaid diagram in agent output or a task plan changes only that diagram's scale. Both directions work in read-only and editable plans. Page zoom stays fixed, including at either diagram zoom limit.
+- **AC-UI-MERMAID-RENDERING-003.2:** The zoom percentage follows the gesture. The existing zoom buttons and reset operate on the resulting scale.
+- **AC-UI-MERMAID-RENDERING-003.3:** Ordinary scrolling works over diagrams. Pinching over prose or diagram source retains normal browser behavior.
+- **AC-UI-MERMAID-RENDERING-003.4:** Zoom preserves the diagram frame dimensions and toolbar position. Scrolling inside the frame reveals enlarged content on both axes.
+
+See the [gesture design](../system-design/mermaid-pinch-zoom.md).
+
+### REQ-UI-MERMAID-RENDERING-004: Adjust diagram frame height
+
+**Intent:** A reader can reveal more of a zoomed diagram without changing its scale.
+
+#### Acceptance criteria
+
+- **AC-UI-MERMAID-RENDERING-004.1:** In chat and in editable or read-only plans, dragging the lower border changes the height of that diagram. Its top edge, width, zoom percentage, and toolbar position stay fixed relative to the frame.
+- **AC-UI-MERMAID-RENDERING-004.2:** A visible grip identifies the lower border. Keyboard and touch users can adjust the height and restore the automatic height.
+- **AC-UI-MERMAID-RENDERING-004.3:** Zoom and pan preserve the chosen height. Resizing leaves plan text, revision history, and other diagrams untouched.
+- **AC-UI-MERMAID-RENDERING-004.4:** At its initial zoom and automatic height, a diagram in chat or a plan shall show its full drawing height without vertical scrolling inside the frame, regardless of viewport height. Restoring the automatic height returns to this size.
+
 ## Migrated source detail
 
 ## Why
@@ -125,3 +149,12 @@ has an unambiguous Mermaid-safe representation.
 - [Cursor Mermaid fence recovery](../../../plans/cursor-mermaid-fence-recovery/plan.md).
 
 The [Markdown boundary design](../system-design/mermaid-markdown-boundaries.md) defines the recovery for `REQ-UI-MERMAID-RENDERING-002`.
+
+### REQ-UI-MERMAID-RENDERING-005: Chat diagram presentation
+
+Keep completed diagrams visible during agent streaming and readable in both color modes.
+
+#### Acceptance criteria
+
+- **AC-UI-MERMAID-RENDERING-005.1:** A completed Mermaid block keeps its SVG and frame while text below it streams in and its animation settles.
+- **AC-UI-MERMAID-RENDERING-005.2:** The chat diagram palette follows the active color mode. Completed Gantt labels inside task bars remain readable.

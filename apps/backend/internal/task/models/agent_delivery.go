@@ -42,10 +42,40 @@ type AgentDeliveryRetentionBatchResult struct {
 	OldestEligibleAgeSeconds int64
 	EventPayloadsPruned      int
 	EventRowsRetired         int
+	EventRowsRetained        AgentDeliveryRetainedReceipts
 	PromptPayloadsPruned     int
 	PayloadBytesRead         int64
 	PayloadBytesPruned       int64
 	PromptPayloadBytesPruned int64
+	ProtectedAccountingSkips int
+}
+
+// AgentDeliveryRetainedReceipts counts replay-expired receipts that one batch
+// kept as evidence, by the first removal check that did not pass.
+type AgentDeliveryRetainedReceipts struct {
+	Terminal    int
+	Permission  int
+	Unsupported int
+	Submission  int
+	Effect      int
+	Accounting  int
+	Oversize    int
+}
+
+// Total returns the number of retained receipts across all reasons.
+func (r AgentDeliveryRetainedReceipts) Total() int {
+	return r.Terminal + r.Permission + r.Unsupported + r.Submission + r.Effect + r.Accounting + r.Oversize
+}
+
+// Add accumulates another batch into the receiver.
+func (r *AgentDeliveryRetainedReceipts) Add(other AgentDeliveryRetainedReceipts) {
+	r.Terminal += other.Terminal
+	r.Permission += other.Permission
+	r.Unsupported += other.Unsupported
+	r.Submission += other.Submission
+	r.Effect += other.Effect
+	r.Accounting += other.Accounting
+	r.Oversize += other.Oversize
 }
 
 // AgentDeliveryRetirementBatchOptions bounds one transaction that purges a
@@ -152,14 +182,20 @@ type AgentDeliveryEvent struct {
 	PayloadPrunedAt    *time.Time `json:"payload_pruned_at,omitempty"`
 	PayloadBytes       int64      `json:"payload_bytes"`
 	CanonicalMessageID string     `json:"-"`
+	EventTime          time.Time  `json:"-"`
 	Terminal           bool       `json:"terminal,omitempty"`
 	ReceivedAt         time.Time  `json:"received_at"`
 	ProjectedAt        *time.Time `json:"projected_at,omitempty"`
 }
 
-// AgentDeliveryCursor stores the two independent backend watermarks. A
-// received event is safe to acknowledge after its inbox transaction commits;
-// projection may lag and must never move the received cursor backward.
+// CopilotManagedPluginsWarningProjection reports the warning-specific durable
+// projection. FirstRecorded is true only when the conditional session write
+// committed this event's timestamp.
+type CopilotManagedPluginsWarningProjection struct {
+	FirstRecorded bool
+	CommittedAt   time.Time
+}
+
 type AgentDeliveryCursor struct {
 	SessionID                      string    `json:"session_id"`
 	IncarnationID                  string    `json:"incarnation_id"`
@@ -178,6 +214,9 @@ type AgentDeliveryCursor struct {
 type CanonicalAgentDeliveryProjectionResult struct {
 	CanonicalMessageID string
 	Appended           bool
+	// Unresolved reports that ownership could not be proven, so the event was
+	// preserved without writing a transcript row or notifying clients.
+	Unresolved bool
 	// AlreadyProjected reports that the inbox row was projected before this
 	// call. The canonical message identity is still returned so a caller can
 	// acknowledge the cursor without notifying the UI again.
@@ -248,4 +287,10 @@ type AgentDeliverySessionStateResult struct {
 	OldState  TaskSessionState
 	NewState  TaskSessionState
 	UpdatedAt time.Time
+}
+
+// DeliveryDispatch identifies a possible outstanding Queue or Send Now claim.
+type DeliveryDispatch struct {
+	SessionID string
+	AttemptID string
 }

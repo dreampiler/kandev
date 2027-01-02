@@ -33,9 +33,16 @@ export async function createContinuationFixture(
   apiClient: ApiClient,
   seedData: SeedData,
   scenario: string,
-  options: { env?: Record<string, string>; executorProfileId?: string; prepareOnly?: boolean } = {},
+  options: {
+    env?: Record<string, string>;
+    executorProfileId?: string;
+    prepareOnly?: boolean;
+    deferInterruption?: boolean;
+  } = {},
 ) {
   const tracePath = path.join(backend.tmpDir, `continuation-${Date.now()}.jsonl`);
+  const gatePath = `${tracePath}.gate`;
+  const releaseInterruption = () => fs.rmSync(gatePath, { force: true });
   let profileId = "";
   let taskId = "";
   const dispose = async () => {
@@ -44,10 +51,12 @@ export async function createContinuationFixture(
       if (profileId) await apiClient.deleteAgentProfile(profileId, true);
     } finally {
       fs.rmSync(tracePath, { force: true });
+      releaseInterruption();
       await backend.restart();
     }
   };
   try {
+    if (options.deferInterruption) fs.writeFileSync(gatePath, "");
     await backend.restart({
       ...options.env,
       KANDEV_DEBUG_PPROF_ENABLED: "true",
@@ -58,7 +67,12 @@ export async function createContinuationFixture(
     const profile = await apiClient.createAgentProfile(agent.id, `Continuation ${Date.now()}`, {
       model: "mock-fast",
       auto_fallback: false,
-      env_vars: [{ key: "E2E_MOCK_AGENT_ACP_TRACE_FILE", value: tracePath }],
+      env_vars: [
+        { key: "E2E_MOCK_AGENT_ACP_TRACE_FILE", value: tracePath },
+        ...(options.deferInterruption
+          ? [{ key: "E2E_MOCK_AGENT_CONTINUATION_GATE_FILE", value: gatePath }]
+          : []),
+      ],
     });
     profileId = profile.id;
     const task = await apiClient.createTaskWithAgent(
@@ -87,7 +101,7 @@ export async function createContinuationFixture(
         ).session_id
       : task.session_id;
     if (!sessionId) throw new Error("created task has no session ID");
-    return { taskId, sessionId, tracePath, dispose };
+    return { taskId, sessionId, tracePath, releaseInterruption, dispose };
   } catch (error) {
     try {
       await dispose();
@@ -173,7 +187,7 @@ export async function waitForNativeContinuationPrompt(tracePath: string) {
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as Trace)
-        .some((record) => record.event === "prompt" && record.prompt === "continue"),
+        .some((record) => record.event === "prompt" && promptContent(record.prompt) === "continue"),
     Boolean,
     30_000,
     "waiting for the native agent to receive the continuation prompt",
@@ -187,10 +201,12 @@ export function assertNativeContinuationTrace(tracePath: string, scenario: strin
     .split("\n")
     .map((line) => JSON.parse(line) as Trace);
   const originals = records.filter(
-    (record) => record.event === "prompt" && record.prompt?.includes(`/continuation-${scenario}`),
+    (record) =>
+      record.event === "prompt" &&
+      promptContent(record.prompt).includes(`/continuation-${scenario}`),
   );
   const continuations = records.filter(
-    (record) => record.event === "prompt" && record.prompt === "continue",
+    (record) => record.event === "prompt" && promptContent(record.prompt) === "continue",
   );
   expect(originals).toHaveLength(1);
   expect(continuations).toHaveLength(1);
@@ -214,4 +230,8 @@ export function assertNativeContinuationTrace(tracePath: string, scenario: strin
     records.filter((record) => record.event === "resume" && record.session_id === nativeId),
   ).toHaveLength(loads);
   expect(records.filter((record) => record.event === "session_new")).toHaveLength(1);
+}
+
+function promptContent(prompt: string | undefined) {
+  return (prompt ?? "").replace(/<kandev-system>[\s\S]*?<\/kandev-system>\s*/g, "").trim();
 }

@@ -257,7 +257,7 @@ describe("PRStatusChip mobile branch", () => {
     expect(document.querySelector("[data-testid='pr-topbar-popover-inner']")).not.toBeNull();
     expect(document.querySelector("[data-testid='pr-status-chip-drawer-close']")).not.toBeNull();
     expect(screen.getByTestId("pr-popover-title").textContent).toBe("#42 Test PR");
-    expect(screen.getByTestId("pr-popover-author").textContent).toBe("by alice");
+    expect(screen.getByTestId("pr-popover-author").textContent).toContain("· alice");
     expect(drawer?.textContent).not.toContain("Open PR details");
   });
 
@@ -531,6 +531,7 @@ describe("PRStatusChip CI automation mobile parity", () => {
     });
 
     const drawer = document.querySelector(DRAWER_SELECTOR);
+    fireEvent.click(screen.getByTestId("pr-ci-automation-trigger"));
     expect(drawer?.textContent).toContain("Auto-fix CI and address comments");
     expect(drawer?.textContent).toContain("Auto-merge or requeue when ready");
 
@@ -576,10 +577,10 @@ describe("aggregateChipStatus", () => {
     expect(aggregateChipStatus([passing, conflict])).toBe("conflict");
   });
 
-  it("ranks a failing PR above a conflicting one", () => {
+  it("ranks an idle conflict above an idle failure", () => {
     const conflict = makePR({ id: "dirty", mergeable_state: "dirty" });
     const failing = makePR({ id: "fail", checks_state: "failure" });
-    expect(aggregateChipStatus([conflict, failing])).toBe("failed");
+    expect(aggregateChipStatus([conflict, failing])).toBe("conflict");
   });
 
   it("uses the dedicated queued chip status", () => {
@@ -620,7 +621,7 @@ describe("PRStatusChip — multiple PRs", () => {
     makePR({ id: "b", pr_number: 2, checks_state: "failure" }),
   ];
 
-  it("renders one aggregate chip with a PR count and worst-of status", () => {
+  it("renders one chip with a PR count and winning status", () => {
     renderWithStore(multiState(TWO_OPEN), <PRStatusChip taskId="task-1" />);
     const chip = screen.getByTestId(CHIP_TESTID);
     expect(chip.getAttribute(ATTR_PR_COUNT)).toBe("2");

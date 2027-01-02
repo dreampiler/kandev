@@ -20,6 +20,12 @@ func TestPostgresStepCompletionOutcome_ReplacementWinsCommitRace(t *testing.T) {
 	exerciseStepCompletionOutcomeReplacementWinsCommitRace(t, newStepCompletionOutcomePostgresRepo(t))
 }
 
+// TestPostgresStepCompletionOutcome_NewerTurnRejectsAsyncCommit covers the
+// exact-turn commit fence for asynchronous workflow completion.
+func TestPostgresStepCompletionOutcome_NewerTurnRejectsAsyncCommit(t *testing.T) {
+	exerciseStepCompletionOutcomeNewerTurnRejectsAsyncCommit(t, newStepCompletionOutcomePostgresRepo(t))
+}
+
 // TestPostgresStepCompletionOutcome_MoveAndReceiptRollback covers the source-specific completion contract.
 func TestPostgresStepCompletionOutcome_MoveAndReceiptRollback(t *testing.T) {
 	exerciseStepCompletionOutcomeMoveAndReceiptRollback(t, newStepCompletionOutcomePostgresRepo(t))
@@ -48,4 +54,9 @@ func TestPostgresStepCompletionOutcome_Snapshot(t *testing.T) {
 	snapshot, err = repo.GetTaskCompletionSnapshot(t.Context(), "task")
 	require.NoError(t, err)
 	require.Empty(t, snapshot.PrimarySessionID)
+}
+
+// @covers AC-TASKS-STEP-AUTHORITY-001.2
+func TestPostgresStepCompletionOutcome_LifecycleTurnKeepsSource(t *testing.T) {
+	exerciseStepCompletionOutcomeLifecycleTurnKeepsSource(t, newStepCompletionOutcomePostgresRepo(t))
 }

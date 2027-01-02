@@ -2,11 +2,16 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/kandev/kandev/internal/analytics"
 	"github.com/kandev/kandev/internal/analytics/dto"
 	"github.com/kandev/kandev/internal/analytics/models"
 	"github.com/kandev/kandev/internal/analytics/repository"
@@ -15,8 +20,9 @@ import (
 	"go.uber.org/zap"
 )
 
-// allTimeActivityDays is the number of days shown in the daily activity heatmap for the "all" range.
-const allTimeActivityDays = 365
+// maxDailyActivityDays bounds daily activity requests and the "all" range.
+const maxDailyActivityDays = 365
+const allTimeActivityDays = maxDailyActivityDays
 const taskStatsLimit = 200
 const modelUsageLimit = 5
 
@@ -51,25 +57,33 @@ func NewStatsHandlers(
 	}
 }
 
+// RegisterStatsRoutes registers the retained Token Usage route only when the
+// usage history release toggle is on.
 func RegisterStatsRoutes(
 	router *gin.Engine,
 	repo repository.Repository,
 	authorizer WorkspaceAuthorizer,
 	log *logger.Logger,
+	tokenUsage bool,
 ) {
 	handlers := NewStatsHandlers(repo, authorizer, log)
-	handlers.registerHTTP(router)
+	handlers.registerHTTP(router, tokenUsage)
 }
 
-func (h *StatsHandlers) registerHTTP(router *gin.Engine) {
+func (h *StatsHandlers) registerHTTP(router *gin.Engine, tokenUsage bool) {
 	api := router.Group("/api/v1")
 	api.GET("/workspaces/:id/stats/global", h.httpGetGlobalStats)
 	api.GET("/workspaces/:id/stats/tasks", h.httpGetTaskStats)
 	api.GET("/workspaces/:id/stats/daily-activity", h.httpGetDailyActivity)
 	api.GET("/workspaces/:id/stats/completed-activity", h.httpGetCompletedActivity)
 	api.GET("/workspaces/:id/stats/model-usage", h.httpGetModelUsage)
+	if tokenUsage {
+		api.GET("/workspaces/:id/stats/token-usage", h.httpGetTokenUsage)
+	}
 	api.GET("/workspaces/:id/stats/repositories", h.httpGetRepositoryStats)
 	api.GET("/workspaces/:id/stats/git", h.httpGetGitStats)
+	api.GET("/workspaces/:id/stats/workflows", h.httpGetWorkflowUsage)
+	api.GET("/workspaces/:id/stats/workflows/steps/:stepId/tasks", h.httpGetWorkflowUsageTasks)
 }
 
 // taskStatsResponse pairs the workload list with a paging flag.
@@ -133,6 +147,12 @@ func (h *StatsHandlers) httpGetDailyActivity(c *gin.Context) {
 	if !ok {
 		return
 	}
+	requestedDays, valid := parseDailyActivityDays(c.Request.URL.Query(), days)
+	if !valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "days must be between 1 and 365"})
+		return
+	}
+	days = requestedDays
 	activity, err := h.repo.GetDailyActivity(c.Request.Context(), workspaceID, days)
 	if err != nil {
 		h.fail(c, workspaceID, "daily activity", err)
@@ -165,6 +185,126 @@ func (h *StatsHandlers) httpGetModelUsage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, modelUsageToDTOs(usage))
+}
+
+func (h *StatsHandlers) httpGetTokenUsage(c *gin.Context) {
+	workspaceID, start, _, ok := h.parseRequest(c)
+	if !ok {
+		return
+	}
+	group := c.Query("group")
+	if group != "" && !validTokenUsageGroup(group) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage grouping"})
+		return
+	}
+	split := c.Query("split")
+	if split != "" && split != "model" && split != "agent" && split != "none" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage split"})
+		return
+	}
+	usageRepo, ok := h.repo.(repository.UsageRepository)
+	if !ok {
+		h.fail(c, workspaceID, "token usage", errors.New("analytics usage repository is not configured"))
+		return
+	}
+	var end *time.Time
+	if c.Query("range") != "all" {
+		now := time.Now().UTC()
+		end = &now
+	}
+	if value := strings.TrimSpace(c.Query("start")); value != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "start must use RFC3339"})
+			return
+		}
+		start = &parsed
+	}
+	if value := strings.TrimSpace(c.Query("end")); value != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "end must use RFC3339"})
+			return
+		}
+		end = &parsed
+	}
+	if start != nil && end != nil && !start.Before(*end) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "start must be before end"})
+		return
+	}
+	limit, offset, valid := parseUsagePage(c)
+	if !valid {
+		return
+	}
+	filter := models.SessionUsageFilter{
+		WorkspaceID:          workspaceID,
+		ProjectionGeneration: c.Query("projection_generation"),
+		Start:                start,
+		End:                  end,
+		TaskIDs:              queryValues(c.Query("task_id")),
+		SessionIDs:           queryValues(c.Query("session_id")),
+		Model:                c.Query("model"),
+		Timezone:             c.Query("timezone"),
+		GroupBy:              group,
+		Split:                split,
+		Agent:                c.Query("agent"),
+		SortBy:               c.Query("sort"),
+		SortDirection:        c.Query("direction"),
+		Provider:             c.Query("provider"),
+		IncludeUndated:       c.Query("include_undated") == "true",
+		Limit:                limit,
+		Offset:               offset,
+	}
+	report, err := usageRepo.ListSessionUsage(c.Request.Context(), filter)
+	if err != nil {
+		h.fail(c, workspaceID, "token usage", err)
+		return
+	}
+	c.JSON(http.StatusOK, report)
+}
+
+func validTokenUsageGroup(group string) bool {
+	switch group {
+	case "model", "agent", "task", "session", "day", "daily", "month", "monthly":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseUsagePage(c *gin.Context) (limit, offset int, ok bool) {
+	limit = 200
+	if value := strings.TrimSpace(c.Query("limit")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "limit must be between 1 and 1000"})
+			return 0, 0, false
+		}
+		limit = parsed
+	}
+	if value := strings.TrimSpace(c.Query("offset")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "offset must be a non-negative integer"})
+			return 0, 0, false
+		}
+		offset = parsed
+	}
+	return limit, offset, true
+}
+
+func queryValues(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	parts := strings.Split(value, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			values = append(values, trimmed)
+		}
+	}
+	return values
 }
 
 func (h *StatsHandlers) httpGetRepositoryStats(c *gin.Context) {
@@ -252,6 +392,18 @@ func (h *StatsHandlers) authorize(c *gin.Context, workspaceID string) bool {
 }
 
 func (h *StatsHandlers) fail(c *gin.Context, workspaceID, section string, err error) {
+	if errors.Is(err, analytics.ErrUsageAmountOverflow) {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error_code": "usage_amount_overflow", "error": "usage totals exceed the supported integer range"})
+		return
+	}
+	if errors.Is(err, repository.ErrUsageProjectionChanged) {
+		c.JSON(http.StatusConflict, gin.H{"error_code": "usage_projection_changed", "error": "usage history changed; retry the report"})
+		return
+	}
+	if errors.Is(err, repository.ErrUsageNotVisible) {
+		c.JSON(http.StatusNotFound, gin.H{"error": workspaceNotFoundMessage})
+		return
+	}
 	if repository.IsAnalyticsBusy(err) {
 		h.logger.Warn("analytics stats request exceeded its bounded read budget",
 			zap.String("workspace_id", workspaceID),
@@ -358,18 +510,26 @@ func repositoryStatsToDTOs(items []*models.RepositoryStats) []dto.RepositoryStat
 }
 
 func parseStatsRange(rangeKey string) (*time.Time, int) {
-	now := time.Now().UTC()
-	switch rangeKey {
-	case "week":
-		start := now.AddDate(0, 0, -7)
-		return &start, 7
-	case "month":
-		start := now.AddDate(0, 0, -30)
-		return &start, 30
-	case "all":
+	if rangeKey == "all" {
 		return nil, allTimeActivityDays
-	default:
-		start := now.AddDate(0, 0, -30)
-		return &start, 30
 	}
+	if start, days := analytics.RollingStatsRange(rangeKey); start != nil {
+		return start, days
+	}
+	return analytics.RollingStatsRange("month")
+}
+
+func parseDailyActivityDays(query url.Values, defaultDays int) (int, bool) {
+	values, present := query["days"]
+	if !present {
+		return defaultDays, true
+	}
+	if len(values) != 1 {
+		return 0, false
+	}
+	days, err := strconv.Atoi(values[0])
+	if err != nil || days < 1 || days > maxDailyActivityDays {
+		return 0, false
+	}
+	return days, true
 }

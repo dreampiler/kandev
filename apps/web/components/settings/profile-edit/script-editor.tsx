@@ -2,8 +2,8 @@
 
 import { useEffect, useRef, useCallback } from "react";
 import dynamic from "@/lib/routing/client-dynamic";
-import type { BeforeMount, OnMount } from "@monaco-editor/react";
-import { EDITOR_FONT_FAMILY, EDITOR_FONT_SIZE, KANDEV_MONACO_DARK } from "@/lib/theme/editor-theme";
+import type { OnMount } from "@monaco-editor/react";
+import { EDITOR_FONT_FAMILY, EDITOR_FONT_SIZE } from "@/lib/theme/editor-theme";
 import type { PromptReference } from "@/lib/prompts/expand-prompt-references";
 import {
   createPlaceholderCompletionProvider,
@@ -11,7 +11,11 @@ import {
   scopeCompletionProviderToModel,
   type ScriptPlaceholder,
 } from "./script-editor-completions";
+import { useTheme } from "@/components/theme/app-theme";
+import { initMonacoThemes } from "@/components/editors/monaco/monaco-init";
 import { useTranslation } from "react-i18next";
+
+initMonacoThemes();
 
 // A component rather than an inline literal so the label resolves at render:
 // `dynamic()` is evaluated at module load, where a `t()` would freeze the copy
@@ -69,8 +73,13 @@ type ScriptEditorProps = {
   mentionPrompts?: PromptReference[];
   readOnly?: boolean;
   lineNumbers?: "on" | "off";
+  tabFocusMode?: boolean;
   ariaLabel?: string;
   testId?: string;
+  /** Reports the rendered content height, including wrapped lines. */
+  onContentHeightChange?: (height: number) => void;
+  /** Put the cursor in the editor when it loads. */
+  autoFocus?: boolean;
 };
 
 type CompletionProviderOptions = Pick<
@@ -152,6 +161,26 @@ function useCompletionProviders({
   return handleMount;
 }
 
+function useContentHeightReporter(
+  onMount: OnMount,
+  onContentHeightChange: ScriptEditorProps["onContentHeightChange"],
+): OnMount {
+  const reportRef = useRef(onContentHeightChange);
+  reportRef.current = onContentHeightChange;
+
+  return useCallback(
+    (editor, monaco) => {
+      onMount(editor, monaco);
+      if (!reportRef.current) return;
+      editor.onDidContentSizeChange((event) => {
+        if (event.contentHeightChanged) reportRef.current?.(event.contentHeight);
+      });
+      reportRef.current(editor.getContentHeight());
+    },
+    [onMount],
+  );
+}
+
 export function ScriptEditor({
   value,
   onChange,
@@ -163,8 +192,11 @@ export function ScriptEditor({
   mentionPrompts,
   readOnly = false,
   lineNumbers = "on",
+  tabFocusMode,
   ariaLabel,
   testId,
+  onContentHeightChange,
+  autoFocus = false,
 }: ScriptEditorProps) {
   const handleMount = useCompletionProviders({
     language,
@@ -173,20 +205,25 @@ export function ScriptEditor({
     executorType,
     mentionPrompts,
   });
-  const handleBeforeMount: BeforeMount = useCallback((monaco) => {
-    monaco.editor.defineTheme("kandev-dark", KANDEV_MONACO_DARK);
-  }, []);
+  const reportingMount = useContentHeightReporter(handleMount, onContentHeightChange);
+  const onMount = useCallback<OnMount>(
+    (editor, monaco) => {
+      reportingMount(editor, monaco);
+      if (autoFocus) editor.focus();
+    },
+    [autoFocus, reportingMount],
+  );
+  const { effectiveTheme, resolvedTheme } = useTheme();
 
   return (
-    <div data-testid={testId} className="h-full w-full">
+    <div data-testid={testId} className="w-full" style={{ height }}>
       <MonacoEditor
         height={height}
         language={language}
         value={value}
         onChange={(v) => onChange(v ?? "")}
-        beforeMount={handleBeforeMount}
-        onMount={handleMount}
-        theme="kandev-dark"
+        onMount={onMount}
+        theme={effectiveTheme.definition ? "kandev-custom" : `kandev-${resolvedTheme}`}
         options={{
           ariaLabel,
           minimap: { enabled: false },
@@ -196,6 +233,7 @@ export function ScriptEditor({
           fontSize: EDITOR_FONT_SIZE,
           scrollBeyondLastLine: false,
           readOnly,
+          tabFocusMode,
           bracketPairColorization: { enabled: true },
           padding: { top: 8, bottom: 8 },
           renderLineHighlight: "none",

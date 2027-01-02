@@ -132,6 +132,8 @@ type CommentPostedData struct {
 	CommentID                string `json:"comment_id"`
 	AuthorID                 string `json:"author_id"`
 	AuthorType               string `json:"author_type"`
+	TargetAgentProfileID     string `json:"target_agent_profile_id"`
+	TargetSessionID          string `json:"target_session_id"`
 	AssigneeAgentProfileID   string `json:"assignee_agent_profile_id"`
 	EngineDispatched         string `json:"engine_dispatched"`
 	EngineRetrySuppressed    string `json:"engine_retry_suppressed"`
@@ -223,6 +225,31 @@ func (s *Service) resolveLifecycleRun(ctx context.Context, data AgentLifecycleDa
 	return s.repo.GetClaimedTasklessRunForAgent(ctx, agentProfileID)
 }
 
+func (s *Service) resolveTurnActivityRun(ctx context.Context, data AgentLifecycleData) (*runsmodels.Run, error) {
+	if data.RunID == "" || data.RunSessionID == "" || data.RunAttempt <= 0 || data.AgentProfileID == "" {
+		return nil, sql.ErrNoRows
+	}
+	run, err := s.repo.GetClaimedRunByID(ctx, data.RunID)
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := s.repo.ListRunSessions(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(sessions) == 0 || sessions[len(sessions)-1].ID != data.RunSessionID {
+		return nil, sql.ErrNoRows
+	}
+	if run.AgentProfileID != data.AgentProfileID ||
+		(data.TaskID != "" && taskIDFromRunPayload(run.Payload) != data.TaskID) {
+		return nil, sql.ErrNoRows
+	}
+	if err := s.validateLifecycleRunSession(ctx, data, run); err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
 func (s *Service) validateLifecycleRunSession(ctx context.Context, data AgentLifecycleData, run *runsmodels.Run) error {
 	if data.RunSessionID == "" {
 		return nil
@@ -283,17 +310,29 @@ type PromptUsageData struct {
 // predate this field, so the subscriber can apply the old inference rule to
 // those events without overriding an explicit false from a new event.
 type UsageTokens struct {
-	InputTokens                  int64 `json:"input_tokens"`
-	OutputTokens                 int64 `json:"output_tokens"`
-	OutputTokensPresent          *bool `json:"output_tokens_present,omitempty"`
-	CachedReadTokens             int64 `json:"cached_read_tokens"`
-	CachedWriteTokens            int64 `json:"cached_write_tokens"`
-	ThoughtTokens                int64 `json:"thought_tokens,omitempty"`
-	TotalTokens                  int64 `json:"total_tokens,omitempty"`
-	ProviderReportedCostSubcents int64 `json:"provider_reported_cost_subcents,omitempty"`
-	ProviderReportedCostPresent  bool  `json:"provider_reported_cost_present,omitempty"`
-	Estimated                    bool  `json:"estimated,omitempty"`
-	PriceSuppressed              bool  `json:"price_suppressed,omitempty"`
+	InputTokens                            int64  `json:"input_tokens"`
+	OutputTokens                           int64  `json:"output_tokens"`
+	OutputTokensPresent                    *bool  `json:"output_tokens_present,omitempty"`
+	CachedReadTokens                       int64  `json:"cached_read_tokens"`
+	CachedWriteTokens                      int64  `json:"cached_write_tokens"`
+	ThoughtTokens                          int64  `json:"thought_tokens,omitempty"`
+	TotalTokens                            int64  `json:"total_tokens,omitempty"`
+	ProviderReportedCostSubcents           int64  `json:"provider_reported_cost_subcents,omitempty"`
+	ProviderReportedCostPresent            bool   `json:"provider_reported_cost_present,omitempty"`
+	Estimated                              bool   `json:"estimated,omitempty"`
+	PriceSuppressed                        bool   `json:"price_suppressed,omitempty"`
+	ProviderReportedCostCumulativeSubcents int64  `json:"provider_reported_cost_cumulative_subcents,omitempty"`
+	ProviderReportedCostCumulativePresent  bool   `json:"provider_reported_cost_cumulative_present,omitempty"`
+	CostCurrency                           string `json:"cost_currency,omitempty"`
+	CounterKey                             string `json:"counter_key,omitempty"`
+	CounterMode                            string `json:"counter_mode,omitempty"`
+	CounterEpoch                           string `json:"counter_epoch,omitempty"`
+	CounterStartMode                       string `json:"counter_start_mode,omitempty"`
+	CounterBaselinePresent                 bool   `json:"counter_baseline_present,omitempty"`
+	CounterBaselineSubcents                int64  `json:"counter_baseline_subcents,omitempty"`
+	UsageTransport                         string `json:"usage_transport,omitempty"`
+	UsageLifecycle                         string `json:"usage_lifecycle,omitempty"`
+	CorrelationID                          string `json:"correlation_id,omitempty"`
 }
 
 // RegisterEventSubscribers subscribes to system events and queues runs.
@@ -329,22 +368,29 @@ func (s *Service) RegisterEventSubscribers(eb bus.EventBus) error {
 		{events.AgentCompleted, maybeAsync(s.handleAgentCompleted)},
 		{events.AgentReady, maybeAsync(s.handleAgentReady)},
 		{events.BuildPermissionRequestWildcardSubject(), maybeAsync(s.handleTasklessPermissionRequest)},
-		// AgentStopped fires when StopAgent is called (e.g. office
-		// fire-and-forget turn-complete teardown). Same handler — both
-		// signal "the agent is no longer running on this task and the
-		// claimed run should be finished so the next run for the
-		// same agent can be claimed". Without this, comments / status
-		// changes / mentions queue runs that never fire because the
-		// previous run stays in 'claimed' state forever.
-		{events.AgentStopped, maybeAsync(s.handleAgentCompleted)},
+		// AgentStopped settles a successful teardown only after the process
+		// has stopped; failed bootstrap cleanup keeps the failure outcome.
+		// Office turns without a stopping teardown confirm their own identity
+		// through OfficeTurnSettled instead of releasing at the early park.
+		{events.AgentStopped, maybeAsync(s.handleAgentStopped)},
 		{events.AgentFailed, maybeAsync(s.handleAgentFailed)},
 		{events.BuildSessionPromptUsageWildcardSubject(), maybeAsync(s.handlePromptUsage)},
+		{events.BuildSessionUsageUpdatedWildcardSubject(), maybeAsync(s.handleSessionUsageUpdated)},
 		{events.BuildAgentStreamWildcardSubject(), maybeAsync(s.handleAgentStreamUsage)},
 		{events.AgentTurnMessageSaved, maybeAsync(s.handleAgentTurnMessageSaved)},
+		{events.TaskSessionStateChanged, maybeAsync(s.handleTaskSessionStateChanged)},
+		{events.OfficeTurnSettled, maybeAsync(s.handleOfficeTurnSettled)},
 	}
 	for _, sub := range subs {
 		if _, err := eb.Subscribe(sub.subject, sub.handler); err != nil {
 			return fmt.Errorf("subscribe %s: %w", sub.subject, err)
+		}
+	}
+	if s.repo != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := s.DeliverPendingUsageObligations(drainCtx, ""); err != nil && s.logger != nil {
+			s.logger.Debug("no task usage obligations drained at startup", zap.Error(err))
 		}
 	}
 	return nil
@@ -352,29 +398,34 @@ func (s *Service) RegisterEventSubscribers(eb bus.EventBus) error {
 
 // AgentTurnMessageData is the payload of an agent.turn.message_saved event.
 type AgentTurnMessageData struct {
-	TaskID         string `json:"task_id"`
-	SessionID      string `json:"session_id"`
-	TurnID         string `json:"turn_id"`
-	AgentText      string `json:"agent_text"`
-	AgentID        string `json:"agent_id"`
-	AgentProfileID string `json:"agent_profile_id"`
+	TaskID           string `json:"task_id"`
+	SessionID        string `json:"session_id"`
+	TurnID           string `json:"turn_id"`
+	AgentText        string `json:"agent_text"`
+	AgentID          string `json:"agent_id"`
+	AgentProfileID   string `json:"agent_profile_id"`
+	AgentExecutionID string `json:"agent_execution_id"`
+	RunID            string `json:"run_id"`
+	RunSessionID     string `json:"run_session_id"`
+	RunAttempt       int    `json:"run_attempt"`
 }
 
 // handleAgentTurnMessageSaved auto-bridges an agent session response to a
 // task comment so it appears in the office chat thread.
-// Only runs for office tasks (tasks that have an assignee agent instance).
-// Deduplicates: if a comment with source="session" already exists for this
-// task, no new comment is created.
+// Assigned tasks use the current workflow seat; direct chat replies use the
+// conversation's registered recipient and deduplicate by turn.
 func (s *Service) handleAgentTurnMessageSaved(ctx context.Context, event *bus.Event) error {
 	data, err := decodeEventData[AgentTurnMessageData](event)
 	if err != nil || data.TaskID == "" {
 		return nil
 	}
 
-	// Only bridge for office tasks (those with an assignee agent instance).
 	fields, err := s.repo.GetTaskExecutionFields(ctx, data.TaskID)
-	if err != nil || fields.AssigneeAgentProfileID == "" {
+	if err != nil {
 		return nil
+	}
+	if fields.AssigneeAgentProfileID == "" {
+		return s.bridgeAgentChatReply(ctx, data)
 	}
 
 	// For streaming agents, Data.Text is empty because chunks were already
@@ -445,20 +496,62 @@ func (s *Service) handleAgentTurnMessageSaved(ctx context.Context, event *bus.Ev
 	// counter. A bridged comment is the only place we know a turn
 	// produced real output.
 	s.RecordAgentSuccess(ctx, authorID)
-	// Lifecycle: each successful turn under an in-flight run lands a
-	// "step" event so the run detail page's Events log gets a row per
-	// turn. Resolve the run from the currently-claimed run for this
-	// task; bridged comments outside a run (orphaned messages, etc.)
-	// don't get attributed.
-	if runID := s.ResolveRunForTask(ctx, data.TaskID); runID != "" {
-		s.AppendRunEvent(ctx, runID, "step", "info", map[string]interface{}{
-			"task_id":    data.TaskID,
-			"session_id": data.SessionID,
-			"comment_id": comment.ID,
-			"chars":      len(agentText),
+	// Chat activity needs the invocation's exact identity. A task may already
+	// have a different run claimed when this turn notification arrives.
+	runIdentity := AgentLifecycleData{
+		AgentExecutionID: data.AgentExecutionID,
+		TaskID:           data.TaskID,
+		RunID:            data.RunID,
+		RunSessionID:     data.RunSessionID,
+		RunAttempt:       data.RunAttempt,
+		AgentProfileID:   data.AgentProfileID,
+	}
+	if run, runErr := s.resolveTurnActivityRun(ctx, runIdentity); runErr == nil {
+		s.AppendRunEvent(ctx, run.ID, "step", "info", map[string]interface{}{
+			"task_id":        data.TaskID,
+			"session_id":     data.SessionID,
+			"comment_id":     comment.ID,
+			"chars":          len(agentText),
+			"run_session_id": runIdentity.RunSessionID,
+			"run_attempt":    runIdentity.RunAttempt,
 		})
+	} else if !errors.Is(runErr, sql.ErrNoRows) {
+		s.logger.Warn("turn activity run lookup failed",
+			zap.String("run_id", runIdentity.RunID), zap.String("run_session_id", runIdentity.RunSessionID),
+			zap.Error(runErr))
 	}
 	return nil
+}
+
+// handleAgentStopped distinguishes successful teardown from failed bootstrap
+// cleanup. A failed process stop is not evidence that its Office run succeeded.
+func (s *Service) handleAgentStopped(ctx context.Context, event *bus.Event) error {
+	data, err := decodeEventData[AgentLifecycleData](event)
+	if err != nil || data == nil || data.SessionID == "" {
+		return s.handleAgentCompleted(ctx, event)
+	}
+	state, errorMessage, err := s.repo.GetTaskSessionState(ctx, data.SessionID)
+	if err != nil {
+		return err
+	}
+	if state != taskSessionStateFailed {
+		return s.handleAgentCompleted(ctx, event)
+	}
+	run, err := s.resolveTerminalLifecycleRun(ctx, *data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if run.SessionID == "" || run.SessionID != data.SessionID {
+		return nil
+	}
+	if run.ClaimedAt != nil && !event.Timestamp.IsZero() && event.Timestamp.Before(*run.ClaimedAt) {
+		return nil
+	}
+	data.ErrorMessage = errorMessage
+	return s.failClaimedTaskRun(ctx, run, *data)
 }
 
 func (s *Service) handleAgentCompleted(ctx context.Context, event *bus.Event) error {
@@ -485,6 +578,19 @@ func (s *Service) handleAgentCompleted(ctx context.Context, event *bus.Event) er
 	if data.TaskID == "" {
 		return s.handleTasklessAgentCompleted(ctx, data)
 	}
+	eventRunID := lifecycleEventRunID(*data)
+	if eventRunID == "" && s.hasPendingAgentFailure(data.SessionID) {
+		// A completion without an event run identity would resolve through
+		// the task-and-agent fallback, which cannot prove it belongs to the
+		// run that currently owns the reused session. While a failure is
+		// parked, completing the run that fallback happens to resolve would
+		// finish a successor before its own verdict. Leave it to that
+		// verdict (the state handler or the bounded re-check).
+		s.logger.Info("ignoring legacy completion while a session verdict is pending",
+			zap.String("task_id", data.TaskID),
+			zap.String("session_id", data.SessionID))
+		return nil
+	}
 	run, err := s.resolveTerminalLifecycleRun(ctx, *data)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A ceiling replay whose settlement write failed leaves the Office run
@@ -505,6 +611,10 @@ func (s *Service) handleAgentCompleted(ctx context.Context, event *bus.Event) er
 	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			// A stale/duplicate completion still consumes only the parked
+			// failure that belongs to the completing run; another run's
+			// failure on the same reused session must survive.
+			s.dropPendingAgentFailure(data.SessionID, eventRunID)
 			if exactRunSessionEvent(data) {
 				return nil
 			}
@@ -520,6 +630,23 @@ func (s *Service) handleAgentCompleted(ctx context.Context, event *bus.Event) er
 		}
 		return err
 	}
+	// A delayed legacy stop must not resolve through a successor's claim on
+	// the same persistent task/agent session.
+	if eventRunID == "" && run.ClaimedAt != nil && !event.Timestamp.IsZero() &&
+		event.Timestamp.Before(*run.ClaimedAt) {
+		return nil
+	}
+	// Only the event's own run identity may consume the parked failure. The
+	// task-and-agent fallback used for legacy events does not prove which run
+	// completed, so it leaves another run's parked failure in place.
+	s.dropPendingAgentFailure(data.SessionID, eventRunID)
+	return s.completeClaimedTaskRun(ctx, run, *data)
+}
+
+// completeClaimedTaskRun finishes a claimed task run whose agent turn ended
+// without error and applies the completion side effects once. It is shared
+// by the lifecycle completion events and the parked-session settlement.
+func (s *Service) completeClaimedTaskRun(ctx context.Context, run *runsmodels.Run, data AgentLifecycleData) error {
 	// resolveLifecycleRun prefers the immutable run ID from the event and
 	// falls back to task plus agent only for legacy events. Releasing here
 	// (rather than unconditionally inside transitionRunTerminal) is safe —
@@ -555,8 +682,7 @@ func (s *Service) handleAgentCompleted(ctx context.Context, event *bus.Event) er
 		"task_id":    data.TaskID,
 		"session_id": data.SessionID,
 	})
-	s.markRoutingSuccess(ctx, run)
-	s.recordRunOutputSummary(ctx, run, *data)
+	s.recordRunOutputSummary(ctx, run, data)
 	s.warnIfReviewDecisionMissing(ctx, run)
 	s.releaseTaskCheckoutForRun(ctx, run)
 	s.stampRunFinished(ctx, run)
@@ -604,23 +730,6 @@ func (s *Service) warnIfReviewDecisionMissing(ctx context.Context, run *runsmode
 		"stage_type": stageType,
 		"step_id":    stepID,
 	})
-}
-
-// markRoutingSuccess delegates to the routing dispatcher (when wired)
-// so the resolved provider's health scopes flip back to healthy.
-func (s *Service) markRoutingSuccess(ctx context.Context, run *runsmodels.Run) {
-	rd := s.routingDispatcher
-	if rd == nil || run == nil {
-		return
-	}
-	if run.ResolvedProviderID == nil || *run.ResolvedProviderID == "" {
-		return
-	}
-	agent, err := s.GetAgentFromConfig(ctx, run.AgentProfileID)
-	if err != nil {
-		return
-	}
-	rd.MarkRunSuccessHealth(ctx, run, agent)
 }
 
 // runEventFieldAgentID is the run-event payload key for an agent id.
@@ -906,9 +1015,15 @@ func (s *Service) handleAgentFailed(ctx context.Context, event *bus.Event) error
 	// Clear before routing can make the run claimable again. This prevents
 	// cleanup from this attempt from matching a relaunch that reuses its run ID.
 	s.clearAgentWorking(ctx, run.AgentProfileID, run.ID)
-	if s.tryPostStartFallback(ctx, run, data.ErrorMessage, data.ProviderError) {
+	if s.deferAgentFailureUntilSessionVerdict(ctx, run, *data, event.Timestamp) {
 		return nil
 	}
+	return s.failClaimedTaskRun(ctx, run, *data)
+}
+
+// failClaimedTaskRun applies the terminal Office failure path to a claimed
+// task run and dispatches the workflow's on_agent_error trigger.
+func (s *Service) failClaimedTaskRun(ctx context.Context, run *runsmodels.Run, data AgentLifecycleData) error {
 	// Office failure path: terminal for every error except a classified-
 	// transient failure, which HandleAgentFailure itself retries a
 	// bounded number of times before it counts toward auto-pause
@@ -959,7 +1074,11 @@ func (s *Service) handleTasklessAgentFailed(
 	if err := s.finishRunSession(ctx, data, models.RunSessionStateFailed, data.ErrorMessage); err != nil {
 		return err
 	}
-	if s.tryPostStartFallback(ctx, run, data.ErrorMessage, data.ProviderError) {
+	routed, err := s.routeTasklessAgentFailure(ctx, run, data)
+	if err != nil {
+		return err
+	}
+	if routed {
 		return nil
 	}
 	wrote, err := s.HandleAgentFailure(
@@ -987,6 +1106,44 @@ func (s *Service) handleTasklessAgentFailed(
 		s.publishRunProcessedForWorkspace(ctx, run.ID, RunStatusFailed, run, data.WorkspaceID)
 	}
 	return nil
+}
+
+func (s *Service) routeTasklessAgentFailure(
+	ctx context.Context, run *runsmodels.Run, data *AgentLifecycleData,
+) (bool, error) {
+	if data.RunSessionID == "" {
+		return false, nil
+	}
+	router, ok := s.runSessionLauncher.(RunSessionFailureRouter)
+	if !ok {
+		return false, nil
+	}
+	session, err := s.repo.GetRunSession(ctx, data.RunSessionID)
+	if err != nil || session == nil {
+		return false, err
+	}
+	handled, err := router.RouteRunSessionFailure(
+		ctx, run, session, data.ErrorMessage, data.AgentID, data.ProviderError,
+	)
+	if err != nil {
+		s.logger.Warn("taskless Office failure routing failed; using normal failure handling",
+			zap.String("run_id", run.ID), zap.String("run_session_id", data.RunSessionID), zap.Error(err))
+		return false, nil
+	}
+	if !handled {
+		return false, nil
+	}
+	requeued, err := s.repo.RequeueClaimedRunForNextCandidate(ctx, run.ID)
+	if err != nil {
+		return false, err
+	}
+	if requeued {
+		s.AppendRunEvent(ctx, run.ID, "route.fallback", "info", map[string]interface{}{
+			"run_session_id":           data.RunSessionID,
+			"failed_execution_profile": session.ExecutionProfileID,
+		})
+	}
+	return true, nil
 }
 
 func (s *Service) handleTasklessAgentLookupError(
@@ -1056,35 +1213,6 @@ func enrichModelFailureMessage(run *runsmodels.Run, message string) string {
 	return routingerr.ModelUnavailableMessage(*run.ResolvedModel) + "\n\n" + message
 }
 
-// tryPostStartFallback delegates to the routing dispatcher when one is
-// wired and the run was launched via routing. Returns true when the
-// dispatcher requeued the run; the caller should NOT escalate.
-func (s *Service) tryPostStartFallback(
-	ctx context.Context, run *runsmodels.Run, errorMessage string,
-	providerError *streams.ProviderError,
-) bool {
-	rd := s.routingDispatcher
-	if rd == nil {
-		return false
-	}
-	if run.ResolvedProviderID == nil || *run.ResolvedProviderID == "" {
-		return false
-	}
-	agent, err := s.GetAgentFromConfig(ctx, run.AgentProfileID)
-	if err != nil {
-		s.logger.Warn("post-start fallback: agent lookup failed",
-			zap.String("run_id", run.ID), zap.Error(err))
-		return false
-	}
-	handled, err := rd.HandlePostStartFailure(ctx, run, agent, errorMessage, providerError)
-	if err != nil {
-		s.logger.Warn("post-start fallback failed",
-			zap.String("run_id", run.ID), zap.Error(err))
-		return false
-	}
-	return handled
-}
-
 // handlePromptUsage records a cost event from a session/prompt usage
 // update. Cost resolution follows the two-layer order from
 // docs/specs/office/requirements/costs.md, and CostSource on the row records which
@@ -1122,6 +1250,23 @@ func (s *Service) handlePromptUsage(ctx context.Context, event *bus.Event) error
 	if err != nil {
 		s.recordCostEventDropped(costDropReasonDecodeError, "")
 		return nil
+	}
+	if data.TaskID != "" {
+		installed, probeErr := s.repo.UsageObligationStoreInstalled(ctx)
+		if probeErr != nil {
+			s.scheduleUsageObligationRetry()
+			return probeErr
+		}
+		if installed {
+			// Every task-backed frame is projected from its durable accepted
+			// obligation, never by independently repricing the raw prompt frame.
+			// The taskless path (TaskID == "") stays independent below.
+			if _, drainErr := s.DeliverPendingUsageObligations(ctx, ""); drainErr != nil {
+				s.logger.Warn("pending usage obligation delivery failed",
+					zap.String("stage", "office_delivery"), zap.Error(drainErr))
+			}
+			return nil
+		}
 	}
 	var fields *sqlite.TaskExecutionFields
 	switch {
@@ -1499,8 +1644,10 @@ func (s *Service) queueCommentRun(ctx context.Context, data CommentPostedData) e
 	}
 	key := commentkeys.TaskComment(data.CommentID)
 	payload := engine.OnCommentPayload{
-		CommentID: data.CommentID,
-		AuthorID:  data.AuthorID,
+		CommentID:            data.CommentID,
+		AuthorID:             data.AuthorID,
+		TargetAgentProfileID: data.TargetAgentProfileID,
+		TargetSessionID:      data.TargetSessionID,
 	}
 	if data.WorkflowStepID != "" || data.WorkflowStepTransitionID != "" {
 		if data.WorkflowStepID == "" || data.WorkflowStepTransitionID == "" {

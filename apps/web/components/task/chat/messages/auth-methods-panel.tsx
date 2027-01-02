@@ -20,18 +20,23 @@ function buildFullCommand(termAuth: RecoveryAuthMethod["terminal_auth"]): string
 export function AuthMethodsPanel({
   methods,
   executionHostGuidance = false,
+  executionEnvironmentLabel,
+  variant = "default",
 }: {
   methods: RecoveryAuthMethod[];
   executionHostGuidance?: boolean;
+  executionEnvironmentLabel?: string;
+  variant?: "default" | "notice";
 }) {
   const { t } = useTranslation();
+  if (variant === "notice") return <NoticeAuthMethods methods={methods} />;
   const terminalGuidanceRequired =
     executionHostGuidance || methods.some((method) => method.terminal_auth !== undefined);
   return (
     <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-2">
       <div className="text-xs font-medium text-amber-600 dark:text-amber-400">
         {terminalGuidanceRequired
-          ? t("task:authenticationRequiredOnExecutionHost")
+          ? authenticationEnvironmentCopy(t, executionEnvironmentLabel)
           : t("task:authenticationRequiredLogInBeforeResuming")}
       </div>
       {methods.map((method) => (
@@ -39,8 +44,53 @@ export function AuthMethodsPanel({
           key={method.id}
           method={method}
           executionHostGuidance={terminalGuidanceRequired}
+          executionEnvironmentLabel={executionEnvironmentLabel}
         />
       ))}
+    </div>
+  );
+}
+
+function NoticeAuthMethods({ methods }: { methods: RecoveryAuthMethod[] }) {
+  const commands = methods.flatMap((method) => {
+    const fullCommand = buildFullCommand(method.terminal_auth);
+    return fullCommand ? [{ method, fullCommand }] : [];
+  });
+  if (commands.length === 0) return null;
+  return (
+    <div className="min-w-0 space-y-1.5">
+      {commands.map(({ method, fullCommand }) => (
+        <NoticeAuthCommandRow key={method.id} command={fullCommand} />
+      ))}
+    </div>
+  );
+}
+
+function NoticeAuthCommandRow({ command }: { command: string }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const handleCopy = useCallback(async () => {
+    if (await copyToClipboard(command)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
+  }, [command]);
+  return (
+    <div
+      className="flex min-w-0 items-center gap-2 rounded-md bg-muted/60 px-3 py-1"
+      data-testid="recovery-auth-command"
+    >
+      <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{command}</code>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className={controlSizingClassName("standard", "shrink-0 cursor-pointer px-2 text-xs")}
+        aria-label={copied ? t("task:commandCopied") : t("task:copyCommand")}
+        onClick={() => void handleCopy()}
+      >
+        {copied ? t("task:copied") : t("task:copy")}
+      </Button>
     </div>
   );
 }
@@ -49,17 +99,19 @@ export function GenericAuthPanel({
   onOpenTerminal,
   allowTerminal = true,
   executionHostGuidance = false,
+  executionEnvironmentLabel,
 }: {
   onOpenTerminal: () => void;
   allowTerminal?: boolean;
   executionHostGuidance?: boolean;
+  executionEnvironmentLabel?: string;
 }) {
   const { t } = useTranslation();
   return (
     <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-2">
       <div className="text-xs font-medium text-amber-600 dark:text-amber-400">
         {executionHostGuidance
-          ? t("task:authenticationRequiredOnExecutionHost")
+          ? authenticationEnvironmentCopy(t, executionEnvironmentLabel)
           : t("task:authenticationRequiredPleaseLogInVia")}
       </div>
       {allowTerminal && (
@@ -80,9 +132,11 @@ export function GenericAuthPanel({
 function AuthMethodRow({
   method,
   executionHostGuidance,
+  executionEnvironmentLabel,
 }: {
   method: RecoveryAuthMethod;
   executionHostGuidance: boolean;
+  executionEnvironmentLabel?: string;
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
@@ -132,10 +186,20 @@ function AuthMethodRow({
         <div className="wrap-anywhere text-xs text-muted-foreground">
           {method.description ||
             (executionHostGuidance
-              ? t("task:authenticationRequiredOnExecutionHost")
+              ? authenticationEnvironmentCopy(t, executionEnvironmentLabel)
               : t("task:loginRequired"))}
         </div>
       )}
     </div>
   );
+}
+
+function authenticationEnvironmentCopy(
+  t: ReturnType<typeof useTranslation>["t"],
+  environmentLabel: string | undefined,
+) {
+  if (environmentLabel) {
+    return t("task:authenticationRequiredOnEnvironment", { environment: environmentLabel });
+  }
+  return t("task:authenticationRequiredOnExecutionHost");
 }

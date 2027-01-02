@@ -29,7 +29,7 @@ The continuity behavior ships without a feature flag after the complete continui
 
 | Requirement | Design section |
 | --- | --- |
-| REQ-AGENTS-HARNESS-SESSION-CONTINUITY-001 | Restore policy |
+| REQ-AGENTS-HARNESS-SESSION-CONTINUITY-001 | Restore policy, In-place context reset |
 | REQ-AGENTS-HARNESS-SESSION-CONTINUITY-002 | Continuation snapshot |
 | REQ-AGENTS-HARNESS-SESSION-CONTINUITY-003 | Restore coordinator |
 | REQ-AGENTS-HARNESS-SESSION-CONTINUITY-004 | Workspace identity |
@@ -80,6 +80,36 @@ the new native ID, the execution, and the time. If the rebind is refused, the re
 the previous token and generation stay authoritative. Explicit context continuation and Start
 fresh still create a new generation.
 Delivery: [Context reset native rebind](../../../plans/context-reset-native-rebind/plan.md).
+
+The same rebind applies when a workflow endpoint bind must replace a conversation that
+[never received a prompt](../../tasks/system-design/workflow-endpoint-reattachment.md#conversations-that-never-received-a-prompt).
+This is not a context continuation, because the replaced conversation has no content.
+
+For AC-AGENTS-HARNESS-SESSION-CONTINUITY-001.3, the generation and the executor
+can have different prior identifiers after resume. Under the session lifecycle
+lock and cancellation guard, capture the committed generation and its native ID
+before calling the provider. The expected token defaults to that committed ID.
+Use a different token only when it equals the nonempty live pre-reset ID and
+belongs to the same task, session and execution. If neither identity accounts
+for the token, fail before replacing the conversation. Preserve any existing
+admission block. A missing prior live ID alone cannot authorize a different token.
+
+After replacement, verify the live result and use the same snapshot for success
+and partial provider failure. Within the locked rebind transaction, compare
+the current incarnation and generation against the snapshot. Compare the
+generation's native ID against its committed predecessor and the executor token
+against its own expected value. Each comparison also accepts the new ID for
+idempotence. A token read after replacement cannot establish prior ownership.
+Record one history row from the committed ID to the new ID only when the
+generation changes its native ID. A failed commit after the provider moves
+keeps prompt admission blocked until reconciliation. The next explicit reset
+retries that verified commit before replacing the provider conversation again;
+a moved execution, generation, live identifier or competing token discards the
+evidence and returns to the normal guarded preflight. The
+[workflow reset owner](../../tasks/system-design/workflow-step-agent-start-ownership.md#reset-failure-containment)
+reports failure and skips automatic dispatch.
+
+Delivery: [Workflow reset after resume](../../../plans/workflow-reset-after-resume/plan.md).
 
 Outcomes are `native_resumed`, `reattached`, `context_continued`, and `blocked`.
 Context delivery status remains separate from the restore outcome.
@@ -149,6 +179,42 @@ Before durable transport activation, an interrupted first submission remains unc
 No in-memory boolean can prove that context reached the harness.
 Durable transport later supplies the accepted and terminal checkpoints.
 
+### Recovery with a retained delivery block
+
+The generation commit carries each open recovery block into the successor.
+A carried block still refers to its original delivery submission. Only the
+explicit history prompt may cross that fence. The admission check binds the
+exception to the authorized attempt, snapshot submission, committed generation,
+and current replacement execution. An independent recovery block still applies.
+The saved snapshot records the exact block set the operator authorized, which
+can be empty. The generation commit binds that snapshot and stores the native
+resume token in the same transaction. An unfinished attempt for the same
+target generation cannot take ownership of the committed replacement.
+
+Check the current attempt under session recovery ownership before allocating a
+replacement. Concurrent requests for the same attempt share that ownership
+boundary. A request after successful delivery returns the existing outcome or
+finishes its pending settlement. A new incident requires a distinct recovery
+block or explicit native-restore failure.
+
+A committed replacement with a prepared or uncertain snapshot is a partial
+continuation. Validate its task, incarnation, workspace, generation, and native
+identity. Reuse its saved snapshot and submission ID only when the delivery
+records prove that the provider request was never sent. An empty or missing
+record proves non-delivery only when the verified transport requires durable
+admission before every send. A failed read cannot establish absence.
+A dispatching record without authenticated acceptance or terminal evidence
+remains uncertain. If ownership or evidence is incomplete, retain the attempt
+and its block.
+
+Finish the attempt and resolve the exact carried block only after the
+replacement's durable delivery proves acceptance or a terminal effect. The
+previous submission retains its historical outcome. Do not treat native
+initialization, WAITING_FOR_INPUT, or an SQL dispatching reservation as
+acceptance. Keep any unrelated recovery block open.
+If the replacement lacks durable delivery, keep the block open. Settlement
+retries preserve the time when the snapshot first recorded delivery.
+
 ## Continuation snapshot
 
 The backend SQL conversation is the source of truth.
@@ -195,6 +261,12 @@ The backend persists the snapshot hash and submission association before deliver
 Retries reuse the same snapshot and final prompt hash.
 An uncertain delivery cannot clear the checkpoint or cause another automatic injection.
 
+The replacement runs on the next harness generation with its own delivery stream.
+Kandev commits that generation only after launch, so setup events can be retained
+first. Delivery replays them from the start of the stream and admits them only
+after the commit, as specified in
+[successor setup replay](../../platform/system-design/durable-agent-stream-processing.md#successor-setup-replay).
+
 ## Workspace identity
 
 The agent-visible CWD differs from the host source path and worktree display name.
@@ -215,6 +287,51 @@ Additional workspace roots do not imply that old tool paths can be rewritten.
 A supported directory override retains native resume.
 An unsupported override produces a typed blocked result and the explicit continuation action.
 Context continuation warns that historical paths refer to the original workspace.
+
+### Recorded workspace selection
+
+For AC-AGENTS-HARNESS-SESSION-CONTINUITY-004.3, the current committed
+generation's `current_workspace` selects the native resume directory. The
+environment path and `workspace_layout` are shared, mutable task state: adding
+a repository can promote the path to the task root without changing the layout.
+They are not evidence of where a conversation was created.
+
+One pure resolver in `task/models` compares the recorded directory with the
+session's own Worktree environment and returns a path and a layout:
+
+| Recorded directory | Result |
+| --- | --- |
+| The owned task root, containing every active worktree | That root, `task_root` |
+| The first active worktree directly below the owned task root | That worktree, `repository` |
+| Anything else, including a later worktree, or no committed generation | No selection. Existing resolution applies |
+
+The owned task root is the directory whose base name is the environment's
+`task_dir_name`. An adopted checkout is absent from both rows, so an explicit
+move keeps its new directory. Agent projects, remote and container executors
+retain their own workspace contracts.
+
+Cold resume and workspace-only reconstruction must use this resolver. Either
+can supply the process directory, depending on whether a page opened first.
+
+The selected path is authoritative. The launch request carries the path and its
+layout together, separate from the environment's stored layout. The Worktree
+preparer uses that path instead of deriving a root from the layout, because
+`TaskRoot` follows the current `tasks_base_path` while retained worktrees keep
+their recorded paths. Before start, the path must be an existing directory that
+equals or contains the prepared first worktree, as its layout requires.
+Otherwise launch returns `workspace_incompatible` and starts no process.
+A workspace-only execution in another directory is recreated, not promoted.
+During an authorized branch replacement, a recorded repository directory
+does not constrain the new checkout path. A recorded task root remains the
+launch directory when preparation recreates it. For a selected repository
+directory, admission validates siblings in their durable worktree paths or
+under the owned task root.
+
+The selection is scoped to the session, so the shared environment keeps its
+stored layout. Fresh start and context continuation create
+a new conversation and do not use it.
+
+Delivery: [Recorded native workspace resume](../../../plans/recorded-native-workspace-resume/plan.md).
 
 ## Recovery presentation
 
@@ -357,3 +474,22 @@ Root `AGENTS.md` documents the family when implementation ships.
 - [Durable sessions across harness generations](../../../decisions/2026-09-10-durable-harness-session-boundaries.md)
 - [Runtime configuration after context reset](../../../decisions/2026-08-18-context-reset-preserves-runtime-configuration.md)
 - [Explicit branch recovery](../../../decisions/2026-08-31-explicit-new-branch-session-recovery.md)
+
+
+## Legacy generation-zero continuation setup
+
+The existing explicit continuation producer can authorize expected generation
+zero and prepare snapshot generation one before any canonical generation
+exists. A native-bound or resumed candidate cannot use ordinary fresh-bootstrap
+replay. On typed positive absence only, the successor setup preflight may use
+an optional read-only repository check for that exact authorized unfinished
+blocked attempt, prepared snapshot and current execution/incarnation. A missing
+reader, failed read, cancelled session, completed/unauthorized attempt, changed
+identity or existing generation/submission/cursor does not grant the exception.
+
+Retained journal setup must remain complete and unacknowledged with no
+unresolved, retained or truncated submissions. Admission permits reading setup
+from zero only. The existing cancellable first-generation wait still prevents
+receipts/projection until the real native generation commits; no new deadline,
+recovery mode, schema, business-prompt replay or unknown-outcome resolution is
+introduced.

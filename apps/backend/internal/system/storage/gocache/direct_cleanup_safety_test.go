@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kandev/kandev/internal/system/metrics"
 	"github.com/kandev/kandev/internal/system/storage"
@@ -60,7 +61,7 @@ func TestCleanupPreservesSameDeviceMountBoundary(t *testing.T) {
 	}
 	result, err := provider.cleanupContentsWithPreparedRoot(
 		context.Background(), cachePath, false, 1, cleanupEntryLimit,
-		"same-device-mount-test", identity, rootHandle,
+		"same-device-mount-test", identity, rootHandle, 0, 0,
 	)
 	if err == nil || !result.Partial {
 		t.Fatalf("Cleanup = (%#v, %v), want a partial result for the preserved mount", result, err)
@@ -121,6 +122,43 @@ func TestCleanupRemovalRechecksSameDeviceMountBoundary(t *testing.T) {
 	}
 	if data, err := os.ReadFile(mountedFile); err != nil || string(data) != "mounted data" {
 		t.Fatalf("mounted data changed: data=%q err=%v", data, err)
+	}
+}
+
+func TestEmptyDirectoryRemovalInvalidatesChangedMount(t *testing.T) {
+	provider, cachePath := newManagedCacheForCleanupTest(t, 1)
+	emptyDirectory := filepath.Join(cachePath, "empty")
+	if err := os.Mkdir(emptyDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootHandle, err := provider.openValidatedCacheRoot(cachePath, false, cacheFilesystemIdentity)
+	if err != nil {
+		t.Fatalf("open cache root: %v", err)
+	}
+	session, err := newCleanupSessionWithRoot(
+		cachePath, false, 1, "empty-directory-mount-test", cacheFilesystemIdentity, rootHandle,
+	)
+	if err != nil {
+		t.Fatalf("open cleanup session: %v", err)
+	}
+	defer session.close()
+	rootIdentity := session.filesystem
+	session.identity = func(path string) (string, error) {
+		if filepath.Clean(path) == filepath.Clean(emptyDirectory) {
+			return rootIdentity + "\\x00other-mount", nil
+		}
+		return cacheFilesystemIdentity(path)
+	}
+	info, err := os.Stat(emptyDirectory)
+	if err != nil {
+		t.Fatalf("stat empty directory: %v", err)
+	}
+	err = session.removeEmptyDirectoryEntry(cleanupEntry{relative: "empty", info: info})
+	if !errors.Is(err, errCacheScanInvalidated) {
+		t.Fatalf("removeEmptyDirectoryEntry error = %v, want scan invalidation", err)
+	}
+	if _, err := os.Stat(emptyDirectory); err != nil {
+		t.Fatalf("changed-mount directory was removed: %v", err)
 	}
 }
 
@@ -200,7 +238,7 @@ func TestCleanupRetainsValidatedAnchorAcrossAncestorRedirect(t *testing.T) {
 
 	result, err := provider.cleanupContentsWithPreparedRoot(
 		context.Background(), cachePath, false, 1, cleanupEntryLimit,
-		"filesystem", cacheFilesystemIdentity, rootHandle,
+		"filesystem", cacheFilesystemIdentity, rootHandle, 0, 0,
 	)
 	if err == nil || !result.Partial {
 		t.Fatalf("Cleanup = (%#v, %v), want a partial path-change result", result, err)
@@ -235,15 +273,8 @@ func TestCleanupContinuesThresholdScanAcrossBoundedPasses(t *testing.T) {
 	for pass := 0; pass < 8; pass++ {
 		result, err := cleanup()
 		reclaimed += result.ReclaimedBytes
-		if result.BytesBefore <= 5 {
-			if result.ReclaimedBytes != 0 {
-				t.Fatalf("pass %d reclaimed bytes before crossing threshold: %#v", pass+1, result)
-			}
-			for _, path := range files {
-				if _, statErr := os.Stat(path); statErr != nil {
-					t.Fatalf("pass %d deleted %s before crossing threshold: %v", pass+1, path, statErr)
-				}
-			}
+		if result.ReclaimedBytes > 0 && result.BytesBefore <= 5 {
+			t.Fatalf("pass %d reclaimed bytes before crossing threshold: %#v", pass+1, result)
 		}
 		if !result.Partial && err == nil {
 			completed = true
@@ -253,8 +284,17 @@ func TestCleanupContinuesThresholdScanAcrossBoundedPasses(t *testing.T) {
 	if !completed {
 		t.Fatal("cleanup did not complete within eight bounded passes")
 	}
-	if reclaimed != 6 {
-		t.Fatalf("reclaimed bytes = %d, want 6", reclaimed)
+	if reclaimed != 4 {
+		t.Fatalf("reclaimed bytes = %d, want 4 toward the 75 percent goal", reclaimed)
+	}
+	remaining := 0
+	for _, path := range files {
+		if _, err := os.Stat(path); err == nil {
+			remaining++
+		}
+	}
+	if remaining != 1 {
+		t.Fatalf("remaining files = %d, want one whole file kept at the target", remaining)
 	}
 }
 
@@ -297,10 +337,18 @@ func newManagedCacheForCleanupTest(t *testing.T, maxBytes int64) (*Provider, str
 
 func writeCleanupFixture(t *testing.T, path, contents string) {
 	t.Helper()
+	writeCleanupFixtureAt(t, path, contents, time.Now().Add(-2*time.Hour))
+}
+
+func writeCleanupFixtureAt(t *testing.T, path, contents string, modified time.Time) {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, modified, modified); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -4,20 +4,24 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
+
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
 // Verified Claude bridge evidence for a detached shell's own terminal frame.
 // The bridge retains a display terminal after a Bash command detaches and
 // reports its exit in a separate tool_call_update. Older bridges attach the
-// same metadata name to the launch result, so only the exact inspected tuple
-// may interpret a null exit as job termination.
+// same metadata name to the launch result, so only a bridge whose wire contract
+// has been verified from the floor onward may interpret a null exit as job
+// termination.
 const (
-	verifiedClaudeTerminalBridgeName           = "@agentclientprotocol/claude-agent-acp"
-	verifiedClaudeTerminalBridgeVersion        = "0.97.0"
-	verifiedClaudeTerminalBridgeManagedVersion = "0.107.0"
-	verifiedClaudeTerminalBridgeCurrentVersion = "0.109.0"
+	verifiedClaudeTerminalBridgeName         = "@agentclientprotocol/claude-agent-acp"
+	verifiedClaudeTerminalBridgeVersion      = "0.97.0"
+	verifiedClaudeTerminalBridgeFloorVersion = "0.107.0"
 )
+
+var verifiedClaudeTerminalBridgeFloor = semver.MustParse(verifiedClaudeTerminalBridgeFloorVersion)
 
 // connectedAgentIdentity returns the immutable initialize identity of the
 // connected bridge. Before initialize completes both values are empty, which
@@ -57,12 +61,14 @@ func verifiedClaudeTerminalBridge(agentID, agentName, agentVersion string) bool 
 	if agentID != claudeAgentID || agentName != verifiedClaudeTerminalBridgeName {
 		return false
 	}
-	switch agentVersion {
-	case verifiedClaudeTerminalBridgeVersion, verifiedClaudeTerminalBridgeManagedVersion, verifiedClaudeTerminalBridgeCurrentVersion:
+	if agentVersion == verifiedClaudeTerminalBridgeVersion {
 		return true
-	default:
+	}
+	parsed, err := semver.NewVersion(agentVersion)
+	if err != nil || parsed.Prerelease() != "" {
 		return false
 	}
+	return !parsed.LessThan(verifiedClaudeTerminalBridgeFloor)
 }
 
 func claudeActiveDetachedShell(payload *streams.NormalizedPayload) bool {
@@ -159,13 +165,13 @@ func (a *Adapter) endUnconfirmedClaudeBackgroundShellLocked(
 		return nil
 	}
 	payload.SetBackgroundWorkIdentity(work.Kind, work.WorkID, work.Detached, true)
-	return claudeBackgroundTerminalObservation(payload, toolCallID, time.Now().UTC())
+	return detachedShellEndObservation(payload, toolCallID, time.Now().UTC())
 }
 
-// claudeBackgroundTerminalObservation builds the typed terminal observation
-// for a command whose bridge-reported exit carries no outcome. It preserves the
-// launch workload identity and reports no exit code: null is not zero.
-func claudeBackgroundTerminalObservation(
+// detachedShellEndObservation builds the typed terminal observation for
+// a detached shell that ended without a reported outcome. It preserves the launch
+// workload identity and reports no exit code: null is not zero.
+func detachedShellEndObservation(
 	payload *streams.NormalizedPayload,
 	sourceCallID string,
 	finishedAt time.Time,
@@ -188,6 +194,7 @@ func claudeBackgroundTerminalObservation(
 		RunID:        work.RunID,
 		Kind:         streams.WorkloadKindShell,
 		Title:        title,
+		Command:      shell.Command,
 		State:        streams.RunStateEnded,
 		SourceCallID: sourceCallID,
 		FinishedAt:   &finishedAt,

@@ -242,6 +242,7 @@ func (f *fakeStore) DuplicateAgentProfile(_ context.Context, input store.Duplica
 		// the controller's first read and its duplicate attempt, so a retry
 		// must re-read the source and copy the NEW state.
 		input.Source.Name = "Changed Name"
+		input.Source.Mode = "concurrent-mode"
 		input.Source.UpdatedAt = input.Source.UpdatedAt.Add(time.Second)
 		if _, err := f.persistAgentProfile(input.Source); err != nil {
 			return err
@@ -312,21 +313,6 @@ func (f *fakeStore) UpdateAgentProfileWithEnabledIntent(ctx context.Context, p *
 		p.Enabled = *enabled
 	}
 	return f.UpdateAgentProfile(ctx, p)
-}
-
-func (f *fakeStore) UpdateAgentProfileModelIfEmpty(
-	ctx context.Context,
-	profileID, model string,
-) (bool, error) {
-	profile, err := f.GetAgentProfile(ctx, profileID)
-	if err != nil || profile == nil || profile.Model != "" {
-		return false, err
-	}
-	profile.Model = model
-	if err := f.UpdateAgentProfile(ctx, profile); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func (f *fakeStore) UpdateAgentProfileEnabled(ctx context.Context, id string, enabled bool) (time.Time, error) {

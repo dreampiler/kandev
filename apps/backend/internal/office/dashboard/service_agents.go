@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"time"
 
@@ -140,6 +141,22 @@ type AgentSummary struct {
 	PauseReason string `json:"pause_reason,omitempty"`
 	// ConsecutiveFailures is rendered into the auto-pause subtitle.
 	ConsecutiveFailures int `json:"consecutive_failures,omitempty"`
+	// LatestRun is the most recent agent run, including taskless heartbeats
+	// that have no task session row. It lets a completed heartbeat read as
+	// activity instead of "Never run".
+	LatestRun *AgentRunSummary `json:"latest_run,omitempty"`
+}
+
+// AgentRunSummary is the dashboard-card projection of one run.
+type AgentRunSummary struct {
+	RunID           string     `json:"run_id"`
+	RunIDShort      string     `json:"run_id_short"`
+	Reason          string     `json:"reason"`
+	Status          string     `json:"status"`
+	TaskID          string     `json:"task_id,omitempty"`
+	RequestedAt     time.Time  `json:"requested_at"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	DurationSeconds int        `json:"duration_seconds"`
 }
 
 // SessionSummary is a thin per-session view for the agent card. Includes
@@ -194,9 +211,22 @@ func (s *DashboardService) GetAgentSummaries(ctx context.Context, wsID string) (
 	taskMap := s.resolveTaskTitles(ctx, allSessions)
 	cmdCounts := s.resolveCommandCounts(ctx, allSessions)
 
+	agentIDs := make([]string, len(agents))
+	for i, agent := range agents {
+		agentIDs[i] = agent.ID
+	}
+	latestRuns, err := s.repo.LatestRunsForAgents(ctx, agentIDs)
+	if err != nil {
+		s.logger.Warn("batch latest runs for agents failed", zap.Error(err))
+		latestRuns = nil
+	}
 	summaries := make([]AgentSummary, 0, len(agents))
 	for _, agent := range agents {
-		summaries = append(summaries, buildAgentSummary(agent, sessionsByAgent[agent.ID], taskMap, cmdCounts))
+		summary := buildAgentSummary(agent, sessionsByAgent[agent.ID], taskMap, cmdCounts)
+		if latestRun := latestRuns[agent.ID]; latestRun != nil {
+			applyLatestRun(&summary, latestRun)
+		}
+		summaries = append(summaries, summary)
 	}
 	sortAgentSummaries(summaries)
 	return summaries, nil
@@ -340,6 +370,90 @@ func buildAgentSummary(
 	}
 }
 
+// applyLatestRun projects a run row onto the card and fills activity for
+// agents whose only work is taskless (for example a coordinator heartbeat).
+func applyLatestRun(summary *AgentSummary, run *sqlite.RunSummaryRow) {
+	if summary == nil || run == nil {
+		return
+	}
+	summary.LatestRun = &AgentRunSummary{
+		RunID:           run.ID,
+		RunIDShort:      shortRunID(run.ID),
+		Reason:          run.Reason,
+		Status:          run.Status,
+		RequestedAt:     run.RequestedAt,
+		FinishedAt:      run.FinishedAt,
+		DurationSeconds: runDurationSeconds(run),
+	}
+	if taskID := runTaskID(run.Payload); taskID != "" {
+		summary.LatestRun.TaskID = taskID
+	}
+	if summary.Status != agentSummaryStatusNeverRun && summary.LiveSession != nil {
+		return
+	}
+	switch run.Status {
+	case "running":
+		summary.Status = agentSummaryStatusLive
+	case "queued", "claimed":
+		// A parked run can lose its claim and is not executing. Only a live
+		// session or a retained claim proves the agent is actually active.
+		if run.ClaimedAt != nil || summary.LiveSession != nil {
+			summary.Status = agentSummaryStatusLive
+		}
+	case "finished", "failed", "cancelled":
+		summary.Status = agentSummaryStatusFinished
+		if run.Status == "failed" {
+			summary.LastRunStatus = "failed"
+		} else {
+			summary.LastRunStatus = "ok"
+		}
+		if lastSessionActivity(summary.LastSession).Before(run.RequestedAt) {
+			summary.LastSession = nil
+		}
+	}
+}
+
+func lastSessionActivity(session *SessionSummary) time.Time {
+	if session == nil {
+		return time.Time{}
+	}
+	if session.CompletedAt != nil {
+		return *session.CompletedAt
+	}
+	return session.StartedAt
+}
+
+func runDurationSeconds(run *sqlite.RunSummaryRow) int {
+	start := run.ClaimedAt
+	if start == nil {
+		start = &run.RequestedAt
+	}
+	if start == nil {
+		return 0
+	}
+	end := run.FinishedAt
+	if end == nil {
+		return 0
+	}
+	seconds := int(end.Sub(*start).Seconds())
+	if seconds < 0 {
+		return 0
+	}
+	return seconds
+}
+
+func runTaskID(payload string) string {
+	if payload == "" {
+		return ""
+	}
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		return ""
+	}
+	value, _ := decoded["task_id"].(string)
+	return value
+}
+
 // buildSessionSummary projects an AgentSessionRow into a SessionSummary,
 // filling in task identifier/title and command count from the shared maps.
 func buildSessionSummary(
@@ -444,6 +558,9 @@ func agentSortRecencyKey(a AgentSummary) time.Time {
 	if a.LastSession != nil {
 		return a.LastSession.StartedAt
 	}
+	if a.LatestRun != nil {
+		return a.LatestRun.RequestedAt
+	}
 	return time.Time{}
 }
 
@@ -483,16 +600,21 @@ func computeDuration(startedAt string, completedAt *string, now time.Time) int64
 // GetDashboardData. Hard fields fail the request; soft fields fall back to
 // zero/empty so the dashboard still renders.
 type dashboardQueryBundle struct {
-	agents           []*models.AgentInstance
-	pendingApprovals int
-	monthSpend       int64
-	activity         []*models.ActivityEntry
-	taskCount        int
-	skillCount       int
-	routineCount     int
-	runActivity      []models.RunActivityDay
-	taskBreakdown    models.TaskBreakdown
-	recentTasks      []models.RecentTask
+	agents                   []*models.AgentInstance
+	pendingApprovals         int
+	monthSpend               int64
+	activity                 []*models.ActivityEntry
+	taskCount                int
+	skillCount               int
+	routineCount             int
+	runActivity              []models.RunActivityDay
+	taskBreakdown            models.TaskBreakdown
+	recentTasks              []models.RecentTask
+	routingMigrationWarnings []models.RoutingMigrationWarning
+}
+
+type routingMigrationWarningReader interface {
+	GetRoutingMigrationWarnings(ctx context.Context, workspaceID string) ([]models.RoutingMigrationWarning, error)
 }
 
 func (s *DashboardService) runHardQueries(
@@ -564,6 +686,21 @@ func (s *DashboardService) runSoftQueries(
 	g.Go(func() error { b.runActivity = s.getRunActivity(gctx, wsID); return nil })
 	g.Go(func() error { b.taskBreakdown = s.getTaskBreakdown(gctx, wsID); return nil })
 	g.Go(func() error { b.recentTasks = s.getRecentTasks(gctx, wsID); return nil })
+	g.Go(func() error {
+		reader, ok := s.repo.(routingMigrationWarningReader)
+		if !ok {
+			return nil
+		}
+		warnings, err := reader.GetRoutingMigrationWarnings(gctx, wsID)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("load office routing migration warnings", zap.Error(err))
+			}
+			return nil
+		}
+		b.routingMigrationWarnings = warnings
+		return nil
+	})
 }
 
 func countUserSkills(skills []*models.Skill) int {
@@ -604,9 +741,14 @@ func (s *DashboardService) GetDashboardData(ctx context.Context, wsID string) (*
 		TaskCount:          b.taskCount,
 		SkillCount:         b.skillCount,
 		RoutineCount:       b.routineCount,
+		TasksInProgress:    b.taskBreakdown.InProgress,
+		OpenTasks:          b.taskBreakdown.Open,
+		BlockedTasks:       b.taskBreakdown.Blocked,
 		RunActivity:        b.runActivity,
 		TaskBreakdown:      b.taskBreakdown,
 		RecentTasks:        b.recentTasks,
+		RoutingMigrationWarnings: append(
+			[]models.RoutingMigrationWarning{}, b.routingMigrationWarnings...),
 	}, nil
 }
 

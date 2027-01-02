@@ -95,7 +95,37 @@ describe("Combobox", () => {
     expect(renderedOptions[0].getAttribute("aria-disabled")).toBe("true");
     expect(renderedOptions[0].className).toContain("bg-card");
   });
+});
 
+describe("Combobox groups", () => {
+  it("keeps grouped sections in their declared order when the selected option is in a later group", () => {
+    render(
+      <Combobox
+        options={[
+          { value: "used", label: "Alpha agent", group: "Used in your workflows" },
+          { value: "other", label: "Beta agent", group: "Other agents" },
+        ]}
+        value="other"
+        onValueChange={vi.fn()}
+        ariaLabel={AGENT_COMBOBOX_LABEL}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("combobox", { name: AGENT_COMBOBOX_LABEL }));
+    const expectGroupOrder = () =>
+      expect(
+        Array.from(document.querySelectorAll("[cmdk-group-heading]")).map((heading) =>
+          heading.textContent?.trim(),
+        ),
+      ).toEqual(["Used in your workflows", "Other agents"]);
+    expectGroupOrder();
+
+    fireEvent.change(document.querySelector("[cmdk-input]")!, { target: { value: "agent" } });
+    expectGroupOrder();
+  });
+});
+
+describe("Combobox selection", () => {
   it("notifies open-state listeners when an option selection closes the menu", () => {
     const onOpenChange = vi.fn();
     const onValueChange = vi.fn();
@@ -115,5 +145,30 @@ describe("Combobox", () => {
 
     expect(onValueChange).toHaveBeenCalledWith("first");
     expect(onOpenChange).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe("Combobox trigger indicators", () => {
+  it("shows the loading spinner even when the chevron is hidden", () => {
+    const view = (loading: boolean) => (
+      <Combobox
+        options={options}
+        value="current"
+        onValueChange={vi.fn()}
+        ariaLabel={AGENT_COMBOBOX_LABEL}
+        showChevron={false}
+        loading={loading}
+      />
+    );
+    const { rerender } = render(view(true));
+    const trigger = screen.getByRole("combobox", { name: AGENT_COMBOBOX_LABEL });
+
+    expect(trigger.querySelector(".animate-spin")).not.toBeNull();
+    expect(trigger.textContent).toBe("");
+
+    rerender(view(false));
+    expect(trigger.querySelector(".animate-spin")).toBeNull();
+    expect(trigger.querySelector("svg")).toBeNull();
+    expect(trigger.textContent).toContain("Current");
   });
 });

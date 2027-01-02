@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,7 +54,7 @@ func (wt *WorkspaceTracker) monitorLoop(ctx context.Context) {
 	// nothing to poll. A manager-built task root still polls its filesystem
 	// listing, but never starts a Git command.
 	if wt.gitIndexPath == "" && !wt.suppressGitPublication {
-		wt.logger.Warn("no valid git repository found, file monitor not polling",
+		wt.logger.Debug("no valid git repository found, file monitor not polling",
 			zap.String("workDir", wt.workDir))
 		// Close the initialScanDone channel even on early exit so callers
 		// waiting on <-wt.initialScanDone don't block forever.
@@ -187,7 +188,22 @@ func (wt *WorkspaceTracker) monitorTick(ctx context.Context, lastState *workspac
 
 	currentState, err := wt.getWorkspaceState(ctx)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			wt.logger.Debug("workspace monitor canceled; preserving tracker liveness",
+				zap.String("workDir", wt.workDir),
+				zap.Error(err))
+			*consecutiveFailures = 0
+			return false
+		}
 		if wt.accessDenied.Load() {
+			return false
+		}
+		if errors.Is(err, subproc.ErrAdmissionCanceled) {
+			// Queue pressure is not a Git failure; the next tick retries.
+			wt.logger.Debug("workspace monitor admission canceled; preserving tracker liveness",
+				zap.String("workDir", wt.workDir),
+				zap.Error(err))
+			*consecutiveFailures = 0
 			return false
 		}
 		if !wt.workDirExists() {
@@ -212,7 +228,7 @@ func (wt *WorkspaceTracker) monitorTick(ctx context.Context, lastState *workspac
 	}
 	*consecutiveFailures = 0
 	changed := currentState.changed(*lastState)
-	noteSlowPollIdle(&wt.slowIdleMonitorTicks, changed)
+	wt.noteSlowPollIdle(&wt.slowIdleMonitorTicks, &wt.monitorOverruns, changed, time.Since(tickStarted))
 	if changed {
 		*lastState = currentState
 		wt.logger.Debug("workspace state changed, updating")
@@ -306,7 +322,7 @@ func (wt *WorkspaceTracker) buildDirtyFilesID(diffFilesOutput string) string {
 // Uses file list + mtimes to detect when untracked files are added, removed, or modified.
 // Returns an error if the git command fails (e.g., timeout, index lock).
 func (wt *WorkspaceTracker) getUntrackedFilesID(ctx context.Context) (string, error) {
-	out, stderr, err := wt.runPollingGitOutputWithStderr(ctx, gitUntrackedFilesArgs...)
+	out, stderr, err := wt.backgroundUntracked(ctx)
 	if err != nil {
 		return "", fmt.Errorf("git ls-files in %s: %w (stderr: %s)",
 			wt.workDir, err, stderr)

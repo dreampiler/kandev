@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 	internaldb "github.com/kandev/kandev/internal/db"
+	"github.com/kandev/kandev/internal/db/dialect"
 	"github.com/kandev/kandev/internal/task/models"
 	workflowmove "github.com/kandev/kandev/internal/workflow/move"
 )
@@ -26,6 +27,12 @@ type sqliteRepository struct {
 
 	mu           sync.Mutex
 	sessionLocks map[string]*sync.Mutex
+
+	// statusGenerations orders queue snapshots on SQLite without writing
+	// queue_session_state.status_generation on every read. It is floored by the
+	// persisted value and evicted when a session or task is purged.
+	statusGenerationsMu sync.Mutex
+	statusGenerations   map[string]int64
 
 	// tasksTablePresent is whether the owning tasks table exists, resolved at
 	// construction. The queue repository's isolated tests create only queue
@@ -43,7 +50,12 @@ type sqliteRepository struct {
 // NewSQLiteRepository creates a SQLite-backed Repository. The supplied writer
 // and reader are taken from the shared DB pool. initSchema runs idempotently.
 func NewSQLiteRepository(writer, reader *sqlx.DB) (Repository, error) {
-	r := &sqliteRepository{db: writer, ro: reader, sessionLocks: make(map[string]*sync.Mutex)}
+	r := &sqliteRepository{
+		db:                writer,
+		ro:                reader,
+		sessionLocks:      make(map[string]*sync.Mutex),
+		statusGenerations: make(map[string]int64),
+	}
 	if err := r.initSchema(); err != nil {
 		return nil, fmt.Errorf("messagequeue: init schema: %w", err)
 	}
@@ -52,6 +64,12 @@ func NewSQLiteRepository(writer, reader *sqlx.DB) (Repository, error) {
 	}
 	if err := r.ensureEditLeaseSchema(context.Background()); err != nil {
 		return nil, fmt.Errorf("messagequeue: init edit lease schema: %w", err)
+	}
+	if err := r.ensureQueueDispatchRecoverySchema(context.Background()); err != nil {
+		return nil, fmt.Errorf("messagequeue: init dispatch recovery schema: %w", err)
+	}
+	if err := r.ensureSendNowClaimRecoverySchema(context.Background()); err != nil {
+		return nil, fmt.Errorf("messagequeue: init Send Now recovery schema: %w", err)
 	}
 	var present bool
 	var err error
@@ -238,6 +256,25 @@ func (r *sqliteRepository) guardActiveTaskTx(ctx context.Context, tx *sqlx.Tx, t
 		return fmt.Errorf("guard active task rows affected: %w", err)
 	}
 	if affected == 0 {
+		return ErrTaskInactive
+	}
+	return nil
+}
+
+// guardActiveTaskReadTx rejects snapshots whose owning task is not live. Unlike
+// guardActiveTaskTx it takes no task-row write lock, so it can run inside a
+// read-only snapshot transaction.
+func (r *sqliteRepository) guardActiveTaskReadTx(ctx context.Context, tx *sqlx.Tx, taskID string) error {
+	if !r.tasksTablePresent {
+		return nil
+	}
+	var active bool
+	if err := tx.GetContext(ctx, &active, r.db.Rebind(`
+		SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ? AND archived_at IS NULL)
+	`), taskID); err != nil {
+		return fmt.Errorf("guard active task for queue snapshot: %w", err)
+	}
+	if !active {
 		return ErrTaskInactive
 	}
 	return nil
@@ -682,6 +719,7 @@ func (r *sqliteRepository) initSchema() error {
 		session_id             TEXT PRIMARY KEY,
 		session_incarnation_id TEXT NOT NULL DEFAULT '',
 		auto_run              INTEGER NOT NULL DEFAULT 1,
+		auto_run_stop_id      TEXT NOT NULL DEFAULT '',
 		auto_merge_override   INTEGER,
 		auto_merge_revision   BIGINT NOT NULL DEFAULT 0,
 		send_now_generation   BIGINT NOT NULL DEFAULT 0,
@@ -742,6 +780,7 @@ func (r *sqliteRepository) initSchema() error {
 		{"Send Now generation", `ALTER TABLE queue_session_state ADD COLUMN send_now_generation BIGINT NOT NULL DEFAULT 0`},
 		{"Status generation", `ALTER TABLE queue_session_state ADD COLUMN status_generation BIGINT NOT NULL DEFAULT 0`},
 		{"Queue position", `ALTER TABLE queue_session_state ADD COLUMN next_position BIGINT NOT NULL DEFAULT 0`},
+		{"Auto-run Stop ID", `ALTER TABLE queue_session_state ADD COLUMN auto_run_stop_id TEXT NOT NULL DEFAULT ''`},
 	} {
 		if _, alterErr := r.db.Exec(migration.sql); alterErr != nil && !internaldb.IsDuplicateColumnError(alterErr) {
 			return fmt.Errorf("add queue state %s: %w", migration.name, alterErr)
@@ -928,6 +967,9 @@ func (r *sqliteRepository) insert(
 		if err := persistTaskManagementFenceTx(ctx, tx, r.db, msg.ID, msg.TaskID, *workflowEntry); err != nil {
 			return err
 		}
+	}
+	if _, err := resumeAutoRunAfterStopTx(ctx, tx, r.db, identity, msg.SessionID, msg.ResumeStopID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1175,7 +1217,11 @@ func (r *sqliteRepository) requeuePreservingFIFO(
 	if err := r.lockSessionTx(ctx, tx, msg.SessionID); err != nil {
 		return err
 	}
-	if msg.reservationGenerationsCaptured && !msg.IsDurableLifecycle() {
+	// Reserved deliveries keep their row and are owned by its reservation
+	// token, not by an ordinary dispatch claim; the release below checks it.
+	ordinaryDispatch := msg.reservationGenerationsCaptured && !msg.IsDurableLifecycle() &&
+		!msg.IsReservedDelivery()
+	if ordinaryDispatch {
 		if err := r.validatePendingQueueDispatchTx(ctx, tx, msg); err != nil {
 			return err
 		}
@@ -1183,7 +1229,7 @@ func (r *sqliteRepository) requeuePreservingFIFO(
 	if err := r.guardSessionTx(ctx, tx, msg.SessionID, msg.TaskID); err != nil {
 		return err
 	}
-	if msg.reservationGenerationsCaptured && !msg.IsDurableLifecycle() {
+	if ordinaryDispatch {
 		if err := r.deletePendingQueueDispatchTx(ctx, tx, msg); err != nil {
 			return err
 		}
@@ -1537,20 +1583,28 @@ func (r *sqliteRepository) appendMatchingTailTx(
 	tx *sqlx.Tx,
 	tail *QueuedMessage,
 	queuedBy, content string,
+	metadata map[string]interface{},
 ) (bool, error) {
 	if tail == nil || tail.QueuedBy != queuedBy {
 		return false, nil
 	}
 	newContent := tail.Content + "\n\n---\n\n" + content
+	newMetadata := retainDirectUserInput(tail.Metadata, directUserInput(metadata))
+	metadataJSON, err := marshalMetadata(newMetadata)
+	if err != nil {
+		return false, err
+	}
 	if _, err := tx.ExecContext(
 		ctx,
-		r.db.Rebind(`UPDATE queued_messages SET content = ? WHERE id = ?`),
+		r.db.Rebind(`UPDATE queued_messages SET content = ?, metadata_json = ? WHERE id = ?`),
 		newContent,
+		metadataJSON,
 		tail.ID,
 	); err != nil {
 		return false, fmt.Errorf("append update: %w", err)
 	}
 	tail.Content = newContent
+	tail.Metadata = newMetadata
 	return true, nil
 }
 
@@ -1598,11 +1652,14 @@ func (r *sqliteRepository) appendOrInsertTail(ctx context.Context, identity *Que
 			return nil, false, ErrEditConflict
 		}
 	}
-	appended, err := r.appendMatchingTailTx(ctx, tx, tail, queuedBy, content)
+	appended, err := r.appendMatchingTailTx(ctx, tx, tail, queuedBy, content, metadata)
 	if err != nil {
 		return nil, false, err
 	}
 	if appended {
+		if _, err := resumeAutoRunAfterStopTx(ctx, tx, r.db, identity, sessionID, ResumeStopIDFromContext(ctx)); err != nil {
+			return nil, false, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, false, err
 		}
@@ -1648,6 +1705,9 @@ func (r *sqliteRepository) appendOrInsertTail(ctx context.Context, identity *Que
 		boolToInt(msg.PlanMode), attachmentsJSON, metadataJSON, msg.QueuedAt, msg.QueuedBy,
 	); err != nil {
 		return nil, false, fmt.Errorf("insert queued_messages: %w", err)
+	}
+	if _, err := resumeAutoRunAfterStopTx(ctx, tx, r.db, identity, sessionID, ResumeStopIDFromContext(ctx)); err != nil {
+		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
@@ -1905,6 +1965,7 @@ func (r *sqliteRepository) SessionGeneration(ctx context.Context, sessionID stri
 
 // PurgeTask removes all task rows and advances its generation.
 func (r *sqliteRepository) PurgeTask(ctx context.Context, taskID string) (int, error) {
+	sessionIDs := r.discoverTaskSessionIDs(ctx, taskID)
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin lifecycle queue purge: %w", err)
@@ -1917,7 +1978,51 @@ func (r *sqliteRepository) PurgeTask(ctx context.Context, taskID string) (int, e
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	for _, sessionID := range sessionIDs {
+		r.evictStatusGeneration(sessionID)
+	}
 	return removed, nil
+}
+
+// discoverTaskSessionIDs lists every session that may hold queue state for a
+// task. It runs on the reader pool and is best-effort: a table that is absent
+// in an isolated fixture just contributes no IDs.
+func (r *sqliteRepository) discoverTaskSessionIDs(ctx context.Context, taskID string) []string {
+	if taskID == "" {
+		return nil
+	}
+	reader := r.ro
+	if reader == nil {
+		reader = r.db
+	}
+	seen := make(map[string]struct{})
+	collect := func(query string) {
+		rows, err := reader.QueryxContext(ctx, reader.Rebind(query), taskID)
+		if err != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var sessionID string
+			if err := rows.Scan(&sessionID); err != nil {
+				return
+			}
+			seen[sessionID] = struct{}{}
+		}
+	}
+	if r.taskSessionsTablePresent && r.taskSessionsTaskIDPresent {
+		collect(`SELECT id FROM task_sessions WHERE task_id = ?`)
+	}
+	if r.queuedMessagesTaskIDPresent {
+		collect(`SELECT DISTINCT session_id FROM queued_messages WHERE task_id = ?`)
+	}
+	collect(`SELECT DISTINCT session_id FROM pending_moves WHERE task_id = ?`)
+	ids := make([]string, 0, len(seen))
+	for sessionID := range seen {
+		ids = append(ids, sessionID)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // lifecycleGenerationInTx reads the lifecycle generation inside an existing transaction.
@@ -2024,6 +2129,13 @@ func DeleteSessionInTransaction(ctx context.Context, tx *sqlx.Tx, db *sqlx.DB, i
 	if identity.TaskID == "" || identity.SessionID == "" || identity.SessionIncarnationID == "" {
 		return ErrSessionIdentityMismatch
 	}
+	available, err := sessionQueueSchemaAvailable(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return nil
+	}
 	if err := lockSessionTxIn(ctx, tx, db, identity.SessionID); err != nil {
 		return err
 	}
@@ -2032,7 +2144,7 @@ func DeleteSessionInTransaction(ctx context.Context, tx *sqlx.Tx, db *sqlx.DB, i
 	if db.DriverName() == "pgx" {
 		query += postgresForUpdateSuffix
 	}
-	err := tx.GetContext(ctx, &incarnationID, db.Rebind(query), identity.SessionID, identity.TaskID)
+	err = tx.GetContext(ctx, &incarnationID, db.Rebind(query), identity.SessionID, identity.TaskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSessionIdentityMismatch
 	}
@@ -2158,14 +2270,12 @@ func PurgeTaskInTransaction(ctx context.Context, tx *sqlx.Tx, db *sqlx.DB, taskI
 // caller must hold the session lock and must commit the surrounding
 // transaction after this function returns successfully.
 func PurgeSessionInTransaction(ctx context.Context, tx *sqlx.Tx, db *sqlx.DB, sessionID string) (int, error) {
-	for _, table := range []string{"queued_messages", "queue_session_locks"} {
-		present, err := internaldb.TableExists(tx, table)
-		if err != nil {
-			return 0, fmt.Errorf("check %s table: %w", table, err)
-		}
-		if !present {
-			return 0, nil
-		}
+	available, err := sessionQueueSchemaAvailable(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if !available {
+		return 0, nil
 	}
 
 	if err := ensureTaskPurgeRecoverySchemas(ctx, tx); err != nil {
@@ -2221,6 +2331,19 @@ func PurgeSessionInTransaction(ctx context.Context, tx *sqlx.Tx, db *sqlx.DB, se
 		return 0, fmt.Errorf("purge session dispatch claims: %w", err)
 	}
 	return int(removed), nil
+}
+
+func sessionQueueSchemaAvailable(ctx context.Context, tx *sqlx.Tx) (bool, error) {
+	for _, table := range []string{"queued_messages", "queue_session_locks"} {
+		present, err := internaldb.TableExistsContext(ctx, tx, table)
+		if err != nil {
+			return false, fmt.Errorf("check %s table: %w", table, err)
+		}
+		if !present {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // replaceCoalesced overwrites the existing coalesced row with msg inside the transaction.
@@ -2333,7 +2456,8 @@ func insertQueuedMessageInTransaction(
 		}
 		return fmt.Errorf("insert coalesced queued: %w", err)
 	}
-	return nil
+	_, err = resumeAutoRunAfterStopTx(ctx, tx, db, nil, msg.SessionID, msg.ResumeStopID)
+	return err
 }
 
 // ensureQueueCapacity rejects the insert when the session already holds maxPerSession entries.
@@ -2401,6 +2525,18 @@ func (r *sqliteRepository) Snapshot(
 	unlock := r.withSessionLock(identity.SessionID)
 	defer unlock()
 
+	if dialect.IsPostgres(r.db.DriverName()) {
+		return r.snapshotTransactional(ctx, identity)
+	}
+	return r.snapshotReadOnly(ctx, identity)
+}
+
+// snapshotTransactional keeps status generation in the writer transaction so
+// PostgreSQL replicas sharing one queue database observe one ordering.
+func (r *sqliteRepository) snapshotTransactional(
+	ctx context.Context,
+	identity QueueSessionIdentity,
+) (RepositorySnapshot, error) {
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return RepositorySnapshot{}, fmt.Errorf("begin queue snapshot tx: %w", err)
@@ -2456,6 +2592,115 @@ func (r *sqliteRepository) Snapshot(
 	return snapshot, nil
 }
 
+// snapshotReadOnly runs the identity-guarded queue read on the reader pool so a
+// SQLite snapshot never waits for the single writer. It issues no writes:
+// status-generation ordering lives in statusGenerations.
+func (r *sqliteRepository) snapshotReadOnly(
+	ctx context.Context,
+	identity QueueSessionIdentity,
+) (RepositorySnapshot, error) {
+	reader := r.ro
+	if reader == nil {
+		reader = r.db
+	}
+	tx, err := reader.BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return RepositorySnapshot{}, fmt.Errorf("begin read-only queue snapshot tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := r.guardActiveTaskReadTx(ctx, tx, identity.TaskID); err != nil {
+		return RepositorySnapshot{}, err
+	}
+	if err := guardSessionTransferTx(ctx, tx, r.db, identity.SessionID); err != nil {
+		return RepositorySnapshot{}, err
+	}
+	if err := r.validateSessionIdentityTx(ctx, tx, identity); err != nil {
+		return RepositorySnapshot{}, err
+	}
+
+	entries, err := r.listBySessionTx(ctx, tx, identity.SessionID)
+	if err != nil {
+		return RepositorySnapshot{}, err
+	}
+	pendingMove, err := r.getPendingMoveTx(ctx, tx, identity.SessionID)
+	if err != nil {
+		return RepositorySnapshot{}, err
+	}
+	snapshot := RepositorySnapshot{Entries: entries, PendingMove: pendingMove, AutoRun: true}
+	autoRun, override, persistedGeneration, err := r.readQueueSessionStateReadTx(ctx, tx, identity)
+	if err != nil {
+		return RepositorySnapshot{}, err
+	}
+	snapshot.AutoRun = autoRun
+	snapshot.AutoMergeOverride = override
+	snapshot.StatusGeneration = r.advanceStatusGeneration(identity.SessionID, persistedGeneration)
+	if err := tx.Commit(); err != nil {
+		return RepositorySnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// readQueueSessionStateReadTx returns the effective queue policy without
+// binding the queue state row to the current incarnation, which only mutations
+// do. A missing row uses defaults. A non-empty different incarnation is stale
+// and uses defaults while still returning its persisted status generation as
+// the ordering floor. An empty legacy incarnation is treated as current,
+// matching getAutoRunTx's bind-on-read behavior without writing.
+func (r *sqliteRepository) readQueueSessionStateReadTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	identity QueueSessionIdentity,
+) (bool, *AutoMergeOverride, int64, error) {
+	var (
+		enabled             int
+		storedIncarnationID string
+		persistedGeneration int64
+		override            sql.NullInt64
+		revision            int64
+	)
+	err := tx.QueryRowxContext(ctx, r.db.Rebind(`
+		SELECT auto_run, session_incarnation_id, status_generation,
+		       auto_merge_override, auto_merge_revision
+		  FROM queue_session_state
+		 WHERE session_id = ?
+	`), identity.SessionID).Scan(&enabled, &storedIncarnationID, &persistedGeneration, &override, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil, 0, nil
+	}
+	if err != nil {
+		return false, nil, 0, fmt.Errorf("get queue snapshot state: %w", err)
+	}
+	if storedIncarnationID != "" && storedIncarnationID != identity.SessionIncarnationID {
+		return true, nil, persistedGeneration, nil
+	}
+	policy := enabled != 0
+	if !override.Valid {
+		return policy, nil, persistedGeneration, nil
+	}
+	return policy, &AutoMergeOverride{Enabled: override.Int64 != 0, Revision: revision}, persistedGeneration, nil
+}
+
+// advanceStatusGeneration returns a strictly increasing generation for the
+// session, floored by the persisted value so a restart cannot order a snapshot
+// behind one that was already delivered.
+func (r *sqliteRepository) advanceStatusGeneration(sessionID string, persisted int64) int64 {
+	r.statusGenerationsMu.Lock()
+	defer r.statusGenerationsMu.Unlock()
+	generation := r.statusGenerations[sessionID]
+	if persisted > generation {
+		generation = persisted
+	}
+	generation++
+	r.statusGenerations[sessionID] = generation
+	return generation
+}
+
+func (r *sqliteRepository) evictStatusGeneration(sessionID string) {
+	r.statusGenerationsMu.Lock()
+	delete(r.statusGenerations, sessionID)
+	r.statusGenerationsMu.Unlock()
+}
+
 func (r *sqliteRepository) nextStatusGenerationTx(
 	ctx context.Context,
 	tx *sqlx.Tx,
@@ -2471,6 +2716,11 @@ func (r *sqliteRepository) nextStatusGenerationTx(
 				WHEN queue_session_state.session_incarnation_id = excluded.session_incarnation_id
 				THEN queue_session_state.auto_run
 				ELSE 1
+			END,
+			auto_run_stop_id = CASE
+				WHEN queue_session_state.session_incarnation_id = excluded.session_incarnation_id
+				THEN queue_session_state.auto_run_stop_id
+				ELSE ''
 			END,
 			auto_merge_override = CASE
 				WHEN queue_session_state.session_incarnation_id = excluded.session_incarnation_id
@@ -2763,7 +3013,7 @@ func (r *sqliteRepository) TakeHead(ctx context.Context, sessionID string) (*Que
 		SELECT id, session_id, task_id, position, content, model, plan_mode,
 		       attachments_json, metadata_json, queued_at, queued_by
 		FROM queued_messages
-		WHERE session_id = ?
+		WHERE session_id = ? AND `+r.dispatchableEntryPredicate()+`
 		ORDER BY position ASC, id ASC
 		LIMIT 1
 		`), sessionID)
@@ -3002,20 +3252,37 @@ func (r *sqliteRepository) setAutoRunTx(
 	sessionID string,
 	enabled bool,
 ) error {
+	return r.setAutoRunStateTx(ctx, tx, identity, sessionID, enabled, "")
+}
+
+func (r *sqliteRepository) setAutoRunStateTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	identity *QueueSessionIdentity,
+	sessionID string,
+	enabled bool,
+	stopID string,
+) error {
+	if enabled {
+		stopID = ""
+	}
 	if identity == nil {
 		if _, err := tx.ExecContext(ctx, r.db.Rebind(`
-			INSERT INTO queue_session_state (session_id, auto_run) VALUES (?, ?)
-			ON CONFLICT(session_id) DO UPDATE SET auto_run = excluded.auto_run
-		`), sessionID, boolToInt(enabled)); err != nil {
+			INSERT INTO queue_session_state (session_id, auto_run, auto_run_stop_id) VALUES (?, ?, ?)
+			ON CONFLICT(session_id) DO UPDATE SET
+				auto_run = excluded.auto_run,
+				auto_run_stop_id = excluded.auto_run_stop_id
+		`), sessionID, boolToInt(enabled), stopID); err != nil {
 			return fmt.Errorf("set queue auto-run: %w", err)
 		}
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
-		INSERT INTO queue_session_state (session_id, session_incarnation_id, auto_run)
-		VALUES (?, ?, ?)
+		INSERT INTO queue_session_state (session_id, session_incarnation_id, auto_run, auto_run_stop_id)
+		VALUES (?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			auto_run = excluded.auto_run,
+			auto_run_stop_id = excluded.auto_run_stop_id,
 			auto_merge_override = CASE
 				WHEN queue_session_state.session_incarnation_id = excluded.session_incarnation_id
 				THEN queue_session_state.auto_merge_override
@@ -3032,10 +3299,268 @@ func (r *sqliteRepository) setAutoRunTx(
 				ELSE 0
 			END,
 			session_incarnation_id = excluded.session_incarnation_id
-	`), sessionID, identity.SessionIncarnationID, boolToInt(enabled)); err != nil {
+	`), sessionID, identity.SessionIncarnationID, boolToInt(enabled), stopID); err != nil {
 		return fmt.Errorf("set queue auto-run: %w", err)
 	}
 	return nil
+}
+
+// GetAutoRunStopID returns the durable Stop pause ID while Auto-run is OFF due to Stop.
+func (r *sqliteRepository) GetAutoRunStopID(ctx context.Context, sessionID string) (string, error) {
+	var (
+		enabled int
+		stopID  string
+	)
+	err := r.ro.QueryRowxContext(ctx, r.db.Rebind(`
+		SELECT auto_run, auto_run_stop_id FROM queue_session_state WHERE session_id = ?
+	`), sessionID).Scan(&enabled, &stopID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get queue auto-run stop id: %w", err)
+	}
+	if enabled != 0 {
+		return "", nil
+	}
+	return stopID, nil
+}
+
+// PauseAutoRunForStop pauses Auto-run with a fresh Stop ID when ON and eligible,
+// or rotates the Stop ID when already Stop-paused. A deliberate switch OFF is kept.
+func (r *sqliteRepository) PauseAutoRunForStop(ctx context.Context, sessionID string, requirePending bool) (bool, error) {
+	return r.pauseAutoRunForStop(ctx, nil, sessionID, requirePending)
+}
+
+func (r *sqliteRepository) PauseAutoRunForStopForSession(
+	ctx context.Context,
+	identity QueueSessionIdentity,
+	requirePending bool,
+) (bool, error) {
+	return r.pauseAutoRunForStop(ctx, &identity, identity.SessionID, requirePending)
+}
+
+func (r *sqliteRepository) pauseAutoRunForStop(
+	ctx context.Context,
+	identity *QueueSessionIdentity,
+	sessionID string,
+	requirePending bool,
+) (bool, error) {
+	unlock := r.withSessionLock(sessionID)
+	defer unlock()
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin stop auto-run pause tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := r.guardOptionalActiveTaskTx(ctx, tx, identity); err != nil {
+		return false, err
+	}
+	if err := r.lockSessionTx(ctx, tx, sessionID); err != nil {
+		return false, err
+	}
+	if err := r.validateOptionalSessionIdentityTx(ctx, tx, identity); err != nil {
+		return false, err
+	}
+	enabled, currentStopID, err := r.getAutoRunStateTx(ctx, tx, identity, sessionID)
+	if err != nil {
+		return false, err
+	}
+	if !enabled {
+		if currentStopID == "" {
+			return false, nil
+		}
+		if err := r.setAutoRunStateTx(ctx, tx, identity, sessionID, false, uuid.New().String()); err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
+	if requirePending {
+		hasPending, pendingErr := r.hasVisiblePendingTx(ctx, tx, sessionID)
+		if pendingErr != nil {
+			return false, pendingErr
+		}
+		if !hasPending {
+			return false, nil
+		}
+	}
+	if err := r.setAutoRunStateTx(ctx, tx, identity, sessionID, false, uuid.New().String()); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *sqliteRepository) hasVisiblePendingTx(ctx context.Context, tx *sqlx.Tx, sessionID string) (bool, error) {
+	rows, err := tx.QueryxContext(ctx, r.db.Rebind(`
+		SELECT metadata_json FROM queued_messages WHERE session_id = ?
+	`), sessionID)
+	if err != nil {
+		return false, fmt.Errorf("list queue metadata for auto-run pause: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var metadataJSON string
+		if err := rows.Scan(&metadataJSON); err != nil {
+			return false, fmt.Errorf("scan queue metadata for auto-run pause: %w", err)
+		}
+		reserved, err := isReservedMetadataJSON(metadataJSON)
+		if err != nil {
+			return false, err
+		}
+		if !reserved {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// ResumeAutoRunAfterStop turns Auto-run ON only when OFF with the exact expected Stop ID.
+func (r *sqliteRepository) ResumeAutoRunAfterStop(ctx context.Context, sessionID, expectedStopID string) (bool, error) {
+	return r.resumeAutoRunAfterStop(ctx, nil, sessionID, expectedStopID)
+}
+
+func (r *sqliteRepository) ResumeAutoRunAfterStopForSession(
+	ctx context.Context,
+	identity QueueSessionIdentity,
+	expectedStopID string,
+) (bool, error) {
+	return r.resumeAutoRunAfterStop(ctx, &identity, identity.SessionID, expectedStopID)
+}
+
+func (r *sqliteRepository) resumeAutoRunAfterStop(
+	ctx context.Context,
+	identity *QueueSessionIdentity,
+	sessionID, expectedStopID string,
+) (bool, error) {
+	if expectedStopID == "" {
+		return false, nil
+	}
+	unlock := r.withSessionLock(sessionID)
+	defer unlock()
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin stop auto-run resume tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := r.guardOptionalActiveTaskTx(ctx, tx, identity); err != nil {
+		return false, err
+	}
+	if err := r.lockSessionTx(ctx, tx, sessionID); err != nil {
+		return false, err
+	}
+	if err := r.validateOptionalSessionIdentityTx(ctx, tx, identity); err != nil {
+		return false, err
+	}
+	resumed, err := resumeAutoRunAfterStopTx(ctx, tx, r.db, identity, sessionID, expectedStopID)
+	if err != nil {
+		return false, err
+	}
+	if !resumed {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func resumeAutoRunAfterStopTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	db *sqlx.DB,
+	identity *QueueSessionIdentity,
+	sessionID, expectedStopID string,
+) (bool, error) {
+	if expectedStopID == "" {
+		return false, nil
+	}
+	query := `
+		UPDATE queue_session_state
+		SET auto_run = 1, auto_run_stop_id = ''
+		WHERE session_id = ? AND auto_run = 0 AND auto_run_stop_id = ?`
+	args := []any{sessionID, expectedStopID}
+	if identity != nil {
+		query += ` AND (session_incarnation_id = '' OR session_incarnation_id = ?)`
+		args = append(args, identity.SessionIncarnationID)
+	}
+	res, err := tx.ExecContext(ctx, db.Rebind(query), args...)
+	if err != nil {
+		return false, fmt.Errorf("resume queue auto-run after stop: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("resume queue auto-run rows affected: %w", err)
+	}
+	return affected > 0, nil
+}
+
+func transferredStopID(sourceAutoRun bool, sourceStopID string, destAutoRun bool, destStopID string) string {
+	if sourceAutoRun && destAutoRun {
+		return ""
+	}
+	sourceOffByStop := sourceAutoRun || sourceStopID != ""
+	destOffByStop := destAutoRun || destStopID != ""
+	if sourceOffByStop && destOffByStop {
+		return uuid.New().String()
+	}
+	return ""
+}
+
+func (r *sqliteRepository) getAutoRunStateTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	identity *QueueSessionIdentity,
+	sessionID string,
+) (bool, string, error) {
+	if identity == nil {
+		var (
+			enabled int
+			stopID  string
+		)
+		err := tx.QueryRowxContext(ctx, r.db.Rebind(`
+			SELECT auto_run, auto_run_stop_id FROM queue_session_state WHERE session_id = ?
+		`), sessionID).Scan(&enabled, &stopID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, "", nil
+		}
+		if err != nil {
+			return false, "", fmt.Errorf("get queue auto-run state in transaction: %w", err)
+		}
+		return enabled != 0, stopID, nil
+	}
+	var (
+		enabled             int
+		stopID              string
+		storedIncarnationID string
+	)
+	err := tx.QueryRowxContext(ctx, r.db.Rebind(`
+		SELECT auto_run, auto_run_stop_id, session_incarnation_id
+		FROM queue_session_state
+		WHERE session_id = ?
+	`), sessionID).Scan(&enabled, &stopID, &storedIncarnationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, "", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("get queue auto-run state in transaction: %w", err)
+	}
+	if storedIncarnationID == "" {
+		if _, err := tx.ExecContext(ctx, r.db.Rebind(`
+			UPDATE queue_session_state
+			SET session_incarnation_id = ?
+			WHERE session_id = ? AND session_incarnation_id = ''
+		`), identity.SessionIncarnationID, sessionID); err != nil {
+			return false, "", fmt.Errorf("bind queue auto-run incarnation: %w", err)
+		}
+		return enabled != 0, stopID, nil
+	}
+	if storedIncarnationID != identity.SessionIncarnationID {
+		return true, "", nil
+	}
+	return enabled != 0, stopID, nil
 }
 func (r *sqliteRepository) getSendNowGenerationTx(ctx context.Context, tx *sqlx.Tx, sessionID string) (int64, error) {
 	var generation int64
@@ -3182,6 +3707,13 @@ func (r *sqliteRepository) reserveHead(
 	return r.reserveHeadTx(ctx, tx, identity, sessionID, retainOrdinary)
 }
 
+// dispatchableEntryPredicate excludes held prompts from head selection.
+func (r *sqliteRepository) dispatchableEntryPredicate() string {
+	return dialect.ExcludeTruthyMetadataPredicate(
+		r.db.DriverName(), "metadata_json", MetadataWorkflowEndpointHeld,
+	)
+}
+
 func (r *sqliteRepository) reserveHeadTx(
 	ctx context.Context,
 	tx *sqlx.Tx,
@@ -3195,7 +3727,7 @@ func (r *sqliteRepository) reserveHeadTx(
 			SELECT id, session_id, task_id, position, content, model, plan_mode,
 			       attachments_json, metadata_json, queued_at, queued_by
 			FROM queued_messages
-			WHERE session_id = ?
+			WHERE session_id = ? AND `+r.dispatchableEntryPredicate()+`
 			ORDER BY position ASC, id ASC
 			LIMIT 1
 		`), sessionID)
@@ -3960,11 +4492,19 @@ func lifecycleGenerationsForSourcesTx(
 
 // ClaimSendNow atomically claims the exact ordered source snapshot for a send-now dispatch.
 func (r *sqliteRepository) ClaimSendNow(ctx context.Context, sessionID string, expected []QueuedMessage) (*SendNowClaim, error) {
-	return r.claimSendNow(ctx, nil, sessionID, expected)
+	return r.claimSendNow(ctx, nil, sessionID, expected, false)
 }
 
 func (r *sqliteRepository) ClaimSendNowForSession(ctx context.Context, identity QueueSessionIdentity, expected []QueuedMessage) (*SendNowClaim, error) {
-	return r.claimSendNow(ctx, &identity, identity.SessionID, expected)
+	return r.claimSendNow(ctx, &identity, identity.SessionID, expected, false)
+}
+
+func (r *sqliteRepository) ClaimSendNowForSessionPreservingAutoRun(
+	ctx context.Context,
+	identity QueueSessionIdentity,
+	expected []QueuedMessage,
+) (*SendNowClaim, error) {
+	return r.claimSendNow(ctx, &identity, identity.SessionID, expected, true)
 }
 
 func queueSessionIdentityValue(identity *QueueSessionIdentity) QueueSessionIdentity {
@@ -3974,7 +4514,13 @@ func queueSessionIdentityValue(identity *QueueSessionIdentity) QueueSessionIdent
 	return *identity
 }
 
-func (r *sqliteRepository) claimSendNow(ctx context.Context, identity *QueueSessionIdentity, sessionID string, expected []QueuedMessage) (*SendNowClaim, error) {
+func (r *sqliteRepository) claimSendNow(
+	ctx context.Context,
+	identity *QueueSessionIdentity,
+	sessionID string,
+	expected []QueuedMessage,
+	preserveAutoRun bool,
+) (*SendNowClaim, error) {
 	if len(expected) == 0 {
 		return nil, ErrSendNowEmpty
 	}
@@ -4004,52 +4550,17 @@ func (r *sqliteRepository) claimSendNow(ctx context.Context, identity *QueueSess
 		return nil, err
 	}
 
-	ordered, storedByID, err := r.listOrderedStoredSessionEntries(ctx, tx, sessionID)
+	claim, storedByID, err := r.buildSendNowClaimTx(ctx, tx, identity, sessionID, requested, expected)
 	if err != nil {
 		return nil, err
 	}
-	sources, err := selectSQLiteSendNowSources(ordered, storedByID, requested, expected)
-	if err != nil {
+	if err := r.applySQLiteSendNowClaim(ctx, tx, identity, sessionID, claim.Sources, storedByID); err != nil {
 		return nil, err
 	}
-	for _, source := range sources {
-		blocked, err := r.editLeaseBlocksEntryTx(ctx, tx, sessionID, source.ID)
-		if err != nil {
+	if !preserveAutoRun {
+		if err := r.setAutoRunTx(ctx, tx, identity, sessionID, true); err != nil {
 			return nil, err
 		}
-		if blocked {
-			return nil, ErrEditConflict
-		}
-	}
-	claimIdentity := queueSessionIdentityValue(identity)
-	bindSendNowDeliveryReservations(sources, claimIdentity)
-	envelope, err := BuildSendNowEnvelope(sources)
-	if err != nil {
-		return nil, err
-	}
-	sessionGeneration, err := r.getSendNowGenerationTx(ctx, tx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	generations, err := lifecycleGenerationsForSourcesTx(ctx, tx, r.db, sources)
-	if err != nil {
-		return nil, err
-	}
-	claim := &SendNowClaim{
-		ClaimID:           uuid.NewString(),
-		Identity:          claimIdentity,
-		Sources:           sources,
-		Dispatch:          *envelope,
-		SourceGenerations: generations,
-		SessionGeneration: sessionGeneration,
-	}
-	claim.setDeliverySubmission(DeliveryProtocolPending, "send-now:"+claim.ClaimID, "")
-
-	if err := r.applySQLiteSendNowClaim(ctx, tx, identity, sessionID, sources, storedByID); err != nil {
-		return nil, err
-	}
-	if err := r.setAutoRunTx(ctx, tx, identity, sessionID, true); err != nil {
-		return nil, err
 	}
 	operationGeneration, err := incrementSendNowGenerationTx(ctx, tx, r.db, sessionID)
 	if err != nil {
@@ -4064,6 +4575,57 @@ func (r *sqliteRepository) claimSendNow(ctx context.Context, identity *QueueSess
 		return nil, err
 	}
 	return claim, nil
+}
+
+func (r *sqliteRepository) buildSendNowClaimTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	identity *QueueSessionIdentity,
+	sessionID string,
+	requested map[string]struct{},
+	expected []QueuedMessage,
+) (*SendNowClaim, map[string]storedQueueEntry, error) {
+	ordered, storedByID, err := r.listOrderedStoredSessionEntries(ctx, tx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sources, err := selectSQLiteSendNowSources(ordered, storedByID, requested, expected)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, source := range sources {
+		blocked, err := r.editLeaseBlocksEntryTx(ctx, tx, sessionID, source.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if blocked {
+			return nil, nil, ErrEditConflict
+		}
+	}
+	claimIdentity := queueSessionIdentityValue(identity)
+	bindSendNowDeliveryReservations(sources, claimIdentity)
+	envelope, err := BuildSendNowEnvelope(sources)
+	if err != nil {
+		return nil, nil, err
+	}
+	sessionGeneration, err := r.getSendNowGenerationTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	generations, err := lifecycleGenerationsForSourcesTx(ctx, tx, r.db, sources)
+	if err != nil {
+		return nil, nil, err
+	}
+	claim := &SendNowClaim{
+		ClaimID:           uuid.NewString(),
+		Identity:          claimIdentity,
+		Sources:           sources,
+		Dispatch:          *envelope,
+		SourceGenerations: generations,
+		SessionGeneration: sessionGeneration,
+	}
+	claim.setDeliverySubmission(DeliveryProtocolPending, "send-now:"+claim.ClaimID, "")
+	return claim, storedByID, nil
 }
 
 const sendNowRestoreAction = "restore"
@@ -5152,6 +5714,9 @@ func (r *sqliteRepository) autoMergeCandidateIntoAbove(
 		// concurrently accepted message.
 		return nil, false, nil
 	}
+	if _, err := resumeAutoRunAfterStopTx(ctx, tx, r.db, identity, candidate.SessionID, candidate.ResumeStopID); err != nil {
+		return nil, false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
@@ -5663,6 +6228,7 @@ func (r *sqliteRepository) PurgeSession(ctx context.Context, sessionID string) (
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	r.evictStatusGeneration(sessionID)
 	return int(removed), nil
 }
 
@@ -5884,11 +6450,11 @@ func (r *sqliteRepository) transferSessionStateTx(
 	tx *sqlx.Tx,
 	oldSessionID, newSessionID string,
 ) error {
-	sourceAutoRun, err := r.getAutoRunTx(ctx, tx, nil, oldSessionID)
+	sourceAutoRun, sourceStopID, err := r.getAutoRunStateTx(ctx, tx, nil, oldSessionID)
 	if err != nil {
 		return err
 	}
-	destinationAutoRun, err := r.getAutoRunTx(ctx, tx, nil, newSessionID)
+	destinationAutoRun, destStopID, err := r.getAutoRunStateTx(ctx, tx, nil, newSessionID)
 	if err != nil {
 		return err
 	}
@@ -5900,7 +6466,8 @@ func (r *sqliteRepository) transferSessionStateTx(
 	if err := r.transferPendingMoveTx(ctx, tx, oldSessionID, newSessionID); err != nil {
 		return err
 	}
-	if err := r.setAutoRunTx(ctx, tx, nil, newSessionID, sourceAutoRun && destinationAutoRun); err != nil {
+	if err := r.setAutoRunStateTx(ctx, tx, nil, newSessionID, sourceAutoRun && destinationAutoRun,
+		transferredStopID(sourceAutoRun, sourceStopID, destinationAutoRun, destStopID)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
@@ -5968,11 +6535,11 @@ func (r *sqliteRepository) transferSession(
 	if err := rejectReservedLifecycleTransferTx(ctx, tx, oldSessionID); err != nil {
 		return err
 	}
-	sourceAutoRun, err := r.getAutoRunTx(ctx, tx, source, oldSessionID)
+	sourceAutoRun, sourceStopID, err := r.getAutoRunStateTx(ctx, tx, source, oldSessionID)
 	if err != nil {
 		return err
 	}
-	destinationAutoRun, err := r.getAutoRunTx(ctx, tx, destination, newSessionID)
+	destinationAutoRun, destStopID, err := r.getAutoRunStateTx(ctx, tx, destination, newSessionID)
 	if err != nil {
 		return err
 	}
@@ -5997,7 +6564,8 @@ func (r *sqliteRepository) transferSession(
 	if err := r.transferPendingMoveTx(ctx, tx, oldSessionID, newSessionID); err != nil {
 		return err
 	}
-	if err := r.setAutoRunTx(ctx, tx, destination, newSessionID, sourceAutoRun && destinationAutoRun); err != nil {
+	if err := r.setAutoRunStateTx(ctx, tx, destination, newSessionID, sourceAutoRun && destinationAutoRun,
+		transferredStopID(sourceAutoRun, sourceStopID, destinationAutoRun, destStopID)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`DELETE FROM queue_session_state WHERE session_id = ?`), oldSessionID); err != nil {

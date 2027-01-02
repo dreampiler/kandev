@@ -38,6 +38,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/common/subproc"
+	"github.com/kandev/kandev/internal/common/taskmemory"
 	"go.uber.org/zap"
 )
 
@@ -61,6 +63,8 @@ type StopProcessRequest struct {
 type ProcessInfo struct {
 	ID         string               `json:"id"`                    // Unique process identifier (UUID)
 	SessionID  string               `json:"session_id"`            // Agent session that owns this process
+	InstanceID string               `json:"instance_id,omitempty"` // agentctl instance that owns the handle
+	LogRef     string               `json:"log_ref,omitempty"`     // Opaque authorized output reference
 	Kind       types.ProcessKind    `json:"kind"`                  // Process classification
 	ScriptName string               `json:"script_name,omitempty"` // User-friendly name
 	Command    string               `json:"command"`               // The shell command being executed
@@ -95,6 +99,8 @@ type ringBuffer struct {
 	maxBytes int64                // Maximum total bytes to keep in memory
 	size     int64                // Current total bytes stored
 	chunks   []ProcessOutputChunk // FIFO queue of output chunks
+
+	lastStamp time.Time // Timestamp of the newest chunk
 }
 
 // newRingBuffer creates a ring buffer with the specified size limit.
@@ -107,9 +113,19 @@ func newRingBuffer(maxBytes int64) *ringBuffer {
 }
 
 // append adds a new output chunk, evicting oldest chunks if over the size limit.
-func (b *ringBuffer) append(chunk ProcessOutputChunk) {
+//
+// It stamps the chunk and returns it. Stamps strictly increase in buffer order, so a
+// client can compare a live chunk with the newest chunk of a snapshot to know whether
+// the snapshot contains it.
+func (b *ringBuffer) append(chunk ProcessOutputChunk) ProcessOutputChunk {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	chunk.Timestamp = time.Now().UTC()
+	if !chunk.Timestamp.After(b.lastStamp) {
+		chunk.Timestamp = b.lastStamp.Add(time.Nanosecond)
+	}
+	b.lastStamp = chunk.Timestamp
 
 	b.chunks = append(b.chunks, chunk)
 	b.size += int64(len(chunk.Data))
@@ -120,6 +136,7 @@ func (b *ringBuffer) append(chunk ProcessOutputChunk) {
 		b.size -= int64(len(removed.Data))
 		b.chunks = b.chunks[1:]
 	}
+	return chunk
 }
 
 // snapshot returns a copy of all buffered chunks at the current moment.
@@ -132,21 +149,26 @@ func (b *ringBuffer) snapshot() []ProcessOutputChunk {
 	return out
 }
 
+// processOutputDrainGrace bounds how long an exited process waits for output.
+const processOutputDrainGrace = 500 * time.Millisecond
+
 // commandProcess represents a single running background process and its state.
 type commandProcess struct {
-	info       ProcessInfo // Process metadata and current status
-	cmd        *exec.Cmd   // Underlying OS process (nil after completion)
-	stdin      io.WriteCloser
-	buffer     *ringBuffer   // Memory-bounded output storage
-	stopOnce   sync.Once     // Ensures stopSignal is only closed once
-	stopSignal chan struct{} // Signals output readers to exit before process termination
-	exited     chan struct{} // Closed when cmd.Wait observes direct process exit
-	done       chan struct{} // Closed after cmd.Wait returns and lifecycle cleanup finishes
-	pgid       int
-	lifecycle  processLifecycleHandle
-	waitErr    error
-	reapErr    error
-	mu         sync.Mutex // Protects info fields during updates
+	info          ProcessInfo // Process metadata and current status
+	cmd           *exec.Cmd   // Underlying OS process (nil after completion)
+	stdin         io.WriteCloser
+	buffer        *ringBuffer    // Memory-bounded output storage
+	stopOnce      sync.Once      // Ensures stopSignal is only closed once
+	stopSignal    chan struct{}  // Signals output readers to exit before process termination
+	exited        chan struct{}  // Closed when cmd.Wait observes direct process exit
+	done          chan struct{}  // Closed after cmd.Wait returns and lifecycle cleanup finishes
+	outputReaders sync.WaitGroup // Read loops whose buffered output must drain before retention
+	outputPipes   []io.Closer    // Pipes owned by outputReaders, closed when an escaped child holds them
+	pgid          int
+	lifecycle     processLifecycleHandle
+	waitErr       error
+	reapErr       error
+	mu            sync.Mutex // Protects info fields during updates
 }
 
 type workspaceStreamNotifier interface {
@@ -179,9 +201,14 @@ type ProcessRunner struct {
 	workspaceTracker   workspaceStreamNotifier // WebSocket stream coordinator (can be nil)
 	workspaceTrackerMu sync.RWMutex            // Protects workspaceTracker during tracker graph replacement
 	bufferMaxBytes     int64                   // Default output buffer size for new processes
+	stripEnvMu         sync.RWMutex
+	stripEnv           []string
 
 	mu               sync.RWMutex               // Protects processes map
 	processes        map[string]*commandProcess // Active processes by ID
+	instanceID       string
+	retained         map[string]ProcessInfo
+	retainedOrder    []string
 	admission        sync.RWMutex
 	stopping         bool
 	groupAliveFn     func(int) bool
@@ -206,6 +233,15 @@ func (r *ProcessRunner) BeginStop() {
 //   - log: Logger instance for process lifecycle events
 //   - bufferMaxBytes: Default output buffer size (typically 2MB). Individual processes
 //     can override via StartProcessRequest.BufferMaxBytes.
+//
+// SetStripEnv replaces the ambient environment keys removed from spawned
+// command subprocesses.
+func (r *ProcessRunner) SetStripEnv(keys []string) {
+	r.stripEnvMu.Lock()
+	r.stripEnv = append([]string(nil), keys...)
+	r.stripEnvMu.Unlock()
+}
+
 func NewProcessRunner(workspaceTracker *WorkspaceTracker, log *logger.Logger, bufferMaxBytes int64) *ProcessRunner {
 	var notifier workspaceStreamNotifier
 	if workspaceTracker != nil {
@@ -216,6 +252,7 @@ func NewProcessRunner(workspaceTracker *WorkspaceTracker, log *logger.Logger, bu
 		workspaceTracker: notifier,
 		bufferMaxBytes:   bufferMaxBytes,
 		processes:        make(map[string]*commandProcess),
+		retained:         make(map[string]ProcessInfo),
 	}
 }
 
@@ -281,19 +318,18 @@ func (r *ProcessRunner) Start(ctx context.Context, req StartProcessRequest) (*Pr
 	if req.WorkingDir != "" {
 		cmd.Dir = req.WorkingDir
 	}
-	cmd.Env = mergeEnv(req.Env)
+	r.stripEnvMu.RLock()
+	stripEnv := append([]string(nil), r.stripEnv...)
+	r.stripEnvMu.RUnlock()
+	cmd.Env = mergeEnvWithStrip(req.Env, stripEnv)
 	// Create new process group for clean shutdown (allows killing entire subprocess tree)
 	setManagedProcGroup(cmd)
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, stderr, childEnds, err := newCommandOutputPipes(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("failed to attach stdout: %w", err)
+		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdout.Close()
-		return nil, fmt.Errorf("failed to attach stderr: %w", err)
-	}
+	defer closePipedFiles(childEnds...)
 
 	bufferMaxBytes := req.BufferMaxBytes
 	if bufferMaxBytes <= 0 {
@@ -304,6 +340,8 @@ func (r *ProcessRunner) Start(ctx context.Context, req StartProcessRequest) (*Pr
 		info: ProcessInfo{
 			ID:         id,
 			SessionID:  req.SessionID,
+			InstanceID: r.instanceID,
+			LogRef:     processLogRef(id),
 			Kind:       req.Kind,
 			ScriptName: req.ScriptName,
 			Command:    req.Command,
@@ -366,6 +404,7 @@ func (r *ProcessRunner) startAndActivate(
 		close(proc.done)
 		return fmt.Errorf("failed to start process: %w", err)
 	}
+	taskmemory.PreferOOMKill(cmd.Process.Pid)
 	lifecycle, err := installProcessLifecycle(cmd)
 	if err != nil {
 		if proc.stdin != nil {
@@ -393,9 +432,13 @@ func (r *ProcessRunner) startAndActivate(
 	proc.mu.Unlock()
 	r.publishStatus(proc)
 	if consumeStdout {
+		proc.outputPipes = append(proc.outputPipes, stdout)
+		proc.outputReaders.Add(1)
 		go r.readOutput(proc, stdout, "stdout")
 	}
 	if consumeStderr {
+		proc.outputPipes = append(proc.outputPipes, stderr)
+		proc.outputReaders.Add(1)
 		go r.readOutput(proc, stderr, "stderr")
 	}
 	go r.wait(proc)
@@ -604,6 +647,7 @@ func (r *ProcessRunner) get(id string) (*commandProcess, bool) {
 }
 
 func (r *ProcessRunner) readOutput(proc *commandProcess, reader io.ReadCloser, stream string) {
+	defer proc.outputReaders.Done()
 	defer func() { _ = reader.Close() }()
 	buf := bufio.NewReader(reader)
 	for {
@@ -616,12 +660,10 @@ func (r *ProcessRunner) readOutput(proc *commandProcess, reader io.ReadCloser, s
 		data := make([]byte, 4096)
 		n, err := buf.Read(data)
 		if n > 0 {
-			chunk := ProcessOutputChunk{
-				Stream:    stream,
-				Data:      string(data[:n]),
-				Timestamp: time.Now().UTC(),
-			}
-			proc.buffer.append(chunk)
+			chunk := proc.buffer.append(ProcessOutputChunk{
+				Stream: stream,
+				Data:   string(data[:n]),
+			})
 			r.publishOutput(proc, chunk)
 		}
 		if err != nil {
@@ -631,6 +673,35 @@ func (r *ProcessRunner) readOutput(proc *commandProcess, reader io.ReadCloser, s
 			return
 		}
 	}
+}
+
+// awaitOutputReaders reports whether the read loops reached the end of their
+// pipes in time. A descendant that inherited a pipe can hold it open.
+func (p *commandProcess) awaitOutputReaders(grace time.Duration) bool {
+	drained := make(chan struct{})
+	go func() {
+		p.outputReaders.Wait()
+		close(drained)
+	}()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-drained:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// finishOutput drains the pipes after the process group is gone. Closing them
+// releases read loops that a descendant outside the group still holds open.
+func (p *commandProcess) finishOutput() {
+	if !p.awaitOutputReaders(processOutputDrainGrace) {
+		for _, pipe := range p.outputPipes {
+			_ = pipe.Close()
+		}
+	}
+	p.outputReaders.Wait()
 }
 
 // wait blocks until the process exits, then updates final status and cleans up.
@@ -663,6 +734,8 @@ func (r *ProcessRunner) wait(proc *commandProcess) {
 	if proc.exited != nil {
 		close(proc.exited)
 	}
+	// Observers read the output once they see a terminal status.
+	proc.awaitOutputReaders(processOutputDrainGrace)
 	exitCode := 0
 	status := types.ProcessStatusExited
 	if err != nil {
@@ -727,9 +800,12 @@ func (r *ProcessRunner) ensureProcessGroupReaped(ctx context.Context, proc *comm
 	proc.mu.Lock()
 	proc.reapErr = nil
 	proc.mu.Unlock()
+	proc.finishOutput()
+	snapshot := proc.snapshot(true)
 	r.mu.Lock()
 	if r.processes[proc.info.ID] == proc {
 		delete(r.processes, proc.info.ID)
+		r.retainLocked(snapshot)
 	}
 	r.mu.Unlock()
 	return nil
@@ -856,6 +932,7 @@ func mergeEnv(env map[string]string) []string {
 }
 
 func mergeEnvWithStrip(env map[string]string, stripEnv []string) []string {
+	env = subproc.WithoutAutolaunchSessionBus(env)
 	base := make(map[string]string, len(os.Environ())+len(env))
 
 	// Parse parent environment into map, filtering out npm config variables

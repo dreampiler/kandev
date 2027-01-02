@@ -1,3 +1,5 @@
+import type { Page } from "@playwright/test";
+import { verifyCachedTaskRefresh } from "../../helpers/cached-task-reopen";
 import { expect, test } from "../../fixtures/test-base";
 import {
   associateNavigationPR,
@@ -11,6 +13,16 @@ import {
 } from "../../helpers/task-navigation-efficiency";
 import { SessionPage } from "../../pages/session-page";
 import { waitForFiniteAnimations } from "../../helpers/animations";
+
+async function openMobileTaskPicker(page: Page) {
+  await page.getByTestId("mobile-task-picker-trigger").tap();
+  const context = page.getByTestId("mobile-task-context-drawer");
+  await expect(context).toBeVisible();
+  await context.getByTestId("mobile-context-switch-task").tap();
+  const picker = page.getByRole("dialog", { name: "Tasks", exact: true });
+  await expect(picker).toBeVisible();
+  return picker;
+}
 
 test.describe("mobile progressive task navigation", () => {
   test.afterEach(async ({ backend }, testInfo) => {
@@ -49,8 +61,7 @@ test.describe("mobile progressive task navigation", () => {
       await heldAgentRead.requestStarted;
 
       heldRead = await holdTaskEnrichmentRead(testPage, destination.session_id);
-      await testPage.getByTestId("mobile-task-picker-trigger").tap();
-      const taskSheet = testPage.getByRole("dialog", { name: "Tasks", exact: true });
+      const taskSheet = await openMobileTaskPicker(testPage);
       await taskSheet.getByTestId("sidebar-task-item").filter({ hasText: destination.title }).tap();
       await expect(taskSheet).not.toBeVisible();
       await expect(testPage).toHaveURL(new RegExp(`/t/${destination.id}(?:\\?|$)`));
@@ -121,8 +132,7 @@ test.describe("mobile progressive task navigation", () => {
       await session.waitForLoad();
       await session.waitForChatIdle();
 
-      await testPage.getByTestId("mobile-task-picker-trigger").tap();
-      const taskSheet = testPage.getByRole("dialog", { name: "Tasks", exact: true });
+      const taskSheet = await openMobileTaskPicker(testPage);
       await taskSheet.getByTestId("sidebar-task-item").filter({ hasText: destination.title }).tap();
       await expect(taskSheet).not.toBeVisible();
       await expect(testPage).toHaveURL(new RegExp(`/t/${destination.id}(?:\\?|$)`));
@@ -220,8 +230,7 @@ test.describe("mobile progressive task navigation", () => {
       await Promise.all(heldReads.map((read) => read.requestStarted));
 
       heldSession = await holdTaskEnrichmentRead(testPage, destination.session_id);
-      await testPage.getByTestId("mobile-task-picker-trigger").tap();
-      const taskSheet = testPage.getByRole("dialog", { name: "Tasks", exact: true });
+      const taskSheet = await openMobileTaskPicker(testPage);
       await taskSheet.getByTestId("sidebar-task-item").filter({ hasText: destination.title }).tap();
       await expect(taskSheet).not.toBeVisible();
       await expect(testPage).toHaveURL(new RegExp(`/t/${destination.id}(?:\\?|$)`));
@@ -253,5 +262,19 @@ test.describe("mobile progressive task navigation", () => {
         await apiClient.deleteTask(task.id).catch(() => undefined);
       }
     }
+  });
+
+  // @covers AC-UI-TASK-NAVIGATION-RESPONSIVENESS-001.19
+  test("keeps cached transcript refresh visible on return", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }) => {
+    test.setTimeout(120_000);
+    await verifyCachedTaskRefresh(testPage, apiClient, seedData, async (title) => {
+      const picker = await openMobileTaskPicker(testPage);
+      await picker.getByTestId("sidebar-task-item").filter({ hasText: title }).tap();
+      await expect(picker).not.toBeVisible();
+    });
   });
 });

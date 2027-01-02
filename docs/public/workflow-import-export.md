@@ -5,16 +5,16 @@ description: "Move Kanban workflows between workspaces with Kandev's portable YA
 
 # Workflow Import / Export
 
-Kandev's versioned portable format moves Kanban workflow definitions between workspaces or installations. It carries prompts, step behavior, portable agent-profile descriptors, WIP rules, supported events, and explicit task-completion policies. It deliberately omits database IDs and workspace ownership. Exports containing profile descriptors use version 3; versions 1 and 2 remain accepted.
+Kandev's versioned portable format moves Kanban workflow definitions between workspaces or installations. It carries prompts, step behavior, portable agent-profile descriptors, WIP rules, supported events, and task-completion policies. It deliberately omits database IDs and workspace ownership. Exports with profile configuration options use version 3; exports with completion conditions use version 4. Exports with initial-agent rules use version 5. Exports with early-stop policies use version 6. Kandev accepts versions 1 through 6.
 
-Use this for snapshots and one-time copies. Use [Workflow Sync](workflow-sync.md) when a GitHub repository should remain the source of truth.
+Use this for snapshots and one-time copies. Use [Workflow Sync](workflow-sync.md) when a GitHub repository should remain the source of truth. Saved prompts are not part of a workflow document; they move in their own `kandev_prompts` document. See [Import and export](prompt-sync.md#import-and-export).
 
 ## Quick path
 
 1. Export a regular Kanban workflow from **Settings > Workspaces > Workflows**.
 2. Copy the YAML or download it as `workflows.yaml`.
-3. Import it into the destination workspace.
-4. Review profile mapping and skipped names before using the workflow.
+3. Import it into the destination workspace. If a review screen opens, review the warnings and assign any missing profiles. Confirm if the review screen stays open.
+4. Check the result for created and skipped names.
 
 ## Use the UI
 
@@ -22,8 +22,8 @@ Open **Settings → Workspaces → select a workspace → Workflows**.
 
 - **Export All** opens a YAML dialog for the saved Kanban workflows visible on that settings page. Unsaved drafts and Office-style workflows are excluded. Choose **Copy** to put the text on the clipboard or **Download** to save `workflows.yaml`.
 - A workflow's **Export** button exports only that workflow. In the **Compact** view, select the workflow's row first to open its editor.
-- **Import** accepts a `.yml` or `.yaml` file, or pasted YAML. It previews the workflows that will be created and skipped. Exact direct step-profile matches are selected automatically; each unmatched direct step has a profile picker.
-- The browser import does not create workflows until every affected step has a valid profile selection. If no eligible profile exists, use **Retry** after creating or enabling a profile in **Settings > Agents**. Canceling the picker leaves the workspace unchanged.
+- **Import** accepts a `.yml` or `.yaml` file, or pasted YAML. Kandev selects exact direct step-profile matches automatically. If Kandev finds every required profile match and there are no warnings, the import completes after you select **Import**.
+- If a direct step needs a profile or the import has warnings, Kandev opens a review screen before creating workflows. Select a profile for each unmatched step. If no eligible profile exists, create or enable one in **Settings > Agents**, then select **Retry**. If all required profiles now match and no warnings remain, **Retry** creates the workflows immediately without further confirmation. Canceling the review leaves the workspace unchanged.
 - The result reports created and skipped workflow names.
 
 Export does not change the workflow. Import creates new workflows; it never overwrites a same-named workflow. Delete an unwanted imported workflow through the normal workflow settings flow.
@@ -37,13 +37,13 @@ Export does not change the workflow. Import creates new workflows; it never over
 
 All routes are on the Kandev backend under `/api/v1`.
 
-| Method | Route | Behavior |
-|--------|-------|----------|
-| `GET` | `/workflows/:id/export` | Export one workflow as `application/x-yaml`. |
-| `GET` | `/workspaces/:id/workflows/export` | Export all non-hidden workflows in the workspace. |
-| `GET` | `/workspaces/:id/workflows/export?ids=id1,id2` | Export only the listed workflow IDs. Whitespace and empty comma elements are ignored. |
-| `POST` | `/workspaces/:id/workflows/import/preview` | Validate a portable YAML request and return skipped names, eligible global profiles, and direct step-profile matches. It does not write. |
-| `POST` | `/workspaces/:id/workflows/import` | Parse a portable YAML request and return `{"created": [...], "skipped": [...]}`. |
+| Method | Route                                          | Behavior                                                                                                                                 |
+| ------ | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/workflows/:id/export`                        | Export one workflow as `application/x-yaml`.                                                                                             |
+| `GET`  | `/workspaces/:id/workflows/export`             | Export all non-hidden workflows in the workspace.                                                                                        |
+| `GET`  | `/workspaces/:id/workflows/export?ids=id1,id2` | Export only the listed workflow IDs. Whitespace and empty comma elements are ignored.                                                    |
+| `POST` | `/workspaces/:id/workflows/import/preview`     | Validate a portable YAML request and return skipped names, eligible global profiles, and direct step-profile matches. It does not write. |
+| `POST` | `/workspaces/:id/workflows/import`             | Parse a portable YAML request and return `{"created": [...], "skipped": [...]}`.                                                         |
 
 The workspace export route treats an absent `ids` parameter as “all”; `ids=` is an explicit empty selection and returns an envelope with no workflows. Such an envelope cannot be imported because validation requires at least one workflow. The UI supplies IDs for its Kanban-only selection. A direct “all” HTTP export can include workflow styles the portable converter cannot completely represent, so prefer the UI for user-managed Kanban workflows.
 
@@ -105,11 +105,11 @@ workflows:
     steps: []
 ```
 
-| Field | Type | Validation |
-|-------|------|------------|
-| `version` | integer | Must be `1`, `2`, or `3`. Profile descriptors with configuration options require `3`. |
-| `type` | string | Must be exactly `kandev_workflow`. |
-| `workflows` | list | Must contain at least one item. |
+| Field       | Type    | Validation                                                                                                                                                                                                         |
+| ----------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `version`   | integer | Must be `1`, `2`, `3`, `4`, `5`, or `6`. Initial-agent rules require `5`; early-stop policies require `6`. Profile descriptors with configuration options require at least `3`; completion conditions require `4`. |
+| `type`      | string  | Must be exactly `kandev_workflow`.                                                                                                                                                                                 |
+| `workflows` | list    | Must contain at least one item.                                                                                                                                                                                    |
 
 Unknown YAML fields are ignored by the current decoder. Do not use that as an extension mechanism: ignored data will disappear on the next export.
 
@@ -125,12 +125,12 @@ Unknown YAML fields are ignored by the current decoder. Do not use that as an ex
   steps: []
 ```
 
-| Field | Export behavior | Import behavior |
-|-------|-----------------|-----------------|
-| `name` | Always emitted. | Exact empty string is rejected. Existing target-workspace names and later occurrences of the same exact name in one document are skipped. |
-| `description` | Omitted when empty. | Stored as supplied. |
-| `agent_profile` | Omitted when no workflow profile resolves. | Exact value match; see [Profile matching](#profile-matching). |
-| `steps` | Always emitted, possibly empty. | Empty lists are currently accepted, although an empty workflow is not useful. |
+| Field           | Export behavior                            | Import behavior                                                                                                                           |
+| --------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`          | Always emitted.                            | Exact empty string is rejected. Existing target-workspace names and later occurrences of the same exact name in one document are skipped. |
+| `description`   | Omitted when empty.                        | Stored as supplied.                                                                                                                       |
+| `agent_profile` | Omitted when no workflow profile resolves. | Exact value match; see [Profile matching](#profile-matching).                                                                             |
+| `steps`         | Always emitted, possibly empty.            | Empty lists are currently accepted, although an empty workflow is not useful.                                                             |
 
 IDs, workspace ID, ordering among workflows, source/sync ownership, style, visibility, and timestamps do not round-trip.
 
@@ -167,56 +167,84 @@ IDs, workspace ID, ordering among workflows, source/sync ownership, style, visib
     # A source-step target uses: kind: step and step_position: 1
   disable_unclassified_fallback: true
   complete_task_on_enter: false
+  completion_conditions:
+    version: 1
+    state: ready
+    required_ci: true
+    resolved_threads: false
+    human_approval: false
+  early_stop:
+    max_continues: 5
+    then: user
 ```
 
-| Field | Type | Exact behavior |
-|-------|------|----------------|
-| `name` | string | Always exported; exact empty string is rejected. |
-| `position` | integer | Always exported and must be unique inside its workflow. It is an ordering key and reference anchor; built-ins use contiguous zero-based values, but validation does not require that. |
-| `color` | string | Always exported. Kandev normally stores a background utility class such as `bg-blue-500`; portable validation does not allow-list colors. |
-| `prompt` | string | Omitted when empty. `{{task_prompt}}` is the editor-supported task-description placeholder. |
-| `events` | object | Always exported, even when empty. Supported portable triggers are below. |
-| `is_start_step` | boolean | Always exported. Missing input decodes as `false`. The editor enforces one start step, but portable validation does not. During import, later `true` steps demote earlier ones. |
-| `show_in_command_panel` | boolean | Always exported. Missing input decodes as `false`. |
-| `allow_manual_move` | boolean | Always exported. Missing input decodes as `false`. |
-| `auto_archive_after_hours` | integer | Omitted when `0`; `0` disables auto-archive. The portable validator currently does not reject negative values, so use only `0` or a positive value. |
-| `agent_profile` | object | Omitted when unset; exact-match behavior is below. |
-| `profile_session_start_policy` | enum | `reuse` or `new`; controls whether this destination step reuses the newest eligible nonterminal session for its profile or always starts a fresh conversation. Missing or unknown values use `reuse`. |
-| `profile_session_end_policy` | enum | `complete` or `park`; controls whether this source step's session is closed or kept available when the workflow leaves it for a different profile. Missing or unknown values use `complete`. |
-| `session_target` | object | Optional explicit recipient. Use `{kind: initial}` for the task's launch conversation. Use `{kind: step, step_position: N}` for an earlier direct-profile step. Source-step references use positions so import can remap step IDs. |
-| `disable_unclassified_fallback` | boolean | Always exported in version 2. `true` vetoes the optional repeated-unclassified policy for this step's task session, even when its dynamic candidate policy is enabled. Missing input defaults to `false`; step create/update API requests accept this field, omitted updates preserve the saved value, and explicit `null` is invalid. |
-| `complete_task_on_enter` | boolean | Always exported in version 2. On the final workflow step, `true` marks the task `COMPLETED` when it enters that step. On non-final steps the value is retained but inactive. Version 1 derives the legacy name-based behavior only when this field is absent. |
-| `auto_advance_requires_signal` | boolean | Always exported. `true` makes `on_turn_complete` transitions wait for `step_complete_kandev`; missing input is `false`. |
-| `cancel_triggers_turn_complete` | boolean | Always exported. `true` lets an explicit user cancellation run the step's normal `on_turn_complete` actions after the cancelled turn settles; missing input is `false`. Pending clarification and non-user interruption/failure paths are not eligible. |
-| `wip_limit` | integer | Omitted when `0`. Must be non-negative; `0` is unlimited. |
-| `pull_from_step_position` | integer | Optional feeder reference using another step's `position`. It must exist, cannot point to itself, and cannot form a pull cycle. |
+| Field                           | Type             | Exact behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                          | string           | Always exported; exact empty string is rejected.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `position`                      | integer          | Always exported and must be unique inside its workflow. It is an ordering key and reference anchor; built-ins use contiguous zero-based values, but validation does not require that.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `color`                         | string           | Always exported. Kandev normally stores a background utility class such as `bg-blue-500`; portable validation does not allow-list colors.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `prompt`                        | string           | Omitted when empty. `{{task_prompt}}` is the editor-supported task-description placeholder.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `events`                        | object           | Always exported, even when empty. Supported portable triggers are below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `is_start_step`                 | boolean          | Always exported. Missing input decodes as `false`. The editor enforces one start step, but portable validation does not. During import, later `true` steps demote earlier ones.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `show_in_command_panel`         | boolean          | Always exported. Missing input decodes as `false`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `allow_manual_move`             | boolean          | Always exported. Missing input decodes as `false`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `auto_archive_after_hours`      | integer          | Omitted when `0`; `0` disables auto-archive. The portable validator currently does not reject negative values, so use only `0` or a positive value.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `agent_profile`                 | object           | Omitted when unset; exact-match behavior is below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `stage_type`                    | enum             | Optional. Use `work`, `review`, `approval`, `custom`, or `hold`. Import preserves the value and defaults to `custom` if you omit it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `profile_session_start_policy`  | enum             | `reuse` or `new`; controls whether this destination step reuses the newest eligible nonterminal session for its profile or always starts a fresh conversation. Missing or unknown values use `reuse`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `profile_session_end_policy`    | enum             | `complete` or `park`; controls whether this source step's session is closed or kept available when the workflow leaves it for a different profile. Missing or unknown values use `complete`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `session_target`                | object           | Optional explicit recipient. Use `{kind: initial}` for the task's launch conversation. Use `{kind: step, step_position: N}` to continue the conversation of an earlier step. Source-step references use positions so import can remap step IDs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `disable_unclassified_fallback` | boolean          | Always exported in version 2. `true` vetoes the optional repeated-unclassified policy for this step's task session, even when its dynamic candidate policy is enabled. Missing input defaults to `false`; step create/update API requests accept this field, omitted updates preserve the saved value, and explicit `null` is invalid.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `complete_task_on_enter`        | boolean          | Always exported in version 2. On the final workflow step, `true` marks the task `COMPLETED` when it enters that step. On non-final steps the value is retained but inactive. Version 1 derives the legacy name-based behavior only when this field is absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `completion_conditions`         | object or `null` | Optional in version 4. `null` or omission means no provider gate. The object requires `version: 1`, `state: open`, `draft`, or `ready`, and independent boolean values for `required_ci`, `resolved_threads`, and `human_approval`. It applies only to a step that moves on turn completion, has no other automatic move trigger, and does not complete the task on entry. `state` selects the required pull-request state; the booleans require all current required checks to pass, all review threads to be resolved, or an eligible human approval of the current head. These predicates are currently supported for GitHub pull requests. An unsupported provider, denied access, or incomplete evidence keeps the automatic move from proceeding and reports a recovery action; a person can still move the task manually. This is separate from `auto_advance_requires_signal` and `complete_task_on_enter`. |
+| `early_stop`                    | object or `null` | Optional in version 6. `null` or omission disables the policy. `max_continues` must be an integer from 1 through 20; `then` is `user` or `initial_agent`. The policy applies only when `auto_advance_requires_signal` is `true` and the step has an `on_turn_complete` move. When the step agent ends a turn without its completion signal, Kandev asks it to continue up to the configured count, then asks the selected recipient to review the work and give the next instruction.                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `auto_advance_requires_signal`  | boolean          | Always exported. `true` makes `on_turn_complete` transitions wait for `step_complete_kandev`; missing input is `false`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `cancel_triggers_turn_complete` | boolean          | Always exported. `true` lets an explicit user cancellation run the step's normal `on_turn_complete` actions after the cancelled turn settles; missing input is `false`. Pending clarification and non-user interruption/failure paths are not eligible.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `wip_limit`                     | integer          | Omitted when `0`. Must be non-negative; `0` is unlimited.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `pull_from_step_position`       | integer          | Optional feeder reference using another step's `position`. It must exist, cannot point to itself, and cannot form a pull cycle.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+
+Version 5 stores each `select_agent_profile` entry in `on_enter` with a
+`config.rules` list. Each rule pairs an `initial_agent_name` with a portable
+`agent_profile` descriptor. Import omits unmatched rules and names the
+affected steps and initial agents. Repository sync requires a unique match
+or a valid existing binding for every rule.
 
 Version 1 is the legacy format. It remains valid for workflows without an
 explicit session target. Version 2 adds `session_target` and explicit
 completion booleans. An initial target has only `kind: initial`. A source-step
 target has `kind: step` and an earlier `step_position`. The source step must
-select a profile directly and must not target another session.
+not target another session.
 Version 3 retains those rules and adds profile configuration options. Older
 Kandev versions reject version 3 instead of ignoring the new options.
+
+Version 4 retains the version 3 rules and adds `completion_conditions` for
+workflow steps. Older Kandev versions reject version 4 instead of ignoring the
+completion policy. Keep the condition object intact when copying the document.
+
+Version 6 retains the earlier rules and adds the optional `early_stop` policy.
+Older Kandev versions reject version 6 instead of ignoring that policy. The
+policy is available only on signal-gated steps with an automatic completion
+move. Its default is 5 continuations followed by a request to the user when
+enabled in the editor.
 
 If a source step is missing, later than its target, or invalid after a sync
 edit, import and sync report a validation error. Kandev does not silently pick
 another conversation.
 
-`stage_type`, Office participants, recorded decisions, task data, and step history are not portable. Imported steps receive new UUIDs and the default internal stage type.
+Office participants, recorded decisions, task data, and step history stay in the source workspace. Imported steps receive new UUIDs.
 
 ## Portable events
 
 An event contains an ordered list of actions. Each action has a `type` and an optional `config` map.
 
-| Trigger | Runtime meaning | Recognized action types |
-|---------|-----------------|-------------------------|
-| `on_enter` | Step-entry processing. | `enable_plan_mode`, `auto_start_agent`, `reset_agent_context`, `set_session_mode`, `clear_decisions`, `queue_run`, `queue_run_for_each_participant` |
-| `on_turn_start` | A user sends a message. | `move_to_next`, `move_to_previous`, `move_to_step` |
-| `on_turn_complete` | An agent turn completes. | `move_to_next`, `move_to_previous`, `move_to_step`, `disable_plan_mode` |
-| `on_exit` | A task leaves the step. | `disable_plan_mode` |
-| `on_comment`, `on_blocker_resolved`, `on_children_completed`, `on_approval_resolved`, `on_heartbeat`, `on_budget_alert`, `on_agent_error` | Office/Phase-2 lifecycle events: a comment is added, a blocker is resolved, every counted direct child is completed successfully, an approval is decided, a periodic heartbeat ticks, a budget threshold is crossed, or the agent errors. | `move_to_next`, `move_to_previous`, `move_to_step`, `auto_start_agent`, `queue_run`, `clear_decisions`, `queue_run_for_each_participant` |
-| `on_pr_merged`, `on_pr_closed` | PR lifecycle events: every GitHub pull request linked to the task is merged, or a linked pull request is closed without merging. They run without an agent turn. | Same as the Office/Phase-2 events. |
+| Trigger                                                                                                                                   | Runtime meaning                                                                                                                                                                                                                           | Recognized action types                                                                                                                             |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `on_enter`                                                                                                                                | Step-entry processing.                                                                                                                                                                                                                    | `enable_plan_mode`, `auto_start_agent`, `reset_agent_context`, `set_session_mode`, `clear_decisions`, `queue_run`, `queue_run_for_each_participant` |
+| `on_turn_start`                                                                                                                           | A user sends a message.                                                                                                                                                                                                                   | `move_to_next`, `move_to_previous`, `move_to_step`                                                                                                  |
+| `on_turn_complete`                                                                                                                        | An agent turn completes.                                                                                                                                                                                                                  | `move_to_next`, `move_to_previous`, `move_to_step`, `disable_plan_mode`                                                                             |
+| `on_exit`                                                                                                                                 | A task leaves the step.                                                                                                                                                                                                                   | `disable_plan_mode`                                                                                                                                 |
+| `on_comment`, `on_blocker_resolved`, `on_children_completed`, `on_approval_resolved`, `on_heartbeat`, `on_budget_alert`, `on_agent_error` | Office/Phase-2 lifecycle events: a comment is added, a blocker is resolved, every counted direct child is completed successfully, an approval is decided, a periodic heartbeat ticks, a budget threshold is crossed, or the agent errors. | `move_to_next`, `move_to_previous`, `move_to_step`, `auto_start_agent`, `queue_run`, `clear_decisions`, `queue_run_for_each_participant`            |
+| `on_pr_merged`, `on_pr_closed`                                                                                                            | PR lifecycle events: every GitHub pull request and GitLab merge request linked to the task is merged, or a linked one is closed without merging. They run without an agent turn.                                                          | Same as the Office/Phase-2 events.                                                                                                                  |
 
 `on_children_completed` runs only when a parent has at least one counted direct child and every counted child is `COMPLETED`. A `FAILED` or `CANCELLED` child blocks the event. Archived and ephemeral children, and grandchildren, are not counted. This rule applies to existing and imported workflows; workflows that previously advanced after failure or cancellation now wait for successful completion. No additional portable field is required.
 
@@ -238,7 +266,7 @@ Portable validation is deliberately narrow. Beyond `set_session_mode` and positi
 
 The seven Office/Phase-2 triggers and the two PR triggers listed in the table above round-trip through export and import: their actions, including `move_to_step`, are carried the same way as the four Kanban-era triggers. A Phase-2 `move_to_step` uses `config.step_position` and is validated against the workflow's step positions identically to `on_turn_start`/`on_turn_complete`. `queue_run_for_each_participant`'s `config.skip_decided` (boolean) excludes any seat that already recorded a decision at the step from that fan-out: the shipped office-default template sets it on `review`/`approval`'s `on_comment` so a gate comment only wakes undecided reviewers/approvers.
 
-What still doesn't round-trip is Office step *metadata* that has no portable representation: `stage_type`, step participants (reviewers/approvers), recorded decisions, task data, and step history (see [Step fields](#step-fields)). The Workflows settings UI filters Office-style workflows from its list and Export All selection because of that metadata gap, not because their trigger events are dropped. Manage participant and decision state through the Office product surface; portable Kanban import/export only carries step behavior, not Office workflow state.
+The Workflows settings page shows and exports Kanban workflows. Manage Office participants and decisions from the Office workspace. See [Step fields](#step-fields) for the limits of the portable format.
 
 </details>
 
@@ -254,23 +282,35 @@ Profile IDs are installation-specific, so the portable descriptor stores values:
 ```yaml
 agent_profile:
   agent_name: Claude Code
+  profile_name: Optional Profile Name
   model: optional-model-id
   mode: optional-mode-id
   config_options:
     reasoning_effort: low
 ```
 
-`agent_name` is the agent display name, not an internal ID. Kandev searches for
-a profile whose display name, model, mode, and, in version 3, configuration
-options all match exactly. Empty optional values participate in the match.
-Use `config_options: {}` for a profile with no configured options. Versions 1
-and 2 do not constrain options, so several local profiles may match.
-Option values are included in the exported file; review them before sharing it.
+`agent_name` is the agent display name, not an internal ID. `profile_name` is
+the local profile name; it is optional and, when present, must match exactly
+and case-sensitively. Kandev searches for a profile whose display name, profile
+name when specified, model, mode, and, in version 3, configuration options all
+match exactly. Empty optional values participate in the match. Use
+`config_options: {}` for a profile with no configured options. Versions 1 and 2
+do not constrain options, so several local profiles may match.
+
+`profile_name` distinguishes profiles that share the same agent, model, mode,
+and options, such as multiple Dynamic agent profiles. Export includes it
+whenever the source profile has a name. Omit it to keep a file name-agnostic;
+files without `profile_name`, including versions 1 and 2, keep the older
+behavior and match on the remaining fields. A whitespace-only `profile_name` is
+invalid. Option values and profile names are included in the exported file;
+review them before sharing it.
 
 In the browser import flow, the preview lists enabled global profiles from the
 destination workspace. An exact direct step-profile match is selected
 automatically. Each unmatched direct step must be assigned an eligible profile
-before the import can continue. The final request includes the selected profile
+before the import can continue. When a descriptor specifies `profile_name`, the
+review row shows it alongside the requested agent, model, and mode. The final
+request includes the selected profile
 ID and its preview revision, so Kandev detects a profile that was removed,
 disabled, or changed while the picker was open. A conflict returns `409` with
 `code: workflow_import_profiles_required`; choose a replacement and submit
@@ -286,7 +326,10 @@ ambiguous profile and leaves the affected workflow unchanged; see
 
 For raw imports, no exact match leaves the workflow or step profile unset.
 Before moving a file between installs, compare the destination's agent display
-names, model and mode identifiers, and options.
+names, profile names, model and mode identifiers, and options. To import a file
+whose `profile_name` does not exist locally, rename or create the local profile,
+edit the descriptor's `profile_name`, or remove `profile_name` to match on the
+remaining fields.
 
 ## Import reconciliation and failure behavior
 
@@ -386,14 +429,14 @@ After import, assign a workflow default or affected step agent profile if the de
 
 ## Troubleshooting
 
-- **`unsupported export version/type`:** use `type: kandev_workflow` and a supported version. Profile options require version 3, which older Kandev versions cannot read.
+- **`unsupported export version/type`:** use `type: kandev_workflow` and a supported version. Profile options require version 3, completion conditions require version 4, and early-stop policies require version 6; older Kandev versions cannot read those formats.
 - **Duplicate step position:** give every step in that workflow a unique integer and update every position reference.
 - **Missing `step_position`:** portable `move_to_step` never accepts a database or template `step_id`.
 - **Pull reference error:** ensure the target position exists, is not the same step, and does not participate in a cycle.
 - **Workflow skipped:** rename either the destination workflow or the imported workflow; import is create-or-skip, not update.
 - **Profile missing after import:** match display name, model, and mode exactly, or select a profile in settings afterward.
-- **Event vanished:** all eleven triggers round-trip; only Office step metadata (`stage_type`, participants, decisions, task data, step history) does not.
-- **Large import reports strange YAML:** keep the request below 1 MiB; the route truncates at that boundary.
+- **Event vanished:** check that the trigger appears in [Portable events](#portable-events). Those triggers round-trip through export and import.
+- **Import returns HTTP `413`:** reduce the full request body to 1 MiB or less. The browser's final request includes the YAML text and profile bindings in JSON.
 - **Import failed after creating something:** creation is not an all-or-nothing transaction; remove partial results and retry a corrected file.
 
 Related pages: [Workflows](workflow-tips.md), [Workflow Sync](workflow-sync.md), and [WebSocket API](websocket-api.md) for the separate live-message protocol.

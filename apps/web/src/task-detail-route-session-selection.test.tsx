@@ -1,13 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactElement } from "react";
+import type { ComponentProps, ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskDetailRoute } from "./task-detail-route";
 import { StateProvider } from "@/components/state-provider";
 import type { FetchedSessionData } from "@/lib/ssr/session-page-state";
 import { taskId, workspaceId, workflowId } from "@/lib/types/ids";
 import type { Task, TaskSession } from "@/lib/types/http";
+import { setStoredLastSession } from "@/lib/local-storage";
 import type { AppState } from "@/lib/state/store";
-import type { TaskSessionHydrationEpoch } from "@/lib/state/slices/session/types";
 import type { TaskNavigationIdentity } from "@/lib/state/task-navigation-reads";
 
 const mocks = vi.hoisted(() => ({
@@ -33,38 +33,24 @@ const READ_CURSOR_ATTRIBUTE = "data-read-cursor";
 const TASK_ONE_ID = "task-1";
 const TASK_TWO_ID = "task-2";
 
-vi.mock("@/components/state-hydrator", async () => {
-  const { useLayoutEffect, useRef } = await import("react");
-  const { useAppStoreApi } = await import("@/components/state-provider");
+vi.mock("@/components/state-hydrator", async (original) => {
+  const { StateHydrator: RealHydrator } =
+    await original<typeof import("@/components/state-hydrator")>();
   return {
-    StateHydrator: ({
-      initialState,
-      sessionId,
-      taskSessionHydrationEpochsAtRequestStart,
-      onHydrated,
-    }: {
-      initialState: Partial<AppState>;
-      sessionId?: string;
-      taskSessionHydrationEpochsAtRequestStart?: Readonly<
-        Record<string, TaskSessionHydrationEpoch>
-      >;
-      onHydrated?: () => void;
-    }) => {
-      const store = useAppStoreApi();
-      const onHydratedRef = useRef(onHydrated);
-      onHydratedRef.current = onHydrated;
-      useLayoutEffect(() => {
-        if (Object.keys(initialState).length) {
-          store.getState().hydrate(initialState, {
-            forceMergeSessionId: sessionId,
-            taskSessionHydrationEpochsAtRequestStart,
-          });
-        }
-        const markHydrated = () => onHydratedRef.current?.();
-        mocks.onHydrated = markHydrated;
-        if (!mocks.deferRouteHydration) markHydrated();
-      }, [initialState, sessionId, store, taskSessionHydrationEpochsAtRequestStart]);
-      return <div data-testid={STATE_HYDRATOR_TEST_ID} data-force-session-id={sessionId ?? ""} />;
+    StateHydrator: (props: ComponentProps<typeof RealHydrator>) => {
+      const markHydrated = () => props.onHydrated?.();
+      mocks.onHydrated = markHydrated;
+      return (
+        <>
+          <RealHydrator
+            {...props}
+            onHydrated={() => {
+              if (!mocks.deferRouteHydration) markHydrated();
+            }}
+          />
+          <div data-testid={STATE_HYDRATOR_TEST_ID} data-force-session-id={props.sessionId ?? ""} />
+        </>
+      );
     },
   };
 });
@@ -373,5 +359,64 @@ describe("TaskDetailRoute session selection", () => {
         store: expect.anything(),
       });
     });
+  });
+});
+
+/** @covers AC-UI-TASK-AGENT-TAB-RECONCILIATION-003.1, AC-UI-TASK-AGENT-TAB-RECONCILIATION-003.3 */
+describe("TaskDetailRoute last focused session", () => {
+  const secondary = makeTaskSession("message-1", "secondary", TASK_TWO_ID);
+
+  function identityWithSecondary(): TaskNavigationIdentity {
+    const identity = makeNavigationIdentity(TASK_TWO_ID);
+    identity.allSessionsResponse.sessions = [
+      { ...identity.allSessionsResponse.sessions![0], is_primary: true },
+      secondary,
+    ];
+    return identity;
+  }
+
+  async function openedSession(sessionId?: string) {
+    renderTaskRoute(<TaskDetailRoute taskId={TASK_TWO_ID} sessionId={sessionId} />);
+    await waitFor(() => expect(mocks.fetchTaskNavigationEnrichment).toHaveBeenCalled());
+    return mocks.fetchTaskNavigationEnrichment.mock.calls[0][1];
+  }
+
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    setStoredLastSession(TASK_TWO_ID, "secondary");
+  });
+
+  it("opens the stored session when the route names none", async () => {
+    mocks.readTaskNavigationIdentity.mockResolvedValue(identityWithSecondary());
+    expect(await openedSession()).toBe("secondary");
+  });
+
+  it("keeps an explicit route session ahead of the stored one", async () => {
+    mocks.readTaskNavigationIdentity.mockResolvedValue(identityWithSecondary());
+    expect(await openedSession("session-2")).toBe("session-2");
+  });
+
+  it("ignores a stored session that the task does not list", async () => {
+    mocks.readTaskNavigationIdentity.mockResolvedValue(makeNavigationIdentity(TASK_TWO_ID));
+    expect(await openedSession()).toBe("session-2");
+  });
+
+  it("does not let a primary boot payload hide the stored session", async () => {
+    mocks.readTaskNavigationIdentity.mockResolvedValue(identityWithSecondary());
+    renderTaskRoute(
+      <TaskDetailRoute taskId={TASK_TWO_ID} initialData={makeFetchedData(TASK_TWO_ID)} />,
+    );
+    await waitFor(() => expect(mocks.fetchTaskNavigationEnrichment).toHaveBeenCalled());
+    expect(mocks.fetchTaskNavigationEnrichment.mock.calls[0][1]).toBe("secondary");
+  });
+
+  it("does not trust the stored session while the list is unavailable", async () => {
+    const identity = makeNavigationIdentity(TASK_TWO_ID, false);
+    mocks.readTaskNavigationIdentity.mockResolvedValue({
+      ...identity,
+      task: { ...identity.task, primary_session_id: "session-2" },
+      sessionListUnavailable: true,
+    });
+    expect(await openedSession()).toBe("session-2");
   });
 });

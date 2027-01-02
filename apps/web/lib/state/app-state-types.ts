@@ -1,3 +1,5 @@
+import type { PRAttentionBootSeed } from "@/lib/types/pr-attention";
+import type { PRAttentionSliceState } from "./slices/pr-attention/types";
 /* eslint-disable max-lines -- AppState keeps the explicit cross-slice store contract in one type. */
 import type { ActiveTurnWindowObservation } from "./slices/session/types";
 import type { HydrationOptions } from "./hydration/hydrator";
@@ -22,6 +24,12 @@ import type { SystemHealthResponse } from "@/lib/types/health";
 import type { AgentRuntimeAvailability } from "@/lib/types/agent-runtime";
 import type { AgentProfileRecentUseContext } from "@/lib/types/http-agent-profile-recent-use";
 import type { SSHReachabilityRecord } from "@/lib/types/http-ssh";
+import type {
+  TurnProcessGroupListResponse,
+  WorkloadOutputChunk,
+  WorkloadRunObservation,
+} from "@/lib/types/background-work";
+import type { SubagentRun } from "@/lib/types/subagent-run";
 import type { UISliceActions as UIA } from "./slices/ui/types";
 import type * as SettingsSliceTypes from "./slices/settings/types";
 import type * as UISliceTypes from "./slices/ui/types";
@@ -40,14 +48,14 @@ import {
   defaultLinearState,
   defaultOfficeState,
   defaultFeaturesState,
+  defaultEnvironmentSetupState,
   defaultAuthState,
   defaultAutomationsState,
   defaultCoordinatorsState,
   defaultSystemState,
   defaultPluginsState,
   defaultReviewState,
-  defaultNeedsYouInboxState,
-  defaultFailedInboxState,
+  defaultInboxState,
   defaultPreviewFeedbackState,
   defaultInboxHistoryState,
 } from "./slices";
@@ -77,11 +85,14 @@ import type {
   PreviewDevicePreset,
   ConnectionState,
   KanbanSlice,
-  NeedsYouInboxBootSeed,
 } from "./slices";
+import type { InboxBootSeed } from "@/lib/types/inbox";
 import type { TaskOverviewSlice } from "./slices/task-overview-types";
+import type { AgentSubscriptionsSlice } from "./slices/agent-subscriptions/agent-subscriptions-slice";
 import type { AppStateExtraActions } from "./app-state-extra-actions";
 import type { TurnChangeSetSummary } from "@/lib/types/turn-changes";
+import type { AgentProjectsSlice } from "./slices/agent-projects/types";
+import type { EnvironmentSetupSlice } from "./slices/environment-setup/types";
 import type { GitStatusRefreshState } from "./slices/session-runtime/types";
 import type {
   ConfigurationFeedbackActions,
@@ -94,6 +105,7 @@ import type {
   SessionModelEntry,
   ConfigOptionEntry,
   PromptUsageEntry,
+  ProcessOutputEntry,
   SessionPollMode,
   TodoEntry,
   UserShellInfo,
@@ -109,6 +121,7 @@ import type {
 export type AppState = KanbanSlice & {
   // Workspace slice
   workspaces: (typeof defaultWorkspaceState)["workspaces"];
+  workspaceRunningTaskCounts: (typeof defaultWorkspaceState)["workspaceRunningTaskCounts"];
   repositories: (typeof defaultWorkspaceState)["repositories"];
   repositorySets: (typeof defaultWorkspaceState)["repositorySets"];
   repositoryBranchPolicies: (typeof defaultWorkspaceState)["repositoryBranchPolicies"];
@@ -134,6 +147,7 @@ export type AppState = KanbanSlice & {
   sleepInhibition: (typeof defaultSettingsState)["sleepInhibition"];
   userSettings: (typeof defaultSettingsState)["userSettings"];
   agentProfileRecentUse: (typeof defaultSettingsState)["agentProfileRecentUse"];
+  repositoryRecentUse: (typeof defaultSettingsState)["repositoryRecentUse"];
   sshReachability: (typeof defaultSettingsState)["sshReachability"];
 
   // Session slice
@@ -178,7 +192,9 @@ export type AppState = KanbanSlice & {
   sessionPollMode: (typeof defaultSessionRuntimeState)["sessionPollMode"];
   embeddedVscodeSupport: (typeof defaultSessionRuntimeState)["embeddedVscodeSupport"];
   workspaceRootFiles: (typeof defaultSessionRuntimeState)["workspaceRootFiles"];
+  workspaceIgnoredFiles: (typeof defaultSessionRuntimeState)["workspaceIgnoredFiles"];
   backgroundWork: (typeof defaultSessionRuntimeState)["backgroundWork"];
+  subagents: (typeof defaultSessionRuntimeState)["subagents"];
 
   // GitHub slice
   githubStatus: (typeof defaultGitHubState)["githubStatus"];
@@ -211,6 +227,9 @@ export type AppState = KanbanSlice & {
   // Office slice
   office: (typeof defaultOfficeState)["office"];
 
+  // Environment setup slice
+  environmentSetup: (typeof defaultEnvironmentSetupState)["environmentSetup"];
+
   // Feature flags slice
   features: (typeof defaultFeaturesState)["features"];
 
@@ -232,17 +251,17 @@ export type AppState = KanbanSlice & {
 
   // Plugins slice (actions merged via PluginsSliceActions intersection on AppState)
   plugins: (typeof defaultPluginsState)["plugins"];
+  themeInventory: (typeof defaultPluginsState)["themeInventory"];
+  themeInventoryStatus: (typeof defaultPluginsState)["themeInventoryStatus"];
+  themeDefinitions: (typeof defaultPluginsState)["themeDefinitions"];
+  themeError: string | null;
 
   // Review slice (actions merged via ReviewSliceActions intersection on AppState)
   taskReview: (typeof defaultReviewState)["taskReview"];
 
-  // Needs-you Inbox slice (actions merged via NeedsYouInboxSliceActions
-  // intersection on AppState)
-  needsYouInbox: (typeof defaultNeedsYouInboxState)["needsYouInbox"];
-
-  // Failed Inbox slice (actions merged via FailedInboxSliceActions
-  // intersection on AppState)
-  failedInbox: (typeof defaultFailedInboxState)["failedInbox"];
+  // Unified Inbox slice (actions merged via InboxSliceActions intersection).
+  inbox: (typeof defaultInboxState)["inbox"];
+  prAttention: PRAttentionSliceState["prAttention"];
 
   // Task-owned pending feedback captured from rendered previews.
   previewFeedback: (typeof defaultPreviewFeedbackState)["previewFeedback"];
@@ -258,6 +277,7 @@ export type AppState = KanbanSlice & {
   connection: (typeof defaultUIState)["connection"];
   mobileKanban: (typeof defaultUIState)["mobileKanban"];
   mobileSession: (typeof defaultUIState)["mobileSession"];
+  tabletSession: (typeof defaultUIState)["tabletSession"];
   chatInput: (typeof defaultUIState)["chatInput"];
   transcriptAutoScroll: (typeof defaultUIState)["transcriptAutoScroll"];
   reviewPRSelection: (typeof defaultUIState)["reviewPRSelection"];
@@ -283,11 +303,24 @@ export type AppState = KanbanSlice & {
   chatMotion: (typeof defaultUIState)["chatMotion"];
   acknowledgedAgentErrors: (typeof defaultUIState)["acknowledgedAgentErrors"];
   dismissedAgentErrors: (typeof defaultUIState)["dismissedAgentErrors"];
+  environmentApplyPending: (typeof defaultUIState)["environmentApplyPending"];
+  environmentFreshnessBySession: (typeof defaultUIState)["environmentFreshnessBySession"];
 
   // Actions from all slices
   hydrate: (state: HydrationState, options?: HydrationOptions) => void;
   setActiveWorkspace: (workspaceId: string | null) => void;
   setWorkspaces: (workspaces: WorkspaceState["items"]) => void;
+  applyWorkspaceRunningTaskCounts: (
+    rows: import("@/lib/types/workspace-running-counts").WorkspaceRunningTaskCountRow[],
+    expected: import("@/lib/state/slices/workspace/workspace-running-counts").WorkspaceRunningTaskCountsRequest,
+  ) => boolean;
+  invalidateWorkspaceRunningTaskCounts: (workspaceId?: string) => void;
+  markWorkspaceRunningTaskCountsUnavailable: (
+    expected: import("@/lib/state/slices/workspace/workspace-running-counts").WorkspaceRunningTaskCountsRequest,
+  ) => boolean;
+  resetWorkspaceRunningTaskCounts: () => void;
+  adjustWorkspacePickerSurfaceCount: (delta: 1 | -1) => void;
+  adjustWorkspaceOverviewSurfaceCount: (delta: 1 | -1) => void;
   setExecutors: (executors: ExecutorsState["items"]) => void;
   setSettingsAgents: (agents: SettingsAgentsState["items"]) => void;
   setAgentDiscovery: (agents: AgentDiscoveryState["items"]) => void;
@@ -355,10 +388,14 @@ export type AppState = KanbanSlice & {
   addSecret: (item: import("@/lib/types/http-secrets").SecretListItem) => void;
   updateSecret: (item: import("@/lib/types/http-secrets").SecretListItem) => void;
   removeSecret: (id: string) => void;
-  setSpritesStatus: (status: import("@/lib/types/http-sprites").SpritesStatus) => void;
-  setSpritesInstances: (instances: import("@/lib/types/http-sprites").SpritesInstance[]) => void;
-  setSpritesLoading: (loading: boolean) => void;
-  removeSpritesInstance: (name: string) => void;
+  setSpritesStatus: SettingsSliceTypes.SettingsSliceActions["setSpritesStatus"];
+  setSpritesInstances: SettingsSliceTypes.SettingsSliceActions["setSpritesInstances"];
+  setSpritesLoading: SettingsSliceTypes.SettingsSliceActions["setSpritesLoading"];
+  setSpritesSecretId: SettingsSliceTypes.SettingsSliceActions["setSpritesSecretId"];
+  beginSpritesLoad: SettingsSliceTypes.SettingsSliceActions["beginSpritesLoad"];
+  setSpritesSnapshot: SettingsSliceTypes.SettingsSliceActions["setSpritesSnapshot"];
+  setSpritesLoadFailed: SettingsSliceTypes.SettingsSliceActions["setSpritesLoadFailed"];
+  removeSpritesInstance: SettingsSliceTypes.SettingsSliceActions["removeSpritesInstance"];
   setNotificationProviders: (state: NotificationProvidersUpdate) => void;
   setAppriseAvailable: (available: boolean) => void;
   setNotificationProvidersLoading: (loading: boolean) => void;
@@ -371,6 +408,8 @@ export type AppState = KanbanSlice & {
     context: AgentProfileRecentUseContext,
     record: AgentProfileRecentUseRecord,
   ) => void;
+  setRepositoryRecentUse: SettingsSliceTypes.SettingsSliceActions["setRepositoryRecentUse"];
+  applyRepositoryRecentUse: SettingsSliceTypes.SettingsSliceActions["applyRepositoryRecentUse"];
   setTerminalOutput: (terminalId: string, data: string) => void;
   appendShellOutput: (sessionId: string, data: string) => void;
   setShellStatus: (
@@ -378,8 +417,18 @@ export type AppState = KanbanSlice & {
     status: { available: boolean; running?: boolean; shell?: string; cwd?: string },
   ) => void;
   clearShellOutput: (sessionId: string) => void;
-  appendProcessOutput: (processId: string, data: string) => void;
+  appendProcessOutput: (processId: string, data: string, timestamp?: string) => void;
+  beginProcessOutputLoad: (processId: string) => void;
+  /** Applies a loaded snapshot, or stops waiting for one when it is null. */
+  finishProcessOutputLoad: (
+    processId: string,
+    snapshot: { header: string; chunks: ProcessOutputEntry[] } | null,
+  ) => void;
   setWorkspaceRootFiles: import("./slices/session-runtime/types").SessionRuntimeSliceActions["setWorkspaceRootFiles"];
+  setWorkspaceIgnoredFiles: (
+    environmentId: string,
+    listing: import("@/lib/types/workspace-files").WorkspaceIgnoredListing,
+  ) => void;
   upsertProcessStatus: (status: ProcessStatusEntry) => void;
   clearProcessOutput: (processId: string) => void;
   setActiveProcess: (sessionId: string, processId: string) => void;
@@ -403,7 +452,11 @@ export type AppState = KanbanSlice & {
   setMobileKanbanMenuOpen: (open: boolean) => void;
   setMobileKanbanSearchOpen: (open: boolean) => void;
   setMobileKanbanFocusedWorkflow: (workflowId: string | null) => void;
+  setMobileKanbanFollowedTask: (
+    followedTask: import("./slices/ui/types").MobileKanbanFollowedTask | null,
+  ) => void;
   setMobileSessionPanel: (sessionId: string, panel: UISliceTypes.MobileSessionPanel) => void;
+  setTabletSessionTab: UIA["setTabletSessionTab"];
   setMobileSessionReview: (sessionId: string, mrKey: string | null) => void;
   setMobileSessionTaskSwitcherOpen: (open: boolean) => void;
   setPlanMode: (sessionId: string, enabled: boolean) => void;
@@ -503,11 +556,16 @@ export type AppState = KanbanSlice & {
   prependMessages: (
     sessionId: string,
     messages: Message[],
-    meta?: { hasMore?: boolean; oldestCursor?: string | null },
+    meta?: {
+      historyInitialized?: boolean;
+      hasMore?: boolean;
+      oldestCursor?: string | null;
+    },
   ) => void;
   setMessagesMetadata: (
     sessionId: string,
     meta: {
+      historyInitialized?: boolean;
       hasMore?: boolean;
       isLoading?: boolean;
       isLoadingMore?: boolean;
@@ -547,11 +605,12 @@ export type AppState = KanbanSlice & {
     sessionIds: string[],
     projection: WorkspaceRecoveryProjection,
   ) => void;
-  removeTaskSession: (taskId: string, sessionId: string) => void;
+  removeTaskSession: (taskId: string, sessionId: string, options?: { confirmed?: boolean }) => void;
   setTaskSessionsForTask: (
     taskId: string,
     sessions: TaskSession[],
     hydrationEpochsAtRequestStart: Readonly<Record<string, TaskSessionHydrationEpoch>>,
+    fetchedSessionIds?: ReadonlySet<string>,
   ) => void;
   upsertTaskSessionFromEvent: (taskId: string, session: TaskSession) => void;
   setTaskSessionsLoading: (taskId: string, loading: boolean) => void;
@@ -588,6 +647,7 @@ export type AppState = KanbanSlice & {
   addSessionCommit: (sessionId: string, commit: SessionCommit) => void;
   clearSessionCommits: (sessionId: string) => void;
   bumpSessionCommitsRefetch: (sessionId: string) => void;
+  bumpEnvironmentCommitsRefetch: (environmentId: string) => void;
   bumpSessionGitCheckoutGeneration: (sessionId: string, repositoryName?: string) => void;
   setContextWindow: (sessionId: string, contextWindow: ContextWindowEntry) => void;
   clearContextWindow: (sessionId: string) => void;
@@ -598,7 +658,12 @@ export type AppState = KanbanSlice & {
   clearActiveModel: (sessionId: string) => void;
   // Task plan actions
   beginTaskPlanRead: (taskId: string) => symbol;
-  finishTaskPlanRead: (taskId: string, token: symbol, plan?: TaskPlan | null) => boolean;
+  finishTaskPlanRead: (
+    taskId: string,
+    token: symbol,
+    plan?: TaskPlan | null,
+    markSeen?: boolean,
+  ) => boolean;
   setTaskPlan: (taskId: string, plan: TaskPlan | null) => void;
   setTaskPlanLoading: (taskId: string, loading: boolean) => void;
   setTaskPlanSaving: (taskId: string, saving: boolean) => void;
@@ -702,21 +767,16 @@ export type AppState = KanbanSlice & {
   ) => void;
   clearLaunchWarning: (sessionId: string) => void;
   beginBackgroundWorkRead: (sessionId: string) => number;
-  setBackgroundWorkloads: (
-    sessionId: string,
-    workloads: import("@/lib/types/background-work").WorkloadRunObservation[],
-  ) => void;
-  updateBackgroundWorkload: (
-    sessionId: string,
-    workload: import("@/lib/types/background-work").WorkloadRunObservation,
-  ) => void;
-  appendBackgroundWorkloadOutput: (
-    sessionId: string,
-    chunk: import("@/lib/types/background-work").WorkloadOutputChunk,
-  ) => void;
+  setBackgroundWorkloads: (sessionId: string, workloads: WorkloadRunObservation[]) => void;
+  setTurnProcessGroups: (sessionId: string, snapshot: TurnProcessGroupListResponse) => void;
+  updateBackgroundWorkload: (sessionId: string, workload: WorkloadRunObservation) => void;
+  appendBackgroundWorkloadOutput: (sessionId: string, chunk: WorkloadOutputChunk) => void;
   setActiveBackgroundWorkload: (sessionId: string, workId: string) => void;
   clearBackgroundWork: (sessionId: string) => void;
   setBackgroundWorkLoading: (sessionId: string, loading: boolean) => void;
+  setSubagentRuns: (sessionId: string, runs: SubagentRun[]) => void;
+  upsertSubagentRun: (sessionId: string, run: SubagentRun) => void;
+  clearSubagentRuns: (sessionId: string) => void;
   /* prettier-ignore */ setSidebarActiveView: UIA["setSidebarActiveView"];
   createSidebarView: UIA["createSidebarView"];
   selectSidebarPluginGrouping: UIA["selectSidebarPluginGrouping"];
@@ -770,7 +830,14 @@ export type AppState = KanbanSlice & {
   restoreChatAnimations: UIA["restoreChatAnimations"];
   acknowledgeAgentErrors: UIA["acknowledgeAgentErrors"];
   dismissAgentError: UIA["dismissAgentError"];
-} & TaskOverviewSlice &
+  markEnvironmentApplyPending: UIA["markEnvironmentApplyPending"];
+  clearEnvironmentApplyPending: UIA["clearEnvironmentApplyPending"];
+  clearTaskEnvironmentApplyPending: UIA["clearTaskEnvironmentApplyPending"];
+  setEnvironmentFreshness: UIA["setEnvironmentFreshness"];
+} & EnvironmentSetupSlice &
+  AgentProjectsSlice &
+  TaskOverviewSlice &
+  AgentSubscriptionsSlice &
   AppStateExtraActions &
   ConfigurationFeedbackState &
   ConfigurationFeedbackActions &
@@ -800,8 +867,10 @@ export type HydrationState = Omit<
 > & {
   quickChat?: Partial<AppState["quickChat"]>;
   system?: Partial<AppState["system"]>;
-  // The Needs-you Inbox boot-hydration producer's raw wire shape, carried
-  // alongside (not inside) the `needsYouInbox` slice's own hydration key. See
-  // useNeedsYouInboxController's boot-seed effect, the only consumer.
-  needsYouInboxBoot?: NeedsYouInboxBootSeed;
+  inboxBoot?: InboxBootSeed;
+  prAttentionBoot?: PRAttentionBootSeed;
+  timelineBoot?: {
+    sessionId: string;
+    window: Omit<import("@/lib/types/session-timeline").TimelineWindow, "turns">;
+  };
 };

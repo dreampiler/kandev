@@ -44,13 +44,21 @@ Kandev host, which retain their own plugin-system ownership.
 
 ### Requirements
 
+- [Rich diff preview](requirements/rich-diff-preview.md)
 - [Agent Resume and Runtime Recovery](requirements/agent-resume-runtime-recovery.md)
+- [Agent Resume Archive Recovery](requirements/agent-resume-archive-recovery.md)
 - [Agent Rich Output](requirements/agent-rich-output.md)
 - [Agent Stall Recovery](requirements/agent-stall-recovery.md)
+- [ACP version negotiation](requirements/acp-v2-preview.md)
+- [OpenCode integration and context usage](requirements/opencode-kandev-plugin.md)
 - [Google Antigravity ACP Agent](requirements/antigravity-acp-agent.md)
+- [FreeHand ACP Agent](requirements/freehand-acp-agent.md)
+- [Maki ACP Agent](requirements/maki-acp-agent.md)
 - [Agent Install Detection Bounds](requirements/agent-install-detection-bounds.md)
 - [Collapsible Agent Blocks on the Agents Settings Page](requirements/collapsible-agent-blocks.md)
 - [Cursor Subagent Metadata](requirements/cursor-subagent-metadata.md)
+- [Subagent navigation](requirements/subagent-navigation.md)
+- [Cursor Todos](requirements/cursor-todos.md)
 - [Dynamic Agent Routing Rollout Blockers](requirements/dynamic-agent-routing-rollout-blockers.md)
 - [Dynamic Agent Routing](requirements/dynamic-agent-routing.md)
 - [Dynamic Provider Model Options](requirements/dynamic-provider-options.md)
@@ -85,12 +93,20 @@ Kandev host, which retain their own plugin-system ownership.
 - [Workspace MCP Configuration](requirements/workspace-mcp-configuration.md)
 - [Plan injection budget](requirements/plan-injection-budget-01.md)
 - [Probe Failure Diagnostics](requirements/probe-failure-diagnostics.md)
+- [Unknown Bootstrap Failure Class](requirements/unknown-bootstrap-failure-class.md)
 
 ### System design
 
+- [Rich diff preview](system-design/rich-diff-preview.md)
 - [Agent Resume and Runtime Recovery](system-design/agent-resume-runtime-recovery.md)
+- [ACP version negotiation](system-design/acp-v2-preview.md)
+- [OpenCode integration and context usage](system-design/opencode-kandev-plugin.md)
 - [Google Antigravity ACP Agent](system-design/antigravity-acp-agent.md)
+- [FreeHand ACP Agent](system-design/freehand-acp-agent.md)
+- [Maki ACP Agent](system-design/maki-acp-agent.md)
 - [Agent Install Detection Bounds](system-design/agent-install-detection-bounds.md)
+- [Cursor Todos](system-design/cursor-todos.md)
+- [Subagent navigation](system-design/subagent-navigation.md)
 - [Harness session continuity](system-design/harness-session-continuity.md) (draft)
 - [Injected Skill Naming](system-design/injected-skill-naming.md)
 - [Injected Skill Naming Migration](system-design/injected-skill-naming-migration.md)

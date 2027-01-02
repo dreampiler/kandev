@@ -13,15 +13,16 @@ import (
 // @covers AC-TASKS-PLAN-COMMENTS-002.9
 func TestSendPromptFailureBeforeTransportIsNotDispatched(t *testing.T) {
 	sm, execution, _, _ := initialDeliveryPersistenceFixture(t)
-	execution.ACPSessionID = "native-session"
+	execution.setACPSessionID("native-session")
 	reached := false
 	sm.beforePromptDispatchHook = func() { reached = true }
 	want := errors.New("canonical admission failed")
 
-	_, err := sm.sendPrompt(t.Context(), execution, "follow-up", false, nil, true,
-		sendPromptCallbacks{beforeAdmission: func(context.Context, string, []v1.MessageAttachment) error {
+	_, err := sm.sendPrompt(
+		t.Context(), execution, "follow-up", false, nil, true, sendPromptCallbacks{beforeAdmission: func(context.Context, string, []v1.MessageAttachment) error {
 			return want
-		}}, false)
+		}},
+	)
 
 	require.False(t, reached)
 	require.ErrorIs(t, err, ErrPromptNotDispatched)
@@ -32,7 +33,7 @@ func TestSendPromptFailureBeforeTransportIsNotDispatched(t *testing.T) {
 // @covers AC-TASKS-PLAN-COMMENTS-002.9
 func TestSendPromptTransportFailureIsNotClassifiedUndispatched(t *testing.T) {
 	sm, execution, _, mock := initialDeliveryPersistenceFixture(t)
-	execution.ACPSessionID = "native-session"
+	execution.setACPSessionID("native-session")
 	mock.handler = func(msg ws.Message) *ws.Message {
 		if msg.Action == "agent.prompt" {
 			resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "prompt rejected", nil)
@@ -41,7 +42,9 @@ func TestSendPromptTransportFailureIsNotClassifiedUndispatched(t *testing.T) {
 		return mock.defaultHandler(msg)
 	}
 
-	_, err := sm.sendPrompt(t.Context(), execution, "follow-up", false, nil, true, sendPromptCallbacks{}, false)
+	_, err := sm.sendPrompt(
+		t.Context(), execution, "follow-up", false, nil, true, sendPromptCallbacks{},
+	)
 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrPromptNotDispatched)

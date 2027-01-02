@@ -8,7 +8,6 @@ import {
   SettingsSaveProvider,
   SettingsSaveCancelledError,
   useSettingsSaveContributor,
-  useSettingsSaveCoordinator,
   type SettingsSaveRevision,
 } from "./settings-save-provider";
 
@@ -42,13 +41,17 @@ function DraftContributor({
   initialRevision = 1,
   canSave = true,
   onSave,
+  onInvalid,
   onDiscard,
+  ownsSaveError,
 }: {
+  ownsSaveError?: boolean;
   id: string;
   order?: number;
   initialRevision?: number;
   canSave?: boolean;
   onSave: (revision: SettingsSaveRevision) => Promise<void> | void;
+  onInvalid?: () => void;
   onDiscard?: () => Promise<void> | void;
 }) {
   const [revision, setRevision] = useState(initialRevision);
@@ -63,6 +66,8 @@ function DraftContributor({
     isDirty: revision !== savedRevision,
     canSave,
     invalidReason: canSave ? undefined : `${id} is invalid`,
+    onInvalid,
+    ownsSaveError,
     save: async (submittedRevision) => {
       await onSave(submittedRevision);
       setSavedRevision(submittedRevision as number);
@@ -98,33 +103,30 @@ function InvalidWithoutReasonContributor() {
   return null;
 }
 
-/** A contributor that starts clean (revision equals savedRevision) and dirties on Edit. */
-function CleanStartDraftContributor({
-  id,
-  onSave,
-}: {
-  id: string;
-  onSave: () => Promise<void> | void;
-}) {
-  const [revision, setRevision] = useState(1);
-  const [savedRevision, setSavedRevision] = useState(1); // starts clean
-
+function ClosedInvalidFieldContributor({ onInvalid }: { onInvalid: () => void }) {
+  const [open, setOpen] = useState(false);
   useSettingsSaveContributor({
-    id,
-    revision,
-    isDirty: revision !== savedRevision,
-    save: async () => {
-      await onSave();
-      setSavedRevision(revision);
+    id: "closed-invalid-field",
+    revision: 1,
+    isDirty: true,
+    canSave: false,
+    invalidFields: [
+      { elementId: "invalid-name", message: "Enter a name" },
+      { elementId: "invalid-description", message: "Enter a description" },
+    ],
+    onInvalid: () => {
+      onInvalid();
+      window.setTimeout(() => setOpen(true), 48);
     },
-    discard: () => setRevision(savedRevision),
+    save: vi.fn(),
+    discard: vi.fn(),
   });
-
-  return (
-    <button type="button" onClick={() => setRevision((current) => current + 1)}>
-      Edit {id}
-    </button>
-  );
+  return open ? (
+    <div>
+      <input id="invalid-name" aria-label="Name" />
+      <input id="invalid-description" aria-label="Description" />
+    </div>
+  ) : null;
 }
 
 function BooleanDraftContributor({ pending }: { pending: Deferred }) {
@@ -168,6 +170,20 @@ afterEach(() => {
   clearNavigationBlockerForTests();
   vi.restoreAllMocks();
 });
+
+function renderFailingSave(ownsSaveError: boolean, cause: string) {
+  render(
+    <SettingsSaveProvider>
+      <DraftContributor
+        id={APPEARANCE_ID}
+        ownsSaveError={ownsSaveError}
+        onSave={() => {
+          throw new Error(cause);
+        }}
+      />
+    </SettingsSaveProvider>,
+  );
+}
 
 describe("SettingsSaveProvider", () => {
   it("keeps the generic standalone save action above the app status bar", async () => {
@@ -410,19 +426,58 @@ describe("SettingsSaveProvider save state", () => {
     expect(await screen.findByRole("button", { name: SAVE_CHANGES_LABEL })).toBeTruthy();
   });
 
-  it("disables saving while a dirty contributor is invalid", async () => {
+  it("refuses an invalid save and asks the contributor to reveal the invalid field", async () => {
+    const onSave = vi.fn();
+    const onInvalid = vi.fn();
     render(
       <SettingsSaveProvider>
-        <DraftContributor id="invalid-profile" canSave={false} onSave={vi.fn()} />
+        <DraftContributor
+          id="invalid-profile"
+          canSave={false}
+          onSave={onSave}
+          onInvalid={onInvalid}
+        />
       </SettingsSaveProvider>,
     );
 
     const save = await screen.findByRole("button", { name: SAVE_CHANGES_LABEL });
-    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(save.hasAttribute("disabled")).toBe(false);
     expect(screen.getByText("invalid-profile is invalid")).toBeTruthy();
+    fireEvent.click(save);
+    expect(onInvalid).toHaveBeenCalledOnce();
+    expect(onSave).not.toHaveBeenCalled();
   });
 
-  it("disables saving when an invalid contributor has no reason text", async () => {
+  it("waits until the first invalid field becomes visible after its owner opens", async () => {
+    const onInvalid = vi.fn();
+    render(
+      <SettingsSaveProvider>
+        <ClosedInvalidFieldContributor onInvalid={onInvalid} />
+      </SettingsSaveProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "2 fields need attention" }));
+
+    const input = await screen.findByRole("textbox", { name: "Name" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(onInvalid).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "shows a failed save cause unless the page already does (ownsSaveError=%s)",
+    async (ownsSaveError) => {
+      const cause = "The server is unavailable.";
+      renderFailingSave(ownsSaveError, cause);
+
+      fireEvent.click(await screen.findByRole("button", { name: SAVE_CHANGES_LABEL }));
+
+      expect(await screen.findByRole("button", { name: "Retry save" })).toBeTruthy();
+      expect(screen.getByTestId(FLOATING_SAVE_TEST_ID).getAttribute("data-status")).toBe("error");
+      expect(screen.queryByText(cause) === null).toBe(ownsSaveError);
+    },
+  );
+
+  it("refuses an invalid save when a contributor has no reason text", async () => {
     render(
       <SettingsSaveProvider>
         <InvalidWithoutReasonContributor />
@@ -562,144 +617,4 @@ describe("SettingsSaveProvider navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove draft" }));
     await waitFor(() => expect(screen.queryByTestId(FLOATING_SAVE_TEST_ID)).toBeNull());
   });
-});
-
-describe("SettingsSaveProvider mid-save edits", () => {
-  it("stays put when a contributor becomes dirty while the save is in flight", async () => {
-    window.history.replaceState({}, "", APPEARANCE_PATH);
-    const pending = deferred();
-
-    render(
-      <SettingsSaveProvider>
-        <DraftContributor id="appearance" onSave={() => pending.promise} />
-        <CleanStartDraftContributor id="mcp" onSave={vi.fn()} />
-        <Link href={TERMINAL_PATH}>Terminal</Link>
-      </SettingsSaveProvider>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Edit appearance" }));
-    fireEvent.click(screen.getByRole("link", { name: "Terminal" }));
-    fireEvent.click(await screen.findByRole("button", { name: SAVE_AND_LEAVE_LABEL }));
-    // The MCP contributor (clean at the save snapshot) becomes dirty while
-    // the appearance save is pending. Radix aria-hides the page behind the
-    // modal, so query with hidden:true.
-    fireEvent.click(screen.getByRole("button", { name: "Edit mcp", hidden: true }));
-
-    await act(async () => pending.resolve());
-
-    // The newly dirty contributor blocks leaving: the navigation must not
-    // proceed (saveAll reports canLeave=false).
-    await waitFor(() => expect(window.location.pathname).toBe(APPEARANCE_PATH));
-    expect(screen.getByRole("button", { name: SAVE_AND_LEAVE_LABEL })).toBeTruthy();
-  });
-
-  it("does not treat a re-rendered same-id contributor as newly dirty mid-save", async () => {
-    window.history.replaceState({}, "", APPEARANCE_PATH);
-    const pending = deferred();
-    const onSave = vi.fn(() => pending.promise);
-
-    function PokingContributor() {
-      const [, setPoke] = useState(0);
-      return (
-        <>
-          <DraftContributor id="appearance" onSave={onSave} />
-          <button type="button" onClick={() => setPoke((n) => n + 1)}>
-            Poke appearance
-          </button>
-        </>
-      );
-    }
-
-    render(
-      <SettingsSaveProvider>
-        <PokingContributor />
-        <Link href={TERMINAL_PATH}>Terminal</Link>
-      </SettingsSaveProvider>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Edit appearance" }));
-    fireEvent.click(screen.getByRole("link", { name: "Terminal" }));
-    fireEvent.click(await screen.findByRole("button", { name: SAVE_AND_LEAVE_LABEL }));
-    // Re-render the contributor while its save is pending: the registry
-    // replaces the contributor object on every upsert, so an identity-based
-    // "newly dirty" check would wrongly block leaving. Same id must not count.
-    fireEvent.click(screen.getByRole("button", { name: "Poke appearance", hidden: true }));
-
-    await act(async () => pending.resolve());
-
-    await waitFor(() => expect(window.location.pathname).toBe(TERMINAL_PATH));
-  });
-});
-
-describe("SettingsSaveProvider reset coordination", () => {
-  it("settles navigation requested while a standalone reset is pending", async () => {
-    window.history.replaceState({}, "", APPEARANCE_PATH);
-    const pending = deferred();
-
-    render(
-      <SettingsSaveProvider>
-        <DraftContributor id="appearance" onSave={vi.fn()} onDiscard={() => pending.promise} />
-        <Link href={TERMINAL_PATH}>Terminal</Link>
-      </SettingsSaveProvider>,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: RESET_LABEL }));
-    fireEvent.click(screen.getByRole("link", { name: "Terminal" }));
-    expect(await screen.findByRole("alertdialog")).toBeTruthy();
-
-    await act(async () => pending.resolve());
-    await waitFor(() => expect(window.location.pathname).toBe(TERMINAL_PATH));
-  });
-
-  it("preserves a newer edit made during an asynchronous reset", async () => {
-    const pending = deferred();
-
-    render(
-      <SettingsSaveProvider>
-        <DraftContributor id="profile" onSave={vi.fn()} onDiscard={() => pending.promise} />
-      </SettingsSaveProvider>,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: RESET_LABEL }));
-    fireEvent.click(screen.getByRole("button", { name: "Edit profile" }));
-
-    await act(async () => pending.resolve());
-    await waitFor(() => expect(screen.getByTestId(FLOATING_SAVE_TEST_ID)).toBeTruthy());
-    expect(screen.getByRole("button", { name: SAVE_CHANGES_LABEL })).toBeTruthy();
-  });
-});
-
-const CONTRIBUTOR_STATUS_ID = "contributor-status";
-
-function ContributorStatus() {
-  const coordinator = useSettingsSaveCoordinator();
-  return (
-    <output data-testid={CONTRIBUTOR_STATUS_ID}>
-      {JSON.stringify(coordinator.contributorStates)}
-    </output>
-  );
-}
-it("exposes dirty, invalid and failed contributors for tab recovery", async () => {
-  render(
-    <SettingsSaveProvider>
-      <DraftContributor
-        id="runtime"
-        onSave={() => {
-          throw new Error("failed");
-        }}
-      />
-      <ContributorStatus />
-    </SettingsSaveProvider>,
-  );
-  expect(screen.getByTestId(CONTRIBUTOR_STATUS_ID).textContent).toContain('"isDirty":true');
-  fireEvent.click(screen.getByRole("button", { name: SAVE_CHANGES_LABEL }));
-  await waitFor(() =>
-    expect(screen.getByTestId(CONTRIBUTOR_STATUS_ID).textContent).toContain('"saveFailed":true'),
-  );
-  fireEvent.click(screen.getByRole("button", { name: RESET_LABEL }));
-  await waitFor(() =>
-    expect(screen.getByTestId(CONTRIBUTOR_STATUS_ID).textContent).toContain('"isDirty":false'),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Edit runtime" }));
-  expect(screen.getByTestId(CONTRIBUTOR_STATUS_ID).textContent).toContain('"saveFailed":false');
 });

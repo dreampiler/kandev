@@ -3,9 +3,15 @@
 import { useCallback, useMemo } from "react";
 import { useAutomationSummaries } from "@/components/runs/use-automation-summaries";
 import { useLiveRefresh } from "@/components/runs/use-live-refresh";
-import { automationState, type AutomationActivityState } from "@/components/runs/automation-rows";
+import { useAutomationRunRecorded } from "@/components/runs/use-automation-run-recorded";
+import {
+  automationState,
+  summaryHasActiveWork,
+  type AutomationActivityState,
+} from "@/components/runs/automation-rows";
 import { useForegroundRefresh } from "@/hooks/use-foreground-refresh";
-import type { Automation, AutomationRun } from "@/lib/types/automation";
+import { useReconnectRefresh } from "@/hooks/use-reconnect-refresh";
+import type { Automation, AutomationRun, AutomationSummary } from "@/lib/types/automation";
 
 export type ShortcutActivityState = AutomationActivityState | "unknown";
 
@@ -33,6 +39,9 @@ type UseShortcutActivityResult = {
   getActivity: (automationId: string) => ShortcutActivity;
   hasRunningActivity: (automationIds: string[]) => boolean;
   refresh: () => void;
+  summaries: AutomationSummary[];
+  summariesLoading: boolean;
+  summariesError: string | null;
 };
 
 const UNKNOWN_ACTIVITY: ShortcutActivity = { state: "unknown", loading: true, error: false };
@@ -50,8 +59,14 @@ export function useShortcutActivity({
   const summaries = useAutomationSummaries(summaryWorkspaceId);
   const refresh = useCallback(() => summaries.refresh(), [summaries.refresh]);
 
-  useLiveRefresh(Boolean(summaryWorkspaceId), refresh);
-  useForegroundRefresh(refresh, Boolean(summaryWorkspaceId), summaryWorkspaceId);
+  const hasActiveWork = summaries.summaries.some(summaryHasActiveWork);
+  useLiveRefresh(
+    Boolean(summaryWorkspaceId) && (hasActiveWork || summaries.error != null),
+    summaries.refreshIfIdle,
+  );
+  useAutomationRunRecorded(summaryWorkspaceId, undefined, refresh);
+  useForegroundRefresh(summaries.refreshIfIdle, Boolean(summaryWorkspaceId), summaryWorkspaceId);
+  useReconnectRefresh(refresh, Boolean(summaryWorkspaceId));
 
   const activities = useMemo(() => {
     const summariesByAutomationId = new Map(
@@ -100,5 +115,12 @@ export function useShortcutActivity({
     [activities],
   );
 
-  return { getActivity, hasRunningActivity, refresh };
+  return {
+    getActivity,
+    hasRunningActivity,
+    refresh,
+    summaries: summaries.summaries,
+    summariesLoading: summaries.loading,
+    summariesError: summaries.error,
+  };
 }

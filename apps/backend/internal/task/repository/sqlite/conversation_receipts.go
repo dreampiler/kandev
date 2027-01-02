@@ -44,11 +44,15 @@ func (r *Repository) completePendingToolCallsForTurnTx(ctx context.Context, tx *
 		SET metadata = %s, updated_at = ?
 		WHERE turn_id = ?
 		  AND type != 'permission_request'
-		  AND %s NOT IN ('complete', 'error')
+		  AND %s NOT IN ('complete', 'error', 'cancelled', 'unknown')
 		  AND %s
+		  AND NOT %s
+		  AND NOT %s
 	`, dialect.JSONSet(drv, "metadata", "status", "complete"),
 		dialect.JSONExtract(drv, "metadata", "status"),
-		dialect.JSONExtractIsNotNull(drv, "metadata", "tool_call_id"))
+		dialect.JSONExtractIsNotNull(drv, "metadata", "tool_call_id"),
+		activeDetachedBackgroundWorkPredicate(drv),
+		activeDetachedChildParentPredicate(drv))
 	result, err := tx.ExecContext(ctx, tx.Rebind(query), time.Now().UTC(), turnID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to complete pending tool calls for turn %s: %w", turnID, err)
@@ -58,6 +62,43 @@ func (r *Repository) completePendingToolCallsForTurnTx(ctx context.Context, tx *
 		return 0, err
 	}
 	return rows, nil
+}
+
+// activeDetachedBackgroundWorkPredicate keeps a running background-work card
+// open across its origin turn completion. Its provider reports the terminal
+// card outcome later, so the turn-end safety net must not mark it complete.
+func activeDetachedBackgroundWorkPredicate(driver string) string {
+	return activeDetachedBackgroundWorkPredicateFor(driver, "metadata")
+}
+
+func activeDetachedBackgroundWorkPredicateFor(driver, column string) string {
+	detached := dialect.JSONExtractPath(driver, column, "normalized", "background_work", "detached")
+	ended := dialect.JSONExtractPath(driver, column, "normalized", "background_work", "ended")
+	status := dialect.JSONExtract(driver, column, "status")
+	if dialect.IsPostgres(driver) {
+		return fmt.Sprintf(
+			"(COALESCE(%s, '') IN ('true', '1') AND COALESCE(%s, '') NOT IN ('true', '1') AND COALESCE(%s, '') <> 'unknown')",
+			detached, ended, status)
+	}
+	return fmt.Sprintf(
+		"(COALESCE(%s, 0) = 1 AND COALESCE(%s, 0) != 1 AND COALESCE(%s, '') <> 'unknown')",
+		detached, ended, status)
+}
+
+// activeDetachedChildParentPredicate keeps child-owned tool calls open while
+// their immediate parent card is a live detached background workload. Those
+// tools carry parent_tool_call_id but no background_work of their own.
+func activeDetachedChildParentPredicate(driver string) string {
+	parentToolCallID := dialect.JSONExtract(driver, "parent.metadata", "tool_call_id")
+	childParentToolCallID := dialect.JSONExtract(
+		driver, "task_session_messages.metadata", "parent_tool_call_id")
+	return fmt.Sprintf(`(EXISTS (
+		SELECT 1 FROM task_session_messages AS parent
+		WHERE parent.task_session_id = task_session_messages.task_session_id
+		  AND %s = %s
+		  AND %s
+	))`, parentToolCallID, childParentToolCallID,
+		activeDetachedBackgroundWorkPredicateFor(driver, "parent.metadata"))
 }
 
 func (r *Repository) ensureConversationRevisionTx(ctx context.Context, tx *sqlx.Tx, sessionID string) (int64, error) {
@@ -219,7 +260,7 @@ func (r *Repository) populateConversationTurnReceipt(
 
 func (r *Repository) readConversationTurnTx(ctx context.Context, tx *sqlx.Tx, turnID string) (*models.Turn, error) {
 	return scanTurn(tx.QueryRowxContext(ctx, tx.Rebind(`
-		SELECT id, task_session_id, task_id, execution_profile_id, route_generation,
+		SELECT id, task_session_id, task_id, execution_profile_id, route_generation, usage_binding_id,
 		       started_at, completed_at, metadata, created_at, updated_at
 		FROM task_session_turns WHERE id = ?
 	`), turnID))
@@ -276,7 +317,7 @@ func (r *Repository) CreateMessageWithConversationReceipt(ctx context.Context, m
 }
 
 func (r *Repository) UpdateMessageWithConversationReceipt(ctx context.Context, message *models.Message) (*models.ConversationMutationReceipt, error) {
-	metadataJSON, err := json.Marshal(message.Metadata)
+	metadataJSON, err := r.externalizeMessagePayload(ctx, message)
 	if err != nil {
 		return nil, fmt.Errorf("serialize message metadata: %w", err)
 	}
@@ -290,7 +331,7 @@ func (r *Repository) UpdateMessageWithConversationReceipt(ctx context.Context, m
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := r.updateMessageWithPayloadGuardTx(ctx, tx, message, metadataJSON, requestsInput, true); err != nil {
+	if err := r.updateMessageWithPayloadGuardTx(ctx, tx, message, []byte(metadataJSON), requestsInput, true); err != nil {
 		return nil, err
 	}
 	receipt := &models.ConversationMutationReceipt{}
@@ -502,10 +543,11 @@ func (r *Repository) CompleteTurnWithConversationReceipt(ctx context.Context, tu
 	if _, err := r.completePendingToolCallsForTurnTx(ctx, tx, turnID); err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
+	now := r.nowUTC()
+	completedAt := turnCompletionTime(ctx, turn.StartedAt, now)
 	if _, err := tx.ExecContext(ctx, tx.Rebind(`
 		UPDATE task_session_turns SET completed_at = ?, updated_at = ? WHERE id = ?
-	`), now, now, turnID); err != nil {
+	`), completedAt, now, turnID); err != nil {
 		return nil, err
 	}
 	turn, err = r.readConversationTurnTx(ctx, tx, turnID)

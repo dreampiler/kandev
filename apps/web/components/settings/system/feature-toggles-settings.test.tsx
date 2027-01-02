@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { TooltipProvider } from "@kandev/ui/tooltip";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeFlagState } from "@/lib/types/runtime-flags";
@@ -10,6 +11,9 @@ const updateRuntimeFlagMock = vi.fn();
 const toastMock = vi.fn();
 let saveContributor: SettingsSaveContributor | null = null;
 const DEBUG_MODE_LABEL = "Debug mode";
+const AUTH_TOGGLE_LABEL = "Toggle Authentication & users";
+const ORGANIZATIONS_TOGGLE_LABEL = "Toggle Organizations";
+const SAVE_CONTRIBUTOR_MISSING = "Save contributor was not registered";
 const FEATURE_TOGGLES_LOAD_FAILURE = "Feature toggles could not be loaded.";
 
 vi.mock("@kandev/ui/switch", () => ({
@@ -35,6 +39,8 @@ vi.mock("@kandev/ui/switch", () => ({
 }));
 
 vi.mock("../settings-save-provider", () => ({
+  SettingsSaveDirtyScope: ({ children }: { children: (dirty: boolean) => ReactNode }) =>
+    children(false),
   useSettingsSaveContributor: (contributor: SettingsSaveContributor) => {
     saveContributor = contributor;
   },
@@ -73,6 +79,10 @@ describe("browser demo action", () => {
       </TooltipProvider>,
     );
 
+    const card = screen.getByTestId("feature-toggle-debug.devMode");
+    const toggle = card.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    if (!toggle) throw new Error("feature toggle disclosure missing");
+    fireEvent.click(toggle);
     const link = screen.getByRole("link", { name: "Open browser demo" });
     expect(link.getAttribute("href")).toBe("/demo");
     expect(link.getAttribute("target")).toBe("_blank");
@@ -103,7 +113,7 @@ describe("FeatureTogglesSettings", () => {
     expect(
       screen.getByTestId(`feature-toggle-${initial.key}`).getAttribute("data-settings-dirty"),
     ).toBe("true");
-    if (!saveContributor) throw new Error("Save contributor was not registered");
+    if (!saveContributor) throw new Error(SAVE_CONTRIBUTOR_MISSING);
 
     await saveContributor.save(saveContributor.revision);
 
@@ -159,6 +169,59 @@ describe("FeatureTogglesSettings", () => {
     await waitFor(() => expect(fetchRuntimeFlagsMock).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(DEBUG_MODE_LABEL)).not.toBeNull();
     expect(screen.queryByText(FEATURE_TOGGLES_LOAD_FAILURE)).toBeNull();
+  });
+});
+
+describe("FeatureTogglesSettings organization dependency", () => {
+  it("links to installation controls and blocks enabling Organizations while saved Auth is off", () => {
+    render(
+      <TooltipProvider>
+        <FeatureTogglesSettings
+          initialFlags={[authFlag(false), organizationsFlag(false)]}
+          restartCapability={null}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.queryByRole("button", { name: AUTH_TOGGLE_LABEL })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: ORGANIZATIONS_TOGGLE_LABEL }));
+
+    const notice = screen.getByTestId("feature-toggle-dependency-notice");
+    expect(notice.textContent).toContain("Enable Authentication & users first.");
+    expect(notice.querySelector("a")?.getAttribute("href")).toBe(
+      "/settings/system/installation-controls",
+    );
+    expect(saveContributor?.canSave).toBe(false);
+    expect(saveContributor?.invalidReason).toBe("Enable Authentication & users first.");
+  });
+
+  it("saves an Organizations change without submitting hidden stable controls", async () => {
+    updateRuntimeFlagMock.mockResolvedValue({ flags: [] });
+    const sshFlag = flagState({
+      key: "features.sshConnectionManager",
+      env_var: "KANDEV_FEATURES_SSH_CONNECTION_MANAGER",
+      label: "SSH connection manager",
+      kind: "feature",
+      stability: "stable",
+      override_value: true,
+      effective_value: true,
+      source: "default",
+    });
+    render(
+      <TooltipProvider>
+        <FeatureTogglesSettings
+          initialFlags={[authFlag(true), organizationsFlag(false), sshFlag]}
+          restartCapability={null}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.queryByTestId("feature-toggle-features.sshConnectionManager")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: ORGANIZATIONS_TOGGLE_LABEL }));
+    if (!saveContributor) throw new Error(SAVE_CONTRIBUTOR_MISSING);
+    await saveContributor.save(saveContributor.revision);
+
+    expect(updateRuntimeFlagMock.mock.calls.map(([key]) => key)).toEqual(["features.multiTenancy"]);
   });
 });
 
@@ -246,6 +309,42 @@ describe("FeatureTogglesSettings bootstrap reload", () => {
     expect(await screen.findByText(DEBUG_MODE_LABEL)).not.toBeNull();
   });
 });
+
+function authFlag(enabled: boolean): RuntimeFlagState {
+  return flagState({
+    key: "features.auth",
+    env_var: "KANDEV_FEATURES_AUTH",
+    label: "Authentication & users",
+    description: "Requires every visitor to sign in.",
+    kind: "feature",
+    stability: "stable",
+    risk_level: "high",
+    risk_description: "Turning this on locks the instance behind a login.",
+    default_value: false,
+    override_value: enabled,
+    effective_value: enabled,
+    source: "override",
+    requires_restart_to_apply: true,
+  });
+}
+
+function organizationsFlag(enabled: boolean): RuntimeFlagState {
+  return flagState({
+    key: "features.multiTenancy",
+    env_var: "KANDEV_FEATURES_MULTI_TENANCY",
+    label: "Organizations",
+    description: "Adds organizations above users.",
+    kind: "feature",
+    stability: "experimental",
+    risk_level: "high",
+    risk_description: "Requires Authentication & users.",
+    default_value: false,
+    override_value: enabled,
+    effective_value: enabled,
+    source: "override",
+    requires_restart_to_apply: true,
+  });
+}
 
 function flagState(overrides: Partial<RuntimeFlagState> = {}): RuntimeFlagState {
   return {

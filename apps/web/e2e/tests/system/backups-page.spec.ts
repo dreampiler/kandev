@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { test, expect } from "../../fixtures/test-base";
 
@@ -17,11 +18,17 @@ async function deleteAllManualBackups(apiClient: {
 }
 
 test.describe("System Backups page", () => {
+  let automaticBackupFixturePath: string | null = null;
+
   test.beforeEach(async ({ apiClient }) => {
     await deleteAllManualBackups(apiClient);
   });
 
   test.afterEach(async ({ apiClient }) => {
+    if (automaticBackupFixturePath) {
+      await fs.rm(automaticBackupFixturePath, { force: true });
+      automaticBackupFixturePath = null;
+    }
     await deleteAllManualBackups(apiClient);
   });
 
@@ -38,22 +45,45 @@ test.describe("System Backups page", () => {
     expect(path.isAbsolute(backupDirectory!)).toBe(true);
     expect(backupDirectory).toBe(path.resolve(path.dirname(database.path!), "backups"));
 
-    await testPage.goto("/settings/system/data-storage?tab=database");
+    await testPage.goto("/settings/system/data-storage?tab=backups");
     await expect(
       testPage.getByText(`VACUUM INTO snapshots stored under ${backupDirectory}.`),
     ).toBeVisible();
   });
 
-  test("explains each backup row action on hover", async ({ testPage }) => {
+  // @covers AC-PLATFORM-SQLITE-SNAPSHOT-001.6
+  test("explains each backup row action on hover", async ({ testPage, apiClient }) => {
     test.setTimeout(60_000);
 
-    await testPage.goto("/settings/system/data-storage?tab=database");
+    await testPage.goto("/settings/system/data-storage?tab=backups");
     await testPage.getByTestId("system-backups-create").click();
     await expect(testPage.getByTestId("system-backups-table")).toBeVisible({ timeout: 15_000 });
 
     const row = testPage.locator('[data-testid="system-backups-row"]').first();
-    const name = await row.getAttribute("data-name");
-    expect(name).toBeTruthy();
+    const manualName = await row.getAttribute("data-name");
+    expect(manualName).toBeTruthy();
+    const databaseResponse = await apiClient.rawRequest("GET", "/api/v1/system/database");
+    expect(databaseResponse.ok).toBe(true);
+    const database = (await databaseResponse.json()) as { path?: string };
+    expect(database.path).toBeTruthy();
+    const backupDir = path.resolve(path.dirname(database.path!), "backups");
+    const name = `kandev-v0.1.0-${new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace(/\.\d{3}Z$/, "Z")}.db`;
+    automaticBackupFixturePath = path.join(backupDir, name);
+    await fs.rename(path.join(backupDir, manualName!), automaticBackupFixturePath);
+    await testPage.reload();
+    await expect(row).toHaveAttribute("data-name", name, { timeout: 10_000 });
+    await expect(row).toContainText("auto");
+    const tableViewport = testPage.getByTestId("system-backups-table").locator("xpath=..");
+    const tableWidth = await tableViewport.evaluate((element) => ({
+      client: element.clientWidth,
+      scroll: element.scrollWidth,
+    }));
+    expect(tableWidth.scroll).toBeLessThanOrEqual(tableWidth.client + 1);
+    const proofPath = process.env.KANDEV_BACKUP_CAPTURE_PATH;
+    if (proofPath) await testPage.screenshot({ path: proofPath });
     const tooltip = testPage.locator('[data-slot="tooltip-content"]:not([data-state="closed"])');
     for (const [testId, operation] of [
       ["system-backups-download", "Download"],
@@ -62,6 +92,18 @@ test.describe("System Backups page", () => {
     ] as const) {
       const action = row.getByTestId(testId);
       await expect(action).toHaveAttribute("aria-label", `${operation} ${name}`);
+      const box = await action.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(testPage.viewportSize()!.width);
+      const hit = await testPage.evaluate(
+        ({ testId: targetId, x, y }) => {
+          const element = document.elementFromPoint(x, y);
+          return Boolean(element?.closest(`[data-testid="${targetId}"]`));
+        },
+        { testId, x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 },
+      );
+      expect(hit).toBe(true);
       await action.hover();
       await expect(tooltip).toContainText(operation);
       await expect(tooltip).not.toContainText(name!);
@@ -73,7 +115,7 @@ test.describe("System Backups page", () => {
   }) => {
     test.setTimeout(60_000);
 
-    await testPage.goto("/settings/system/data-storage?tab=database");
+    await testPage.goto("/settings/system/data-storage?tab=backups");
     await expect(testPage.getByTestId("system-page-title")).toHaveText("Data & Logs");
     await expect(testPage.getByTestId("system-backups-card")).toBeVisible();
 
@@ -104,7 +146,7 @@ test.describe("System Backups page", () => {
   }) => {
     test.setTimeout(60_000);
 
-    await testPage.goto("/settings/system/data-storage?tab=database");
+    await testPage.goto("/settings/system/data-storage?tab=backups");
     await expect(testPage.getByTestId("system-backups-card")).toBeVisible();
     await expect
       .poll(
@@ -140,14 +182,16 @@ test.describe("System Backups page", () => {
       .toBe("succeeded");
     expect(createdName).toMatch(/^manual-/);
 
+    await testPage.locator('a[href^="/settings/system/data-storage"]:visible').click();
+    await expect(testPage).toHaveURL(/\/settings\/system\/data-storage/);
     const revalidated = testPage.waitForResponse(
       (response) =>
         response.request().method() === "GET" &&
         new URL(response.url()).pathname.endsWith("/api/v1/system/backups"),
     );
-    await testPage.locator('a[href^="/settings/system/data-storage"]:visible').click();
+    await testPage.getByRole("tab", { name: "Backups", exact: true }).click();
     await revalidated;
-    await expect(testPage).toHaveURL(/\/settings\/system\/data-storage/);
+    await expect(testPage).toHaveURL(/\/settings\/system\/data-storage\?tab=backups/);
     await expect(
       testPage.locator('[data-testid="system-backups-row"]').filter({ hasText: createdName! }),
     ).toBeVisible();

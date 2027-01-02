@@ -31,6 +31,7 @@ func RegisterMemberRoutes(router *gin.Engine, svc *service.Service, log *logger.
 	h := NewMemberHandlers(svc, log)
 	api := router.Group("/api/v1")
 	api.GET("/workspaces/:id/members", h.listMembers)
+	api.GET("/workspaces/:id/task-assignees", h.listTaskAssignees)
 	api.PUT("/workspaces/:id/members/:userId", h.putMember)
 	api.DELETE("/workspaces/:id/members/:userId", h.deleteMember)
 	api.POST("/workspaces/:id/transfer-ownership", h.transferOwnership)
@@ -63,6 +64,15 @@ func (h *MemberHandlers) listMembers(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"members": out, "total": len(out)})
+}
+
+func (h *MemberHandlers) listTaskAssignees(c *gin.Context) {
+	users, err := h.service.ListTaskAssignees(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		h.respondError(c, err, "failed to list task assignees")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"users": users, "total": len(users)})
 }
 
 type putMemberRequest struct {
@@ -142,10 +152,10 @@ func (h *MemberHandlers) respondError(c *gin.Context, err error, message string)
 	switch {
 	case service.IsForbidden(err):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-	case isNotFound(err):
-		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 	case isMemberValidationError(err):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case isNotFound(err):
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 	default:
 		h.logger.Error(message, zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": message})

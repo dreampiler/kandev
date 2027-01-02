@@ -24,6 +24,9 @@ var ErrJobStoreUnavailable = errors.New("install job store unavailable")
 // agent.install.output, agent.install.finished) for live progress, or poll
 // /agent-install/jobs/:id for a snapshot.
 func (c *Controller) EnqueueInstall(name string) (*dto.InstallJobDTO, error) {
+	if err := c.executionPolicy.Check("local"); err != nil {
+		return nil, err
+	}
 	if c.jobStore == nil {
 		return nil, ErrJobStoreUnavailable
 	}
@@ -31,7 +34,10 @@ func (c *Controller) EnqueueInstall(name string) (*dto.InstallJobDTO, error) {
 	if !ok {
 		return nil, ErrAgentNotFound
 	}
-	if installer, ok := ag.(agents.LocalInstallAgent); ok && installer.SupportsLocalInstall() {
+	if installer, ok := ag.(agents.LocalInstallAgent); ok {
+		if !installer.SupportsLocalInstall() {
+			return nil, ErrInstallScriptEmpty
+		}
 		job, err := c.jobStore.EnqueueAction(name, installer.LocalInstall)
 		if err != nil {
 			return nil, err
@@ -67,6 +73,10 @@ func (c *Controller) EnqueueInstall(name string) (*dto.InstallJobDTO, error) {
 }
 
 func (c *Controller) installScriptForSettings(ctx context.Context, ag agents.Agent) (string, error) {
+	// Claude's npm command is only for remote bootstrap.
+	if _, ok := ag.(*agents.ClaudeACP); ok {
+		return "", nil
+	}
 	provider, ok := ag.(agents.SelectedRuntimeInstallCommandProvider)
 	if !ok {
 		return ag.InstallScript(), nil

@@ -41,6 +41,10 @@ func (c *NoopClient) ListAuthoredPRs(context.Context, string, string) ([]*PR, er
 	return nil, ErrNoClient
 }
 
+func (c *NoopClient) ListOpenPRs(context.Context, string, string) ([]*PR, bool, error) {
+	return nil, false, ErrNoClient
+}
+
 func (c *NoopClient) ListReviewRequestedPRs(context.Context, string, string, string) ([]*PR, error) {
 	return nil, ErrNoClient
 }
@@ -57,7 +61,11 @@ func (c *NoopClient) ListUserRepos(context.Context, string, int) ([]GitHubRepo, 
 	return nil, ErrNoClient
 }
 
-func (c *NoopClient) ListAccessibleRepos(context.Context, string, int) ([]GitHubRepo, error) {
+func (c *NoopClient) ListAccessibleRepos(context.Context, int) ([]GitHubRepo, error) {
+	return nil, ErrNoClient
+}
+
+func (c *NoopClient) ListAccessibleReposPage(context.Context, int) ([]GitHubRepo, error) {
 	return nil, ErrNoClient
 }
 

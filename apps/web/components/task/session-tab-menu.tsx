@@ -2,20 +2,9 @@
 
 import { useRef, type RefObject } from "react";
 import { ContextMenuContent, ContextMenuItem, ContextMenuSeparator } from "@kandev/ui/context-menu";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@kandev/ui/alert-dialog";
 import { ActionConfirmPopover } from "@/components/confirmation/action-confirm-popover";
 import {
   isSessionStoppable as isStoppable,
-  isSessionDeletable as isDeletable,
   isSessionResumable as isResumable,
 } from "@/hooks/domains/session/use-session-actions";
 import { ShareDialog } from "@/components/task/share/share-dialog";
@@ -35,60 +24,18 @@ export type SessionTabMenuActions = {
   handleResume: () => void;
   handleRestart: () => void;
   isRestarting?: boolean;
+  isPending?: boolean;
+  canRefreshShutdown?: boolean;
+  handleRefreshShutdown?: () => void | Promise<unknown>;
   handleCloseOthers?: () => void;
 };
-
-export function DeleteSessionDialog({
-  open,
-  onOpenChange,
-  isPrimary,
-  sessionCount,
-  onConfirm,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  isPrimary: boolean;
-  sessionCount: number;
-  onConfirm: () => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t("task:deleteSession")}</AlertDialogTitle>
-          <AlertDialogDescription asChild>
-            <div className="min-w-0 space-y-2 text-left">
-              <SessionDeleteDescription
-                isPrimary={isPrimary}
-                isOnlySession={sessionCount === 1}
-                structured
-              />
-            </div>
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel className="cursor-pointer">{t("common:cancel")}</AlertDialogCancel>
-          <AlertDialogAction
-            onClick={() => {
-              onOpenChange(false);
-              onConfirm();
-            }}
-            className="cursor-pointer bg-destructive text-destructive-foreground hover:bg-destructive/90"
-          >
-            {t("task:delete")}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  );
-}
 
 export function DeleteSessionPopover({
   open,
   anchorRef,
   focusBoundaryRef,
   onOpenChange,
+  sessionState,
   isPrimary,
   sessionCount,
   targetName,
@@ -98,6 +45,7 @@ export function DeleteSessionPopover({
   anchorRef: RefObject<HTMLElement | null>;
   focusBoundaryRef?: RefObject<HTMLElement | null>;
   onOpenChange: (open: boolean) => void;
+  sessionState: TaskSessionState | null;
   isPrimary: boolean;
   sessionCount: number;
   targetName?: string | null;
@@ -112,7 +60,11 @@ export function DeleteSessionPopover({
       focusBoundaryRef={focusBoundaryRef}
       title={t("task:deleteSession")}
       description={
-        <SessionDeleteDescription isPrimary={isPrimary} isOnlySession={sessionCount === 1} />
+        <SessionDeleteDescription
+          sessionState={sessionState}
+          isPrimary={isPrimary}
+          isOnlySession={sessionCount === 1}
+        />
       }
       cancelLabel={t("common:cancel")}
       confirmLabel={t("task:delete")}
@@ -136,13 +88,14 @@ function SessionLifecycleMenuItems({
   onDelete: (event: Event) => void;
 }) {
   const { t } = useTranslation();
+  const blocked = !!(actions.isRestarting || actions.isPending);
   return (
     <>
       {sessionState && isStoppable(sessionState) && (
         <ContextMenuItem
           className="cursor-pointer"
           onSelect={actions.handleStop}
-          disabled={actions.isRestarting}
+          disabled={blocked}
         >
           {t("task:stop")}
         </ContextMenuItem>
@@ -151,7 +104,7 @@ function SessionLifecycleMenuItems({
         <ContextMenuItem
           className="cursor-pointer max-md:min-h-11 [@media(pointer:coarse)]:min-h-11"
           onSelect={actions.handleRestart}
-          disabled={actions.isRestarting}
+          disabled={blocked}
         >
           {t("task:restartSession")}
         </ContextMenuItem>
@@ -160,15 +113,15 @@ function SessionLifecycleMenuItems({
         <ContextMenuItem
           className="cursor-pointer"
           onSelect={actions.handleResume}
-          disabled={actions.isRestarting}
+          disabled={blocked}
         >
           {t("task:resume")}
         </ContextMenuItem>
       )}
-      {sessionState && isDeletable(sessionState) && (
+      {sessionState && (
         <ContextMenuItem
           className="cursor-pointer text-destructive"
-          disabled={actions.isRestarting}
+          disabled={blocked}
           onSelect={(event) => {
             // Keep the context menu mounted so the confirmation popover can stay anchored here.
             event.preventDefault();
@@ -176,6 +129,14 @@ function SessionLifecycleMenuItems({
           }}
         >
           {t("task:delete")}
+        </ContextMenuItem>
+      )}
+      {actions.canRefreshShutdown && actions.handleRefreshShutdown && (
+        <ContextMenuItem
+          className="cursor-pointer max-md:min-h-11 [@media(pointer:coarse)]:min-h-11"
+          onSelect={() => void actions.handleRefreshShutdown?.()}
+        >
+          {t("task:sessionShutdownRefresh")}
         </ContextMenuItem>
       )}
     </>
@@ -267,10 +228,10 @@ export function SessionContextMenuItems({
 
 /** Delete / share / handoff dialogs rendered alongside the tab. */
 export function SessionTabDialogs({
-  confirmDelete,
-  menuDeleteOpen,
-  menuDeleteAnchorRef,
-  menuDeleteFocusBoundaryRef,
+  deleteOpen,
+  deleteAnchorRef,
+  deleteFocusBoundaryRef,
+  sessionState,
   setConfirmDelete,
   isPrimary,
   sessionCount,
@@ -286,10 +247,10 @@ export function SessionTabDialogs({
   setHandoffPreset,
   groupId,
 }: {
-  confirmDelete: boolean;
-  menuDeleteOpen: boolean;
-  menuDeleteAnchorRef: RefObject<HTMLElement | null>;
-  menuDeleteFocusBoundaryRef?: RefObject<HTMLElement | null>;
+  deleteOpen: boolean;
+  deleteAnchorRef: RefObject<HTMLElement | null>;
+  deleteFocusBoundaryRef?: RefObject<HTMLElement | null>;
+  sessionState: TaskSessionState | null;
   setConfirmDelete: (open: boolean) => void;
   isPrimary: boolean;
   sessionCount: number;
@@ -307,17 +268,11 @@ export function SessionTabDialogs({
 }) {
   return (
     <>
-      <DeleteSessionDialog
-        open={confirmDelete && !menuDeleteOpen}
-        onOpenChange={setConfirmDelete}
-        isPrimary={isPrimary}
-        sessionCount={sessionCount}
-        onConfirm={onConfirmDelete}
-      />
       <DeleteSessionPopover
-        open={menuDeleteOpen}
-        anchorRef={menuDeleteAnchorRef}
-        focusBoundaryRef={menuDeleteFocusBoundaryRef}
+        open={deleteOpen}
+        anchorRef={deleteAnchorRef}
+        focusBoundaryRef={deleteFocusBoundaryRef}
+        sessionState={sessionState}
         onOpenChange={setConfirmDelete}
         isPrimary={isPrimary}
         sessionCount={sessionCount}

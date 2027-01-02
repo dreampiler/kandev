@@ -25,6 +25,7 @@ func (r *Repository) initSchemaContext(ctx context.Context) error {
 	steps := []func() error{
 		r.initDesktopDiscoverySchema,
 		r.initCoreSchema,
+		r.initProfileSecretBindingsSchema,
 		r.initBuiltinMCPPreferencesSchema,
 		r.initRepositorySetsSchema,
 		r.initRepositoryBranchPoliciesSchema,
@@ -32,9 +33,13 @@ func (r *Repository) initSchemaContext(ctx context.Context) error {
 		r.initWalkthroughsSchema,
 		r.initDocumentsSchema,
 		r.initSessionSchema,
+		r.initAgentSubscriptionsSchema,
+		r.initWorkflowWaitSchema,
+		r.initBuiltinMCPApplicationsSchema,
 		r.initMessageShellOutputSchema,
 		r.initSessionContinuitySchema,
 		r.initSessionCompactionsSchema,
+		r.initSessionLaunchEnvironmentSchema,
 		r.initAgentDeliverySchema,
 		r.initTurnChangesSchema,
 		r.initDynamicRoutingSchema,
@@ -44,18 +49,22 @@ func (r *Repository) initSchemaContext(ctx context.Context) error {
 		r.initAttachmentsSchema,
 		r.initPreviewFeedbackSchema,
 		r.initTaskResourceCleanupSchema,
+		r.initSSHWorkspaceRemovalsSchema,
 		r.initTaskTransferSchema,
 		r.initControlServerRecordSchema,
 		r.initGitSchema,
 		r.initReviewSchema,
 		r.initTaskReviewSchema,
 		r.initClarificationInboxSidecarSchema,
+		r.initInboxItemSidecarSchema,
 		r.initBackgroundWorkSchema,
 		r.migrateExecutorProfiles,
 		r.migrateTaskSessions,
 		r.ensureDefaultWorkspace,
 		r.ensureDefaultExecutorsAndEnvironments,
 		func() error { return r.runMigrations(ctx) },
+		r.initAgentProjectWorkerSchema,
+		r.initSessionNoticeSchema,
 		r.initWorkspaceCollaborationSchema,
 		r.hideBuiltinWorkflows,
 		r.healBuiltinWorkflowStepFlags,
@@ -75,10 +84,13 @@ func (r *Repository) initSchemaContext(ctx context.Context) error {
 		r.ensureWorkspaceIndexes,
 		r.ensureMessageMetadataIndexes,
 		r.ensurePromptOrderIndex,
+		r.dropLegacyMessageIndexes,
 		r.initWorkspaceInventoryRecoverySchema,
 		r.initConversationSourceSchema,
 		r.cleanupLegacyConversationJournal,
 		r.initConversationSearch,
+		r.initStepUsageSchema,
+		r.initEnvironmentSetupSchema,
 	}
 	// Every boundary is checked before and after its step. The task repository
 	// passes the same context to startup SQL through migrationContext, so a
@@ -391,6 +403,8 @@ const taskResourceCleanupSchemaDDL = `
 		ON task_resource_cleanup_jobs(task_id);
 	CREATE INDEX IF NOT EXISTS idx_task_resource_cleanup_jobs_due
 		ON task_resource_cleanup_jobs(state, next_attempt_at, created_at);
+	CREATE INDEX IF NOT EXISTS idx_task_resource_cleanup_jobs_state_id
+		ON task_resource_cleanup_jobs(state, id);
 `
 
 func (r *Repository) initTaskResourceCleanupSchema() error {
@@ -438,65 +452,70 @@ func (r *Repository) ensureWorkspaceIndexes() error {
 	return nil
 }
 
-// ensureMessageMetadataIndexes creates indexes on JSON metadata fields for fast lookups.
+const (
+	messageToolCallIndexName        = "idx_messages_metadata_tool_call_id_partial"
+	messageParentCallIndexName      = "idx_messages_metadata_parent_tool_call_id_partial"
+	messagePendingIndexName         = "idx_messages_metadata_pending_id_partial"
+	messagePendingLookupIndexName   = "idx_messages_metadata_pending_id_lookup_ordered"
+	messagePromptOrderIndexName     = "idx_messages_prompt_order"
+	messagePromptUserOrderIndexName = "idx_messages_prompt_user_order_partial"
+)
+
+// ensureMessageMetadataIndexes creates the partial metadata expression indexes
+// for session-scoped tool-call and pending-ID lookups plus the pending-ID-only
+// lookup index used by clarification claims.
 func (r *Repository) ensureMessageMetadataIndexes() error {
 	driver := r.db.DriverName()
-	toolCallIndex := fmt.Sprintf(
-		`CREATE INDEX IF NOT EXISTS idx_messages_metadata_tool_call_id ON task_session_messages(task_session_id, (%s))`,
-		dialect.JSONExtract(driver, "metadata", "tool_call_id"),
-	)
-	if _, err := r.db.ExecContext(r.migrationContext(), toolCallIndex); err != nil {
-		return err
+	statements := []string{
+		dialect.MessageMetadataNonNullIndexDDL(
+			driver, messageToolCallIndexName, "task_session_messages", "tool_call_id",
+		),
+		dialect.MessageMetadataNonNullIndexDDL(
+			driver, messagePendingIndexName, "task_session_messages", "pending_id",
+		),
+		dialect.PendingIDLookupIndexDDL(
+			driver, messagePendingLookupIndexName, "task_session_messages",
+		),
+		fmt.Sprintf(
+			`CREATE INDEX IF NOT EXISTS idx_messages_clarification_bundle
+			ON task_session_messages((%s), task_session_id)
+			WHERE type = 'clarification_request'`,
+			dialect.JSONExtract(driver, "metadata", "pending_id"),
+		),
 	}
-	pendingIndex := fmt.Sprintf(
-		`CREATE INDEX IF NOT EXISTS idx_messages_metadata_pending_id ON task_session_messages(task_session_id, (%s))`,
-		dialect.JSONExtract(driver, "metadata", "pending_id"),
-	)
-	if _, err := r.db.ExecContext(r.migrationContext(), pendingIndex); err != nil {
-		return err
+	for _, statement := range statements {
+		if _, err := r.db.ExecContext(r.migrationContext(), statement); err != nil {
+			return err
+		}
 	}
-	// idx_messages_metadata_pending_id leads with task_session_id, so it
-	// cannot be used by the clarification claim query, which filters on
-	// pending_id alone across all sessions. This bare-expression index makes
-	// that lookup seekable.
-	pendingIndexLookup := fmt.Sprintf(
-		`CREATE INDEX IF NOT EXISTS idx_messages_metadata_pending_id_lookup ON task_session_messages((%s))`,
-		dialect.JSONExtract(driver, "metadata", "pending_id"),
-	)
-	if _, err := r.db.ExecContext(r.migrationContext(), pendingIndexLookup); err != nil {
-		return err
-	}
-	lookupIndex := dialect.PendingIDLookupIndexDDL(
-		driver,
-		"idx_messages_metadata_pending_id_lookup_ordered",
-		"task_session_messages",
-	)
-	if _, err := r.db.ExecContext(r.migrationContext(), lookupIndex); err != nil {
-		return err
-	}
-	// Keep inbox scans proportional to clarification history, not every message.
-	clarificationBundlesIndex := fmt.Sprintf(
-		`CREATE INDEX IF NOT EXISTS idx_messages_clarification_bundle
-		ON task_session_messages((%s), task_session_id)
-		WHERE type = 'clarification_request'`,
-		dialect.JSONExtract(driver, "metadata", "pending_id"),
-	)
-	if _, err := r.db.ExecContext(r.migrationContext(), clarificationBundlesIndex); err != nil {
-		return err
-	}
-	return nil
+	return r.ensureSubagentMessageIndexes()
 }
 
-// ensurePromptOrderIndex creates additive expression indexes for prompt-order
-// reads. The user-only index also puts author_type before the ordering key, so
-// filtered prompt pages skip interleaved agent and tool rows.
+// ensureSubagentMessageIndexes keeps roster reads, which run on every subagent
+// update, proportional to subagent traffic instead of the session transcript.
+func (r *Repository) ensureSubagentMessageIndexes() error {
+	parentIndex := dialect.MessageMetadataNonNullIndexDDL(
+		r.db.DriverName(), messageParentCallIndexName, "task_session_messages", "parent_tool_call_id",
+	)
+	if _, err := r.db.ExecContext(r.migrationContext(), parentIndex); err != nil {
+		return err
+	}
+	_, err := r.db.ExecContext(r.migrationContext(),
+		`CREATE INDEX IF NOT EXISTS idx_messages_permission_requests
+		ON task_session_messages(task_session_id) WHERE type = 'permission_request'`)
+	return err
+}
+
+// ensurePromptOrderIndex creates the prompt-order indexes. The user-only index
+// is partial so it skips interleaved agent and tool rows.
 func (r *Repository) ensurePromptOrderIndex() error {
-	ddl := dialect.PromptOrderIndexDDL(r.db.DriverName(), "idx_messages_prompt_order", "task_session_messages")
+	driver := r.db.DriverName()
+	ddl := dialect.PromptOrderIndexDDL(driver, messagePromptOrderIndexName, "task_session_messages")
 	if _, err := r.db.ExecContext(r.migrationContext(), ddl); err != nil {
 		return fmt.Errorf("create prompt-order index: %w", err)
 	}
 	userDDL := dialect.PromptUserOrderIndexDDL(
-		r.db.DriverName(), "idx_messages_prompt_user_order", "task_session_messages",
+		driver, messagePromptUserOrderIndexName, "task_session_messages",
 	)
 	if _, err := r.db.ExecContext(r.migrationContext(), userDDL); err != nil {
 		return fmt.Errorf("create prompt-user-order index: %w", err)
@@ -542,6 +561,8 @@ func (r *Repository) ensureRunnerProjectionTables() error {
 			wip_limit INTEGER NOT NULL DEFAULT 0,
 			pull_from_step_id TEXT NOT NULL DEFAULT '',
 			complete_task_on_enter INTEGER NOT NULL DEFAULT 0,
+			completion_conditions TEXT,
+			early_stop TEXT,
 			order_revision INTEGER NOT NULL DEFAULT 0,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -575,6 +596,9 @@ func (r *Repository) initCoreSchema() error {
 	if err := r.initTaskStatusSummarySchema(); err != nil {
 		return err
 	}
+	if err := r.initWorkflowCompletionSchema(); err != nil {
+		return err
+	}
 	return r.initCoreIndexes()
 }
 
@@ -597,6 +621,102 @@ func (r *Repository) initTaskStatusSummarySchema() error {
 	return err
 }
 
+const workflowCompletionSchemaDDL = `
+	CREATE TABLE IF NOT EXISTS task_workflow_completions (
+		task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+		workspace_id TEXT NOT NULL,
+		workflow_id TEXT NOT NULL DEFAULT '',
+		step_id TEXT NOT NULL DEFAULT '',
+		version BIGINT NOT NULL DEFAULT 0,
+		state TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL DEFAULT '',
+		expected TEXT NOT NULL DEFAULT '',
+		observed TEXT NOT NULL DEFAULT '',
+		action TEXT NOT NULL DEFAULT '',
+		safe_url TEXT NOT NULL DEFAULT '',
+		entry_id BIGINT NOT NULL DEFAULT 0,
+		owner_epoch BIGINT NOT NULL DEFAULT 0,
+		owner_session_id TEXT NOT NULL DEFAULT '',
+		candidate_id TEXT NOT NULL DEFAULT '',
+		candidate_updated_at TIMESTAMP,
+		candidate_head_sha TEXT NOT NULL DEFAULT '',
+		candidate_base_sha TEXT NOT NULL DEFAULT '',
+		candidate_generation BIGINT NOT NULL DEFAULT 0,
+		policy_updated_at TIMESTAMP,
+		policy_generation BIGINT NOT NULL DEFAULT 0,
+		correction_sequence BIGINT NOT NULL DEFAULT 0,
+		proof_id TEXT NOT NULL DEFAULT '',
+		transition_id BIGINT NOT NULL DEFAULT 0,
+		evaluations INTEGER NOT NULL DEFAULT 0,
+		started_at TIMESTAMP,
+		retry_at TIMESTAMP,
+		deadline TIMESTAMP,
+		updated_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_workflow_completions_retry
+		ON task_workflow_completions(state, retry_at);
+
+	CREATE TABLE IF NOT EXISTS task_workflow_completion_operations (
+		workspace_id TEXT NOT NULL,
+		task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		operation_id TEXT NOT NULL,
+		payload_digest TEXT NOT NULL,
+		result_version BIGINT NOT NULL,
+		created_at TIMESTAMP NOT NULL,
+		PRIMARY KEY(task_id, operation_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS workflow_review_candidates (
+		candidate_ref TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		workspace_id TEXT NOT NULL,
+		workflow_id TEXT NOT NULL DEFAULT '',
+		source_step_id TEXT NOT NULL,
+		destination_step_id TEXT NOT NULL DEFAULT '',
+		source_entry_id BIGINT NOT NULL DEFAULT 0,
+		source_session_id TEXT NOT NULL DEFAULT '',
+		reviewer_session_id TEXT NOT NULL DEFAULT '',
+		request_id TEXT NOT NULL,
+		lineage_id TEXT NOT NULL,
+		source_signal_id TEXT NOT NULL DEFAULT '',
+		generation BIGINT NOT NULL DEFAULT 1,
+		evidence_version BIGINT NOT NULL DEFAULT 1,
+		review_state TEXT NOT NULL,
+		disposition TEXT NOT NULL DEFAULT '',
+		input_digest TEXT NOT NULL DEFAULT '',
+		input_generation BIGINT NOT NULL DEFAULT 0,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS workflow_review_input_generations (
+		task_id TEXT PRIMARY KEY,
+		generation BIGINT NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_workflow_review_candidates_task
+		ON workflow_review_candidates(task_id, created_at);
+	CREATE INDEX IF NOT EXISTS idx_workflow_review_candidates_reviewer
+		ON workflow_review_candidates(task_id, reviewer_session_id, updated_at);
+
+	CREATE TABLE IF NOT EXISTS workflow_review_findings (
+		finding_id TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		lineage_id TEXT NOT NULL,
+		candidate_ref TEXT NOT NULL,
+		request_id TEXT NOT NULL,
+		author_session_id TEXT NOT NULL,
+		status TEXT NOT NULL,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_workflow_review_findings_lineage
+		ON workflow_review_findings(task_id, lineage_id, status);
+`
+
+func (r *Repository) initWorkflowCompletionSchema() error {
+	_, err := r.db.ExecContext(r.migrationContext(), workflowCompletionSchemaDDL)
+	return err
+}
+
 // infraSchemaDDL is the concatenated CREATE TABLE block for infrastructure
 // tables (workspaces, executors, environments, workflows). Kept as a single
 // DDL string so the table layout reads top-to-bottom; lives in a const so the
@@ -607,6 +727,7 @@ const infraSchemaDDL = `
 		name TEXT NOT NULL,
 		description TEXT DEFAULT '',
 		owner_id TEXT DEFAULT '',
+		ownership_revision BIGINT NOT NULL DEFAULT 1,
 		org_id TEXT NOT NULL DEFAULT '',
 		default_executor_id TEXT DEFAULT '',
 		default_environment_id TEXT DEFAULT '',
@@ -617,6 +738,29 @@ const infraSchemaDDL = `
 		created_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS agent_projects (
+		id TEXT PRIMARY KEY,
+		workspace_id TEXT NOT NULL,
+		name TEXT NOT NULL,
+		repository_ids TEXT NOT NULL DEFAULT '[]',
+		primary_repository_id TEXT NOT NULL DEFAULT '',
+		coordinator_profile_id TEXT NOT NULL DEFAULT '',
+		economy_profile_id TEXT NOT NULL DEFAULT '',
+		frontier_profile_id TEXT NOT NULL DEFAULT '',
+		executor_profile_id TEXT NOT NULL DEFAULT '',
+		main_task_id TEXT NOT NULL DEFAULT '',
+		request_key TEXT NOT NULL DEFAULT '',
+		revision BIGINT NOT NULL DEFAULT 1,
+		archived_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_projects_request_key
+		ON agent_projects(workspace_id, request_key) WHERE request_key != '';
+	CREATE INDEX IF NOT EXISTS idx_agent_projects_workspace
+		ON agent_projects(workspace_id, archived_at, updated_at);
 
 	CREATE TABLE IF NOT EXISTS workspace_members (
 		workspace_id TEXT NOT NULL,
@@ -1245,6 +1389,40 @@ func (r *Repository) initSessionSchema() error {
 	return r.initSubagentContextSchema()
 }
 
+func (r *Repository) initAgentSubscriptionsSchema() error {
+	_, err := r.db.ExecContext(r.migrationContext(), `
+	CREATE TABLE IF NOT EXISTS agent_subscriptions (
+		id TEXT PRIMARY KEY,
+		workspace_id TEXT NOT NULL,
+		subscriber_task_id TEXT NOT NULL,
+		subscriber_session_id TEXT NOT NULL,
+		target_kind TEXT NOT NULL,
+		target_key TEXT NOT NULL,
+		target_task_id TEXT NOT NULL,
+		target_session_id TEXT NOT NULL DEFAULT '',
+		target_url TEXT NOT NULL DEFAULT '',
+		target_label TEXT NOT NULL DEFAULT '',
+		target_ref TEXT NOT NULL DEFAULT '{}',
+		plugin_installation_id TEXT NOT NULL DEFAULT '',
+		events TEXT NOT NULL,
+		mode TEXT NOT NULL DEFAULT 'wait',
+		status TEXT NOT NULL,
+		end_reason TEXT NOT NULL DEFAULT '',
+		occurrences TEXT NOT NULL DEFAULT '{}',
+		revision BIGINT NOT NULL DEFAULT 1,
+		last_event TEXT NOT NULL DEFAULT '',
+		last_wake_at TIMESTAMP,
+		last_recipient_session_id TEXT NOT NULL DEFAULT '',
+		wake_count BIGINT NOT NULL DEFAULT 0,
+		last_observed_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL,
+		ended_at TIMESTAMP
+	);
+	`)
+	return err
+}
+
 // initSubagentContextSchema creates task_session_subagents, the durable
 // relational record of a subagent (Task tool) invocation. See
 // docs/specs/agents/requirements/subagent-context-persistence.md. The three measurement
@@ -1349,6 +1527,7 @@ func (r *Repository) initMessageTurnSchema() error {
 		completed_at TIMESTAMP,
 		execution_profile_id TEXT NOT NULL DEFAULT '',
 		route_generation BIGINT NOT NULL DEFAULT 0,
+		usage_binding_id TEXT NOT NULL DEFAULT '',
 		metadata TEXT DEFAULT '{}',
 		created_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL,
@@ -1357,6 +1536,9 @@ func (r *Repository) initMessageTurnSchema() error {
 
 	CREATE INDEX IF NOT EXISTS idx_turns_session_id ON task_session_turns(task_session_id);
 	CREATE INDEX IF NOT EXISTS idx_turns_session_started ON task_session_turns(task_session_id, started_at);
+	CREATE INDEX IF NOT EXISTS idx_turns_session_completed
+		ON task_session_turns(task_session_id, completed_at DESC, id DESC)
+		WHERE completed_at IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS idx_turns_task_id ON task_session_turns(task_id);
 
 	CREATE TABLE IF NOT EXISTS task_session_messages (
@@ -1422,6 +1604,7 @@ const sessionWorktreeSchemaDDL = `
 		route_state TEXT NOT NULL DEFAULT '',
 		route_reason TEXT NOT NULL DEFAULT '',
 		downstream_acp_session_id TEXT NOT NULL DEFAULT '',
+		state_layout TEXT,
 		executor_id TEXT DEFAULT '',
 		executor_profile_id TEXT DEFAULT '',
 		environment_id TEXT DEFAULT '',
@@ -1440,12 +1623,14 @@ const sessionWorktreeSchemaDDL = `
 		is_primary INTEGER DEFAULT 0,
 		is_passthrough INTEGER DEFAULT 0,
 		review_status TEXT DEFAULT '',
+		copilot_managed_plugins_warning_at TIMESTAMP,
 		base_commit_sha TEXT DEFAULT '',
 		task_environment_id TEXT DEFAULT '',
 		cost_subcents INTEGER NOT NULL DEFAULT 0,
 		tokens_in INTEGER NOT NULL DEFAULT 0,
 		tokens_cached_in BIGINT NOT NULL DEFAULT 0,
 		tokens_out INTEGER NOT NULL DEFAULT 0,
+		usage_execution_binding_id TEXT NOT NULL DEFAULT '',
 		FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 	);
 
@@ -1463,11 +1648,13 @@ const sessionWorktreeSchemaDDL = `
 		control_port INTEGER DEFAULT 0,
 		status TEXT NOT NULL DEFAULT 'creating',
 		materialization_session_id TEXT DEFAULT '',
+		worktree_preparation_root TEXT,
 		workspace_path TEXT DEFAULT '',
 		workspace_layout TEXT NOT NULL DEFAULT '',
 		container_id TEXT DEFAULT '',
 		container_bootstrap_nonce_secret_id TEXT DEFAULT '',
 		container_control_auth_token_secret_id TEXT DEFAULT '',
+		sprites_token_secret_id TEXT NOT NULL DEFAULT '',
 		sandbox_id TEXT DEFAULT '',
 		task_dir_name TEXT DEFAULT '',
 		created_at TIMESTAMP NOT NULL,

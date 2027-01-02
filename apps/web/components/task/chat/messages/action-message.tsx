@@ -16,8 +16,10 @@ import type { MessageAction } from "@/components/task/chat/types";
 import { ActionMessageDetails, type ActionMeta } from "./action-message-details";
 import { ManagedRuntimeStartupRecoveryMessage } from "./managed-runtime-startup-recovery-message";
 import { ManagedRuntimeNpmRecoveryMessage } from "./managed-runtime-npm-recovery-message";
+import { CodexPolicyWarningMessage } from "./codex-policy-warning-message";
 import { formatDateTime } from "@/lib/i18n/formats";
 import { TransientRetryNotice } from "./transient-retry-notice";
+import { storeFailureStoppedNotice } from "./store-failure-notice";
 import { ActionButtons } from "./action-message-actions";
 import { SessionRecoveryActionButtons, sessionRecoveryAction } from "./action-message-recovery";
 import { RecoveryHistory, resolveRecoveryHistoryState } from "./action-message-recovery-history";
@@ -30,14 +32,12 @@ import {
 } from "./action-message-recovery-model";
 import { GitPushErrorDismissAction } from "./git-push-error-dismiss-button";
 import { TurnErrorActions } from "./turn-error-actions";
+import { RetainedTurnRecoveryFeedback, SettledFailureRow } from "./retained-turn-failure-row";
 import { useTaskStatusSummary } from "@/hooks/domains/task/use-task-status-summary";
 import { statusSummaryTurnError } from "@/lib/task-status-summary";
-import {
-  interruptionRecoveryKey,
-  retainedTurnAttemptsKey,
-  retainedTurnRecoveryKey,
-  retryNoticeVisible,
-} from "./interruption-recovery-feedback";
+import { interruptionRecoveryKey, retryNoticeVisible } from "./interruption-recovery-feedback";
+import { formatEnvironmentLabel } from "@/lib/environment-label";
+import type { TFunction } from "i18next";
 
 export const ActionMessage = memo(function ActionMessage({ comment }: { comment: Message }) {
   const owner = useSessionComposerRecovery(comment.session_id);
@@ -50,10 +50,12 @@ export const ActionMessage = memo(function ActionMessage({ comment }: { comment:
     comment.session_id ? state.taskSessions.items[comment.session_id]?.metadata : undefined,
   );
   if (runningNoticeResolved) return null;
+  const ownerMessageId = owner?.model?.messageId;
+  if (ownerMessageId && ownerMessageId === comment.id) return null;
   const historyState = resolveRecoveryHistoryState(
     comment,
     metadata,
-    owner?.model?.messageId,
+    ownerMessageId,
     sessionMetadata,
   );
   if (historyState) {
@@ -173,7 +175,7 @@ function SettledActionMessage({
     metadata.runtime_retained === true;
   if (metadata?.retrying) {
     return retryNoticeVisible(sessionState, metadata) ? (
-      <TransientRetryNotice metadata={metadata} taskId={taskId} />
+      <TransientRetryNotice metadata={metadata} taskId={taskId} comment={comment} />
     ) : null;
   }
   if (
@@ -218,65 +220,90 @@ function SettledFailureMessage({
   onRecoveryRequested: () => void;
 }) {
   const { t } = useTranslation();
-  const safeMessage =
-    metadata?.failure_kind === "provider_interrupted"
-      ? t(interruptionRecoveryKey(metadata), { count: metadata.attempts_started })
-      : readableFailureSummary(message);
+  const executionEnvironmentLabel = useAppStore((state) => {
+    const session = comment.session_id ? state.taskSessions.items[comment.session_id] : undefined;
+    return formatEnvironmentLabel(session?.executor_name, session?.executor_profile_name);
+  });
+  const safeMessage = safeFailureMessage(metadata, message, t);
   const needsDetails = safeMessage === null;
   const renderedMetadata = settledFailureMetadata(metadata, recoveryActionsVisible);
   const statusSummary = useTaskStatusSummary(comment.task_id ?? null, undefined);
   const turnError = statusSummaryTurnError(statusSummary);
   const { dismissStamp: dismissTurnErrorStamp, isHistorical: isHistoricalTurnError } =
     resolveTurnErrorDisplay(metadata, comment, turnError);
-
+  const extraActions = settledFailureExtraActions(dismissTurnErrorStamp, comment);
+  const actionControls = renderSettledActionButtons({
+    actions: renderedMetadata?.actions,
+    taskId,
+    sessionId,
+    extraContent: extraActions,
+    isRecoveryMessage: metadata?.recovery_actions === true,
+    errorStamp: metadata?.error_stamp ?? metadata?.recovery_stamp,
+    metadata,
+    onRecoveryRequested,
+  });
   const specialRecovery = renderSpecialRecovery({
     metadata: renderedMetadata,
     message,
     sessionError,
     taskId,
+    comment,
     onRecoveryRequested,
   });
   if (specialRecovery) return specialRecovery;
 
-  const { iconClass, textClass } = turnErrorToneClasses(isHistoricalTurnError, metadata?.variant);
-  return (
-    <div className="w-full" data-testid="session-recovery-action-message">
-      <div className="flex items-start gap-3 w-full rounded px-2 py-1 -mx-2">
-        <div className="flex-shrink-0 mt-0.5">
-          <IconAlertTriangle className={cn("h-4 w-4", iconClass)} />
-        </div>
-        <div className="flex-1 min-w-0 pt-0.5">
-          <div className={cn("text-xs wrap-anywhere", textClass)}>
-            {needsDetails ? t("task:anErrorOccurred") : safeMessage}
-          </div>
-          <RetainedTurnRecoveryFeedback metadata={metadata} />
-          {renderSettledActionButtons({
-            actions: renderedMetadata?.actions,
-            taskId,
-            sessionId,
-            extraContent: (
-              <>
-                {dismissTurnErrorStamp && comment.task_id && comment.session_id && (
-                  <TurnErrorActions
-                    taskId={comment.task_id}
-                    sessionId={comment.session_id}
-                    stamp={dismissTurnErrorStamp}
-                  />
-                )}
-                <GitPushErrorDismissAction message={comment} />
-              </>
-            ),
-            isRecoveryMessage: metadata?.recovery_actions === true,
-            errorStamp: metadata?.error_stamp ?? metadata?.recovery_stamp,
-            onRecoveryRequested,
-          })}
-          <ActionMessageDetails
-            metadata={failureDetailsMetadata(renderedMetadata, needsDetails, message)}
-          />
-        </div>
-      </div>
-    </div>
+  const details = (
+    <ActionMessageDetails
+      metadata={failureDetailsMetadata(renderedMetadata, needsDetails, message)}
+      executionHostGuidance={metadata?.is_auth_error === true}
+      executionEnvironmentLabel={executionEnvironmentLabel}
+    />
   );
+  if (renderedMetadata?.failure_kind === "provider_quota_limited") {
+    return (
+      <ProviderQuotaRecovery
+        metadata={renderedMetadata}
+        isHistorical={isHistoricalTurnError}
+        actionControls={actionControls}
+        details={details}
+        feedback={<RetainedTurnRecoveryFeedback metadata={metadata} />}
+      />
+    );
+  }
+  if (metadata?.codex_policy_warning === true) {
+    return (
+      <CodexPolicyWarningMessage
+        isHistorical={isHistoricalTurnError}
+        actionControls={actionControls}
+        details={details}
+        feedback={<RetainedTurnRecoveryFeedback metadata={metadata} />}
+        taskId={comment.task_id}
+      />
+    );
+  }
+  return (
+    <SettledFailureRow
+      metadata={metadata}
+      renderedMetadata={renderedMetadata}
+      comment={comment}
+      message={message}
+      needsDetails={needsDetails}
+      safeMessage={safeMessage}
+      isHistorical={isHistoricalTurnError}
+      dismissStamp={dismissTurnErrorStamp}
+      actionControls={actionControls}
+      details={details}
+    />
+  );
+}
+
+function safeFailureMessage(
+  metadata: ActionMeta | undefined,
+  message: string,
+  t: TFunction,
+): string | null {
+  if (metadata?.failure_kind !== "provider_interrupted") return readableFailureSummary(message);
+  return t(interruptionRecoveryKey(metadata), { count: metadata.attempts_started });
 }
 
 function settledFailureMetadata(metadata: ActionMeta | undefined, recoveryActionsVisible: boolean) {
@@ -290,26 +317,21 @@ function settledFailureMetadata(metadata: ActionMeta | undefined, recoveryAction
   return metadata;
 }
 
-function RetainedTurnRecoveryFeedback({ metadata }: { metadata: ActionMeta | undefined }) {
-  const { t } = useTranslation();
-  const recoveryMetadata = metadata ?? {};
-  const key = retainedTurnRecoveryKey(recoveryMetadata);
-  const attemptsKey = retainedTurnAttemptsKey(recoveryMetadata);
-  if (!key) return null;
+function settledFailureExtraActions(
+  dismissTurnErrorStamp: string | undefined,
+  comment: Message,
+): ReactElement {
   return (
-    <div data-testid="retained-turn-recovery-feedback">
-      <p className="mt-1 text-xs text-muted-foreground">
-        {t(key, { count: metadata?.attempts_started })}
-      </p>
-      {attemptsKey && (
-        <p
-          className="mt-1 text-xs text-muted-foreground"
-          data-testid="retained-turn-recovery-attempts"
-        >
-          {t(attemptsKey, { count: metadata?.attempts_started })}
-        </p>
+    <>
+      {dismissTurnErrorStamp && comment.task_id && comment.session_id && (
+        <TurnErrorActions
+          taskId={comment.task_id}
+          sessionId={comment.session_id}
+          stamp={dismissTurnErrorStamp}
+        />
       )}
-    </div>
+      <GitPushErrorDismissAction message={comment} />
+    </>
   );
 }
 
@@ -333,6 +355,7 @@ function renderSettledActionButtons({
   extraContent,
   isRecoveryMessage,
   errorStamp,
+  metadata,
   onRecoveryRequested,
 }: {
   actions?: MessageAction[];
@@ -341,6 +364,7 @@ function renderSettledActionButtons({
   extraContent?: ReactElement;
   isRecoveryMessage: boolean;
   errorStamp?: string;
+  metadata: ActionMeta | undefined;
   onRecoveryRequested: () => void;
 }): ReactElement | null {
   if (!actions || actions.length === 0) return extraContent ?? null;
@@ -353,6 +377,7 @@ function renderSettledActionButtons({
           taskId={taskId}
           sessionId={sessionId}
           errorStamp={errorStamp}
+          workspaceRestorable={metadata?.workspace_restorable}
           onRecoveryRequested={onRecoveryRequested}
         />
         {extraContent}
@@ -374,14 +399,18 @@ function renderSpecialRecovery({
   message,
   sessionError,
   taskId,
+  comment,
   onRecoveryRequested,
 }: {
   metadata: ActionMeta | undefined;
   message: string;
   sessionError?: string;
   taskId?: string;
+  comment: Message;
   onRecoveryRequested: () => void;
 }): ReactElement | null {
+  const storeFailure = storeFailureStoppedNotice({ metadata, taskId, comment });
+  if (storeFailure) return storeFailure;
   if (metadata?.failure_kind === "missing_pr_branch") {
     return (
       <MissingBranchRecovery
@@ -389,15 +418,6 @@ function renderSpecialRecovery({
         taskId={taskId}
         fallbackMessage={message}
         technicalDetails={sessionError}
-      />
-    );
-  }
-  if (metadata?.failure_kind === "provider_quota_limited") {
-    return (
-      <ProviderQuotaRecovery
-        metadata={metadata}
-        taskId={taskId}
-        onRecoveryRequested={onRecoveryRequested}
       />
     );
   }
@@ -427,12 +447,16 @@ function renderSpecialRecovery({
 
 function ProviderQuotaRecovery({
   metadata,
-  taskId,
-  onRecoveryRequested,
+  isHistorical,
+  actionControls,
+  details,
+  feedback,
 }: {
   metadata: ActionMeta;
-  taskId?: string;
-  onRecoveryRequested: () => void;
+  isHistorical: boolean;
+  actionControls?: ReactElement | null;
+  details: ReactElement;
+  feedback: ReactElement;
 }) {
   const { t } = useTranslation();
   const provider = metadata.provider_name?.trim() || t("chat:providerQuotaProviderFallback");
@@ -444,15 +468,26 @@ function ProviderQuotaRecovery({
     <section
       data-testid="provider-quota-recovery"
       role="alert"
-      className="w-full min-w-0 rounded-md border border-amber-500/25 bg-amber-500/[0.06] p-3 sm:p-4"
+      className={cn(
+        "w-full min-w-0 rounded-md border p-3 sm:p-4",
+        isHistorical ? "border-border/60" : "border-amber-500/25 bg-amber-500/[0.06]",
+      )}
     >
       <div className="flex min-w-0 items-start gap-3">
         <IconAlertTriangle
-          className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-500"
+          className={cn(
+            "mt-0.5 h-4 w-4 flex-shrink-0",
+            isHistorical ? "text-muted-foreground/60" : "text-amber-500",
+          )}
           aria-hidden="true"
         />
         <div className="min-w-0 flex-1">
-          <h3 className="text-sm font-medium text-foreground">
+          <h3
+            className={cn(
+              "text-sm font-medium",
+              isHistorical ? "text-muted-foreground" : "text-foreground",
+            )}
+          >
             {t("chat:providerQuotaTitle", { provider })}
           </h3>
           <div className="mt-1 space-y-1 text-xs leading-relaxed text-muted-foreground">
@@ -463,14 +498,9 @@ function ProviderQuotaRecovery({
                 : t("chat:providerQuotaResetUnknown")}
             </p>
           </div>
-          <ActionMessageDetails metadata={metadata} />
-          {metadata.actions && metadata.actions.length > 0 && (
-            <ActionButtons
-              actions={metadata.actions}
-              taskId={taskId}
-              onRecoveryRequested={onRecoveryRequested}
-            />
-          )}
+          {feedback}
+          {actionControls}
+          {details}
         </div>
       </div>
     </section>
@@ -564,14 +594,4 @@ function resolveTurnErrorDisplay(
     dismissStamp: current ? turnError?.stamp : undefined,
     isHistorical: retained && !current,
   };
-}
-
-function turnErrorToneClasses(isHistorical: boolean, variant: string | undefined) {
-  if (isHistorical) {
-    return { iconClass: "text-muted-foreground/60", textClass: "text-muted-foreground" };
-  }
-  if (variant === "warning") {
-    return { iconClass: "text-amber-500", textClass: "text-amber-600 dark:text-amber-400" };
-  }
-  return { iconClass: "text-red-500", textClass: "text-red-600 dark:text-red-400" };
 }

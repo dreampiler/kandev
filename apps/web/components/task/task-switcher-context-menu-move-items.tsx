@@ -1,7 +1,9 @@
 "use client";
 
-import { TaskMoveContextMenuItems } from "@/components/task/task-move-context-menu";
+import { TaskMoveContextMenuItems } from "@/components/task/task-move-context-menu-items";
+import type { TaskMoveStep } from "./task-move-context-menu";
 import type { TaskContextMenuItemsProps } from "./task-switcher-context-menu";
+import type { StepDef } from "./task-switcher-types";
 import { useWorkflowStepProgress } from "@/hooks/domains/kanban/use-workflow-step-progress";
 
 export function TaskMoveItems({
@@ -21,6 +23,7 @@ export function TaskMoveItems({
   closeMenu,
   moveTasks,
   onChangeWorkflow,
+  onChangeWorkspace,
 }: Omit<
   TaskContextMenuItemsProps,
   "onRenameTask" | "onArchiveTask" | "onDeleteTask" | "isArchiving"
@@ -69,7 +72,11 @@ export function TaskMoveItems({
       currentWorkflowId={workflowId}
       currentStepId={actingOnSelection ? undefined : task.workflowStepId}
       workflows={workflows ?? []}
-      stepsByWorkflowId={stepsByWorkflowId ?? (steps ? { [workflowId]: steps } : {})}
+      stepsByWorkflowId={singleTaskSteps(
+        actingIds,
+        workflowId,
+        stepsByWorkflowId ?? (steps ? { [workflowId]: steps } : {}),
+      )}
       disabled={isDeleting || task.isArchived}
       showSeparator={false}
       onMoveToStep={moveToStep}
@@ -83,7 +90,7 @@ export function TaskMoveItems({
       progressByStepId={progressByStepId}
       agentLabelsByProfileId={agentLabelsByProfileId}
       isBulkSelection={actingIds.length > 1}
-      onChangeWorkflow={actingIds.length === 1 ? onChangeWorkflow : undefined}
+      {...singleTaskChanges(actingIds, onChangeWorkflow, onChangeWorkspace)}
       onSendToWorkflow={
         actingIds.length > 1
           ? (targetWorkflowId, stepId) => {
@@ -100,6 +107,36 @@ export function TaskMoveItems({
       }
     />
   );
+}
+
+/**
+ * Adds the task and workflow to the current workflow's steps so their move
+ * options can preview the move. A bulk move has no single task to preview.
+ */
+function singleTaskSteps(
+  actingIds: string[],
+  workflowId: string,
+  stepsByWorkflowId: Record<string, StepDef[]>,
+): Record<string, TaskMoveStep[]> {
+  const steps = stepsByWorkflowId[workflowId];
+  if (actingIds.length !== 1 || !steps) return stepsByWorkflowId;
+  return {
+    ...stepsByWorkflowId,
+    [workflowId]: steps.map((step) => ({
+      ...step,
+      task_id: actingIds[0],
+      workflow_id: workflowId,
+    })),
+  };
+}
+
+/** Workflow and workspace changes apply to one task, never to a selection. */
+function singleTaskChanges(
+  actingIds: string[],
+  onChangeWorkflow: (() => void) | undefined,
+  onChangeWorkspace: (() => void) | undefined,
+) {
+  return actingIds.length === 1 ? { onChangeWorkflow, onChangeWorkspace } : {};
 }
 
 function useTaskMoveProgress(task: TaskContextMenuItemsProps["task"], actingOnSelection: boolean) {

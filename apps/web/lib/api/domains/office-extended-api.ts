@@ -370,6 +370,7 @@ export type TaskCommentResponse = {
   // Optional — populated by the comments API for user comments whose
   // comment_created subscriber queued a task_comment run.
   runId?: string;
+  runAgentId?: string;
   runStatus?: "queued" | "claimed" | "finished" | "failed" | "cancelled";
   runError?: string;
 };
@@ -383,7 +384,13 @@ export function listComments(taskId: string, options?: ApiRequestOptions) {
 
 export function createComment(
   taskId: string,
-  data: { body: string; author_type?: string },
+  data: {
+    body: string;
+    author_type?: string;
+    client_submission_id?: string;
+    expected_assignee_agent_profile_id?: string;
+    session_id?: string;
+  },
   options?: ApiRequestOptions,
 ) {
   return fetchJson<{ comment: TaskCommentResponse }>(`${BASE}/tasks/${taskId}/comments`, {
@@ -498,20 +505,9 @@ export type OnboardingCompletePayload = {
   taskPrefix: string;
   agentName: string;
   agentProfileId: string;
-  tier_profiles?: {
-    frontier?: string;
-    balanced?: string;
-    economy?: string;
-  };
   executorPreference: string;
   taskTitle?: string;
   taskDescription?: string;
-  /**
-   * Workspace routing default tier captured by the wizard. The backend
-   * normalises empty / unknown values to "balanced", so it is safe to
-   * omit when the wizard step is skipped.
-   */
-  default_tier?: "frontier" | "balanced" | "economy";
 };
 
 export type OnboardingCompleteResult = {
@@ -704,10 +700,6 @@ export function gitPush(
     init: { method: "POST", body: JSON.stringify(data), ...options?.init },
   });
 }
-
-// Provider routing endpoints live in office-routing-api.ts; re-export here
-// so existing call sites can import from one place if convenient.
-export * from "./office-routing-api";
 
 // --- Inbox dismissal ---
 

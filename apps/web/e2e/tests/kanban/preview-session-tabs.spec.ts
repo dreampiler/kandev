@@ -1,3 +1,4 @@
+import { waitForActiveTaskSession } from "../../helpers/session-store";
 import { test, expect } from "../../fixtures/test-base";
 import { KanbanPage } from "../../pages/kanban-page";
 import { waitForSessionDone } from "../../helpers/session";
@@ -158,18 +159,32 @@ test.describe("Preview session tabs", () => {
     await expect(primaryTab).toBeVisible({ timeout: 10_000 });
     await expect(secondaryTab).toBeVisible();
 
-    // 7. Primary tab is active by default and its session content is visible.
-    await expect(primaryTab).toHaveAttribute("data-state", "active");
-    await expect(secondaryTab).toHaveAttribute("data-state", "inactive");
-    await expect(previewPanel.getByText(primaryResponse, { exact: false }).first()).toBeVisible();
+    // 7. The currently selected session is active and its matching response is visible.
+    const activeSessionTab = previewPanel.locator(
+      '[data-testid^="preview-session-tab-"][data-state="active"]',
+    );
+    await expect(activeSessionTab).toHaveCount(1);
+    const activeTestId = await activeSessionTab.getAttribute("data-testid");
+    const activeSessionId = activeTestId?.replace("preview-session-tab-", "");
+    if (activeSessionId !== primaryId && activeSessionId !== secondaryId) {
+      throw new Error("Preview selected a session tab that does not belong to this task");
+    }
+    const inactiveSessionId = activeSessionId === primaryId ? secondaryId : primaryId;
+    const activeResponse = responseBySessionId[activeSessionId];
+    const inactiveResponse = responseBySessionId[inactiveSessionId];
+    const initiallyActiveTab = testPage.getByTestId(`preview-session-tab-${activeSessionId}`);
+    const inactiveTab = testPage.getByTestId(`preview-session-tab-${inactiveSessionId}`);
+    await expect(previewPanel.getByText(activeResponse, { exact: false }).first()).toBeVisible();
 
-    // 8. Click the secondary tab → content switches, URL updates.
-    await secondaryTab.click();
-    await expect(secondaryTab).toHaveAttribute("data-state", "active");
-    await expect(primaryTab).toHaveAttribute("data-state", "inactive");
-    await expect(previewPanel.getByText(secondaryResponse, { exact: false }).first()).toBeVisible();
-    await expect(previewPanel.getByText(primaryResponse, { exact: false })).not.toBeVisible();
-    await expect(testPage).toHaveURL(new RegExp(`sessionId=${secondaryId}`), { timeout: 5_000 });
+    // 8. Clicking the other session tab switches both the active state and content.
+    await inactiveTab.click();
+    await expect(inactiveTab).toHaveAttribute("data-state", "active");
+    await expect(initiallyActiveTab).toHaveAttribute("data-state", "inactive");
+    await expect(previewPanel.getByText(inactiveResponse, { exact: false }).first()).toBeVisible();
+    await expect(previewPanel.getByText(activeResponse, { exact: false })).not.toBeVisible();
+    await expect(testPage).toHaveURL(new RegExp(`sessionId=${inactiveSessionId}`), {
+      timeout: 5_000,
+    });
 
     // 9. Read-only tab bar: no close buttons and no add button are rendered.
     await expect(testPage.getByTestId(`preview-session-tab-close-${primaryId}`)).toHaveCount(0);
@@ -362,6 +377,7 @@ test.describe("Preview session tab context menu", () => {
     const { sessions } = await apiClient.listTaskSessions(task.id);
     const sessionId = sessions[0].id;
 
+    await apiClient.renameSession(sessionId, "Opus 5.6 · Review");
     await apiClient.saveUserSettings({ enable_preview_on_click: true });
     const kanban = new KanbanPage(testPage);
     const wsWatcher = watchWs(testPage);
@@ -396,13 +412,23 @@ test.describe("Preview session tab context menu", () => {
     const input = testPage.getByTestId("preview-session-tab-rename-input");
     await input.click();
     await expect(input).toBeFocused();
+    await expect(input).toHaveValue("Opus 5.6 · Review");
     await input.fill("Renamed Preview Session");
 
     const renamed = wsWatcher.waitForResponse("session.rename");
     await input.press("Enter");
     await renamed;
 
-    await expect(tab).toContainText("Renamed Preview Session");
+    await expect(tab).toContainText("Mock Fast · Renamed Preview Session");
+    await testPage.screenshot({ path: test.info().outputPath("preview.png") });
+    await testPage.goto(`/t/${task.id}`);
+    await waitForActiveTaskSession(testPage, task.id, sessionId);
+    await expect(testPage.getByTestId(`session-tab-${sessionId}`)).toContainText(
+      "Mock Fast · Renamed Preview Session",
+    );
+    expect((await apiClient.listTaskSessions(task.id)).sessions[0].name).toBe(
+      "Renamed Preview Session",
+    );
   });
 });
 

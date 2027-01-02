@@ -1,4 +1,4 @@
-import { fetchJson, fetchJsonWithRetry, type ApiRequestOptions } from "../client";
+import { fetchJson, fetchJsonWithRetry, fetchResponse, type ApiRequestOptions } from "../client";
 import { getBackendConfig } from "@/lib/config";
 import type {
   Agent,
@@ -17,6 +17,7 @@ import type {
   DynamicModelsResponse,
   AgentModelConfigResponse,
   ResolveAgentModelConfigRequest,
+  AgentCapabilitiesSnapshot,
 } from "@/lib/types/http";
 import type { MCPStrategyOption } from "@/lib/types/http-agents";
 import type {
@@ -104,6 +105,7 @@ export {
   fetchSessionCapacitySettings,
   updateSessionCapacitySettings,
 } from "./session-capacity-api";
+export { fetchTaskMemorySettings, updateTaskMemorySettings } from "./task-memory-api";
 
 export {
   listExecutors,
@@ -139,6 +141,26 @@ export async function listAvailableAgents(
   options?: ApiRequestOptions,
 ): Promise<ListAvailableAgentsResponse> {
   return fetchJson<ListAvailableAgentsResponse>("/api/v1/agents/available", options);
+}
+
+export async function probeAgentCapabilities(
+  agentName: string,
+  options?: ApiRequestOptions,
+): Promise<AgentCapabilitiesSnapshot> {
+  return fetchJson<AgentCapabilitiesSnapshot>(
+    `/api/v1/agent-capabilities/${encodeURIComponent(agentName)}/probe`,
+    { ...options, init: { method: "POST", ...options?.init } },
+  );
+}
+
+export async function releaseAgentProfileAccountBlock(
+  profileId: string,
+  options?: ApiRequestOptions,
+): Promise<{ released: boolean }> {
+  return fetchJson<{ released: boolean }>(
+    `/api/v1/agent-profiles/${encodeURIComponent(profileId)}/account-block/release`,
+    { ...options, init: { ...(options?.init ?? {}), method: "POST" } },
+  );
 }
 
 export async function getAgentProfileMcpConfig(
@@ -363,6 +385,24 @@ export async function deletePrompt(promptId: string, options?: ApiRequestOptions
   return fetchJson<{ success: boolean }>(`/api/v1/prompts/${promptId}`, {
     ...options,
     init: { method: "DELETE", ...(options?.init ?? {}) },
+  });
+}
+
+// Prompt transfer returns the portable YAML document as text, not JSON.
+export async function exportPrompts(options?: ApiRequestOptions) {
+  const response = await fetchResponse("/api/v1/prompts/export", options);
+  return response.text();
+}
+
+export async function exportPrompt(promptId: string, options?: ApiRequestOptions) {
+  const response = await fetchResponse(`/api/v1/prompts/${promptId}/export`, options);
+  return response.text();
+}
+
+export async function importPrompts(yaml: string, options?: ApiRequestOptions) {
+  return fetchJson<{ created: string[]; skipped: string[] }>("/api/v1/prompts/import", {
+    ...options,
+    init: { method: "POST", body: JSON.stringify({ yaml }), ...(options?.init ?? {}) },
   });
 }
 

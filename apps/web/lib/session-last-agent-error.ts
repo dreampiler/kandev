@@ -38,6 +38,21 @@ export type LastAgentError = {
 
 const DISMISSED_AGENT_ERRORS_KEY = "kandev.dismissedAgentErrors";
 const ACKNOWLEDGED_AGENT_ERRORS_KEY = "kandev.acknowledgedAgentErrors";
+const unknownBootstrapClassReasons = new Set([
+  "agentctl_start_rejected",
+  "agentctl_unreachable",
+  "passthrough_cli_unavailable",
+  "remote_initial_prompt_uncertain",
+  "sprite_controller_size_mismatch",
+  "sprite_controller_digest_mismatch",
+  "sprite_controller_probe_failed",
+  "sprite_controller_cleanup_failed",
+  "sprite_controller_transport_failed",
+  "sprite_controller_unknown",
+  "opencode_credential_inspection_failed",
+  "opencode_credential_store_unresolved",
+  "unclassified",
+]);
 
 export function getStoredDismissedAgentErrors(): Record<string, string> {
   return getLocalStorage<Record<string, string>>(DISMISSED_AGENT_ERRORS_KEY, {});
@@ -189,10 +204,26 @@ function readAgentErrorCause(record: Record<string, unknown>): AgentErrorCause {
   };
   if (cause.code === "plugin_preparation_failed") return readPluginPreparationCause(cause, record);
   if (cause.code === "process_exited") return readProcessExitCause(cause, record);
+  if (cause.code === "unknown") return readUnknownBootstrapCause(cause, record);
   readCleanupPromptEvidence(cause, record);
   const storage = readStorageCauseValue(record.storage);
   if (storage) cause.storage = storage;
   return readSelectionCause(cause, record);
+}
+
+function readUnknownBootstrapCause(
+  cause: AgentErrorCause,
+  record: Record<string, unknown>,
+): AgentErrorCause {
+  const reason = boundedString(record.reason, 64);
+  if (
+    (cause.operation === "start" || cause.operation === "resume") &&
+    reason &&
+    unknownBootstrapClassReasons.has(reason)
+  ) {
+    cause.reason = reason;
+  }
+  return cause;
 }
 
 function readPluginPreparationCause(

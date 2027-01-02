@@ -20,6 +20,28 @@ const (
 	ProviderKindOpenAICompatible = "openai_compatible"
 )
 
+// ProfileModelField names a profile model setting that can be replaced on its
+// own.
+type ProfileModelField string
+
+const (
+	ProfileModelStart    ProfileModelField = "start"
+	ProfileModelFallback ProfileModelField = "fallback"
+)
+
+// ProfileModelReplacement replaces one profile model while it still holds
+// Expected. An empty Expected fills an unset model.
+type ProfileModelReplacement struct {
+	Field           ProfileModelField
+	Expected, Model string
+	// ReadAt is the UpdatedAt of the profile that the caller checked. Any later
+	// save then stops the replacement. Zero skips this condition.
+	ReadAt time.Time
+	// UserModified marks the profile as customized, so that the startup sync does
+	// not restore the agent's default model.
+	UserModified bool
+}
+
 type Agent struct {
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`
@@ -56,11 +78,14 @@ type TUIConfigJSON struct {
 }
 
 type AgentProfile struct {
-	ExecutionGrade   string `json:"execution_grade" db:"execution_grade"`
-	ID               string `json:"id" db:"id"`
-	AgentID          string `json:"agent_id" db:"agent_id"`
-	Name             string `json:"name" db:"name"`
-	AgentDisplayName string `json:"agent_display_name" db:"agent_display_name"`
+	// ExpectedCredentialSources fences full writes against changes since a native read or write.
+	// Nil retains the legacy full-snapshot contract for constructed internal profiles.
+	ExpectedCredentialSources *AgentProfileCredentialSources `json:"-" db:"-"`
+	ExecutionGrade            string                         `json:"execution_grade" db:"execution_grade"`
+	ID                        string                         `json:"id" db:"id"`
+	AgentID                   string                         `json:"agent_id" db:"agent_id"`
+	Name                      string                         `json:"name" db:"name"`
+	AgentDisplayName          string                         `json:"agent_display_name" db:"agent_display_name"`
 
 	// BillingType is computed at read time from credential files — not stored in the DB.
 	// Values: "api_key" | "subscription".
@@ -152,7 +177,8 @@ type AgentProfile struct {
 	// ProviderAPIKeySecretID references a Kandev global secret holding the
 	// bearer key for the provider. The value itself is never stored on the
 	// profile or returned by any API.
-	ProviderAPIKeySecretID string `json:"provider_api_key_secret_id,omitempty" db:"provider_api_key_secret_id"`
+	ProviderAPIKeySecretID        string `json:"provider_api_key_secret_id,omitempty" db:"provider_api_key_secret_id"`
+	ProviderAPIKeyWorkspaceSlotID string `json:"provider_api_key_workspace_slot_id,omitempty" db:"provider_api_key_workspace_slot_id"`
 
 	// AllowIndexing is retained for backward compatibility with existing
 	// auggie profiles. The launch path no longer consults it — it is read

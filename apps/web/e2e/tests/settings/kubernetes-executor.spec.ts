@@ -46,9 +46,8 @@ async function openContext(browser: Browser, backend: BackendContext) {
 
 async function openCreateFlow(page: Page) {
   await page.goto("/settings/executors");
-  const card = page.getByText("Kubernetes", { exact: true }).first();
-  await expect(card).toBeVisible();
-  await card.click();
+  await page.getByTestId("new-profile-menu-trigger").click();
+  await page.getByTestId("new-profile-type-k8s").click();
   await expect(page).toHaveURL((url) => new URL(url).pathname === "/settings/executors/new/k8s");
 }
 
@@ -161,6 +160,7 @@ test("administrator tests, saves, and reloads Kubernetes connection and profile 
   try {
     await openCreateFlow(page);
     await fillCreateForm(page, name);
+    await page.getByRole("radio", { name: "Use remote host credentials" }).click();
 
     const diagnosticRequest = page.waitForRequest(
       (request) => request.url().endsWith("/api/v1/kubernetes/test") && request.method() === "POST",
@@ -183,6 +183,7 @@ test("administrator tests, saves, and reloads Kubernetes connection and profile 
         "workspace.storage_class": "standard",
       },
     });
+    expect(request.postDataJSON().profile_config).not.toHaveProperty("auth_mode");
     await expect(page.getByTestId("kubernetes-test-result")).toContainText("v1.36.1");
     await expect(page.getByTestId("kubernetes-test-step-rbac")).toBeVisible();
 
@@ -196,10 +197,20 @@ test("administrator tests, saves, and reloads Kubernetes connection and profile 
     await expect
       .poll(async () => (await apiClient.getExecutorProfile(executor!.id, profileId)).name)
       .toBe("Settings profile");
+    await expect
+      .poll(async () => (await apiClient.getExecutorProfile(executor!.id, profileId)).config)
+      .toMatchObject({ auth_mode: "executor" });
+    expect((await apiClient.getExecutor(executor!.id)).config?.auth_mode).toBe("kubeconfig");
     await expect(page).toHaveURL(`/settings/executors/${profileId}`);
 
     await page.reload();
     await expect(page.getByTestId("kubernetes-executor-name")).toHaveValue(name);
+    await page.getByRole("tab", { name: "Credentials" }).click();
+    await expect(page.getByRole("radio", { name: "Already on host" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await page.getByRole("tab", { name: "General" }).click();
     await expect(page.getByTestId("kubernetes-namespace")).toHaveValue("e2e-settings");
     await expect(page.getByTestId("kubernetes-kubeconfig-path")).toHaveValue(
       "/tmp/e2e-settings.kubeconfig",
@@ -251,7 +262,9 @@ test("member sees Kubernetes settings but cannot test, mutate, save, or delete t
     await expect(page.getByTestId("kubernetes-read-only-notice")).toBeVisible();
     await expect(page.getByTestId("kubernetes-executor-name")).toBeDisabled();
     await expect(page.getByTestId("kubernetes-test-button")).toBeDisabled();
+    await page.getByRole("tab", { name: "Advanced" }).click();
     await expect(page.getByRole("button", { name: /delete profile/i })).toBeDisabled();
+    await page.getByRole("tab", { name: "General" }).click();
     await expect(page.getByTestId("settings-floating-save")).toHaveCount(0);
 
     const patchResponse = await memberContext.request.patch(

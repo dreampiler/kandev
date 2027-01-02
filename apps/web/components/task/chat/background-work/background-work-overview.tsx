@@ -1,12 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { IconCpu, IconSearch, IconTerminal2, IconX } from "@tabler/icons-react";
+import { IconChevronRight, IconCpu, IconSearch, IconTerminal2, IconX } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
 import { Input } from "@kandev/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@kandev/ui/tabs";
 import { useTranslation } from "react-i18next";
-import type { WorkloadRunObservation } from "@/lib/types/background-work";
+import { hasReadableOutput } from "@/lib/background-work/capabilities";
+import type {
+  TurnProcessGroupListStatus,
+  WorkloadRunObservation,
+} from "@/lib/types/background-work";
 import {
   filterWorkloadsByQuery,
   resolveInitialBackgroundWorkTab,
@@ -18,7 +22,11 @@ import {
 import { cn } from "@/lib/utils";
 
 const TOUCH_TARGET_CLASS = "min-h-11 min-w-11";
-import { workloadKindLabelKey } from "./presentation";
+import {
+  workloadKindLabelKey,
+  workloadRowStatusLabelKey,
+  workloadStateLabelKey,
+} from "./presentation";
 import { WorkloadStateBadge } from "./workload-state-badge";
 
 export type BackgroundWorkOverviewProps = {
@@ -39,6 +47,7 @@ export type BackgroundWorkOverviewProps = {
   /** The last read failed; do not present an unverified empty list. */
   loadError?: boolean;
   onRetry?: () => void;
+  processGroupsStatus?: TurnProcessGroupListStatus | null;
 };
 
 function useOverviewSelection(
@@ -84,26 +93,45 @@ export function BackgroundWorkOverview({
   requestedTab = null,
   loadError = false,
   onRetry,
+  processGroupsStatus = null,
 }: BackgroundWorkOverviewProps) {
+  const { t } = useTranslation();
+  const jobs = useMemo(
+    () => workloads.filter((workload) => workload.kind !== "subagent"),
+    [workloads],
+  );
   const { tab, search, setSearch, setTab } = useOverviewSelection(
-    workloads,
-    isLoading || (loadError && workloads.length === 0),
+    jobs,
+    isLoading || (loadError && jobs.length === 0),
     resetKey,
   );
-  const activeCount = useMemo(() => selectActiveWorkloads(workloads).length, [workloads]);
-  const historyCount = useMemo(() => selectHistoryWorkloads(workloads).length, [workloads]);
+  const activeCount = useMemo(() => selectActiveWorkloads(jobs).length, [jobs]);
+  const historyCount = useMemo(() => selectHistoryWorkloads(jobs).length, [jobs]);
 
   useEffect(() => {
     if (requestedTab) setTab(requestedTab.tab);
   }, [requestedTab, setTab]);
 
   return (
-    <div className={cn("flex h-full min-h-0 min-w-0 flex-col", className)} data-testid={testId}>
+    <div
+      className={cn("flex h-full min-h-0 min-w-0 flex-col", className)}
+      data-process-groups-status={processGroupsStatus ?? "unloaded"}
+      data-testid={testId}
+    >
+      {processGroupsStatus === "unknown" && (
+        <p
+          role="status"
+          className="shrink-0 border-b border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-muted-foreground"
+          data-testid="turn-process-groups-unknown"
+        >
+          {t("task:turnProcessGroupInspectionUnavailable")}
+        </p>
+      )}
       {showHeader && (
         <OverviewTopBar onClose={onClose} closeLabel={closeLabel} touchTargets={touchTargets} />
       )}
-      {showOverviewPlaceholder(loadError, workloads.length, tab) ? (
-        <OverviewPlaceholder loadError={loadError && workloads.length === 0} onRetry={onRetry} />
+      {showOverviewPlaceholder(loadError, jobs.length, tab) ? (
+        <OverviewPlaceholder loadError={loadError && jobs.length === 0} onRetry={onRetry} />
       ) : (
         <Tabs
           value={tab ?? "active"}
@@ -125,10 +153,9 @@ export function BackgroundWorkOverview({
             >
               <OverviewPanelBody
                 value="active"
-                workloads={workloads}
+                workloads={jobs}
                 search={search}
                 onOpenWorkload={onOpenWorkload}
-                touchTargets={touchTargets}
               />
             </TabsContent>
             <TabsContent
@@ -138,10 +165,9 @@ export function BackgroundWorkOverview({
             >
               <OverviewPanelBody
                 value="history"
-                workloads={workloads}
+                workloads={jobs}
                 search={search}
                 onOpenWorkload={onOpenWorkload}
-                touchTargets={touchTargets}
               />
             </TabsContent>
           </div>
@@ -204,7 +230,12 @@ function OverviewTopBar({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+    <div
+      className={cn(
+        "flex min-w-0 items-center justify-between gap-2 border-b border-border px-3",
+        touchTargets ? "py-1" : "py-2",
+      )}
+    >
       <div className="flex min-w-0 items-center gap-2">
         <IconTerminal2 className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
         <span className="min-w-0 truncate font-semibold">{t("task:backgroundWorkOverview")}</span>
@@ -242,23 +273,31 @@ function OverviewTabsRow({
   const { t } = useTranslation();
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-border px-2 py-1.5">
-      <TabsList className={cn("h-auto min-w-0", touchTargets ? "min-h-12" : "min-h-8")}>
+      <TabsList
+        variant={touchTargets ? "line" : "default"}
+        className={cn("h-auto min-w-0", touchTargets ? "min-h-11 gap-0 p-0" : "min-h-8")}
+      >
         <TabsTrigger
           value="active"
-          className={cn("min-w-0 px-2", touchTargets ? TOUCH_TARGET_CLASS : "min-h-7")}
+          className={cn("px-2", touchTargets ? OVERVIEW_TOUCH_TAB_CLASS : "min-h-7 min-w-0")}
           data-testid="background-work-tab-active"
         >
           {t("task:backgroundTabActive", { count: activeCount })}
         </TabsTrigger>
         <TabsTrigger
           value="history"
-          className={cn("min-w-0 px-2", touchTargets ? TOUCH_TARGET_CLASS : "min-h-7")}
+          className={cn("px-2", touchTargets ? OVERVIEW_TOUCH_TAB_CLASS : "min-h-7 min-w-0")}
           data-testid="background-work-tab-history"
         >
           {t("task:backgroundTabHistory", { count: historyCount })}
         </TabsTrigger>
       </TabsList>
-      <div className="relative min-w-[8rem] flex-1 sm:max-w-48">
+      <label
+        className={cn(
+          "relative flex min-w-[7rem] flex-1 items-center sm:max-w-48",
+          touchTargets && "min-h-11",
+        )}
+      >
         <IconSearch
           className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
           aria-hidden="true"
@@ -268,26 +307,28 @@ function OverviewTabsRow({
           onChange={(event) => setSearch(event.target.value)}
           placeholder={t("task:searchJobs")}
           aria-label={t("task:searchJobs")}
-          className={cn("min-w-0 pl-7 text-xs", touchTargets ? "h-11" : "h-7")}
+          controlSize="none"
+          className={cn("min-w-0 pl-7 text-xs", touchTargets ? "h-9" : "h-7")}
           data-testid="background-work-search"
         />
-      </div>
+      </label>
     </div>
   );
 }
+
+const OVERVIEW_TOUCH_TAB_CLASS =
+  "h-11 min-w-11 group-data-[orientation=horizontal]/tabs:after:bottom-1";
 
 function OverviewPanelBody({
   value,
   workloads,
   search,
   onOpenWorkload,
-  touchTargets,
 }: {
   value: BackgroundWorkTab;
   workloads: WorkloadRunObservation[];
   search: string;
   onOpenWorkload: (workload: WorkloadRunObservation) => void;
-  touchTargets: boolean;
 }) {
   return (
     <OverviewBody
@@ -295,7 +336,6 @@ function OverviewPanelBody({
       tab={value}
       search={search}
       onOpenWorkload={onOpenWorkload}
-      touchTargets={touchTargets}
     />
   );
 }
@@ -305,13 +345,11 @@ function OverviewBody({
   tab,
   search,
   onOpenWorkload,
-  touchTargets,
 }: {
   workloads: WorkloadRunObservation[];
   tab: BackgroundWorkTab;
   search: string;
   onOpenWorkload: (workload: WorkloadRunObservation) => void;
-  touchTargets: boolean;
 }) {
   const { t } = useTranslation();
   const visible = filterWorkloadsByQuery(selectWorkloadsForTab(workloads, tab), search);
@@ -326,16 +364,11 @@ function OverviewBody({
     );
   }
   return (
-    <div className="grid min-w-0 gap-2">
+    <ul className="grid min-w-0 gap-2">
       {visible.map((workload) => (
-        <WorkloadCard
-          key={workload.work_id}
-          workload={workload}
-          onOpenWorkload={onOpenWorkload}
-          touchTargets={touchTargets}
-        />
+        <WorkloadCard key={workload.work_id} workload={workload} onOpenWorkload={onOpenWorkload} />
       ))}
-    </div>
+    </ul>
   );
 }
 
@@ -351,86 +384,75 @@ function emptyStateCopy(
 export function WorkloadCard({
   workload,
   onOpenWorkload,
-  touchTargets,
 }: {
   workload: WorkloadRunObservation;
   onOpenWorkload: (workload: WorkloadRunObservation) => void;
-  touchTargets: boolean;
 }) {
+  const { t } = useTranslation();
+  const title = workload.title.trim() ? workload.title : undefined;
+  const kindLabel = t(workloadKindLabelKey(workload.kind));
+  const stateLabelKey = workloadStateLabelKey(workload.state);
+  const rowStatusLabelKey = workloadRowStatusLabelKey(workload);
+  const showsExitStatus = rowStatusLabelKey !== stateLabelKey;
+  const outputNotice =
+    !workload.output &&
+    t(
+      hasReadableOutput(workload.capabilities)
+        ? "task:backgroundRowNoOutput"
+        : "task:backgroundRowOutputUnavailable",
+    );
+
   return (
-    <div
-      data-testid={`background-workload-card-${workload.work_id}`}
-      className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-card/60 p-2.5 shadow-sm transition-colors hover:bg-muted/40"
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+    <li className="min-w-0" data-testid={`background-workload-card-${workload.work_id}`}>
+      <button
+        type="button"
+        className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card/60 px-2.5 py-1.5 text-start shadow-sm transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-muted/60"
+        onClick={() => onOpenWorkload(workload)}
+        data-testid={`open-workload-${workload.work_id}`}
+      >
+        <span className="sr-only">{t("task:openBackgroundWork")}</span>
         <WorkloadKindIcon kind={workload.kind} />
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 flex-1">
+          <span className="flex min-w-0 items-center gap-2">
             <span
-              className="min-w-0 flex-1 truncate font-medium text-sm text-foreground"
-              title={workload.title}
+              className="min-w-0 flex-1 truncate text-sm font-medium text-foreground"
+              title={title}
               data-testid={`background-workload-title-${workload.work_id}`}
             >
-              {workload.title}
+              {title ?? kindLabel}
             </span>
-            <span className="shrink-0">
-              <WorkloadStateBadge workload={workload} />
+            <WorkloadStateBadge
+              workload={workload}
+              label={
+                showsExitStatus ? t(rowStatusLabelKey, { code: workload.exit_code }) : undefined
+              }
+            />
+            {showsExitStatus && <span className="sr-only">{t(stateLabelKey)}</span>}
+            <IconChevronRight
+              className="size-4 shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
+          </span>
+          {(title || outputNotice) && (
+            <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-[11px] text-muted-foreground">
+              {title && <span className="max-w-full truncate">{kindLabel}</span>}
+              {outputNotice && <span>{outputNotice}</span>}
             </span>
-          </div>
-          <WorkloadKindLabel kind={workload.kind} />
-        </div>
-      </div>
-      <OpenWorkloadButton
-        workload={workload}
-        onOpenWorkload={onOpenWorkload}
-        touchTargets={touchTargets}
-      />
-    </div>
+          )}
+        </span>
+      </button>
+    </li>
   );
 }
 
 function WorkloadKindIcon({ kind }: { kind: WorkloadRunObservation["kind"] }) {
   return (
-    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
       {kind === "subagent" ? (
         <IconCpu className="h-4 w-4" aria-hidden="true" />
       ) : (
         <IconTerminal2 className="h-4 w-4" aria-hidden="true" />
       )}
-    </div>
-  );
-}
-
-function WorkloadKindLabel({ kind }: { kind: WorkloadRunObservation["kind"] }) {
-  const { t } = useTranslation();
-  return (
-    <span className="block truncate text-[11px] text-muted-foreground">
-      {t(workloadKindLabelKey(kind))}
     </span>
-  );
-}
-
-function OpenWorkloadButton({
-  workload,
-  onOpenWorkload,
-  touchTargets,
-}: {
-  workload: WorkloadRunObservation;
-  onOpenWorkload: (workload: WorkloadRunObservation) => void;
-  touchTargets: boolean;
-}) {
-  const { t } = useTranslation();
-  return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      className={cn("shrink-0 cursor-pointer text-xs", touchTargets ? TOUCH_TARGET_CLASS : "h-7")}
-      onClick={() => onOpenWorkload(workload)}
-      aria-label={`${t("task:openBackgroundWork")} ${workload.title}`}
-      data-testid={`open-workload-${workload.work_id}`}
-    >
-      {t("task:openBackgroundWork")}
-    </Button>
   );
 }

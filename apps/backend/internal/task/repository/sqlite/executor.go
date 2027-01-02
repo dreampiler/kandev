@@ -33,11 +33,19 @@ func (r *Repository) CreateExecutor(ctx context.Context, executor *models.Execut
 		return fmt.Errorf("failed to serialize executor config: %w", err)
 	}
 
-	_, err = r.db.ExecContext(ctx, r.db.Rebind(`
+	tx, err := r.beginExecutorWrite(ctx, executor.ID, string(executor.Type), executor.Config)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, tx.Rebind(`
 		INSERT INTO executors (id, name, type, status, is_system, resumable, config, created_at, updated_at, deleted_at, owner_user_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))
 	`), executor.ID, executor.Name, executor.Type, executor.Status, dialect.BoolToInt(executor.IsSystem), dialect.BoolToInt(executor.Resumable), string(configJSON), executor.CreatedAt, executor.UpdatedAt, executor.DeletedAt, executor.OwnerUserID)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *Repository) GetExecutor(ctx context.Context, id string) (*models.Executor, error) {
@@ -78,7 +86,7 @@ func (r *Repository) UpdateExecutor(ctx context.Context, executor *models.Execut
 		return fmt.Errorf("failed to serialize executor config: %w", err)
 	}
 
-	tx, err := r.db.BeginTxx(ctx, nil)
+	tx, err := r.beginExecutorWrite(ctx, executor.ID, string(executor.Type), executor.Config)
 	if err != nil {
 		return err
 	}
@@ -112,7 +120,7 @@ func (r *Repository) DeleteExecutor(ctx context.Context, id string) error {
 
 func (r *Repository) deleteExecutor(ctx context.Context, id string, expectedOwner *string) error {
 	now := time.Now().UTC()
-	tx, err := r.db.BeginTxx(ctx, nil)
+	tx, err := r.beginExecutorWrite(ctx, id, "", nil)
 	if err != nil {
 		return fmt.Errorf("begin executor delete: %w", err)
 	}
@@ -266,6 +274,10 @@ func (r *Repository) UpsertExecutorRunning(ctx context.Context, running *models.
 		}
 	}
 	if err := r.retainQuickChatHistoryTx(ctx, tx, running.SessionID); err != nil {
+		return err
+	}
+	metadataJSON, err = r.retainWorkspaceSlotKeysTx(ctx, tx, running, metadataJSON)
+	if err != nil {
 		return err
 	}
 	metadataJSON, err = r.retainBuiltinBindingTx(ctx, tx, running, metadataJSON)
@@ -589,6 +601,9 @@ func scanExecutorRunningRows(rows *sql.Rows) ([]*models.ExecutorRunning, error) 
 	return results, nil
 }
 
+// DeleteExecutorRunningBySessionID removes the session's retained runtime row
+// and releases its protected runtime reference in the same transaction. When no
+// row exists the transaction rolls back and the reference stays untouched.
 func (r *Repository) DeleteExecutorRunningBySessionID(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return fmt.Errorf("session_id is required")
@@ -598,6 +613,9 @@ func (r *Repository) DeleteExecutorRunningBySessionID(ctx context.Context, sessi
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := r.releaseRuntimeReferenceIn(ctx, tx, sessionID); err != nil {
+		return err
+	}
 	if err := r.ensureExecutorRunningAvailableTx(ctx, tx, sessionID); err != nil {
 		return err
 	}
@@ -921,7 +939,9 @@ func (r *Repository) RepairExecutorRunningDeadIfCurrent(
 
 // DeleteExecutorRunningIfCurrent deletes a row only when its execution
 // identity and observed timestamp still match. It prevents cleanup of a row
-// that a successor launch has already replaced.
+// that a successor launch has already replaced. The matching row deletion
+// releases the session's protected runtime reference; a mismatch rolls that
+// release back.
 func (r *Repository) DeleteExecutorRunningIfCurrent(
 	ctx context.Context,
 	sessionID, expectedExecID string,
@@ -935,6 +955,9 @@ func (r *Repository) DeleteExecutorRunningIfCurrent(
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := r.releaseRuntimeReferenceIn(ctx, tx, sessionID); err != nil {
+		return err
+	}
 	if err := r.ensureExecutorRunningAvailableTx(ctx, tx, sessionID); err != nil {
 		return err
 	}

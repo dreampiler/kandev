@@ -1,5 +1,9 @@
 "use client";
 
+import { SettingsFieldError } from "@/components/settings/settings-error";
+import { OrgSecretMetadata } from "../secret-options-status";
+import { orgSecretLabel } from "@/lib/secrets-metadata";
+
 import { useState, useCallback } from "react";
 import { IconPlus, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
@@ -10,11 +14,7 @@ import { createSecret } from "@/lib/api/domains/secrets-api";
 import { useAppStore } from "@/components/state-provider";
 import type { SecretListItem } from "@/lib/types/http-secrets";
 import { useTranslation } from "react-i18next";
-import {
-  SettingsField,
-  SettingsErrorText,
-  SettingsFieldLabel,
-} from "@/components/settings/settings-field";
+import { SettingsField, SettingsFieldLabel } from "@/components/settings/settings-field";
 import { settingsControlClassName } from "@/components/settings/settings-control";
 
 const NONE_VALUE = "__none__";
@@ -28,6 +28,9 @@ type InlineSecretSelectProps = {
   label?: string;
   placeholder?: string;
   isDirty?: boolean;
+  /** Names the select when a surrounding row shows the visible label. */
+  ariaLabel?: string;
+  triggerId?: string;
 };
 
 export function InlineSecretSelect({
@@ -37,6 +40,8 @@ export function InlineSecretSelect({
   label,
   placeholder,
   isDirty = false,
+  ariaLabel,
+  triggerId,
 }: InlineSecretSelectProps) {
   const { t } = useTranslation();
   const [creating, setCreating] = useState(false);
@@ -54,8 +59,10 @@ export function InlineSecretSelect({
       {label && <SettingsFieldLabel>{label}</SettingsFieldLabel>}
       <Select value={secretId ?? NONE_VALUE} onValueChange={handleValueChange}>
         <SelectTrigger
-          className={settingsControlClassName("cursor-pointer")}
+          id={triggerId}
+          className={settingsControlClassName("w-full cursor-pointer")}
           data-settings-dirty={isDirty}
+          aria-label={ariaLabel}
         >
           <SelectValue placeholder={placeholder ?? t("executors:selectASecret")} />
         </SelectTrigger>
@@ -65,7 +72,11 @@ export function InlineSecretSelect({
             <SelectItem value={secretId}>{t("executors:missingSecretReference")}</SelectItem>
           )}
           {secrets.map((s) => (
-            <SelectItem key={s.id} value={s.id}>
+            <SelectItem
+              key={s.id}
+              value={s.id}
+              description={s.owner_kind === "org" ? orgSecretLabel(t, s) : undefined}
+            >
               {s.name}
             </SelectItem>
           ))}
@@ -77,6 +88,7 @@ export function InlineSecretSelect({
           </SelectItem>
         </SelectContent>
       </Select>
+      <OrgSecretMetadata secret={secrets.find((secret) => secret.id === secretId)} />
       {creating && (
         <InlineCreateForm
           onCreated={(item) => {
@@ -136,7 +148,7 @@ function InlineCreateForm({
           className={settingsControlClassName("text-sm min-h-[60px]")}
         />
       </SettingsField>
-      {error && <SettingsErrorText>{error}</SettingsErrorText>}
+      {error && <SettingsFieldError>{error}</SettingsFieldError>}
       <div className="flex items-center gap-2 justify-end">
         <Button
           variant="outline"

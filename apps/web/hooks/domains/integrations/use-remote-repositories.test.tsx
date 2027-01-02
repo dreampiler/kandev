@@ -33,12 +33,18 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+const GITLAB_HOST = "https://gitlab.example.test:8443";
+
 function setBuiltInAvailability({
   github = true,
   gitlab = true,
+  gitlabHost = GITLAB_HOST,
+  gitlabAuthMethod = "pat",
 }: {
   github?: boolean;
   gitlab?: boolean;
+  gitlabHost?: string;
+  gitlabAuthMethod?: string;
 } = {}) {
   mocks.useGitHubStatus.mockReturnValue({
     status: github ? { authenticated: true, token_configured: true } : null,
@@ -47,7 +53,14 @@ function setBuiltInAvailability({
     refresh: vi.fn(),
   });
   mocks.useGitLabStatus.mockReturnValue({
-    status: gitlab ? { authenticated: true, token_configured: true } : null,
+    status: gitlab
+      ? {
+          authenticated: true,
+          token_configured: true,
+          host: gitlabHost,
+          auth_method: gitlabAuthMethod,
+        }
+      : null,
     loading: false,
     refresh: vi.fn(),
   });
@@ -95,6 +108,15 @@ describe("useRemoteRepositories registered providers", () => {
     expect(result.current.matchesURL?.("not-a-repository-url")).toBe(false);
   });
 });
+
+// The recent list loads once without text; the built-in search sends only the settled text.
+function expectOnlySettledBuiltInSearch() {
+  const recentLoads = mocks.fetchAccessibleRepos.mock.calls.filter(([opts]) => !opts.q);
+  expect(recentLoads).toHaveLength(1);
+  for (const q of ["t", "tw"]) {
+    expect(mocks.fetchAccessibleRepos).not.toHaveBeenCalledWith(expect.objectContaining({ q }));
+  }
+}
 
 describe("useRemoteRepositories registered provider listings", () => {
   it("lists registered provider repositories with their exact clone URL", async () => {
@@ -191,7 +213,7 @@ describe("useRemoteRepositories registered provider listings", () => {
     );
     expect(listRepositories).not.toHaveBeenCalledWith(expect.objectContaining({ query: "t" }));
     expect(listRepositories).not.toHaveBeenCalledWith(expect.objectContaining({ query: "tw" }));
-    expect(mocks.fetchAccessibleRepos).toHaveBeenCalledTimes(1);
+    expectOnlySettledBuiltInSearch();
     expect(mocks.listUserProjects).toHaveBeenCalledTimes(1);
   });
 });
@@ -434,6 +456,98 @@ describe("useRemoteRepositories provider refreshes", () => {
 
     act(() => resolveRetry?.([]));
     await waitFor(() => expect(result.current.loading).toBe(false));
+  });
+});
+
+describe("useRemoteRepositories configured GitLab URLs", () => {
+  beforeEach(() => {
+    mocks.fetchAccessibleRepos.mockRejectedValue(new Error("GitHub not configured"));
+    rejectUnavailableProviders();
+  });
+
+  it("accepts pasted GitLab URLs from the configured workspace origin", async () => {
+    const { result } = renderHook(() => useRemoteRepositories(WORKSPACE_ID));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.gitlabHost).toBe(GITLAB_HOST);
+    expect(result.current.matchesURL?.(`${GITLAB_HOST}/group/subgroup/project.git`)).toBe(true);
+    expect(result.current.matchesURL?.("gitlab.example.test:8443/group/subgroup/project")).toBe(
+      true,
+    );
+    expect(result.current.matchesURL?.(`${GITLAB_HOST}/group/subgroup/project/-/tree/main`)).toBe(
+      true,
+    );
+    expect(result.current.matchesURL?.("http://gitlab.example.test:8443/group/project")).toBe(
+      false,
+    );
+    expect(result.current.matchesURL?.("https://gitlab.example.test/group/project")).toBe(false);
+    expect(
+      result.current.matchesURL?.("https://gitlab.other.example.test:8443/group/project"),
+    ).toBe(false);
+    expect(result.current.matchesURL?.(`${GITLAB_HOST}/group`)).toBe(false);
+    expect(
+      result.current.matchesURL?.("https://user:pass@gitlab.example.test:8443/group/project"),
+    ).toBe(false);
+  });
+
+  it("preserves an explicit default port when matching the configured origin", async () => {
+    setBuiltInAvailability({ gitlabHost: "https://gitlab.example.test:443" });
+    const { result } = renderHook(() => useRemoteRepositories(WORKSPACE_ID));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.matchesURL?.("https://gitlab.example.test:443/group/project")).toBe(true);
+    expect(result.current.matchesURL?.("https://gitlab.example.test/group/project")).toBe(false);
+  });
+
+  it("does not match a GitLab origin without an authentication method", async () => {
+    setBuiltInAvailability({ gitlabAuthMethod: "none" });
+    const { result } = renderHook(() => useRemoteRepositories(WORKSPACE_ID));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.gitlabHost).toBeUndefined();
+    expect(result.current.matchesURL?.(`${GITLAB_HOST}/group/project`)).toBe(false);
+  });
+
+  it("applies the caller's provider restriction to the GitLab match", async () => {
+    const { result } = renderHook(() =>
+      useRemoteRepositories(WORKSPACE_ID, { providers: ["github"] }),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.gitlabHost).toBeUndefined();
+    expect(result.current.matchesURL?.(`${GITLAB_HOST}/group/project`)).toBe(false);
+  });
+
+  it("uses the current workspace's GitLab origin after a workspace change", () => {
+    const hosts: Record<string, string> = {
+      [WORKSPACE_ID]: "https://gitlab.one.example.test:8443",
+      [NEXT_WORKSPACE_ID]: "https://gitlab.two.example.test:8443",
+    };
+    mocks.useGitLabStatus.mockImplementation((workspaceId: string) => ({
+      status: {
+        authenticated: true,
+        token_configured: true,
+        host: hosts[workspaceId],
+        auth_method: "pat",
+      },
+      loading: false,
+      refresh: vi.fn(),
+    }));
+    const { result, rerender } = renderHook(
+      ({ workspaceId }) => useRemoteRepositories(workspaceId),
+      { initialProps: { workspaceId: WORKSPACE_ID } },
+    );
+
+    expect(result.current.matchesURL?.("https://gitlab.one.example.test:8443/group/project")).toBe(
+      true,
+    );
+    rerender({ workspaceId: NEXT_WORKSPACE_ID });
+    expect(result.current.matchesURL?.("https://gitlab.one.example.test:8443/group/project")).toBe(
+      false,
+    );
+    expect(result.current.matchesURL?.("https://gitlab.two.example.test:8443/group/project")).toBe(
+      true,
+    );
   });
 });
 

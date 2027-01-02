@@ -2,9 +2,15 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
+
+// ErrForkCIApprovalDeferred means a fork CI approval was proven not to leave
+// Kandev (local admission or a client that could not start). The durable claim
+// can be released so a later eligible sync retries.
+var ErrForkCIApprovalDeferred = errors.New("fork CI approval was not sent")
 
 // RateLimitFetcher exposes the optional initial rate-limit probe supported by
 // authenticated GitHub clients. It is deliberately separate from Client so
@@ -18,6 +24,27 @@ type RateLimitFetcher interface {
 // repository snapshot without widening every GitHub client implementation.
 type RepoRefSHAResolver interface {
 	ResolveRepoRefSHA(ctx context.Context, owner, repo, ref string) (string, error)
+}
+
+// ForkWorkflowRunApprover starts one held GitHub Actions run for a public fork
+// pull request. The mutation names the run ID directly; callers must verify
+// the current PR head and the run attempt immediately before calling it.
+type ForkWorkflowRunApprover interface {
+	ApproveForkWorkflowRun(ctx context.Context, owner, repo string, runID int64) error
+}
+
+// ForkPRHeadLister returns every pull request in a base repository for one
+// fork head branch, across all states. Fork runs can omit their pull-request
+// association, so this complete listing is the conservative ownership check.
+type ForkPRHeadLister interface {
+	ListPRsByHeadAllStates(ctx context.Context, owner, repo, headOwner, headRepo, branch string) ([]*PR, bool, error)
+}
+
+// WorkflowRunReader reads one Actions run by ID. GitHub's head_sha listing can
+// omit a run that check-suite evidence reports, so approval candidates are
+// re-read by ID before any provider write.
+type WorkflowRunReader interface {
+	GetWorkflowRun(ctx context.Context, owner, repo string, runID int64) (*WorkflowRun, error)
 }
 
 type MergeOutcome string
@@ -98,6 +125,11 @@ type Client interface {
 	// ListAuthoredPRs lists open PRs authored by the authenticated user for a repo.
 	ListAuthoredPRs(ctx context.Context, owner, repo string) ([]*PR, error)
 
+	// ListOpenPRs lists every open PR in a repository, following pagination.
+	// complete is false when a later page failed after earlier pages were read;
+	// the returned PRs are then a prefix of the listing and err is nil.
+	ListOpenPRs(ctx context.Context, owner, repo string) (prs []*PR, complete bool, err error)
+
 	// ListReviewRequestedPRs lists open PRs where the user's review is requested.
 	// scope controls the search qualifier: ReviewScopeUser uses user-review-requested:@me,
 	// ReviewScopeUserAndTeams (or empty) uses review-requested:@me.
@@ -116,12 +148,16 @@ type Client interface {
 	// (clamped to GitHub's 100 max by implementations).
 	ListUserRepos(ctx context.Context, query string, limit int) ([]GitHubRepo, error)
 
-	// ListAccessibleRepos lists every repo the authenticated user can access —
-	// their own repos plus collaborator and org-member repos — in a single
-	// GET /user/repos call on the core REST quota (no per-org search fan-out).
-	// query is applied as a case-insensitive substring filter on full_name
-	// after fetching; limit bounds the page size (clamped to GitHub's 100 max).
-	ListAccessibleRepos(ctx context.Context, query string, limit int) ([]GitHubRepo, error)
+	// ListAccessibleRepos returns the first page of the repos the authenticated
+	// user can access, most recently pushed first, bounded by limit (clamped to
+	// GitHub's 100 max). It backs the recent list and never filters by text.
+	ListAccessibleRepos(ctx context.Context, limit int) ([]GitHubRepo, error)
+
+	// ListAccessibleReposPage returns one 100-item page (1-based) of the
+	// complete accessible inventory, ordered by full name so that pushes during
+	// a read cannot move a repository between pages. An empty page means the
+	// inventory has ended.
+	ListAccessibleReposPage(ctx context.Context, page int) ([]GitHubRepo, error)
 
 	// ListPRReviews lists reviews on a pull request.
 	ListPRReviews(ctx context.Context, owner, repo string, number int) ([]PRReview, error)

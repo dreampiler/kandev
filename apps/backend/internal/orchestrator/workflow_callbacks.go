@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.uber.org/zap"
@@ -389,7 +390,7 @@ func (c *autoStartAgentCallback) queueStepPromptIfBusy(
 		zap.String("task_id", task.ID),
 		zap.String("session_id", session.ID),
 		zap.String("workflow_step_id", step.ID))
-	c.drainIfTurnEnded(ctx, session.ID)
+	c.svc.drainIfTurnEnded(ctx, session.ID)
 	return true, nil
 }
 
@@ -398,15 +399,15 @@ func (c *autoStartAgentCallback) queueStepPromptIfBusy(
 // queue, and no later turn end would deliver it. The drain takes the session
 // guard, so it is skipped when the caller already holds it; that caller drains
 // the queue itself once it settles the turn.
-func (c *autoStartAgentCallback) drainIfTurnEnded(ctx context.Context, sessionID string) {
+func (s *Service) drainIfTurnEnded(ctx context.Context, sessionID string) {
 	if workflowProfileSwitchGuardIsHeld(ctx, sessionID) || cancelInFlightGuardHeldForSession(ctx, sessionID) {
 		return
 	}
-	latest, err := c.svc.repo.GetTaskSession(ctx, sessionID)
+	latest, err := s.repo.GetTaskSession(ctx, sessionID)
 	if err != nil || latest == nil || sessionMidTurn(latest) {
 		return
 	}
-	c.svc.drainQueuedMessageForPromptableSession(ctx, sessionID)
+	s.drainQueuedMessageForPromptableSession(ctx, sessionID)
 }
 
 func sessionMidTurn(session *taskmodels.TaskSession) bool {
@@ -425,15 +426,22 @@ func isPromptRejectedAsBusy(err error) bool {
 // runCodeReviewCallback starts a native code-review pass over the task's changed
 // files when it enters the step.
 //
-// A review failure never blocks the transition: the run row records the reason
-// and the Review panel surfaces it, but a task must not get stuck in a step
-// because no reviewer was configured or the provider was down. That is why this
+// A review failure never blocks the transition: a launched run records its
+// reason, while an empty diff produces a passive task notice. A task must not
+// get stuck because no reviewer was configured or the provider was down. This
 // logs and returns nil instead of propagating the error.
 type runCodeReviewCallback struct {
 	svc *Service
 }
 
 func (c *runCodeReviewCallback) Execute(ctx context.Context, in engine.ActionInput) (engine.ActionResult, error) {
+	if skipped, err := c.svc.priorWorkflowReviewWasSkipped(ctx, in); err != nil {
+		c.svc.logger.Warn("could not check prior skipped workflow review notice",
+			zap.String("task_id", in.State.TaskID), zap.String("workflow_entry_id", in.EntryID), zap.Error(err))
+		return engine.ActionResult{}, nil
+	} else if skipped {
+		return engine.ActionResult{}, nil
+	}
 	profileID := ""
 	if in.Action.RunCodeReview != nil {
 		profileID = in.Action.RunCodeReview.AgentProfileID
@@ -447,6 +455,9 @@ func (c *runCodeReviewCallback) Execute(ctx context.Context, in engine.ActionInp
 		EntryID:        in.EntryID,
 	})
 	if err != nil {
+		if errors.Is(err, review.ErrNoChanges) {
+			c.svc.recordWorkflowReviewNoChanges(ctx, in, err)
+		}
 		c.svc.logger.Warn("workflow step code review did not start",
 			zap.String("task_id", in.State.TaskID),
 			zap.String("workflow_step_id", in.Step.ID),

@@ -12,6 +12,10 @@ EMBEDDED_WEB_DIR := $(BACKEND_DIR)/internal/webapp/embedded/generated
 # Tools
 PNPM := pnpm
 GOFLAGS ?= -v
+# Only caller-provided GOFLAGS is forwarded to the recursive backend build.
+# The Makefile default stays a local verbosity choice, so Go keeps reading the
+# configured GOENV GOFLAGS (compile limit and admission wrapper) by default.
+RUNTIME_BUNDLE_GOFLAGS = $(if $(filter file,$(origin GOFLAGS)),,GOFLAGS="$(GOFLAGS)")
 MAKE := make
 
 # Cross-platform commands
@@ -358,7 +362,7 @@ runtime-bundle:
 	@test "$(RUNTIME_BUNDLE_DIR)" != "/" || { echo "RUNTIME_BUNDLE_DIR must not be /; aborting."; exit 1; }
 	@$(MAKE) -s build-web
 	@$(MAKE) -s sync-embedded-web
-	@$(MAKE) -C $(BACKEND_DIR) build-runtime VERSION="$(RUNTIME_VERSION)" GOFLAGS="$(GOFLAGS)"
+	@$(MAKE) -C $(BACKEND_DIR) build-runtime VERSION="$(RUNTIME_VERSION)" $(RUNTIME_BUNDLE_GOFLAGS)
 	@set -eu; \
 		requested_bundle_dir="$(RUNTIME_BUNDLE_DIR)"; \
 		mkdir -p "$$requested_bundle_dir"; \
@@ -373,6 +377,7 @@ runtime-bundle:
 		"$(BACKEND_DIR)/bin/agentctl-linux-arm64" \
 		"$(BACKEND_DIR)/bin/agentctl-darwin-arm64" \
 		"$(BACKEND_DIR)/bin/agentctl-darwin-amd64" \
+		"$(BACKEND_DIR)/bin/agentctl-windows-amd64.exe" \
 		"$$staging_bundle_dir/bin/"; \
 		scripts/release/package-bundle.sh --bundle-dir "$$staging_bundle_dir"; \
 		rm -rf "$$resolved_bundle_dir/bin"; \
@@ -457,6 +462,10 @@ build-e2e-delivery-fixture:
 build-e2e-send-now-fixture:
 	@$(MAKE) -C $(BACKEND_DIR) build-e2e-send-now-fixture
 
+.PHONY: build-e2e-sso-fixture
+build-e2e-sso-fixture:
+	@$(MAKE) -C $(BACKEND_DIR) build-e2e-sso-fixture
+
 .PHONY: build-e2e-plugin-package
 build-e2e-plugin-package:
 	@printf "$(CYAN)Packaging e2e fixture plugin...$(RESET)\n"
@@ -519,7 +528,7 @@ install-backend:
 .PHONY: install-web
 install-web:
 	@printf "$(CYAN)Installing web dependencies...$(RESET)\n"
-	@(cd $(APPS_DIR) && $(PNPM) install --silent 2>/dev/null) || (cd $(APPS_DIR) && $(PNPM) install)
+	@(cd $(APPS_DIR) && $(PNPM) install)
 	@printf "$(CYAN)Installing Playwright browsers...$(RESET)\n"
 	@cd $(APPS_DIR) && $(PNPM) --filter @kandev/web exec playwright install chromium
 
@@ -577,7 +586,11 @@ test-scripts:
 	@python3 .github/scripts/lint-action-pinning_test.py
 	@python3 .github/scripts/web-toolchain-evidence_test.py
 	@python3 .github/scripts/upgrade-regression-workflow-contract_test.py
-	@node --test scripts/web-native-toolchain.test.mjs
+	@python3 .github/scripts/postgres-selection-check_test.py
+	@python3 .github/scripts/ci-mobile-selection_test.py
+	@python3 .github/scripts/ci-coverage-check_test.py
+	@python3 .github/scripts/nightly-report_test.py
+	@node --test scripts/web-native-toolchain.test.mjs scripts/backend-lint-workflow.test.mjs
 	@python3 .github/scripts/notify-release-contributors_test.py
 	@python3 .github/scripts/notify-release-contributors-workflow-contract_test.py
 	@python3 .github/scripts/discord-release-content_test.py
@@ -588,11 +601,12 @@ test-scripts:
 	@bash scripts/pr-state.test.sh
 	@bash scripts/pr-await.test.sh
 	@bash scripts/run-quiet.test.sh
+	@bash scripts/test-go-darwin.test.sh
 	@bash scripts/dev-prod-db-path.test.sh
 	@bash scripts/desktop-dev-env.test.sh
 	@bash scripts/opencode-code-review.test.sh
 	@python3 scripts/opencode-code-review.test.py
-	@python3 scripts/lint-harness-files.test.py
+	@python3 .github/scripts/lint-harness-files.test.py
 	@python3 scripts/lint-spec-files.test.py
 	@python3 scripts/lint-architecture.test.py
 	@python3 scripts/playwright-blob-audit.test.py
@@ -602,24 +616,25 @@ test-scripts:
 	@bash scripts/release/signpath-signing-ready.test.sh
 	@node --test apps/desktop/e2e/desktop-launch-smoke.test.mjs
 	@python3 .github/scripts/release-workflow-contract_test.py
+	@node --test scripts/release/sdk-diagnostics.test.mjs scripts/release/sdk-evidence-probe.test.mjs scripts/release/sdk-upload-attempts.test.mjs scripts/release/publish-plugin-sdk.test.mjs
 	@node --test scripts/release/nightly-version.test.mjs scripts/release/nightly-release.test.mjs scripts/release/npm-view-version.test.mjs scripts/release/publish-npm.test.mjs scripts/release/update-scoop-bucket.test.mjs scripts/release/existing-release.test.mjs
 	@node --test scripts/validate-public-docs.test.mjs scripts/generic-plugin-host-boundary.test.mjs
 
 .PHONY: test-e2e
-test-e2e: build-backend build-backend-linux-helpers build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture
+test-e2e: build-backend build-backend-linux-helpers build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture build-e2e-sso-fixture
 	@printf "$(CYAN)Running E2E tests (headless, resource-bounded, managed runner)...$(RESET)\n"
-	@cd $(WEB_DIR) && status=0; for project in routing auth chromium mobile-chrome containers; do \
+	@cd $(WEB_DIR) && status=0; for project in dynamic-routing dynamic-routing-mobile auth chromium mobile-chrome containers; do \
 		printf "$(CYAN)-- project: $$project --$(RESET)\n"; \
 		e2e/scripts/run-e2e.sh --host --no-build --no-strict --shards 1 --project "$$project" -- --output="e2e/test-results-$$project" || status=1; \
 	done; exit $$status
 
 .PHONY: test-e2e-headed
-test-e2e-headed: build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture
+test-e2e-headed: build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture build-e2e-sso-fixture
 	@printf "$(CYAN)Running E2E tests (headed)...$(RESET)\n"
 	@cd $(APPS_DIR) && $(PNPM) --filter @kandev/web e2e:headed
 
 .PHONY: test-e2e-ui
-test-e2e-ui: build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture
+test-e2e-ui: build-backend build-web-e2e build-e2e-plugin-package build-e2e-delivery-fixture build-e2e-send-now-fixture build-e2e-sso-fixture
 	@printf "$(CYAN)Opening Playwright UI mode...$(RESET)\n"
 	@cd $(APPS_DIR) && $(PNPM) --filter @kandev/web e2e:ui
 

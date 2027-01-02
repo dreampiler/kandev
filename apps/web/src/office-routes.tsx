@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import ProjectDetailPage from "@/app/office/projects/[id]/page";
+import { AgentChatRoute } from "@/app/office/agents/[id]/chat/agent-chat";
 import AgentDetailLayout from "@/app/office/agents/[id]/layout";
 import AgentChannelsPage from "@/app/office/agents/[id]/channels/page";
 import AgentConfigurationPage from "@/app/office/agents/[id]/configuration/page";
@@ -16,7 +17,6 @@ import { SetupWizard } from "@/app/office/setup/setup-wizard";
 import { isTaskIdentifierParam } from "@/app/office/tasks/[id]/task-identifier-redirect";
 import { loadSetupRouteData } from "@/app/office/setup/setup-route-data";
 import type { SetupWizardRouteProps } from "@/app/office/setup/setup-route-data";
-import ProviderRoutingPage from "@/app/office/workspace/routing/page";
 import { RoutinesPageClient } from "@/app/office/routines/routines-page-client";
 import SettingsPage from "@/app/office/workspace/settings/page";
 import ExportPage from "@/app/office/workspace/settings/export/page";
@@ -64,11 +64,6 @@ const OFFICE_ROUTES: Record<string, RouteRenderer> = {
   "/office/workspace/activity": () => <ActivityPageClient initialActivity={[]} />,
   "/office/workspace/costs": () => <CostsPageClient initialCostSummary={null} />,
   "/office/workspace/skills": () => <SkillsPageClient initialSkills={[]} />,
-  "/office/workspace/routing": () => (
-    <SettingsSaveProvider placement="content">
-      <ProviderRoutingPage />
-    </SettingsSaveProvider>
-  ),
   "/office/workspace/settings": () => (
     <SettingsSaveProvider placement="content">
       <SettingsPage />
@@ -310,6 +305,7 @@ type AgentRouteMatch = {
 };
 
 function renderAgentRoute(route: AgentRouteMatch) {
+  if (route.tab === "chat") return <AgentChatRoute agentId={route.id} />;
   const params = idParamsPromise(route.id);
   if (route.bare) {
     return (

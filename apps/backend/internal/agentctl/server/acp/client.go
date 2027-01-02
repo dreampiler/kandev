@@ -17,8 +17,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// UpdateHandler is called when session updates are received from the agent
-type UpdateHandler func(notification acp.SessionNotification)
+// UpdateHandler is called when session updates are received from the agent.
+// encodedBytes is the notification's encoded params size reported by the SDK
+// transport; handlers that queue the notification can use it to bound memory.
+type UpdateHandler func(notification acp.SessionNotification, encodedBytes int)
 
 // PermissionRequestHandler is called when the agent requests permission
 // Returns the selected option ID, or empty string with cancelled=true to cancel
@@ -29,6 +31,10 @@ type PermissionRequestHandler func(ctx context.Context, req *types.PermissionReq
 // best-effort, return without surfacing errors to Cursor, and has no
 // cancellation semantics, so it takes no context.
 type CursorTaskHandler func(params json.RawMessage)
+
+// CursorTodosHandler is called with the raw params of Cursor's non-standard
+// `cursor/update_todos` request.
+type CursorTodosHandler func(params json.RawMessage)
 
 // ExtensionNotificationHandler receives inbound ACP extension notifications
 // (methods beginning with "_"). Notifications carry no response, so it takes
@@ -41,11 +47,12 @@ type Client struct {
 	workspaceRoot string
 	terminals     *TerminalManager
 
-	mu                sync.RWMutex
-	updateHandler     UpdateHandler
-	permissionHandler PermissionRequestHandler
-	cursorTaskHandler CursorTaskHandler
-	extensionHandler  ExtensionNotificationHandler
+	mu                 sync.RWMutex
+	updateHandler      UpdateHandler
+	permissionHandler  PermissionRequestHandler
+	cursorTaskHandler  CursorTaskHandler
+	cursorTodosHandler CursorTodosHandler
+	extensionHandler   ExtensionNotificationHandler
 }
 
 // ClientOption configures a Client
@@ -83,6 +90,13 @@ func WithPermissionHandler(h PermissionRequestHandler) ClientOption {
 func WithCursorTaskHandler(h CursorTaskHandler) ClientOption {
 	return func(c *Client) {
 		c.cursorTaskHandler = h
+	}
+}
+
+// WithCursorTodosHandler sets the handler for Cursor's `cursor/update_todos` request.
+func WithCursorTodosHandler(h CursorTodosHandler) ClientOption {
+	return func(c *Client) {
+		c.cursorTodosHandler = h
 	}
 }
 
@@ -311,24 +325,29 @@ func (c *Client) SessionUpdate(ctx context.Context, n acp.SessionNotification) e
 
 	// Forward to handler if set
 	if handler != nil {
-		handler(n)
+		handler(n, acp.InboundMessageBytes(ctx))
 	}
 
 	return nil
 }
 
 // HandleExtensionMethod accepts explicitly-supported inbound extension-style
-// requests from the agent. Cursor currently sends subagent metadata over the
-// non-standard vendor method `cursor/task`; unknown methods still decline with
-// method-not-found. The ctx satisfies the SDK's ExtensionMethodHandler
-// signature; the fire-and-forget cursor/task handler does not consume it.
+// requests from the agent. Cursor sends subagent metadata over `cursor/task`
+// and its todo list over `cursor/update_todos`; unknown methods still decline
+// with method-not-found. The ctx satisfies the SDK's ExtensionMethodHandler
+// signature; the fire-and-forget handlers do not consume it.
 func (c *Client) HandleExtensionMethod(_ context.Context, method string, params json.RawMessage) (any, error) {
-	if method != cursorTaskMethod {
+	var handler func(json.RawMessage)
+	c.mu.RLock()
+	switch method {
+	case cursorTaskMethod:
+		handler = c.cursorTaskHandler
+	case cursorTodosMethod:
+		handler = c.cursorTodosHandler
+	default:
+		c.mu.RUnlock()
 		return nil, acp.NewMethodNotFound(method)
 	}
-
-	c.mu.RLock()
-	handler := c.cursorTaskHandler
 	c.mu.RUnlock()
 	if handler != nil {
 		handler(params)
@@ -337,7 +356,10 @@ func (c *Client) HandleExtensionMethod(_ context.Context, method string, params 
 	return struct{}{}, nil
 }
 
-const cursorTaskMethod = "cursor/task"
+const (
+	cursorTaskMethod  = "cursor/task"
+	cursorTodosMethod = "cursor/update_todos"
+)
 
 // HandleExtensionNotification forwards inbound ACP extension notifications to
 // the registered handler. Without a handler they are ignored, as ACP requires

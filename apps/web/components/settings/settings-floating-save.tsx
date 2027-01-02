@@ -1,33 +1,26 @@
 "use client";
 import { Trans, useTranslation } from "react-i18next";
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@kandev/ui/alert-dialog";
 import { Button } from "@kandev/ui/button";
 import { IconAlertCircle, IconCheck, IconDeviceFloppy, IconLoader2 } from "@tabler/icons-react";
 import { createPortal } from "react-dom";
 
-import { useConfigChatFloatingActionsHost } from "@/components/config-chat/config-chat-provider";
+import { useConfigChatFloatingActionsHost } from "@/components/shared/config-chat-floating-actions-host";
 import type { NavigationIntent } from "@/lib/routing/navigation-guard";
 import { cn } from "@/lib/utils";
 import { settingsActionClassName } from "@/components/settings/settings-control";
+import { SettingsConfirmDialog } from "@/components/settings/settings-dialog";
 
 export type SettingsSaveStatus = "dirty" | "saving" | "saved" | "error";
 export type SettingsSaveErrorKind = "save" | "reset";
-export type SettingsSavePlacement = "content" | "viewport" | "panel";
+export type SettingsSavePlacement = "column" | "content" | "viewport" | "panel";
 
 function standalonePositioningClass(placement: SettingsSavePlacement): string {
   if (placement === "panel") return "shrink-0 px-1 py-3";
-  if (placement === "content") {
+  if (placement === "content")
     return "absolute inset-x-0 bottom-[calc(5rem_+_env(safe-area-inset-bottom))] pl-[calc(1rem_+_env(safe-area-inset-left))] pr-[calc(1rem_+_env(safe-area-inset-right))] md:bottom-[calc(1.6875rem_+_env(safe-area-inset-bottom))]";
+  if (placement === "column") {
+    return "shrink-0 pb-[calc(0.5rem_+_env(safe-area-inset-bottom))] md:pb-0 md:absolute md:inset-x-0 pl-[calc(1rem_+_env(safe-area-inset-left))] pr-[calc(1rem_+_env(safe-area-inset-right))] md:bottom-[calc(1.6875rem_+_env(safe-area-inset-bottom))]";
   }
   return "fixed inset-x-0 bottom-[calc(5.25rem_+_env(safe-area-inset-bottom)_+_var(--app-status-bar-height))] pl-[calc(1rem_+_env(safe-area-inset-left))] pr-[calc(1rem_+_env(safe-area-inset-right))]";
 }
@@ -37,9 +30,13 @@ type SettingsFloatingSaveProps = {
   placement?: SettingsSavePlacement;
   saveTestId?: string;
   canSave?: boolean;
+  canRevealInvalid?: boolean;
   errorKind?: SettingsSaveErrorKind | null;
+  errorMessage?: string;
   dirtyContributorIds?: string;
   invalidReason?: string;
+  onRevealInvalid?: () => void;
+  statusMessage?: string;
   navigationIntent: NavigationIntent | null;
   isDiscarding: boolean;
   onSave: () => Promise<boolean>;
@@ -52,7 +49,8 @@ type SaveActionButtonsProps = {
   saveTestId?: string;
   isBusy: boolean;
   isSaved: boolean;
-  isInvalid: boolean;
+  canSave: boolean;
+  canRevealInvalid: boolean;
   accessibleLabel: string;
   labelKey: string;
   status: SettingsSaveStatus;
@@ -64,7 +62,8 @@ function SaveActionButtons({
   saveTestId,
   isBusy,
   isSaved,
-  isInvalid,
+  canSave,
+  canRevealInvalid,
   accessibleLabel,
   labelKey,
   status,
@@ -73,11 +72,13 @@ function SaveActionButtons({
 }: SaveActionButtonsProps) {
   const { t } = useTranslation();
   return (
-    <div className="flex shrink-0 gap-2">
+    <div className="ml-auto flex max-w-full flex-wrap justify-end gap-1 md:shrink-0 md:gap-2">
       <Button
         type="button"
         variant="outline"
-        className={settingsActionClassName("shrink-0 cursor-pointer px-3 text-sm")}
+        className={settingsActionClassName(
+          "phone-action max-md:border-transparent max-md:shadow-none! shrink-0 cursor-pointer px-3 text-sm max-sm:px-2",
+        )}
         disabled={isBusy || isSaved}
         onClick={() => void onReset()}
       >
@@ -87,14 +88,23 @@ function SaveActionButtons({
         type="button"
         data-testid={saveTestId}
         className={settingsActionClassName(
-          "shrink-0 cursor-pointer bg-success px-3 text-sm text-success-foreground hover:bg-success/85 focus-visible:border-success focus-visible:ring-success/35",
+          "phone-action shrink-0 cursor-pointer bg-success px-3 text-sm max-sm:px-2 text-success-foreground hover:bg-success/85 focus-visible:border-success focus-visible:ring-success/35",
         )}
-        disabled={isBusy || isSaved || isInvalid}
+        disabled={isBusy || isSaved || (!canSave && !canRevealInvalid)}
         aria-label={accessibleLabel}
         onClick={() => void primaryAction()}
       >
-        <SaveButtonIcon status={status} />
-        {t(labelKey)}
+        <span className="hidden md:contents">
+          <SaveButtonIcon status={status} />
+        </span>
+        {status === "dirty" ? (
+          <>
+            <span className="md:hidden">{t("common:save")}</span>
+            <span className="hidden md:inline">{t(labelKey)}</span>
+          </>
+        ) : (
+          t(labelKey)
+        )}
       </Button>
     </div>
   );
@@ -105,9 +115,13 @@ export function SettingsFloatingSave({
   placement = "viewport",
   saveTestId,
   canSave = true,
+  canRevealInvalid = false,
   errorKind,
+  errorMessage,
   dirtyContributorIds,
   invalidReason,
+  onRevealInvalid,
+  statusMessage,
   navigationIntent,
   isDiscarding,
   onSave,
@@ -121,7 +135,7 @@ export function SettingsFloatingSave({
   const isInvalid = !canSave || Boolean(invalidReason);
   const isBusy = isSaving || isDiscarding;
   const { label: labelKey, accessible: accessibleKey } = saveButtonKeys(status, errorKind);
-  const errorMessage = errorMessageKeys(errorKind);
+
   const accessibleLabel = t(accessibleKey);
   const configChatFloatingActionsHost = useConfigChatFloatingActionsHost();
   const isHostedByConfigChat = placement !== "panel" && configChatFloatingActionsHost !== null;
@@ -138,33 +152,23 @@ export function SettingsFloatingSave({
       data-status={status}
     >
       <div
-        className="pointer-events-auto flex w-fit max-w-full items-center gap-1 rounded-lg border border-border/80 bg-card/95 px-1 shadow-md backdrop-blur-sm md:py-1"
+        className="pointer-events-auto flex w-full flex-wrap md:w-fit md:flex-nowrap max-w-full items-center gap-x-1 rounded-lg border border-border/80 bg-card/95 px-1 shadow-md backdrop-blur-sm md:py-1"
         data-testid="settings-floating-save-surface"
       >
-        <div className="min-w-0 max-w-52 flex-1 space-y-0.5 px-1">
-          {status === "error" ? (
-            <span className="flex items-center gap-1 text-xs text-destructive" role="status">
-              <Trans i18nKey={errorMessage.labelKey}>
-                <IconAlertCircle className="size-4" />
-                {t(errorMessage.fallbackKey)}
-              </Trans>
-            </span>
-          ) : (
-            <span className="text-sm font-medium text-foreground">
-              {isSaved ? t("settings:saved") : t("common:unsavedChanges")}
-            </span>
-          )}
-          {invalidReason && (
-            <span className="block max-w-64 text-xs text-destructive" role="status">
-              {invalidReason}
-            </span>
-          )}
-        </div>
+        <SaveMessage
+          status={status}
+          errorKind={errorKind}
+          errorMessage={errorMessage}
+          invalidReason={invalidReason}
+          onRevealInvalid={onRevealInvalid}
+          statusMessage={statusMessage}
+        />
         <SaveActionButtons
           saveTestId={saveTestId}
           isBusy={isBusy}
           isSaved={isSaved}
-          isInvalid={isInvalid}
+          canSave={canSave}
+          canRevealInvalid={canRevealInvalid}
           accessibleLabel={accessibleLabel}
           labelKey={labelKey}
           status={status}
@@ -216,45 +220,50 @@ function LeaveWithUnsavedChangesDialog({
 }) {
   const { t } = useTranslation();
   return (
-    <AlertDialog open={open}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t("settings:saveChangesBeforeLeaving")}</AlertDialogTitle>
-          <AlertDialogDescription>
-            {t("settings:thisPageHasUnsavedChangesSave")}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel
-            className="cursor-pointer"
-            disabled={isBusy}
-            onClick={onContinueEditing}
-          >
-            {t("settings:continueEditing")}
-          </AlertDialogCancel>
+    <SettingsConfirmDialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onContinueEditing();
+      }}
+      title={t("settings:saveChangesBeforeLeaving")}
+      description={t("settings:thisPageHasUnsavedChangesSave")}
+      pending={isBusy}
+      footer={
+        <>
           <Button
             type="button"
             variant="outline"
-            className="cursor-pointer"
+            className={settingsActionClassName("w-full sm:w-auto")}
+            disabled={isBusy}
+            data-settings-dialog-autofocus="true"
+            onClick={onContinueEditing}
+          >
+            {t("settings:continueEditing")}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className={settingsActionClassName("w-full sm:w-auto")}
             disabled={isBusy}
             onClick={() => void onDiscardAndLeave()}
           >
             {isDiscarding ? t("settings:discarding") : t("settings:discardAndLeave")}
           </Button>
-          <AlertDialogAction
-            className="cursor-pointer bg-success text-success-foreground hover:bg-success/85 focus-visible:border-success focus-visible:ring-success/35"
+          <Button
+            type="button"
+            className={settingsActionClassName(
+              "bg-success text-success-foreground hover:bg-success/85 focus-visible:border-success focus-visible:ring-success/35",
+            )}
             data-dialog-default-action
             disabled={isBusy || isInvalid}
-            onClick={(event) => {
-              event.preventDefault();
-              void onSave();
-            }}
+            onClick={() => void onSave()}
           >
+            {isSaving && <IconLoader2 className="size-4 animate-spin" aria-hidden="true" />}
             {isSaving ? t("settings:saving") : t("settings:saveAndLeave")}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+          </Button>
+        </>
+      }
+    />
   );
 }
 
@@ -295,4 +304,95 @@ function errorMessageKeys(errorKind: SettingsSaveErrorKind | null | undefined): 
     return { labelKey: "settings:couldnTReset", fallbackKey: "settings:couldnTReset2" };
   }
   return { labelKey: "settings:couldnTSave", fallbackKey: "settings:couldnTSave2" };
+}
+
+function SaveErrorText({
+  errorKind,
+  statusMessage,
+}: Pick<SettingsFloatingSaveProps, "errorKind" | "statusMessage">) {
+  const { t } = useTranslation();
+  const errorMessage = errorMessageKeys(errorKind);
+  return (
+    <span className="flex items-center gap-1 text-xs text-destructive" role="status">
+      {statusMessage && errorKind !== "reset" ? (
+        <>
+          <IconAlertCircle className="size-4 shrink-0" aria-hidden="true" />
+          <span data-testid="settings-save-status-message">{statusMessage}</span>
+        </>
+      ) : (
+        <Trans i18nKey={errorMessage.labelKey}>
+          <IconAlertCircle className="size-4" />
+          {t(errorMessage.fallbackKey)}
+        </Trans>
+      )}
+    </span>
+  );
+}
+
+function InvalidReason({ reason, onReveal }: { reason?: string; onReveal?: () => void }) {
+  if (!reason) return null;
+  if (!onReveal) {
+    return (
+      <span className="block text-xs text-destructive" role="status">
+        {reason}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="block max-w-full cursor-pointer text-left text-xs text-destructive underline underline-offset-2"
+      onClick={onReveal}
+    >
+      {reason}
+    </button>
+  );
+}
+
+function SaveMessage({
+  status,
+  errorKind,
+  errorMessage: errorCause,
+  invalidReason,
+  onRevealInvalid,
+  statusMessage,
+}: Pick<
+  SettingsFloatingSaveProps,
+  "status" | "errorKind" | "errorMessage" | "invalidReason" | "onRevealInvalid" | "statusMessage"
+>) {
+  const { t } = useTranslation();
+  const savingMessage = status === "saving" ? statusMessage : undefined;
+  const hasStatusMessage = Boolean(statusMessage) && (status === "saving" || status === "error");
+  return (
+    <div
+      className={cn(
+        "min-w-0 space-y-0.5 px-1 md:flex-1",
+        hasStatusMessage ? "md:max-w-80" : "md:max-w-52",
+        invalidReason || savingMessage || status === "error"
+          ? "max-md:w-full max-md:pt-2"
+          : "flex-auto",
+      )}
+    >
+      {status === "error" ? (
+        <span className="space-y-0.5">
+          <SaveErrorText errorKind={errorKind} statusMessage={statusMessage} />
+          {errorCause && (
+            <span className="block break-words text-xs text-muted-foreground">{errorCause}</span>
+          )}
+        </span>
+      ) : (
+        <span
+          className={cn(
+            "text-sm font-medium text-foreground max-sm:text-xs",
+            invalidReason && "max-md:hidden",
+          )}
+          role={savingMessage ? "status" : undefined}
+          data-testid={savingMessage ? "settings-save-status-message" : undefined}
+        >
+          {savingMessage ?? (status === "saved" ? t("settings:saved") : t("common:unsavedChanges"))}
+        </span>
+      )}
+      <InvalidReason reason={invalidReason} onReveal={onRevealInvalid} />
+    </div>
+  );
 }

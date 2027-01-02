@@ -323,6 +323,8 @@ describe("loadBootPayload", () => {
       expect.stringContaining("/api/v1/app-state?path=%2F%3FworkspaceId%3Dws-1"),
       expect.objectContaining({ cache: "no-store", credentials: "include" }),
     );
+    const requestedUrl = new URL(String(fetcher.mock.calls[0]?.[0]));
+    expect(requestedUrl.searchParams.get("view")).toBe("summary");
   });
 });
 
@@ -350,10 +352,17 @@ it("preserves validated file viewer declarations during boot", () => {
           id: "viewer",
           name: "Viewer",
           bundleUrl: "/bundle",
-          fileViewers: [declaration, { id: "bad", title: "Bad", extensions: [null, "*"] }, null],
+          fileViewers: [
+            { ...declaration, readMode: "range" },
+            { ...declaration, readMode: "bad" },
+            { id: "bad", title: "Bad", extensions: [null, "*"] },
+            null,
+          ],
         },
       ],
     },
   } as unknown as Window;
-  expect(readBootPayload(win).plugins?.[0].fileViewers).toEqual([declaration]);
+  expect(readBootPayload(win).plugins?.[0].fileViewers).toEqual([
+    { ...declaration, read_mode: "range" },
+  ]);
 });

@@ -1,7 +1,7 @@
 import { type Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/test-base";
 import { assertLocatorWithinViewportX } from "../../helpers/layout-assertions";
-import { closeQuickTerminalTab } from "./terminal-test-helpers";
+import { closeQuickTerminalTab, expectQuickTerminalFits } from "./terminal-test-helpers";
 
 const QUICK_CHAT_TITLE = "Quick Chat";
 
@@ -53,6 +53,78 @@ async function closeSurvivingQuickTerminals(page: Page, launcherTestId: string) 
 }
 
 test.describe("quick terminal tabs", () => {
+  // @covers AC-UI-QUICK-TERMINAL-004.2, AC-UI-QUICK-TERMINAL-004.3
+  test("toggles the same host shell from terminal focus and chat", async ({
+    testPage,
+    apiClient,
+    prCapture,
+  }) => {
+    const { settings } = await apiClient.getUserSettings();
+    const chord = process.platform === "darwin" ? "Meta+Shift+y" : "Control+Shift+y";
+    const toggle = () => testPage.keyboard.press(chord);
+    const dialog = testPage.getByRole("dialog", { name: QUICK_CHAT_TITLE });
+    const terminal = dialog.getByTestId("quick-terminal-terminal");
+    try {
+      await apiClient.saveUserSettings({
+        sidebar_fast_actions_enabled: true,
+        sidebar_new_task_style: "compact",
+        keyboard_shortcuts: {
+          QUICK_TERMINAL: { key: "y", modifiers: { ctrlOrCmd: true, shift: true } },
+        },
+      });
+      await testPage.goto("/");
+      await expect(testPage.getByTestId("sidebar-quick-terminal-shortcut")).toBeVisible();
+      await toggle();
+      await waitForTerminalReady(testPage);
+      await runCommandAndWaitForOutput(testPage, "qt_pid=$$; echo ready-$((3+4))", "ready-7");
+      await prCapture.screenshot("desktop-terminal", {
+        caption: "Host terminal opened by shortcut",
+      });
+      await toggle();
+      await expect(dialog).toBeHidden();
+      await prCapture.screenshot("desktop-dismissed", {
+        caption: "Workspace after keyboard dismissal",
+      });
+      await toggle();
+      await waitForTerminalReady(testPage);
+      await runCommandAndWaitForOutput(
+        testPage,
+        '[ "$qt_pid" = "$$" ] && echo same-$((4+5))',
+        "same-9",
+      );
+      await expect(dialog.getByTestId("quick-terminal-tab")).toHaveCount(1);
+      await prCapture.screenshot("desktop-reopened", {
+        caption: "Same host shell after reopening",
+      });
+      await toggle();
+      await expect(dialog).toBeHidden();
+      await testPage.getByTestId("sidebar-quick-chat-shortcut").click();
+      await expect(dialog).toBeVisible();
+      await toggle();
+      await expect(terminal).toBeVisible();
+      await waitForTerminalReady(testPage);
+      await terminal.click();
+      await testPage.keyboard.type("exit");
+      await testPage.keyboard.press("Enter");
+      const recovery = dialog.getByRole("button", { name: "Start new shell" });
+      await expect(recovery).toBeVisible();
+      await toggle();
+      await expect(dialog).toBeHidden();
+      await toggle();
+      await expect(recovery).toBeVisible();
+      await prCapture.screenshot("desktop-exited", {
+        caption: "Exited terminal remains available for explicit recovery",
+      });
+    } finally {
+      await closeSurvivingQuickTerminals(testPage, "sidebar-quick-terminal-shortcut");
+      await apiClient.saveUserSettings({
+        keyboard_shortcuts: (settings.keyboard_shortcuts ?? {}) as Record<string, unknown>,
+        sidebar_fast_actions_enabled: settings.sidebar_fast_actions_enabled,
+        sidebar_new_task_style: settings.sidebar_new_task_style,
+      });
+    }
+  });
+
   test("creates, detaches, reuses, switches, and closes independent terminals", async ({
     testPage,
     apiClient,
@@ -95,13 +167,25 @@ test.describe("quick terminal tabs", () => {
       // retain the same host shell while toggling the shortcut presentation.
       const desktopViewport = testPage.viewportSize()!;
       await expect(dialog.getByTestId("mobile-terminal-keybar")).toHaveCount(0);
+      await expectQuickTerminalFits(dialog);
+      await testPage.setViewportSize({ width: 1280, height: 900 });
+      await runCommandAndWaitForOutput(
+        testPage,
+        "printf '\\033[999;1HLAST%s' _ROW && read marker",
+        "LAST_ROW",
+      );
+      await expectQuickTerminalFits(dialog, "LAST_ROW");
+      await testPage.keyboard.press("Enter");
       await testPage.setViewportSize({ width: 767, height: desktopViewport.height });
       const ctrl = dialog.getByTestId("keybar-key-ctrl");
       await expect(ctrl).toBeVisible();
       expect((await ctrl.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectQuickTerminalFits(dialog);
       await testPage.setViewportSize({ width: 768, height: desktopViewport.height });
       await expect(dialog.getByTestId("mobile-terminal-keybar")).toHaveCount(0);
+      await expectQuickTerminalFits(dialog);
       await testPage.setViewportSize(desktopViewport);
+      await expectQuickTerminalFits(dialog);
       await runCommandAndWaitForOutput(testPage, "echo $KANDEV_QT_ONE", "QUICK_TERMINAL_ONE");
 
       // The descriptor and detached PTY survive a full page reload. The

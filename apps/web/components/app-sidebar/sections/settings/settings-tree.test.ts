@@ -110,10 +110,21 @@ describe("settings menu shape", () => {
       "/settings/system/status",
       "/settings/system/data-storage",
       "/settings/system/storage",
+      "/settings/system/installation-controls",
       "/settings/system/feature-toggles",
       "/settings/system/updates",
+      "/settings/changelog",
       "/settings/system/about",
     ]);
     expect(system?.items[2]?.labelKey).toBe("system:storageTitle");
   });
+});
+
+it("keeps SSH management under Executors without a peer settings row", () => {
+  expect(settingsMenuOwnerOf("/settings/executors/ssh-connections")?.href).toBe(EXECUTORS_HREF);
+  expect(
+    SETTINGS_MENU_SECTIONS.flatMap((section) => section.items).some(
+      (item) => item.labelKey === "settings:sshManager.title",
+    ),
+  ).toBe(false);
 });

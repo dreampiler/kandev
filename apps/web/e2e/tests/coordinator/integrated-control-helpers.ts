@@ -1,11 +1,17 @@
-import type { Locator, Page } from "@playwright/test";
+import type { Locator, Page, Request } from "@playwright/test";
 import type { StoreApi } from "zustand";
 import { test, expect, type SeedData } from "../../fixtures/test-base";
 import type { BackendContext } from "../../fixtures/backend";
 import type { ApiClient } from "../../helpers/api-client";
+import type { PrAssetCapture } from "../../helpers/pr-asset-capture";
 import type { AppState } from "../../../lib/state/store";
 import { captureGatewayRequests } from "../../helpers/archived-session-recovery";
+import { waitForFiniteAnimations } from "../../helpers/animations";
 import { waitForHttp } from "../../helpers/causal-waits";
+import {
+  useCoordinatorParentLevel,
+  type CoordinatorParentLevel,
+} from "../../helpers/coordinator-level";
 
 type Context = {
   testPage: Page;
@@ -16,14 +22,17 @@ type Context = {
 type StoreWindow = Window & { __KANDEV_E2E_STORE__?: StoreApi<AppState> };
 const VIEWS = ["overview", "activity", "workspaces", "providers", "history"];
 
-async function setup(context: Context, enabled: boolean) {
+async function setup(context: Context, level: CoordinatorParentLevel = "default") {
   const { backend, apiClient, seedData } = context;
-  const release = await backend.useEnv({
-    KANDEV_FEATURES_INTEGRATED_CONTROL: String(enabled),
-    KANDEV_FEATURES_COORDINATOR: "true",
-  });
-  const workspace = await apiClient.createWorkspace("Integrated Beta");
+  // The disabled upgrade seeds its conversation at the unmodified E2E default,
+  // then restarts with all Coordinator bits off.
+  let release: (() => Promise<void>) | undefined;
+  if (level === "proposals") {
+    release = await useCoordinatorParentLevel(backend, "proposals");
+  }
+  let workspace: Awaited<ReturnType<ApiClient["createWorkspace"]>> | undefined;
   try {
+    workspace = await apiClient.createWorkspace("Integrated Beta");
     const coordinator = await apiClient.createCoordinator(workspace.id, {
       name: "Original Beta coordinator",
       agent_profile_id: seedData.agentProfileId,
@@ -43,40 +52,223 @@ async function setup(context: Context, enabled: boolean) {
       "WAITING_FOR_INPUT",
       false,
     );
+    if (level === "disabled") {
+      release = await useCoordinatorParentLevel(backend, "disabled");
+    }
     return {
       workspace,
       coordinator,
       original,
       extraSessionId: extra.id,
       dispose: async () => {
-        await apiClient.deleteWorkspace(workspace.id, workspace.name);
-        await release();
+        try {
+          await apiClient.deleteWorkspace(workspace.id, workspace.name);
+        } finally {
+          if (release) await release();
+        }
       },
     };
   } catch (error) {
-    await apiClient.deleteWorkspace(workspace.id, workspace.name);
-    await release();
+    if (workspace) {
+      await apiClient.deleteWorkspace(workspace.id, workspace.name).catch(() => undefined);
+    }
+    if (release) await release().catch(() => undefined);
     throw error;
+  }
+}
+
+async function workspaceOverviewCountRead(
+  context: Context,
+  level: CoordinatorParentLevel = "proposals",
+) {
+  const { backend, apiClient, seedData, testPage: page } = context;
+  const release = await useCoordinatorParentLevel(backend, level, {
+    KANDEV_FEATURES_OFFICE: "false",
+  });
+  let zeroWorkspace: Awaited<ReturnType<typeof apiClient.createWorkspace>> | undefined;
+  let taskId: string | undefined;
+  const countRequests: string[] = [];
+  const observeCountRequest = (request: Request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v1/workspaces/overview/counts") {
+      countRequests.push(`${request.method()} ${url.pathname}`);
+    }
+  };
+  try {
+    zeroWorkspace = await apiClient.createWorkspace(`Overview Counts Zero ${Date.now()}`);
+    const workspaces = await apiClient.listWorkspaces();
+    expect(workspaces.workspaces.length).toBeGreaterThanOrEqual(2);
+    expect(workspaces.workspaces.some((workspace) => workspace.id === seedData.workspaceId)).toBe(
+      true,
+    );
+    expect(workspaces.workspaces.some((workspace) => workspace.id === zeroWorkspace!.id)).toBe(
+      true,
+    );
+
+    const waitingTask = await apiClient.seedTask(
+      seedData.workspaceId,
+      "Workspace Overview Waiting Task",
+    );
+    taskId = waitingTask.task_id;
+    await apiClient.seedAutomationTaskSession(taskId, "WAITING_FOR_INPUT", true);
+
+    await page.goto("/control/overview");
+    await expect(page.getByTestId("integrated-control-page")).toBeVisible();
+    const officeRouteStatus = await page.evaluate(
+      async () => (await fetch("/api/v1/office/workspaces/aggregate")).status,
+    );
+    expect(officeRouteStatus).toBe(404);
+    page.on("request", observeCountRequest);
+    const result = await page.evaluate(async () => {
+      const response = await fetch("/api/v1/workspaces/overview/counts");
+      return {
+        status: response.status,
+        cacheControl: response.headers.get("cache-control"),
+        body: (await response.json()) as {
+          partial: boolean;
+          workspaces: Array<{
+            workspace_id: string;
+            name: string;
+            status: string;
+            waiting_input_tasks?: number;
+          }>;
+        },
+      };
+    });
+    expect(countRequests).toEqual(["GET /api/v1/workspaces/overview/counts"]);
+    expect(result.status).toBe(200);
+    expect(result.cacheControl).toBe("no-store");
+    expect(result.body.partial).toBe(false);
+    expect(result.body.workspaces).toHaveLength(workspaces.workspaces.length);
+    expect(result.body.workspaces.map((workspace) => workspace.workspace_id).sort()).toEqual(
+      workspaces.workspaces.map((workspace) => workspace.id).sort(),
+    );
+    expect(result.body.workspaces).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          workspace_id: seedData.workspaceId,
+          status: "ready",
+          waiting_input_tasks: 1,
+        }),
+        expect.objectContaining({
+          workspace_id: zeroWorkspace!.id,
+          status: "ready",
+          waiting_input_tasks: 0,
+        }),
+      ]),
+    );
+  } finally {
+    page.off("request", observeCountRequest);
+    try {
+      if (taskId) await apiClient.deleteTask(taskId);
+      if (zeroWorkspace) await apiClient.deleteWorkspace(zeroWorkspace.id, zeroWorkspace.name);
+    } finally {
+      await release();
+    }
+  }
+}
+
+async function workspaceOverviewPicker(
+  context: Context,
+  mobile: boolean,
+  prCapture: PrAssetCapture,
+  level: CoordinatorParentLevel = "proposals",
+) {
+  const { backend, apiClient, seedData, testPage: page } = context;
+  const release = await useCoordinatorParentLevel(backend, level, {
+    KANDEV_FEATURES_OFFICE: "false",
+  });
+  let other: Awaited<ReturnType<typeof apiClient.createWorkspace>> | undefined;
+  let taskId: string | undefined;
+  try {
+    other = await apiClient.createWorkspace(`Overview Picker Zero ${Date.now()}`);
+    const task = await apiClient.seedTask(seedData.workspaceId, "Overview Waiting Task");
+    taskId = task.task_id;
+    await apiClient.seedAutomationTaskSession(taskId, "WAITING_FOR_INPUT", true);
+
+    await page.goto(`/kanban?workspace=${seedData.workspaceId}`);
+    const updateToast = page
+      .getByTestId("toast-message")
+      .filter({ hasText: "Kandev update available" });
+    if (await updateToast.count()) await updateToast.getByRole("button").click();
+    await expect(updateToast).toHaveCount(0);
+    await openPicker(page, mobile);
+    await expect(page.getByTestId("workspace-picker-workspace-overview")).toBeVisible();
+    await expect(page.getByTestId("workspace-picker-integrated-control")).toBeVisible();
+    await prCapture.screenshot(`${mobile ? "phone" : "desktop"}-workspace-picker`);
+    await page.getByTestId("workspace-picker-workspace-overview").click();
+    await expect(page).toHaveURL(/\/control\/workspace-overview$/);
+    const overview = page.getByTestId("workspace-overview");
+    const total = overview.getByTestId("workspace-overview-total");
+    await expect(total).toContainText("1");
+    // The e2e profile enables the Needs-you Inbox, so the total links to it.
+    await expect(total.getByRole("link")).toHaveAttribute("href", "/needs-you-inbox");
+    await expect(overview.getByTestId("workspace-overview-partial")).toHaveCount(0);
+    await expect(overview.getByRole("heading", { name: "Needs your attention" })).toBeVisible();
+    await expect(overview.getByTestId("workspace-overview-running")).toContainText(
+      "No tasks are running.",
+    );
+    await prCapture.screenshot(`${mobile ? "phone" : "desktop"}-workspace-overview`);
+    const row = overview.getByTestId(`workspace-overview-row-${seedData.workspaceId}`);
+    await expect(row).toContainText("Waiting for input");
+    const link = row.getByRole("link", { name: "Overview Waiting Task" });
+    await expect(link).toHaveAttribute("href", `/t/${taskId}`);
+    await assertTarget(link, mobile);
+    await expect(overview.getByTestId(`workspace-overview-row-${other.id}`)).toContainText("0");
+
+    // A failed per-workspace task read keeps the other rows and marks the totals Partial.
+    await page.route(`**/api/v1/workspaces/${other.id}/overview/tasks*`, (route) =>
+      route.fulfill({ status: 503, json: { error: "unavailable" } }),
+    );
+    await overview.getByRole("button", { name: "Refresh" }).click();
+    await expect(overview.getByTestId("workspace-overview-partial")).toBeVisible();
+    await expect(row).toContainText("Overview Waiting Task");
+    await overview.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await prCapture.screenshot(`${mobile ? "phone" : "desktop"}-workspace-overview-partial`);
+    await page.unroute(`**/api/v1/workspaces/${other.id}/overview/tasks*`);
+    await overview.getByRole("button", { name: "Retry" }).click();
+    await expect(total).toContainText("1");
+    await expect(overview.getByTestId("workspace-overview-partial")).toHaveCount(0);
+    await expect(
+      overview.locator("[data-testid^=workspace-overview-row-]").first(),
+    ).toHaveAttribute("data-testid", `workspace-overview-row-${seedData.workspaceId}`);
+    await link.click();
+    await expect(page).toHaveURL(new RegExp(`/t/${taskId}`));
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    try {
+      if (taskId) await apiClient.deleteTask(taskId);
+      if (other) await apiClient.deleteWorkspace(other.id, other.name);
+    } finally {
+      await release();
+    }
   }
 }
 
 async function navigation(page: Page, mobile: boolean): Promise<Locator> {
   if (mobile) {
     await page.getByTestId("app-nav-trigger").click();
-    await expect(page.getByTestId("app-nav-sheet")).toBeVisible();
-    return page.getByTestId("app-nav-sheet").getByTestId("integrated-control-navigation");
+    const sheet = page.getByTestId("app-nav-sheet");
+    await expect(sheet).toBeVisible();
+    await waitForFiniteAnimations(sheet);
+    return sheet.getByTestId("integrated-control-navigation");
   }
   return page.getByTestId("app-sidebar").getByTestId("integrated-control-navigation");
 }
 
-async function openPicker(page: Page, mobile: boolean) {
+export async function openPicker(page: Page, mobile: boolean) {
   if (mobile) {
     await page.getByTestId("app-nav-trigger").click();
-    await page.getByTestId("app-nav-sheet").getByTestId("mobile-workspace-trigger").click();
+    const sheet = page.getByTestId("app-nav-sheet");
+    await expect(sheet).toBeVisible();
+    await waitForFiniteAnimations(sheet);
+    await sheet.getByTestId("mobile-workspace-trigger").click();
   } else await page.getByTestId("sidebar-workspace-trigger").click();
 }
 
-async function assertTarget(target: Locator, touch: boolean, pointer = true) {
+export async function assertTarget(target: Locator, touch: boolean, pointer = true) {
   await target.scrollIntoViewIfNeeded();
   const box = await target.boundingBox();
   expect(box).not.toBeNull();
@@ -145,7 +337,7 @@ async function storeSelection(page: Page) {
 
 async function originalConversation(context: Context, mobile: boolean) {
   const { testPage: page } = context;
-  const seeded = await setup(context, true);
+  const seeded = await setup(context, "default");
   const observation = observe(page);
   try {
     await page.goto(`/kanban?workspace=${context.seedData.workspaceId}`);
@@ -203,7 +395,7 @@ async function refreshCollections(page: Page, path: string) {
 }
 
 async function unavailableCollections(context: Context, mobile: boolean) {
-  const seeded = await setup(context, true);
+  const seeded = await setup(context, "default");
   const page = context.testPage;
   const observation = observe(page);
   try {
@@ -256,14 +448,38 @@ async function unavailableCollections(context: Context, mobile: boolean) {
 }
 
 export function controlNavigationCases(mobile: boolean) {
-  test("OFF retains ordinary navigation and does not read another workspace's coordinators", async ({
+  test("Workspace overview counts are available at Proposals with Office disabled", async ({
+    testPage,
+    backend,
+    apiClient,
+    seedData,
+  }) => {
+    await workspaceOverviewCountRead({ testPage, backend, apiClient, seedData }, "proposals");
+  });
+
+  test("Workspace overview opens from the picker with reasons, task links and Partial", async ({
+    testPage,
+    backend,
+    apiClient,
+    seedData,
+    prCapture,
+  }) => {
+    await workspaceOverviewPicker(
+      { testPage, backend, apiClient, seedData },
+      mobile,
+      prCapture,
+      "proposals",
+    );
+  });
+
+  test("OFF hides the dashboard but exposes Kanban overview without reading coordinators", async ({
     testPage,
     backend,
     apiClient,
     seedData,
   }) => {
     const context = { testPage, backend, apiClient, seedData };
-    const seeded = await setup(context, false);
+    const seeded = await setup(context, "disabled");
     const reads: string[] = [];
     context.testPage.on("request", (request) => {
       if (request.url().includes(`/workspaces/${seeded.workspace.id}/coordinators`))
@@ -276,6 +492,18 @@ export function controlNavigationCases(mobile: boolean) {
       await expect(context.testPage.getByTestId("workspace-picker-integrated-control")).toHaveCount(
         0,
       );
+      const overviewEntry = context.testPage.getByTestId("workspace-picker-workspace-overview");
+      await expect(overviewEntry).toBeVisible();
+      await expect(overviewEntry).toContainText("Kanban overview");
+      await overviewEntry.click();
+      await expect(context.testPage).toHaveURL(/\/control\/workspace-overview$/);
+      await expect(context.testPage.getByTestId("workspace-overview")).toBeVisible();
+      await expect(context.testPage.getByTestId("integrated-control-page")).toHaveCount(0);
+      await expect(
+        context.testPage
+          .getByTestId("workspace-overview")
+          .getByRole("heading", { name: "Needs your attention" }),
+      ).toBeVisible();
       expect(reads).toEqual([]);
     } finally {
       await seeded.dispose();
@@ -310,7 +538,7 @@ export function controlPhoneGeometryCase() {
     seedData,
   }) => {
     const context = { testPage, backend, apiClient, seedData };
-    const seeded = await setup(context, true);
+    const seeded = await setup(context, "default");
     const page = context.testPage;
     try {
       for (let index = 0; index < 4; index++) {
@@ -387,7 +615,7 @@ export function controlCircuitCases() {
     seedData,
   }) => {
     const context = { testPage, backend, apiClient, seedData };
-    const seeded = await setup(context, true);
+    const seeded = await setup(context, "default");
     const page = context.testPage;
     try {
       await page.route("**/api/v1/routing/circuits", (route) =>
@@ -431,6 +659,50 @@ export function controlCircuitCases() {
       ).toBe(true);
     } finally {
       await seeded.dispose();
+    }
+  });
+}
+
+export function workspaceRecentActivityCase(mobile: boolean) {
+  test("lists a recorded task in the selected workspace's recent activity", async ({
+    apiClient,
+    seedData,
+    testPage,
+    backend,
+    prCapture,
+  }) => {
+    const release = await useCoordinatorParentLevel(backend, "default", {
+      KANDEV_FEATURES_OFFICE: "true",
+    });
+    let taskId: string | undefined;
+    try {
+      const other = (await apiClient.listWorkspaces()).workspaces.find(
+        (workspace) => workspace.id !== seedData.workspaceId,
+      );
+      if (!other) throw new Error("Missing second workspace");
+      const task = await apiClient.seedTask(seedData.workspaceId, "Recent activity task");
+      taskId = task.task_id;
+      await testPage.goto(`/kanban?workspace=${seedData.workspaceId}`);
+      await openPicker(testPage, mobile);
+      await testPage.getByTestId("workspace-picker-workspace-overview").click();
+      const activity = testPage.getByRole("region", { name: "Recent activity (24 hours)" });
+      const selector = activity.getByRole("combobox", { name: "Workspace" });
+      await selector.selectOption(seedData.workspaceId);
+      const link = activity
+        .getByRole("link", { name: "Recent activity task", exact: true })
+        .first();
+      await expect(link).toHaveAttribute("href", `/t/${taskId}`);
+      await assertTarget(link, mobile);
+      await prCapture.screenshot(`${mobile ? "phone" : "desktop"}-recent-activity`);
+      await selector.selectOption(other.id);
+      await expect(link).toHaveCount(0);
+      await expect(activity.getByText("No activity in the past 24 hours.")).toBeVisible();
+    } finally {
+      try {
+        if (taskId) await apiClient.deleteTask(taskId);
+      } finally {
+        await release();
+      }
     }
   });
 }

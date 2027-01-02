@@ -19,6 +19,7 @@ import (
 	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/common/httpmw"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/executors/policy"
 	ws "github.com/kandev/kandev/pkg/websocket"
 	"go.uber.org/zap"
 )
@@ -99,6 +100,7 @@ func RegisterRoutesWithMCPCatalogAndMarketplaceAndSelections(
 	authorizer mcpconfig.WorkspaceAuthorizer,
 	marketplace *registry.MarketplaceService,
 	selections *mcpconfig.SelectionService,
+	configureCatalog ...func(*mcpconfig.CatalogService),
 ) {
 	// Wire the install job store with the same broadcaster used by other
 	// agent-settings notifications so streaming install events reach the UI.
@@ -109,6 +111,9 @@ func RegisterRoutesWithMCPCatalogAndMarketplaceAndSelections(
 	if repo != nil {
 		catalog := mcpconfig.NewCatalogService(repo)
 		catalog.SetWorkspaceAuthorizer(authorizer)
+		for _, configure := range configureCatalog {
+			configure(catalog)
+		}
 		if selections != nil {
 			selections.ConfigureCatalogUsage(catalog)
 		}
@@ -148,6 +153,7 @@ func (h *Handlers) registerHTTP(router *gin.Engine) {
 	api.POST("/agent-command-preview/:agentName", h.httpPreviewAgentCommand)
 	api.POST("/agent-install/:agentName", cfg, h.interlock, h.httpInstallAgent)
 	api.GET("/agent-update/status", h.httpListAgentUpdateStatuses)
+	api.POST("/agent-update/grok-acp/retry", cfg, h.interlock, h.httpRetryGrokUpdateCheck)
 	api.PATCH("/agent-update/:agentName/automatic", cfg, h.interlock, h.httpSetAutomaticRuntimeUpdates)
 	api.GET("/agent-update/:agentName/preview", h.httpPreviewAgentUpdate)
 	api.GET("/agent-install/jobs", h.httpListInstallJobs)
@@ -189,6 +195,10 @@ func (h *Handlers) registerHTTP(router *gin.Engine) {
 func (h *Handlers) httpDiscoverAgents(c *gin.Context) {
 	h.controller.InvalidateDiscoveryCache()
 	resp, err := h.controller.ListDiscovery(c.Request.Context())
+	if errors.Is(err, policy.ErrHostDisabled) {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	if err != nil {
 		h.logger.Error("failed to discover agents", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to discover agents"})
@@ -368,6 +378,11 @@ func (h *Handlers) httpPreviewAgentUpdate(c *gin.Context) {
 	c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to preview agent update"})
 }
 
+func (h *Handlers) httpRetryGrokUpdateCheck(c *gin.Context) {
+	h.controller.InvalidateNativeUpdateCheck("grok-acp")
+	h.httpListAgentUpdateStatuses(c)
+}
+
 func (h *Handlers) httpListAgentUpdateStatuses(c *gin.Context) {
 	extendUpdateStatusWriteDeadline(c)
 	resp, err := h.controller.ListAgentUpdateStatuses(c.Request.Context())
@@ -448,6 +463,10 @@ func (h *Handlers) enqueueMaintenance(
 	job, err := enqueue()
 	if err == nil {
 		c.JSON(http.StatusAccepted, job)
+		return
+	}
+	if policy.ErrorCode(err) != "" {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
 		return
 	}
 	if writeMaintenanceConflictIfPresent(c, err) {
@@ -590,8 +609,18 @@ func (h *Handlers) broadcastAvailableAgentsAsync() {
 	}()
 }
 
+func canManageAgentSettings(c *gin.Context) bool {
+	return authz.SubjectOrgScopes(authz.SubjectFromGin(c)).Has(authz.ScopeOrgConfigManage)
+}
+
 func (h *Handlers) httpListAgents(c *gin.Context) {
-	resp, err := h.controller.ListAgents(c.Request.Context())
+	var resp *dto.ListAgentsResponse
+	var err error
+	if canManageAgentSettings(c) {
+		resp, err = h.controller.ListAgentsForSettings(c.Request.Context())
+	} else {
+		resp, err = h.controller.ListAgents(c.Request.Context())
+	}
 	if err != nil {
 		h.logger.Error("failed to list agents", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list agents"})
@@ -694,7 +723,13 @@ func writeClaudeExactModelAliasConflict(c *gin.Context, err error) bool {
 }
 
 func (h *Handlers) httpGetAgent(c *gin.Context) {
-	resp, err := h.controller.GetAgent(c.Request.Context(), c.Param("id"))
+	var resp *dto.AgentDTO
+	var err error
+	if canManageAgentSettings(c) {
+		resp, err = h.controller.GetAgentForSettings(c.Request.Context(), c.Param("id"))
+	} else {
+		resp, err = h.controller.GetAgent(c.Request.Context(), c.Param("id"))
+	}
 	if err != nil {
 		if err == controller.ErrAgentNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "agent not found"})
@@ -831,6 +866,10 @@ func (h *Handlers) httpGetAgentModels(c *gin.Context) {
 	refresh := c.Query("refresh") == "true"
 
 	resp, err := h.controller.FetchDynamicModels(c.Request.Context(), agentName, refresh)
+	if code := policy.ErrorCode(err); code != "" {
+		c.JSON(http.StatusForbidden, policy.DescribeDenial(err))
+		return
+	}
 	if err != nil {
 		if errors.Is(err, controller.ErrAgentNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "agent not found"})

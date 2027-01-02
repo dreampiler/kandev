@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
+	"go.uber.org/zap"
 
 	"github.com/kandev/kandev/internal/agentctl/tracing"
 	internaldb "github.com/kandev/kandev/internal/db"
@@ -23,6 +25,7 @@ import (
 	"github.com/kandev/kandev/internal/steptelemetry"
 	"github.com/kandev/kandev/internal/task/models"
 	"github.com/kandev/kandev/internal/task/recoveryclaim"
+	"github.com/kandev/kandev/internal/task/repository/admission"
 	"github.com/kandev/kandev/internal/task/repository/completion"
 	"github.com/kandev/kandev/internal/task/repository/hierarchy"
 	managed "github.com/kandev/kandev/internal/task/repository/managedconversation"
@@ -37,6 +40,7 @@ import (
 // forUpdateClause is the Postgres row-lock suffix appended to a conditionally
 // built SELECT. Not used on SQLite (dialect.IsPostgres gates every call site).
 const forUpdateClause = " FOR UPDATE"
+const taskWorkspaceFencePredicate = " AND workspace_id = ?"
 
 // defaultTaskAlias is the fallback alias the projection helpers use when
 // the caller passes an empty string — i.e., when the SELECT references
@@ -48,19 +52,19 @@ const (
 	taskWorkspaceModeSharedGroup   = "shared_group"
 )
 
+var errNoCascadeWorkspaceChangedDuringRestore = errors.New("task workspace changed during compensation")
+var errNoCascadeParentChangedDuringRestore = errors.New("task parent changed during compensation")
+
 type taskScanColumn struct {
 	name       string
 	selectExpr func(alias string) string
 }
 
-// Automation runs are hidden from the board and from task lists by their
-// provenance, not by ephemerality: their tasks are ordinary persistent tasks
-// that keep their worktree and stay repliable, they just have their own
-// destination (docs/specs/office/requirements/automations-settings.md). is_ephemeral keeps
-// its original quick-chat meaning, so every board read pairs the two.
+// Automation runs and Office chat tasks live outside the delivery board.
+// Their origin is independent of the quick-chat is_ephemeral flag.
 const (
-	andNotAutomationOrigin  = ` AND COALESCE(origin, '') != '` + models.TaskOriginAutomationRun + `'`
-	andNotAutomationOriginT = ` AND COALESCE(t.origin, '') != '` + models.TaskOriginAutomationRun + `'`
+	andNotAutomationOrigin  = ` AND COALESCE(origin, '') NOT IN ('` + models.TaskOriginAutomationRun + `', '` + models.TaskOriginOfficeAgentChat + `', '` + models.TaskOriginEnvironmentSetup + `', '` + models.TaskOriginEnvironmentCheck + `')`
+	andNotAutomationOriginT = ` AND COALESCE(t.origin, '') NOT IN ('` + models.TaskOriginAutomationRun + `', '` + models.TaskOriginOfficeAgentChat + `', '` + models.TaskOriginEnvironmentSetup + `', '` + models.TaskOriginEnvironmentCheck + `')`
 )
 
 var taskScanColumns = []taskScanColumn{
@@ -70,8 +74,11 @@ var taskScanColumns = []taskScanColumn{
 	{name: "workflow_id"},
 	{name: "workflow_step_id"},
 	{name: "workflow_agent_overrides"},
+	{name: "workflow_profile_snapshot"},
+	{name: "workflow_profile_pinning"},
 	{name: "title"},
 	{name: "description"},
+	{name: "flag_note"},
 	{name: "state"},
 	{name: "priority"},
 	{name: "execution_grade"},
@@ -97,6 +104,15 @@ var taskScanColumns = []taskScanColumn{
 	{name: "assignee_user_id"},
 	{name: "origin"},
 	{name: "project_id"},
+	{name: "agent_project_id", selectExpr: func(alias string) string {
+		return `COALESCE(` + alias + `.agent_project_id, '') AS agent_project_id`
+	}},
+	{name: "agent_project_tier", selectExpr: func(alias string) string {
+		return `COALESCE(` + alias + `.agent_project_tier, '') AS agent_project_tier`
+	}},
+	{name: "agent_project_profile_id", selectExpr: func(alias string) string {
+		return `COALESCE(` + alias + `.agent_project_profile_id, '') AS agent_project_profile_id`
+	}},
 	{name: "labels"},
 	{name: "identifier"},
 	{name: "external_id"},
@@ -429,6 +445,9 @@ func (r *Repository) prepareTaskForCreate(task *models.Task) error {
 }
 
 func (r *Repository) insertTaskTx(ctx context.Context, tx *sql.Tx, task *models.Task) (entryID string, err error) {
+	if err := r.validateProjectWorkspaceTx(ctx, tx, task); err != nil {
+		return "", err
+	}
 	metadata, err := json.Marshal(task.Metadata)
 	if err != nil {
 		metadata = []byte("{}")
@@ -445,14 +464,26 @@ func (r *Repository) insertTaskTx(ctx context.Context, tx *sql.Tx, task *models.
 	if workflowAgentOverrides != "" {
 		workflowAgentOverridesValue = workflowAgentOverrides
 	}
+	// An imported task can be created already closed.
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, task.ID)
+	if err != nil {
+		return "", err
+	}
+	workflowProfilePinning := task.WorkflowProfilePinning
+	if workflowProfilePinning == "" {
+		workflowProfilePinning = models.WorkflowProfilePinningEligible
+	}
 	_, err = tx.ExecContext(ctx, r.db.Rebind(`
-		INSERT INTO tasks (executor_actor_user_id, id, workspace_id, initial_workspace_layout, workflow_id, workflow_step_id, workflow_agent_overrides, title, description, state, priority, execution_grade, position, wip_admitted, queued_for_step_id, queued_at, metadata, is_ephemeral, parent_id, autopilot_enabled, created_at, updated_at, origin, project_id, labels, identifier, external_id, assignee_user_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), workflowCreator(ctx), task.ID, task.WorkspaceID, task.InitialWorkspaceLayout, task.WorkflowID, task.WorkflowStepID, workflowAgentOverridesValue, task.Title, task.Description, task.State, task.Priority, task.ExecutionGrade, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), dialect.BoolToInt(task.IsEphemeral), task.ParentID, dialect.BoolToInt(task.Autopilot), task.CreatedAt, task.UpdatedAt, task.Origin, task.ProjectID, task.Labels, task.Identifier, externalID, task.AssigneeUserID)
+		INSERT INTO tasks (executor_actor_user_id, id, workspace_id, initial_workspace_layout, workflow_id, workflow_step_id, workflow_agent_overrides, workflow_profile_snapshot, workflow_profile_pinning, title, description, flag_note, state, priority, execution_grade, position, wip_admitted, queued_for_step_id, queued_at, metadata, is_ephemeral, parent_id, autopilot_enabled, created_at, updated_at, origin, project_id, agent_project_id, agent_project_tier, agent_project_profile_id, labels, identifier, external_id, assignee_user_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), workflowCreator(ctx), task.ID, task.WorkspaceID, task.InitialWorkspaceLayout, task.WorkflowID, task.WorkflowStepID, workflowAgentOverridesValue, nil, workflowProfilePinning, task.Title, task.Description, task.FlagNote, task.State, task.Priority, task.ExecutionGrade, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), dialect.BoolToInt(task.IsEphemeral), task.ParentID, dialect.BoolToInt(task.Autopilot), task.CreatedAt, task.UpdatedAt, task.Origin, task.ProjectID, nullableAgentProjectID(task.AgentProjectID), task.AgentProjectTier, task.AgentProjectProfileID, task.Labels, task.Identifier, externalID, task.AssigneeUserID)
 	if err != nil {
 		if isExternalIDUniqueViolation(err) {
 			return "", fmt.Errorf("%w: %w", ErrExternalIDConflict, err)
 		}
+		return "", err
+	}
+	if err := recordClosure(); err != nil {
 		return "", err
 	}
 	// Genesis ledger row. By this point applyAdmissionPlacement has already
@@ -488,6 +519,32 @@ func (r *Repository) insertTaskTx(ctx context.Context, tx *sql.Tx, task *models.
 		return "", err
 	}
 	return entryID, nil
+}
+
+func (r *Repository) validateProjectWorkspaceTx(ctx context.Context, tx *sql.Tx, task *models.Task) error {
+	expectation, ok := admission.ProjectWorkspaceValidation(ctx)
+	if !ok {
+		return nil
+	}
+	if task.ProjectID != expectation.ProjectID || task.WorkspaceID != expectation.WorkspaceID {
+		return repoerrors.ErrProjectMembershipChanged
+	}
+	query := `SELECT workspace_id FROM office_projects WHERE id = ?`
+	if dialect.IsPostgres(r.db.DriverName()) {
+		query += ` FOR SHARE`
+	}
+	var workspaceID string
+	err := tx.QueryRowContext(ctx, r.db.Rebind(query), expectation.ProjectID).Scan(&workspaceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return repoerrors.ErrProjectMembershipChanged
+	}
+	if err != nil {
+		return err
+	}
+	if workspaceID != expectation.WorkspaceID {
+		return repoerrors.ErrProjectMembershipChanged
+	}
+	return nil
 }
 
 func (r *Repository) lockWorkflowStepsForAdmission(ctx context.Context, tx *sql.Tx, targetStepID, feederStepID string) error {
@@ -945,12 +1002,13 @@ func (r *Repository) assignArrivalPosition(ctx context.Context, tx *sql.Tx, task
 
 // isHiddenArrival reports whether task is excluded from the arrival-position
 // guarantee (REQ-TASKS-KANBAN-TASK-REORDERING-001.28's "non-hidden"
-// qualifier): ephemeral (quick chat) or automation-run tasks are never shown
+// qualifier): ephemeral, automation-run, or Office chat tasks are never shown
 // in a step list, so locking a step to compute their position would be
 // unobservable overhead. Archived is not checked here — nothing arrives
 // pre-archived.
 func isHiddenArrival(task *models.Task) bool {
-	return task.IsEphemeral || task.Origin == models.TaskOriginAutomationRun
+	return task.IsEphemeral || task.Origin == models.TaskOriginAutomationRun ||
+		task.Origin == models.TaskOriginOfficeAgentChat || models.IsEnvironmentSetupOrigin(task.Origin)
 }
 
 // upsertRunnerInTx writes (or replaces) a 'runner' participant row for
@@ -1329,16 +1387,18 @@ func (r *Repository) applyPreservedPositionInTx(ctx context.Context, tx *sql.Tx,
 // whatever the session ceiling's own CAS writers did to that key in the
 // meantime.
 func (r *Repository) buildTaskUpdateQuery(
-	task *models.Task, metadata []byte, protectDeferredLaunch, preserveLockedMetadata bool,
+	task *models.Task, metadata []byte, protectDeferredLaunch, preserveLockedMetadata, writeOverrides bool,
 ) (query string, finalMetadata []byte, workflowAgentOverrides interface{}, err error) {
-	encodedWorkflowAgentOverrides, err := models.EncodeWorkflowAgentOverrides(task.WorkflowAgentOverrides)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	if encodedWorkflowAgentOverrides == "" {
-		workflowAgentOverrides = nil
-	} else {
-		workflowAgentOverrides = encodedWorkflowAgentOverrides
+	overridesSet := ""
+	if writeOverrides {
+		encodedWorkflowAgentOverrides, encodeErr := models.EncodeWorkflowAgentOverrides(task.WorkflowAgentOverrides)
+		if encodeErr != nil {
+			return "", nil, nil, encodeErr
+		}
+		if encodedWorkflowAgentOverrides != "" {
+			workflowAgentOverrides = encodedWorkflowAgentOverrides
+		}
+		overridesSet = "workflow_agent_overrides = ?, "
 	}
 	metadataExpr := "?"
 	if protectDeferredLaunch && !preserveLockedMetadata {
@@ -1352,9 +1412,9 @@ func (r *Repository) buildTaskUpdateQuery(
 		}
 	}
 	updateQuery := fmt.Sprintf(`
-		UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, workflow_agent_overrides = ?, title = ?, description = ?, state = ?, priority = ?, execution_grade = ?, position = ?, wip_admitted = ?, queued_for_step_id = ?, queued_at = ?, metadata = %s, parent_id = ?, updated_at = ?, origin = ?, project_id = ?, labels = ?, identifier = ?, assignee_user_id = ?
+		UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, %s title = ?, description = ?, state = ?, priority = ?, execution_grade = ?, position = ?, wip_admitted = ?, queued_for_step_id = ?, queued_at = ?, metadata = %s, parent_id = ?, updated_at = ?, origin = ?, project_id = ?, agent_project_id = ?, agent_project_tier = ?, agent_project_profile_id = ?, labels = ?, identifier = ?, assignee_user_id = ?
 		WHERE id = ?
-	`, metadataExpr)
+	`, overridesSet, metadataExpr)
 	if models.IsAgentTitlePending(task.Metadata) {
 		pending := agentTitlePendingPredicate(r.db.DriverName())
 		metadataMerge := pendingTaskMetadataMergeExpression(r.db.DriverName())
@@ -1364,27 +1424,23 @@ func (r *Repository) buildTaskUpdateQuery(
 			metadataMerge = "?"
 		}
 		updateQuery = fmt.Sprintf(`
-			UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, workflow_agent_overrides = ?,
+			UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, %s
 				title = CASE WHEN %s THEN ? ELSE title END,
 				description = ?, state = ?, priority = ?, execution_grade = ?, position = ?, wip_admitted = ?,
 				queued_for_step_id = ?, queued_at = ?,
 				metadata = %s,
-				parent_id = ?, updated_at = ?, origin = ?, project_id = ?, labels = ?, identifier = ?, assignee_user_id = ?
+				parent_id = ?, updated_at = ?, origin = ?, project_id = ?, agent_project_id = ?, agent_project_tier = ?, agent_project_profile_id = ?, labels = ?, identifier = ?, assignee_user_id = ?
 			WHERE id = ?
-		`, pending, metadataMerge)
+		`, overridesSet, pending, metadataMerge)
 	}
 	return updateQuery, metadata, workflowAgentOverrides, nil
 }
 
-func encodeWorkflowAgentOverridesValue(overrides *models.WorkflowAgentOverrides) (interface{}, error) {
-	encoded, err := models.EncodeWorkflowAgentOverrides(overrides)
-	if err != nil {
-		return nil, err
+func nullableAgentProjectID(projectID string) interface{} {
+	if projectID == "" {
+		return nil
 	}
-	if encoded == "" {
-		return nil, nil
-	}
-	return encoded, nil
+	return projectID
 }
 
 // updateTaskTx writes the full task row. preservePosition, true for every
@@ -1448,11 +1504,20 @@ func (r *Repository) updateTaskTx(
 	task.UpdatedAt = r.nowUTC()
 
 	preserveLockedMetadata, _ := ctx.Value(taskFieldMetadataOmittedKey{}).(bool)
-	updateQuery, metadata, workflowAgentOverrides, err := r.buildTaskUpdateQuery(task, metadata, protectDeferredLaunch, preserveLockedMetadata)
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, task.ID)
 	if err != nil {
 		return "", 0, err
 	}
-	args := []interface{}{task.WorkspaceID, task.WorkflowID, task.WorkflowStepID, workflowAgentOverrides, task.Title, task.Description, task.State, task.Priority, task.ExecutionGrade, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), task.ParentID, task.UpdatedAt, task.Origin, task.ProjectID, task.Labels, task.Identifier, task.AssigneeUserID, task.ID}
+	writeOverrides := workflowChangeSource != nil || workflowStepChoiceEditFromContext(ctx) != nil
+	updateQuery, metadata, workflowAgentOverrides, err := r.buildTaskUpdateQuery(task, metadata, protectDeferredLaunch, preserveLockedMetadata, writeOverrides)
+	if err != nil {
+		return "", 0, err
+	}
+	args := []interface{}{task.WorkspaceID, task.WorkflowID, task.WorkflowStepID}
+	if writeOverrides {
+		args = append(args, workflowAgentOverrides)
+	}
+	args = append(args, task.Title, task.Description, task.State, task.Priority, task.ExecutionGrade, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), task.ParentID, task.UpdatedAt, task.Origin, task.ProjectID, nullableAgentProjectID(task.AgentProjectID), task.AgentProjectTier, task.AgentProjectProfileID, task.Labels, task.Identifier, task.AssigneeUserID, task.ID)
 	if workflowChangeSource != nil {
 		updateQuery += ` AND workflow_id = ? AND workflow_step_id = ? AND updated_at = ?`
 		args = append(args, workflowChangeSource.WorkflowID, workflowChangeSource.StepID, workflowChangeSource.UpdatedAt)
@@ -1467,6 +1532,10 @@ func (r *Repository) updateTaskTx(
 			return "", 0, repoerrors.ErrWorkflowChangeConflict
 		}
 		return "", 0, fmt.Errorf("%w: %s", ErrTaskNotFound, task.ID)
+	}
+
+	if err := recordClosure(); err != nil {
+		return "", 0, err
 	}
 
 	transitionID, err := r.recordStepTransition(ctx, tx, stepTransitionInput{
@@ -1984,6 +2053,9 @@ func (r *Repository) rebaseTaskForStepAdmissionCAS(
 	if matches, err := r.taskStepTransitionGuardMatches(ctx, tx, task.ID, expectedStepID); !matches {
 		return false, err
 	}
+	if matches, err := r.workflowSessionOwnerGuardMatchesTx(ctx, tx, task.ID, expectedStepID); !matches {
+		return false, err
+	}
 	currentTask, err := r.scanSingleTask(tx.QueryRowContext(ctx, r.db.Rebind(
 		`SELECT `+taskSelectColumns("t")+` FROM tasks t WHERE t.id = ?`), task.ID))
 	if err != nil {
@@ -2221,6 +2293,11 @@ func (r *Repository) updateTaskWithWorkflowStepAdmissionAttempt(
 			return false, false, err
 		}
 	}
+	if edit := workflowStepChoiceEditFromContext(ctx); edit != nil {
+		if err := r.lockWorkflowRowForChoiceTx(ctx, tx, edit.WorkflowID); err != nil {
+			return false, false, err
+		}
+	}
 	if err := r.lockWorkflowStepsForAdmission(ctx, tx, targetStepID, sourceStepID); err != nil {
 		return false, false, err
 	}
@@ -2333,6 +2410,15 @@ func (r *Repository) updateTaskWithWorkflowStepAdmissionAttempt(
 			return false, false, nil
 		}
 	}
+	if guardBusinessState {
+		completionMatches, err := r.workflowCompletionProofMatchesTx(ctx, tx, task.ID, actualWorkflowID, actualSourceStepID)
+		if err != nil {
+			return false, false, err
+		}
+		if !completionMatches {
+			return false, false, nil
+		}
+	}
 	if effect != nil {
 		if effect.WorkflowStepID != "" || effect.WorkflowPolicyUpdatedAt != nil {
 			policyMatches, err := r.workflowPolicyMatchesTx(ctx, tx, actualWorkflowID, actualSourceStepID, effect)
@@ -2368,6 +2454,9 @@ func (r *Repository) updateTaskWithWorkflowStepAdmissionAttempt(
 		}
 	}
 
+	if err := r.applyWorkflowStepChoiceEditTx(ctx, tx, task, actualWorkflowID, actualSourceStepID, targetStepID); err != nil {
+		return false, false, err
+	}
 	// updateTaskWithWorkflowStepAdmission is always an arrival: every caller
 	// (manual cross-step move, CAS-guarded plugin/engine transitions, and
 	// feeder/same-step promotion's UpdateTaskWithWorkflowStepAdmission
@@ -2387,6 +2476,9 @@ func (r *Repository) updateTaskWithWorkflowStepAdmissionAttempt(
 		return false, false, err
 	}
 	admitted = task.IsEphemeral || limit <= 0 || occupants < limit
+	if _, hasCompletionProof := models.WorkflowCompletionProofFromContext(ctx, task.ID, actualSourceStepID); hasCompletionProof && !admitted {
+		return false, false, ErrWorkflowCompletionDestinationFull
+	}
 	task.WorkflowStepID = targetStepID
 	if admitted {
 		task.WIPAdmitted = !task.IsEphemeral
@@ -2445,6 +2537,9 @@ func (r *Repository) updateTaskWithWorkflowStepAdmissionAttempt(
 	// receipt rolls the move back so the signal stays retryable instead of
 	// leaving an untraceable transition.
 	if err := r.recordStepCompletionProofTx(ctx, tx, task.ID, actualSourceStepID, task, admitted); err != nil {
+		return false, false, err
+	}
+	if err := r.recordWorkflowCompletionProofTx(ctx, tx, task.ID, actualSourceStepID, task.WorkflowStepTransitionID); err != nil {
 		return false, false, err
 	}
 	if exactOperation != nil {
@@ -3196,16 +3291,23 @@ func (r *Repository) DetachTask(ctx context.Context, taskID string) (bool, error
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	changed, err := r.detachTaskTx(ctx, tx, taskID)
+	if err != nil {
+		return false, err
+	}
+	return changed, tx.Commit()
+}
+
+func (r *Repository) detachTaskTx(ctx context.Context, tx *sqlx.Tx, taskID string) (bool, error) {
 	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{taskID}); err != nil {
 		return false, err
 	}
-
 	parentID, groupID, err := r.loadDetachmentState(ctx, tx, taskID)
 	if err != nil {
 		return false, err
 	}
 	if parentID == "" {
-		return false, tx.Commit()
+		return false, nil
 	}
 	lockedTaskIDs := []string{parentID, taskID}
 	sort.Strings(lockedTaskIDs)
@@ -3236,14 +3338,14 @@ func (r *Repository) DetachTask(ctx context.Context, taskID string) (bool, error
 	if rows != 1 {
 		return false, fmt.Errorf("detach task %s: hierarchy changed concurrently", taskID)
 	}
-	if groupID != "" {
-		if err := r.transferDetachedWorkspaceStewardship(ctx, tx, groupID, taskID); err != nil {
-			if !errors.Is(err, errDetachedWorkspaceTransferNotApplicable) {
-				return false, err
-			}
-		}
+	if groupID == "" {
+		return true, nil
 	}
-	return true, tx.Commit()
+	err = r.transferDetachedWorkspaceStewardship(ctx, tx, groupID, taskID)
+	if errors.Is(err, errDetachedWorkspaceTransferNotApplicable) {
+		err = nil
+	}
+	return err == nil, err
 }
 
 func (r *Repository) loadDetachmentState(ctx context.Context, tx *sqlx.Tx, taskID string) (string, string, error) {
@@ -3497,11 +3599,6 @@ func detachTaskQuery(driver string) string {
 // UpdateTaskIfWorkflowStepHasCapacity updates a task inside the same write
 // transaction that checks a WIP-limited target step's current occupancy.
 func (r *Repository) UpdateTaskIfWorkflowStepHasCapacity(ctx context.Context, task *models.Task, targetStepID, excludeTaskID string, limit int) error {
-	workflowAgentOverrides, err := encodeWorkflowAgentOverridesValue(task.WorkflowAgentOverrides)
-	if err != nil {
-		return err
-	}
-
 	var unlock func()
 	ctx, unlock = r.withStepArrivalLocks(ctx, targetStepID)
 	defer unlock()
@@ -3561,16 +3658,23 @@ func (r *Repository) UpdateTaskIfWorkflowStepHasCapacity(ctx context.Context, ta
 	// under concurrent Postgres callers.
 	task.UpdatedAt = time.Now().UTC()
 
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, task.ID)
+	if err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, workflow_agent_overrides = ?, title = ?, description = ?, state = ?, priority = ?, position = ?, wip_admitted = ?, queued_for_step_id = ?, queued_at = ?, metadata = ?, parent_id = ?, updated_at = ?, origin = ?, project_id = ?, labels = ?, identifier = ?
+		UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, title = ?, description = ?, state = ?, priority = ?, position = ?, wip_admitted = ?, queued_for_step_id = ?, queued_at = ?, metadata = ?, parent_id = ?, updated_at = ?, origin = ?, project_id = ?, agent_project_id = ?, agent_project_tier = ?, agent_project_profile_id = ?, labels = ?, identifier = ?
 		WHERE id = ?
-	`), task.WorkspaceID, task.WorkflowID, task.WorkflowStepID, workflowAgentOverrides, task.Title, task.Description, task.State, task.Priority, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), task.ParentID, task.UpdatedAt, task.Origin, task.ProjectID, task.Labels, task.Identifier, task.ID)
+	`), task.WorkspaceID, task.WorkflowID, task.WorkflowStepID, task.Title, task.Description, task.State, task.Priority, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), task.ParentID, task.UpdatedAt, task.Origin, task.ProjectID, nullableAgentProjectID(task.AgentProjectID), task.AgentProjectTier, task.AgentProjectProfileID, task.Labels, task.Identifier, task.ID)
 	if err != nil {
 		return err
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
 		return fmt.Errorf("%w: %s", ErrTaskNotFound, task.ID)
+	}
+	if err := recordClosure(); err != nil {
+		return err
 	}
 	transitionID, err := r.recordStepTransition(ctx, tx, stepTransitionInput{
 		taskID:             task.ID,
@@ -3612,20 +3716,48 @@ func (r *Repository) PromoteQueuedTaskIfWorkflowStepHasCapacity(
 	destinationStepID string,
 	limit int,
 ) (bool, error) {
-	workflowAgentOverrides, err := encodeWorkflowAgentOverridesValue(task.WorkflowAgentOverrides)
-	if err != nil {
-		return false, err
-	}
+	return r.promoteQueuedTaskIfWorkflowStepHasCapacity(ctx, task, fromStepID, destinationStepID, limit, false)
+}
 
-	var unlock func()
-	ctx, unlock = r.withStepArrivalLocks(ctx, destinationStepID, fromStepID)
-	defer unlock()
+// PromoteQueuedTaskIfWorkflowStepHasCapacityAndDependenciesResolved claims a
+// queued task only when it has no unresolved predecessor. Dependency-aware
+// pull callers serialize this check with dependency mutations.
+func (r *Repository) PromoteQueuedTaskIfWorkflowStepHasCapacityAndDependenciesResolved(
+	ctx context.Context,
+	task *models.Task,
+	fromStepID,
+	destinationStepID string,
+	limit int,
+) (bool, error) {
+	return r.promoteQueuedTaskIfWorkflowStepHasCapacity(ctx, task, fromStepID, destinationStepID, limit, true)
+}
 
-	tx, err := r.db.BeginTx(ctx, r.hierarchyTxOptions())
-	if err != nil {
-		return false, err
+// queuedPromotionBlocked reports whether a management fence or, when required,
+// an unresolved predecessor prevents the promotion.
+func (r *Repository) queuedPromotionBlocked(
+	ctx context.Context, tx *sql.Tx, task *models.Task, requireDependenciesResolved bool,
+) (bool, error) {
+	blocked, err := r.deferredTaskManagementFenceBlocksPromotion(ctx, tx, task)
+	if err != nil || blocked || !requireDependenciesResolved {
+		return blocked, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	err = tx.QueryRowContext(ctx, r.db.Rebind(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM task_blockers b
+			JOIN tasks p ON p.id = b.blocker_task_id
+			WHERE b.task_id = ? AND COALESCE(p.state, '') <> ?
+		)
+	`), task.ID, v1.TaskStateCompleted).Scan(&blocked)
+	return blocked, err
+}
+
+// prepareQueuedPromotion locks the rows that a promotion touches and assigns the
+// arrival position. It reports whether the task may take a slot.
+func (r *Repository) prepareQueuedPromotion(
+	ctx context.Context, tx *sql.Tx, task *models.Task,
+	fromStepID, destinationStepID string, limit int, requireDependenciesResolved bool,
+) (bool, error) {
 	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{task.ID}); err != nil {
 		return false, err
 	}
@@ -3641,12 +3773,9 @@ func (r *Repository) PromoteQueuedTaskIfWorkflowStepHasCapacity(
 	if err := r.lockTaskAndLoadPromotionMetadata(ctx, tx, task); err != nil {
 		return false, err
 	}
-	blocked, err := r.deferredTaskManagementFenceBlocksPromotion(ctx, tx, task)
-	if err != nil {
+	blocked, err := r.queuedPromotionBlocked(ctx, tx, task, requireDependenciesResolved)
+	if err != nil || blocked {
 		return false, err
-	}
-	if blocked {
-		return false, nil
 	}
 	if fromStepID == destinationStepID {
 		if err := r.pinSameStepPromotionEntry(ctx, tx, task); err != nil {
@@ -3660,75 +3789,65 @@ func (r *Repository) PromoteQueuedTaskIfWorkflowStepHasCapacity(
 	if err := r.assignArrivalPosition(ctx, tx, task, destinationStepID); err != nil {
 		return false, err
 	}
-	if limit > 0 {
-		var occupants int
-		if err := tx.QueryRowContext(ctx, r.db.Rebind(`
-			SELECT COUNT(*) FROM tasks
-			WHERE workflow_step_id = ?
-			  AND wip_admitted = 1
-			  AND id != ?
-			  AND archived_at IS NULL
-			  AND is_ephemeral = 0`+andNotAutomationOrigin+`
-		`), destinationStepID, task.ID).Scan(&occupants); err != nil {
-			return false, err
-		}
-		if occupants >= limit {
-			return false, nil
-		}
+	if limit <= 0 {
+		return true, nil
 	}
-	delete(task.Metadata, models.MetaKeyTaskManagementDeferredFence)
-	metadata, err := r.preserveTaskHierarchySnapshot(ctx, tx, task)
-	if err != nil {
+	var occupants int
+	if err := tx.QueryRowContext(ctx, r.db.Rebind(`
+		SELECT COUNT(*) FROM tasks
+		WHERE workflow_step_id = ?
+		  AND wip_admitted = 1
+		  AND id != ?
+		  AND archived_at IS NULL
+		  AND is_ephemeral = 0`+andNotAutomationOrigin+`
+	`), destinationStepID, task.ID).Scan(&occupants); err != nil {
 		return false, err
 	}
-	queuePredicate := `
-		  AND workflow_step_id = ?
-		  AND (queued_for_step_id = ? OR queued_for_step_id = '' OR queued_for_step_id IS NULL)`
-	predicateArgs := []interface{}{fromStepID, destinationStepID}
-	if fromStepID == destinationStepID {
+	return occupants < limit, nil
+}
+
+// guardPromotionCompletion applies the completion rules to the promoted task and
+// returns the workflow and step that it leaves.
+func (r *Repository) guardPromotionCompletion(ctx context.Context, tx *sql.Tx, task *models.Task) (string, string, error) {
+	fromWorkflowID, fromStepID, _, err := r.readTaskStepInTx(ctx, tx, task.ID)
+	if err != nil {
+		return "", "", err
+	}
+	current, err := r.readTaskCompletionMoveSourceTx(ctx, tx, task.ID, fromWorkflowID, fromStepID)
+	if err != nil {
+		return "", "", err
+	}
+	task.ExecutionGrade = current.ExecutionGrade
+	if err := r.guardTaskCompletionTransitionTx(ctx, tx, &current, task); err != nil {
+		return "", "", err
+	}
+	return fromWorkflowID, fromStepID, nil
+}
+
+// promotionQueuePredicate returns the condition that a row must meet to be
+// promoted. Its arguments are the source step and the destination step.
+func promotionQueuePredicate(sameStep bool) string {
+	if sameStep {
 		// A same-step promotion is a claim on a visible queue row. Once the
 		// first reconciler admits it, the row has no queue marker and must not
 		// satisfy a second promotion attempt. The empty-marker form remains
 		// reserved for legacy feeder rows below.
-		queuePredicate = `
+		return `
 		  AND workflow_step_id = ?
 		  AND wip_admitted = 0
 		  AND queued_for_step_id = ?`
 	}
+	return `
+		  AND workflow_step_id = ?
+		  AND (queued_for_step_id = ? OR queued_for_step_id = '' OR queued_for_step_id IS NULL)`
+}
 
-	fromWorkflowID, fromStepID, _, err := r.readTaskStepInTx(ctx, tx, task.ID)
-	if err != nil {
-		return false, err
-	}
-	current, err := r.readTaskCompletionMoveSourceTx(ctx, tx, task.ID, fromWorkflowID, fromStepID)
-	if err != nil {
-		return false, err
-	}
-	task.ExecutionGrade = current.ExecutionGrade
-	if err := r.guardTaskCompletionTransitionTx(ctx, tx, &current, task); err != nil {
-		return false, err
-	}
-	// See updateTaskTx's comment: stamped after the transactional lock, not
-	// before BeginTx, so occurred_at reflects true commit-serialization order
-	// under concurrent Postgres callers.
-	task.UpdatedAt = time.Now().UTC()
-
-	result, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, workflow_agent_overrides = ?, title = ?, description = ?, state = ?, priority = ?, position = ?, wip_admitted = ?, queued_for_step_id = ?, queued_at = ?, metadata = ?, parent_id = ?, updated_at = ?, origin = ?, project_id = ?, labels = ?, identifier = ?
-		WHERE id = ?
-		`+queuePredicate+`
-		  AND archived_at IS NULL
-		  AND is_ephemeral = 0`+andNotAutomationOrigin+`
-	`), append([]interface{}{
-		task.WorkspaceID, task.WorkflowID, task.WorkflowStepID, workflowAgentOverrides, task.Title, task.Description, task.State, task.Priority, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), task.ParentID, task.UpdatedAt, task.Origin, task.ProjectID, task.Labels, task.Identifier, task.ID,
-	}, predicateArgs...)...)
-	if err != nil {
-		return false, err
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return false, nil
-	}
+// recordPromotionTransition writes the ledger row of a promotion and copies its
+// identity to the task. A same-step promotion records no transition.
+func (r *Repository) recordPromotionTransition(
+	ctx context.Context, tx *sql.Tx, task *models.Task,
+	fromWorkflowID, fromStepID, destinationStepID string,
+) (int64, error) {
 	transitionID, err := r.recordStepTransition(ctx, tx, stepTransitionInput{
 		taskID:             task.ID,
 		fromWorkflowID:     fromWorkflowID,
@@ -3738,19 +3857,79 @@ func (r *Repository) PromoteQueuedTaskIfWorkflowStepHasCapacity(
 		occurredAt:         task.UpdatedAt,
 	})
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	task.WorkflowStepTransitionID = transitionID
 	if err := r.pinCrossStepPromotionEntry(ctx, tx, task, fromStepID, destinationStepID, transitionID); err != nil {
+		return 0, err
+	}
+	task.FromWorkflowID, task.FromStepID = "", ""
+	if transitionID != 0 {
+		task.FromWorkflowID, task.FromStepID = fromWorkflowID, fromStepID
+	}
+	return transitionID, nil
+}
+
+func (r *Repository) promoteQueuedTaskIfWorkflowStepHasCapacity(
+	ctx context.Context, task *models.Task,
+	fromStepID, destinationStepID string,
+	limit int, requireDependenciesResolved bool,
+) (bool, error) {
+	var unlock func()
+	ctx, unlock = r.withStepArrivalLocks(ctx, destinationStepID, fromStepID)
+	defer unlock()
+
+	tx, err := r.db.BeginTx(ctx, r.hierarchyTxOptions())
+	if err != nil {
 		return false, err
 	}
-	entryID := formatEntryID(transitionID)
-	if transitionID != 0 {
-		task.FromWorkflowID = fromWorkflowID
-		task.FromStepID = fromStepID
-	} else {
-		task.FromWorkflowID = ""
-		task.FromStepID = ""
+	defer func() { _ = tx.Rollback() }()
+	ready, err := r.prepareQueuedPromotion(ctx, tx, task, fromStepID, destinationStepID, limit, requireDependenciesResolved)
+	if err != nil || !ready {
+		return false, err
+	}
+	delete(task.Metadata, models.MetaKeyTaskManagementDeferredFence)
+	metadata, err := r.preserveTaskHierarchySnapshot(ctx, tx, task)
+	if err != nil {
+		return false, err
+	}
+	queuePredicate := promotionQueuePredicate(fromStepID == destinationStepID)
+	predicateArgs := []interface{}{fromStepID, destinationStepID}
+	fromWorkflowID, fromStepID, err := r.guardPromotionCompletion(ctx, tx, task)
+	if err != nil {
+		return false, err
+	}
+	// See updateTaskTx's comment: stamped after the transactional lock, not
+	// before BeginTx, so occurred_at reflects true commit-serialization order
+	// under concurrent Postgres callers.
+	task.UpdatedAt = time.Now().UTC()
+
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, task.ID)
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, r.db.Rebind(`
+		UPDATE tasks SET workspace_id = ?, workflow_id = ?, workflow_step_id = ?, title = ?, description = ?, state = ?, priority = ?, position = ?, wip_admitted = ?, queued_for_step_id = ?, queued_at = ?, metadata = ?, parent_id = ?, updated_at = ?, origin = ?, project_id = ?, agent_project_id = ?, agent_project_tier = ?, agent_project_profile_id = ?, labels = ?, identifier = ?
+		WHERE id = ?
+		`+queuePredicate+`
+		  AND archived_at IS NULL
+		  AND is_ephemeral = 0`+andNotAutomationOrigin+`
+	`), append([]interface{}{
+		task.WorkspaceID, task.WorkflowID, task.WorkflowStepID, task.Title, task.Description, task.State, task.Priority, task.Position, dialect.BoolToInt(task.WIPAdmitted), task.QueuedForStepID, task.QueuedAt, string(metadata), task.ParentID, task.UpdatedAt, task.Origin, task.ProjectID, nullableAgentProjectID(task.AgentProjectID), task.AgentProjectTier, task.AgentProjectProfileID, task.Labels, task.Identifier, task.ID,
+	}, predicateArgs...)...)
+	if err != nil {
+		return false, err
+	}
+	rows, _ := result.RowsAffected()
+	if rows == 0 {
+		return false, nil
+	}
+	if err := recordClosure(); err != nil {
+		return false, err
+	}
+	transitionID, err := r.recordPromotionTransition(ctx, tx, task, fromWorkflowID, fromStepID, destinationStepID)
+	if err != nil {
+		return false, err
 	}
 	if err := syncRunnerInTx(ctx, tx, r.db.Rebind, task.WorkflowStepID, task.ID, task.AssigneeAgentProfileID); err != nil {
 		return false, err
@@ -3758,7 +3937,7 @@ func (r *Repository) PromoteQueuedTaskIfWorkflowStepHasCapacity(
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
-	r.dispatchStepEntry(ctx, task.ID, task.WorkflowID, task.WorkflowStepID, entryID, 0)
+	r.dispatchStepEntry(ctx, task.ID, task.WorkflowID, task.WorkflowStepID, formatEntryID(transitionID), 0)
 	return true, nil
 }
 
@@ -3925,17 +4104,92 @@ func (r *Repository) DeleteTask(ctx context.Context, id string) error {
 // DeleteTaskWithVacatedStep deletes a task and returns the workflow step read
 // under the same task-row lock as the deletion.
 func (r *Repository) DeleteTaskWithVacatedStep(ctx context.Context, id string) (string, error) {
-	return r.deleteTaskWithVacatedStep(ctx, id, nil)
+	return r.deleteTaskWithVacatedStep(ctx, id, nil, "")
 }
 
-func (r *Repository) deleteTaskWithVacatedStep(ctx context.Context, id string, claim *managed.DeleteClaim) (string, error) {
+// DeleteTaskWithVacatedStepInWorkspace is the external lifecycle variant
+// that keeps the row in its admitted workspace through the locked delete.
+func (r *Repository) DeleteTaskWithVacatedStepInWorkspace(
+	ctx context.Context,
+	id, expectedWorkspaceID string,
+) (string, error) {
+	if expectedWorkspaceID == "" {
+		return "", errors.New("expected workspace id is required")
+	}
+	return r.deleteTaskWithVacatedStep(ctx, id, nil, expectedWorkspaceID)
+}
+
+func (r *Repository) deleteTaskWithVacatedStep(
+	ctx context.Context,
+	id string,
+	claim *managed.DeleteClaim,
+	expectedWorkspaceID string,
+) (string, error) {
+	usageDeleted := false
+	if r.usageHistoryLifecycle != nil && r.usageHistoryIsEnabled() {
+		if err := r.usageHistoryLifecycle.PreserveTaskUsage(ctx, id, expectedWorkspaceID); err != nil {
+			if expectedWorkspaceID != "" && errors.Is(err, sql.ErrNoRows) {
+				return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+			}
+			return "", fmt.Errorf("preserve task usage before deletion: %w", err)
+		}
+		defer func() {
+			if !usageDeleted {
+				_ = r.usageHistoryLifecycle.ReleaseTaskUsage(context.Background(), id)
+			}
+		}()
+	}
+	started := time.Now()
 	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
 	if err != nil {
 		return "", err
 	}
+	entered := time.Now()
 	defer func() { _ = tx.Rollback() }()
-	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{id}); err != nil {
+	vacatedStepID, sessions, err := r.prepareTaskDeletionInTx(ctx, tx, id, claim, expectedWorkspaceID)
+	if err != nil {
 		return "", err
+	}
+	if r.usageHistoryLifecycle != nil {
+		if err := r.usageHistoryLifecycle.CompleteTaskUsageTx(ctx, tx, id); err != nil {
+			return "", fmt.Errorf("detach retained task usage before deletion: %w", err)
+		}
+	}
+	prepared := time.Now()
+	if err := r.deleteTaskRowInTx(ctx, tx, id, expectedWorkspaceID); err != nil {
+		return "", err
+	}
+	deleted := time.Now()
+	if err := r.purgeTaskUsageWritesTx(ctx, tx, id); err != nil {
+		return "", err
+	}
+	if err := r.purgeTaskQueueInTx(ctx, tx, id, sessions, true); err != nil {
+		return "", err
+	}
+	if err := r.purgeQueueSessionPoliciesInTx(ctx, tx, sessions); err != nil {
+		return "", err
+	}
+	settling := time.Now()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	usageDeleted = true
+	if r.log != nil {
+		r.log.Debug("task deletion timings", zap.String("task_id", id), zap.Duration("writer_entry", entered.Sub(started)), zap.Duration("prepare", prepared.Sub(entered)), zap.Duration("cascade", deleted.Sub(prepared)), zap.Duration("cleanup", settling.Sub(deleted)), zap.Duration("commit", time.Since(settling)))
+	}
+	r.notifyTaskQueuePurged(ctx, id)
+	return vacatedStepID, nil
+}
+
+func (r *Repository) prepareTaskDeletionInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	id string,
+	claim *managed.DeleteClaim,
+	expectedWorkspaceID string,
+) (string, []string, error) {
+	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{id}); err != nil {
+		return "", nil, err
 	}
 	// Lock the task's step first, so a concurrent ReorderStepTasks of that
 	// step cannot straddle this delete (see lockTaskStepForWrite): either the
@@ -3943,7 +4197,7 @@ func (r *Repository) deleteTaskWithVacatedStep(ctx context.Context, id string, c
 	// live, or it waits behind this transaction and then correctly excludes
 	// the now-deleted task instead of blindly renumbering a row that is gone.
 	if err := r.lockTaskStepForWrite(ctx, tx, id); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	// Serialize with session/worktree creation next (task-row lock), then
 	// capture the authoritative session set: a concurrent CreateTaskSession
@@ -3954,47 +4208,54 @@ func (r *Repository) deleteTaskWithVacatedStep(ctx context.Context, id string, c
 	// precede the task-row DELETE because task_sessions cascades on deletion.
 	_, vacatedStepID, found, err := r.readTaskStepInTx(ctx, tx, id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !found {
-		return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+		return "", nil, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+	}
+	if err := r.requireTaskWorkspaceInTx(ctx, tx, id, expectedWorkspaceID); err != nil {
+		return "", nil, err
 	}
 	if err := r.validateTaskDeletionTx(ctx, tx, id, claim); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	sessions, err := r.taskQueueSessionsInTx(ctx, tx, id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := r.purgeTaskPromptSequenceTx(ctx, tx, id, sessions); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := r.retireAgentDeliveryTaskSessionsTx(ctx, tx, id); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := r.StageTurnHistoryCleanupForTask(ctx, tx, id); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	result, err := tx.ExecContext(ctx, r.db.Rebind(`DELETE FROM tasks WHERE id = ?`), id)
+	return vacatedStepID, sessions, nil
+}
+
+func (r *Repository) deleteTaskRowInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	id, expectedWorkspaceID string,
+) error {
+	deleteQuery := `DELETE FROM tasks WHERE id = ?`
+	deleteArgs := []interface{}{id}
+	if expectedWorkspaceID != "" {
+		deleteQuery += taskWorkspaceFencePredicate
+		deleteArgs = append(deleteArgs, expectedWorkspaceID)
+	}
+	result, err := tx.ExecContext(ctx, r.db.Rebind(deleteQuery), deleteArgs...)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+		return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 	}
-	if err := r.purgeTaskQueueInTx(ctx, tx, id, sessions, true); err != nil {
-		return "", err
-	}
-	if err := r.purgeQueueSessionPoliciesInTx(ctx, tx, sessions); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	r.notifyTaskQueuePurged(ctx, id)
-	return vacatedStepID, nil
+	return nil
 }
 
 // ListTasks returns all non-archived, non-ephemeral tasks for a workflow
@@ -4018,11 +4279,55 @@ func (r *Repository) ListTasks(ctx context.Context, workflowID string) ([]*model
 // CountTasksByWorkflow returns the number of non-archived, non-ephemeral tasks in a workflow
 func (r *Repository) CountTasksByWorkflow(ctx context.Context, workflowID string) (int, error) {
 	var count int
-	err := r.ro.QueryRowContext(ctx, r.ro.Rebind(`SELECT COUNT(*) FROM tasks WHERE workflow_id = ? AND archived_at IS NULL AND is_ephemeral = 0`+andNotAutomationOrigin), workflowID).Scan(&count)
+	err := r.ro.QueryRowContext(ctx, r.ro.Rebind(`SELECT COUNT(*) FROM tasks t WHERE t.workflow_id = ? AND t.archived_at IS NULL AND t.is_ephemeral = 0`+andNotAutomationOriginT), workflowID).Scan(&count)
 	if err != nil {
 		return 0, err
 	}
 	return count, nil
+}
+
+// ListWorkflowBlockerTasks returns the live blockers for the given workflows in
+// one ordered, workspace-scoped read. It uses exactly the same predicate as
+// CountTasksByWorkflow so an empty list and a zero count always agree.
+func (r *Repository) ListWorkflowBlockerTasks(
+	ctx context.Context,
+	workspaceID string,
+	workflowIDs []string,
+) ([]models.WorkflowSyncBlockerTask, error) {
+	tasks := make([]models.WorkflowSyncBlockerTask, 0)
+	if len(workflowIDs) == 0 {
+		return tasks, nil
+	}
+	placeholders := make([]string, len(workflowIDs))
+	args := make([]interface{}, 0, len(workflowIDs)+1)
+	args = append(args, workspaceID)
+	for i, workflowID := range workflowIDs {
+		placeholders[i] = "?"
+		args = append(args, workflowID)
+	}
+	rows, err := r.ro.QueryContext(ctx, r.ro.Rebind(`
+		SELECT t.id, t.workflow_id, t.title
+		FROM tasks t
+		WHERE t.workspace_id = ? AND t.workflow_id IN (`+strings.Join(placeholders, ", ")+`)
+		  AND t.archived_at IS NULL
+		  AND t.is_ephemeral = 0`+andNotAutomationOriginT+`
+		ORDER BY t.created_at ASC, t.id ASC
+	`), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var task models.WorkflowSyncBlockerTask
+		if err := rows.Scan(&task.ID, &task.WorkflowID, &task.Title); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, task)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tasks, nil
 }
 
 // CountTasksByWorkflowStep returns the number of non-archived, non-ephemeral tasks in a workflow step
@@ -4323,28 +4628,113 @@ func (r *Repository) ReparentDirectChildren(ctx context.Context, oldParentID, ne
 func (r *Repository) ReparentDirectChildrenInWorkspace(
 	ctx context.Context, oldParentID, newParentID, workspaceID string,
 ) error {
+	_, err := r.reparentDirectChildrenInWorkspaceReturningIDs(ctx, oldParentID, newParentID, workspaceID, nil, false, false)
+	return err
+}
+
+// ReparentDirectChildrenInWorkspaceReturningIDs changes only the listed child
+// rows and returns the IDs changed by this operation.
+func (r *Repository) ReparentDirectChildrenInWorkspaceReturningIDs(
+	ctx context.Context, oldParentID, newParentID, workspaceID string, childIDs []string,
+) ([]string, error) {
+	return r.reparentDirectChildrenInWorkspaceReturningIDs(ctx, oldParentID, newParentID, workspaceID, childIDs, true, false)
+}
+
+// ReparentDirectChildrenInWorkspaceReturningIDsWithExpectedRoot also locks
+// and checks the root row against the workspace admitted by an external call.
+func (r *Repository) ReparentDirectChildrenInWorkspaceReturningIDsWithExpectedRoot(
+	ctx context.Context,
+	rootID, newParentID, expectedWorkspaceID string,
+	childIDs []string,
+) ([]string, error) {
+	if expectedWorkspaceID == "" {
+		return nil, errors.New("expected workspace id is required")
+	}
+	return r.reparentDirectChildrenInWorkspaceReturningIDs(
+		ctx, rootID, newParentID, expectedWorkspaceID, childIDs, true, true,
+	)
+}
+
+func (r *Repository) reparentDirectChildrenInWorkspaceReturningIDs(
+	ctx context.Context,
+	oldParentID, newParentID, workspaceID string,
+	childIDs []string,
+	restrictToChildIDs bool,
+	checkRootWorkspace bool,
+) ([]string, error) {
 	if oldParentID == "" {
-		return nil
+		return nil, nil
+	}
+	if restrictToChildIDs && len(childIDs) == 0 {
+		return nil, nil
 	}
 	if workspaceID == "" {
-		return errors.New("workspace id is required")
+		return nil, errors.New("workspace id is required")
 	}
 	tx, err := r.db.BeginTx(ctx, r.hierarchyTxOptions())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{oldParentID, newParentID}); err != nil {
-		return err
+	lockIDs := []string{oldParentID, newParentID}
+	if restrictToChildIDs {
+		lockIDs = append(lockIDs, childIDs...)
 	}
-	_, err = tx.ExecContext(ctx, r.db.Rebind(`
+	if err := r.lockTaskHierarchy(ctx, tx, nil, lockIDs); err != nil {
+		return nil, err
+	}
+	if checkRootWorkspace {
+		result, lockErr := tx.ExecContext(ctx, r.db.Rebind(`
+			UPDATE tasks SET updated_at = updated_at WHERE id = ? AND workspace_id = ?
+		`), oldParentID, workspaceID)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		rows, affectedErr := result.RowsAffected()
+		if affectedErr != nil {
+			return nil, affectedErr
+		}
+		if rows != 1 {
+			return nil, fmt.Errorf("%w: %s", ErrTaskNotFound, oldParentID)
+		}
+	}
+	query := `
 		UPDATE tasks SET parent_id = ?, updated_at = ?
 		WHERE parent_id = ? AND workspace_id = ?
-	`), newParentID, time.Now().UTC(), oldParentID, workspaceID)
-	if err != nil {
-		return err
+	`
+	args := []interface{}{newParentID, time.Now().UTC(), oldParentID, workspaceID}
+	if restrictToChildIDs {
+		query += ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(childIDs)), ",") + `)`
+		for _, childID := range childIDs {
+			args = append(args, childID)
+		}
 	}
-	return tx.Commit()
+	query += ` RETURNING id`
+	rows, err := tx.QueryContext(ctx, r.db.Rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	var reparentedIDs []string
+	for rows.Next() {
+		var childID string
+		if err := rows.Scan(&childID); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		reparentedIDs = append(reparentedIDs, childID)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	sort.Strings(reparentedIDs)
+	return reparentedIDs, nil
 }
 
 // ListSiblings returns non-archived, non-ephemeral sibling tasks. A task
@@ -4561,19 +4951,40 @@ func (r *Repository) ListEphemeralTasksAllWorkspaces(ctx context.Context) ([]*mo
 // used by the sidebar archive view. onlyArchived takes precedence over
 // includeArchived when both are true.
 func (r *Repository) ListTasksByWorkspaceWithArchiveMode(ctx context.Context, workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived bool) ([]*models.Task, int, error) {
-	return r.listTasksByWorkspace(ctx, workspaceID, workflowID, repositoryID, query, page, pageSize, sort, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, false)
+	return r.ListTasksByWorkspaceScoped(ctx, singleIDParams(workspaceID, workflowID, repositoryID, query, page, pageSize, sort, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, false))
+}
+
+func singleIDParams(workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, commandPanelVisible bool) models.TaskListParams {
+	p := models.TaskListParams{
+		WorkspaceID: workspaceID, Query: query, Page: page, PageSize: pageSize, Sort: sort,
+		IncludeArchived: includeArchived, IncludeEphemeral: includeEphemeral, OnlyEphemeral: onlyEphemeral,
+		ExcludeConfig: excludeConfig, OnlyArchived: onlyArchived, CommandPanelVisible: commandPanelVisible,
+	}
+	if workflowID != "" {
+		p.WorkflowIDs = []string{workflowID}
+	}
+	if repositoryID != "" {
+		p.RepositoryIDs = []string{repositoryID}
+	}
+	return p
 }
 
 func (r *Repository) ListTasksByWorkspaceForCommandPanel(ctx context.Context, workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived bool) ([]*models.Task, int, error) {
 	if workflowID == "" || query != "" {
 		return nil, 0, fmt.Errorf("command panel listing requires a workflow and empty query")
 	}
-	return r.listTasksByWorkspace(ctx, workspaceID, workflowID, repositoryID, query, page, pageSize, sort, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, true)
+	return r.ListTasksByWorkspaceScoped(ctx, singleIDParams(workspaceID, workflowID, repositoryID, query, page, pageSize, sort, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, true))
 }
 
-func (r *Repository) listTasksByWorkspace(ctx context.Context, workspaceID, workflowID, repositoryID, query string, page, pageSize int, sort string, includeArchived, includeEphemeral, onlyEphemeral, excludeConfig, onlyArchived, commandPanelVisible bool) ([]*models.Task, int, error) {
+// ListTasksByWorkspaceScoped lists tasks for a workspace restricted to any of
+// the given workflows and any of the given repositories.
+func (r *Repository) ListTasksByWorkspaceScoped(ctx context.Context, params models.TaskListParams) ([]*models.Task, int, error) {
 	ctx, span := tracing.Tracer("kandev-db").Start(ctx, "db.ListTasksByWorkspace")
 	defer span.End()
+	workspaceID, query, page, pageSize := params.WorkspaceID, params.Query, params.Page, params.PageSize
+	sort := params.Sort
+	includeEphemeral, onlyEphemeral, excludeConfig := params.IncludeEphemeral, params.OnlyEphemeral, params.ExcludeConfig
+	includeArchived, onlyArchived := params.IncludeArchived, params.OnlyArchived
 	// Calculate offset
 	offset := (page - 1) * pageSize
 	if offset < 0 {
@@ -4582,7 +4993,7 @@ func (r *Repository) listTasksByWorkspace(ctx context.Context, workspaceID, work
 	sort = usermodels.TasksListApiSort(sort)
 
 	// Build filter conditions
-	filter := ""
+	filter := " AND COALESCE(agent_project_id, '') = ''"
 	if onlyEphemeral {
 		// Only ephemeral tasks
 		filter += " AND is_ephemeral = 1"
@@ -4611,9 +5022,9 @@ func (r *Repository) listTasksByWorkspace(ctx context.Context, workspaceID, work
 	var err error
 
 	if query == "" {
-		rows, total, err = r.queryAllTasks(ctx, workspaceID, filter, workflowID, repositoryID, pageSize, offset, sort, commandPanelVisible)
+		rows, total, err = r.queryAllTasks(ctx, workspaceID, filter, params.WorkflowIDs, params.RepositoryIDs, pageSize, offset, sort, params.CommandPanelVisible)
 	} else {
-		rows, total, err = r.searchTasks(ctx, workspaceID, query, filter, workflowID, repositoryID, pageSize, offset, sort)
+		rows, total, err = r.searchTasks(ctx, workspaceID, query, filter, params.WorkflowIDs, params.RepositoryIDs, pageSize, offset, sort)
 	}
 
 	if err != nil {
@@ -4646,7 +5057,11 @@ func (r *Repository) ListTasksForDeletion(
 	if pageSize <= 0 {
 		pageSize = 1
 	}
-	rows, total, err := r.queryAllTasks(ctx, workspaceID, "", workflowID, "", pageSize, offset, "", false)
+	var workflowIDs []string
+	if workflowID != "" {
+		workflowIDs = []string{workflowID}
+	}
+	rows, total, err := r.queryAllTasks(ctx, workspaceID, "", workflowIDs, nil, pageSize, offset, "", false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -4666,24 +5081,105 @@ func (r *Repository) RestoreTaskParentIfUnchanged(
 	taskID, expectedParentID, restoredParentID string,
 	restoredWorkspaceMode string,
 ) error {
+	return r.restoreTaskParentAndMetadataIfUnchanged(
+		ctx, taskID, expectedParentID, restoredParentID,
+		func(metadata map[string]interface{}) error {
+			if restoredWorkspaceMode != taskWorkspaceModeInheritParent {
+				return nil
+			}
+			if workspace, ok := metadata["workspace"].(map[string]interface{}); ok &&
+				workspace["mode"] == taskWorkspaceModeSharedGroup {
+				workspace["mode"] = restoredWorkspaceMode
+			}
+			return nil
+		},
+	)
+}
+
+// RestoreNoCascadeChildIfUnchanged compensates only the parent and workspace
+// fields changed by non-cascade deletion. It leaves concurrent edits intact.
+func (r *Repository) RestoreNoCascadeChildIfUnchanged(
+	ctx context.Context,
+	expected, restored *models.Task,
+	restoreWorkspace bool,
+) error {
+	if expected == nil || restored == nil || expected.ID == "" || expected.ID != restored.ID {
+		return errors.New("invalid child snapshot for compensation")
+	}
+	var compensationErrs []error
+	err := r.restoreTaskParentAndMetadata(
+		ctx, expected.ID, []string{expected.ParentID, restored.ParentID},
+		func(currentParentID string, metadata map[string]interface{}) (string, error) {
+			nextParentID := currentParentID
+			if currentParentID == expected.ParentID {
+				nextParentID = restored.ParentID
+			} else {
+				compensationErrs = append(compensationErrs, fmt.Errorf("task %s: %w", expected.ID, errNoCascadeParentChangedDuringRestore))
+			}
+			if !restoreWorkspace {
+				return nextParentID, nil
+			}
+			if err := restoreNoCascadeWorkspaceFields(metadata, expected.Metadata, restored.Metadata); err != nil {
+				if errors.Is(err, errNoCascadeWorkspaceChangedDuringRestore) {
+					compensationErrs = append(compensationErrs, fmt.Errorf("task %s: %w", expected.ID, err))
+				} else {
+					return currentParentID, err
+				}
+			}
+			return nextParentID, nil
+		},
+	)
+	return errors.Join(err, errors.Join(compensationErrs...))
+}
+
+func (r *Repository) restoreTaskParentAndMetadataIfUnchanged(
+	ctx context.Context,
+	taskID, expectedParentID, restoredParentID string,
+	restoreMetadata func(map[string]interface{}) error,
+) error {
+	return r.restoreTaskParentAndMetadata(
+		ctx, taskID, []string{expectedParentID, restoredParentID},
+		func(currentParentID string, metadata map[string]interface{}) (string, error) {
+			if currentParentID != expectedParentID {
+				return currentParentID, fmt.Errorf("task %s parent changed during compensation", taskID)
+			}
+			if err := restoreMetadata(metadata); err != nil {
+				return currentParentID, err
+			}
+			return restoredParentID, nil
+		},
+	)
+}
+
+func (r *Repository) restoreTaskParentAndMetadata(
+	ctx context.Context,
+	taskID string,
+	parentIDs []string,
+	restore func(string, map[string]interface{}) (string, error),
+) error {
 	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{taskID, restoredParentID}); err != nil {
+	if err := r.lockTaskHierarchy(ctx, tx, nil, append([]string{taskID}, parentIDs...)); err != nil {
 		return err
 	}
+	if err := r.restoreTaskParentAndMetadataInTx(ctx, tx, taskID, restore); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (r *Repository) restoreTaskParentAndMetadataInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	taskID string,
+	restore func(string, map[string]interface{}) (string, error),
+) error {
 	reader := taskHierarchyReader{r, tx.Tx}
 	current, err := reader.GetTask(ctx, taskID)
 	if err != nil {
-		return err
-	}
-	if current.ParentID != expectedParentID {
-		return fmt.Errorf("task %s parent changed during compensation", taskID)
-	}
-	if err := hierarchy.ValidateParent(ctx, reader, current, restoredParentID); err != nil {
 		return err
 	}
 	query := `SELECT parent_id, metadata FROM tasks WHERE id = ?`
@@ -4695,21 +5191,30 @@ func (r *Repository) RestoreTaskParentIfUnchanged(
 	if err := tx.QueryRowxContext(ctx, r.db.Rebind(query), taskID).Scan(&currentParent, &metadataJSON); err != nil {
 		return err
 	}
-	if currentParent.String != expectedParentID {
-		return fmt.Errorf("task %s parent changed during compensation", taskID)
-	}
-
 	metadata := map[string]interface{}{}
 	if len(metadataJSON) > 0 {
 		if err := json.Unmarshal(metadataJSON, &metadata); err != nil {
 			return fmt.Errorf("decode task %s metadata during compensation: %w", taskID, err)
 		}
 	}
-	if restoredWorkspaceMode == taskWorkspaceModeInheritParent {
-		if workspace, ok := metadata["workspace"].(map[string]interface{}); ok &&
-			workspace["mode"] == taskWorkspaceModeSharedGroup {
-			workspace["mode"] = restoredWorkspaceMode
+	originalMetadata := map[string]interface{}{}
+	if len(metadataJSON) > 0 {
+		if err := json.Unmarshal(metadataJSON, &originalMetadata); err != nil {
+			return fmt.Errorf("decode task %s metadata before compensation: %w", taskID, err)
 		}
+	}
+	nextParentID, err := restore(currentParent.String, metadata)
+	if err != nil {
+		return err
+	}
+	if currentParent.String != nextParentID {
+		current.ParentID = currentParent.String
+		if err := hierarchy.ValidateParent(ctx, reader, current, nextParentID); err != nil {
+			return err
+		}
+	}
+	if currentParent.String == nextParentID && reflect.DeepEqual(metadata, originalMetadata) {
+		return nil
 	}
 	metadataJSON, err = json.Marshal(metadata)
 	if err != nil {
@@ -4717,23 +5222,68 @@ func (r *Repository) RestoreTaskParentIfUnchanged(
 	}
 	_, err = tx.ExecContext(ctx, r.db.Rebind(`
 		UPDATE tasks SET parent_id = ?, metadata = ?, updated_at = ? WHERE id = ?
-	`), restoredParentID, string(metadataJSON), r.nowUTC(), taskID)
+	`), nextParentID, string(metadataJSON), r.nowUTC(), taskID)
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
+}
+
+func restoreNoCascadeWorkspaceFields(
+	metadata, expectedMetadata, restoredMetadata map[string]interface{},
+) error {
+	expectedWorkspace, _ := expectedMetadata["workspace"].(map[string]interface{})
+	restoredWorkspace, _ := restoredMetadata["workspace"].(map[string]interface{})
+	currentWorkspace, ok := metadata["workspace"].(map[string]interface{})
+	if _, exists := metadata["workspace"]; exists && !ok {
+		return errNoCascadeWorkspaceChangedDuringRestore
+	}
+	if !ok {
+		currentWorkspace = make(map[string]interface{})
+	}
+	keys := []string{
+		models.WorkspaceModeKey,
+		models.WorkspaceOrphanedKey,
+		models.WorkspaceOrphanedReasonKey,
+		models.WorkspaceOrphanedParentIDKey,
+		models.WorkspaceOrphanedAtKey,
+	}
+	changedDuringDelete := false
+	for _, key := range keys {
+		currentValue, currentHasKey := currentWorkspace[key]
+		expectedValue, expectedHasKey := expectedWorkspace[key]
+		if currentHasKey != expectedHasKey ||
+			(currentHasKey && !reflect.DeepEqual(currentValue, expectedValue)) {
+			changedDuringDelete = true
+			continue
+		}
+		if value, exists := restoredWorkspace[key]; exists {
+			if !currentHasKey || !reflect.DeepEqual(currentValue, value) {
+				currentWorkspace[key] = value
+			}
+		} else if currentHasKey {
+			delete(currentWorkspace, key)
+		}
+	}
+	if _, exists := metadata["workspace"]; exists || len(currentWorkspace) > 0 {
+		metadata["workspace"] = currentWorkspace
+	}
+	if changedDuringDelete {
+		return errNoCascadeWorkspaceChangedDuringRestore
+	}
+	return nil
 }
 
 // queryAllTasks fetches all tasks (no search) for a workspace with pagination.
-func (r *Repository) queryAllTasks(ctx context.Context, workspaceID, taskFilter, workflowID, repositoryID string, pageSize, offset int, sort string, commandPanelVisible bool) (*sql.Rows, int, error) {
+func (r *Repository) queryAllTasks(ctx context.Context, workspaceID, taskFilter string, workflowIDs, repositoryIDs []string, pageSize, offset int, sort string, commandPanelVisible bool) (*sql.Rows, int, error) {
 	args := []interface{}{workspaceID}
-	if workflowID != "" {
-		taskFilter += " AND workflow_id = ?"
-		args = append(args, workflowID)
+	if len(workflowIDs) > 0 {
+		taskFilter += " AND workflow_id IN (" + placeholders(len(workflowIDs)) + ")"
+		args = append(args, stringsToArgs(workflowIDs)...)
 	}
-	if repositoryID != "" {
-		taskFilter += " AND id IN (SELECT task_id FROM task_repositories WHERE repository_id = ?)"
-		args = append(args, repositoryID)
+	if len(repositoryIDs) > 0 {
+		taskFilter += " AND id IN (SELECT task_id FROM task_repositories WHERE repository_id IN (" + placeholders(len(repositoryIDs)) + "))"
+		args = append(args, stringsToArgs(repositoryIDs)...)
 	}
 	var total int
 	countFilter, selectFilter := taskFilter, rewriteFilterForAlias(taskFilter, "t")
@@ -4752,6 +5302,14 @@ func (r *Repository) queryAllTasks(ctx context.Context, workspaceID, taskFilter,
 		LIMIT ? OFFSET ?
 	`), append(append([]interface{}{}, args...), pageSize, offset)...)
 	return rows, total, err
+}
+
+func stringsToArgs(values []string) []interface{} {
+	args := make([]interface{}, len(values))
+	for i, v := range values {
+		args[i] = v
+	}
+	return args
 }
 
 func commandPanelStepPredicate(alias string) string {
@@ -4852,7 +5410,7 @@ func isWordByte(b byte) bool {
 }
 
 // searchTasks fetches tasks matching a search query for a workspace with pagination.
-func (r *Repository) searchTasks(ctx context.Context, workspaceID, query, filter, workflowID, repositoryID string, pageSize, offset int, sort string) (*sql.Rows, int, error) {
+func (r *Repository) searchTasks(ctx context.Context, workspaceID, query, filter string, workflowIDs, repositoryIDs []string, pageSize, offset int, sort string) (*sql.Rows, int, error) {
 	escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	searchPattern := "%" + escaper.Replace(query) + "%"
 	like := dialect.Like(r.ro.DriverName())
@@ -4863,13 +5421,13 @@ func (r *Repository) searchTasks(ctx context.Context, workspaceID, query, filter
 
 	// Collect extra filter args in query-argument order
 	var extraArgs []interface{}
-	if workflowID != "" {
-		tFilter += " AND t.workflow_id = ?"
-		extraArgs = append(extraArgs, workflowID)
+	if len(workflowIDs) > 0 {
+		tFilter += " AND t.workflow_id IN (" + placeholders(len(workflowIDs)) + ")"
+		extraArgs = append(extraArgs, stringsToArgs(workflowIDs)...)
 	}
-	if repositoryID != "" {
-		tFilter += " AND tr.repository_id = ?"
-		extraArgs = append(extraArgs, repositoryID)
+	if len(repositoryIDs) > 0 {
+		tFilter += " AND tr.repository_id IN (" + placeholders(len(repositoryIDs)) + ")"
+		extraArgs = append(extraArgs, stringsToArgs(repositoryIDs)...)
 	}
 
 	countQuery := fmt.Sprintf(`
@@ -4922,18 +5480,20 @@ func (r *Repository) scanSingleTask(row *sql.Row) (*models.Task, error) {
 	task := &models.Task{}
 	var metadata string
 	var workflowAgentOverrides sql.NullString
+	var workflowProfileSnapshot sql.NullString
+	var workflowProfilePinning sql.NullString
 	var archivedAt sql.NullTime
 	var queuedAt sql.NullTime
 	var identifier sql.NullString
 	var externalID sql.NullString
 	var externalIDSettledAt sql.NullTime
 	err := row.Scan(
-		&task.ID, &task.WorkspaceID, &task.InitialWorkspaceLayout, &task.WorkflowID, &task.WorkflowStepID, &workflowAgentOverrides,
-		&task.Title, &task.Description, &task.State, &task.Priority, &task.ExecutionGrade, &task.Position,
+		&task.ID, &task.WorkspaceID, &task.InitialWorkspaceLayout, &task.WorkflowID, &task.WorkflowStepID, &workflowAgentOverrides, &workflowProfileSnapshot, &workflowProfilePinning,
+		&task.Title, &task.Description, &task.FlagNote, &task.State, &task.Priority, &task.ExecutionGrade, &task.Position,
 		&task.WIPAdmitted, &task.QueuedForStepID, &queuedAt,
 		&metadata, &task.IsEphemeral, &task.ParentID, &task.Autopilot, &archivedAt, &task.ArchivedByCascadeID,
 		&task.CreatedAt, &task.UpdatedAt,
-		&task.AssigneeAgentProfileID, &task.AssigneeUserID, &task.Origin, &task.ProjectID,
+		&task.AssigneeAgentProfileID, &task.AssigneeUserID, &task.Origin, &task.ProjectID, &task.AgentProjectID, &task.AgentProjectTier, &task.AgentProjectProfileID,
 		&task.Labels, &identifier, &externalID, &externalIDSettledAt, &task.IsFromOffice,
 	)
 	if err != nil {
@@ -4944,6 +5504,15 @@ func (r *Repository) scanSingleTask(row *sql.Row) (*models.Task, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if workflowProfileSnapshot.Valid {
+		task.WorkflowProfileSnapshot, err = models.DecodeWorkflowProfileSnapshot(workflowProfileSnapshot.String)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if workflowProfilePinning.Valid {
+		task.WorkflowProfilePinning = workflowProfilePinning.String
 	}
 	if archivedAt.Valid {
 		task.ArchivedAt = &archivedAt.Time
@@ -4975,18 +5544,20 @@ func (r *Repository) scanTaskRows(rows *sql.Rows, includeEntryIdentity bool) ([]
 		task := &models.Task{}
 		var metadata string
 		var workflowAgentOverrides sql.NullString
+		var workflowProfileSnapshot sql.NullString
+		var workflowProfilePinning sql.NullString
 		var archivedAt sql.NullTime
 		var queuedAt sql.NullTime
 		var identifier sql.NullString
 		var externalID sql.NullString
 		var externalIDSettledAt sql.NullTime
 		destinations := []interface{}{
-			&task.ID, &task.WorkspaceID, &task.InitialWorkspaceLayout, &task.WorkflowID, &task.WorkflowStepID, &workflowAgentOverrides,
-			&task.Title, &task.Description, &task.State, &task.Priority, &task.ExecutionGrade, &task.Position,
+			&task.ID, &task.WorkspaceID, &task.InitialWorkspaceLayout, &task.WorkflowID, &task.WorkflowStepID, &workflowAgentOverrides, &workflowProfileSnapshot, &workflowProfilePinning,
+			&task.Title, &task.Description, &task.FlagNote, &task.State, &task.Priority, &task.ExecutionGrade, &task.Position,
 			&task.WIPAdmitted, &task.QueuedForStepID, &queuedAt,
 			&metadata, &task.IsEphemeral, &task.ParentID, &task.Autopilot, &archivedAt, &task.ArchivedByCascadeID,
 			&task.CreatedAt, &task.UpdatedAt,
-			&task.AssigneeAgentProfileID, &task.AssigneeUserID, &task.Origin, &task.ProjectID,
+			&task.AssigneeAgentProfileID, &task.AssigneeUserID, &task.Origin, &task.ProjectID, &task.AgentProjectID, &task.AgentProjectTier, &task.AgentProjectProfileID,
 			&task.Labels, &identifier, &externalID, &externalIDSettledAt, &task.IsFromOffice,
 		}
 		if includeEntryIdentity {
@@ -5001,6 +5572,15 @@ func (r *Repository) scanTaskRows(rows *sql.Rows, includeEntryIdentity bool) ([]
 			if err != nil {
 				return nil, err
 			}
+		}
+		if workflowProfileSnapshot.Valid {
+			task.WorkflowProfileSnapshot, err = models.DecodeWorkflowProfileSnapshot(workflowProfileSnapshot.String)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if workflowProfilePinning.Valid {
+			task.WorkflowProfilePinning = workflowProfilePinning.String
 		}
 		if archivedAt.Valid {
 			task.ArchivedAt = &archivedAt.Time
@@ -5063,6 +5643,10 @@ func (r *Repository) ArchiveTask(ctx context.Context, id string) error {
 	if err := r.lockTaskStepForWrite(ctx, tx, id); err != nil {
 		return err
 	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?`), now, now, id)
 	if err != nil {
 		return err
@@ -5070,6 +5654,9 @@ func (r *Repository) ArchiveTask(ctx context.Context, id string) error {
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
 		return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+	}
+	if err := recordClosure(); err != nil {
+		return err
 	}
 	sessions, err := r.taskQueueSessionsInTx(ctx, tx, id)
 	if err != nil {
@@ -5159,8 +5746,15 @@ func (r *Repository) ArchiveTaskExact(
 	if err := r.checkTaskManagementClaimFence(ctx, tx, taskID, fence); err != nil {
 		return false, err
 	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, taskID)
+	if err != nil {
+		return false, err
+	}
 	now := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?`), now, now, taskID); err != nil {
+		return false, err
+	}
+	if err := recordClosure(); err != nil {
 		return false, err
 	}
 	sessions, err := r.taskQueueSessionsInTx(ctx, tx, taskID)
@@ -5276,6 +5870,10 @@ func (r *Repository) ArchiveTaskIfAutoArchiveEligible(
 					AND t.updated_at <= %s
 			)
 	`, dialect.NowMinusHours(r.db.DriverName(), "ws.auto_archive_after_hours"))
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(query), now, cascadeID, now, id, expectedUpdatedAt)
 	if err != nil {
 		return false, err
@@ -5286,6 +5884,9 @@ func (r *Repository) ArchiveTaskIfAutoArchiveEligible(
 			return false, err
 		}
 		return false, nil
+	}
+	if err := recordClosure(); err != nil {
+		return false, err
 	}
 	sessions, err := r.taskQueueSessionsInTx(ctx, tx, id)
 	if err != nil {
@@ -5308,6 +5909,43 @@ func (r *Repository) ArchiveTaskIfActiveWithVacatedStep(
 	id string,
 	cascadeID string,
 ) (string, bool, error) {
+	return r.archiveTaskIfActiveWithVacatedStep(ctx, id, cascadeID, "", "", time.Time{})
+}
+
+// ArchiveTaskIfActiveWithVacatedStepInWorkspace fences an externally
+// admitted archive to the task's observed workspace at the row update.
+func (r *Repository) ArchiveTaskIfActiveWithVacatedStepInWorkspace(
+	ctx context.Context,
+	id, cascadeID, expectedWorkspaceID string,
+) (string, bool, error) {
+	if expectedWorkspaceID == "" {
+		return "", false, errors.New("expected workspace id is required")
+	}
+	return r.archiveTaskIfActiveWithVacatedStep(ctx, id, cascadeID, expectedWorkspaceID, "", time.Time{})
+}
+
+// ArchiveTaskIfActiveWithVacatedStepInWorkspaceAndVersion additionally fences
+// the write to the workflow and updated_at observed by the caller. A move or
+// edit after that observation loses the conditional update instead of
+// archiving a task that no longer matches the requested blocker row.
+func (r *Repository) ArchiveTaskIfActiveWithVacatedStepInWorkspaceAndVersion(
+	ctx context.Context,
+	id, cascadeID, expectedWorkspaceID, expectedWorkflowID string,
+	expectedUpdatedAt time.Time,
+) (string, bool, error) {
+	if expectedWorkspaceID == "" || expectedWorkflowID == "" || expectedUpdatedAt.IsZero() {
+		return "", false, errors.New("expected archive identity is required")
+	}
+	return r.archiveTaskIfActiveWithVacatedStep(
+		ctx, id, cascadeID, expectedWorkspaceID, expectedWorkflowID, expectedUpdatedAt,
+	)
+}
+
+func (r *Repository) archiveTaskIfActiveWithVacatedStep(
+	ctx context.Context,
+	id, cascadeID, expectedWorkspaceID, expectedWorkflowID string,
+	expectedUpdatedAt time.Time,
+) (string, bool, error) {
 	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
 	if err != nil {
 		return "", false, err
@@ -5319,23 +5957,13 @@ func (r *Repository) ArchiveTaskIfActiveWithVacatedStep(
 	if err := r.lockTaskStepForWrite(ctx, tx, id); err != nil {
 		return "", false, err
 	}
-	_, vacatedStepID, found, err := r.readTaskStepInTx(ctx, tx, id)
+	vacatedStepID, archived, err := r.archiveTaskRowInTx(
+		ctx, tx, id, cascadeID, expectedWorkspaceID, expectedWorkflowID, expectedUpdatedAt,
+	)
 	if err != nil {
 		return "", false, err
 	}
-	if !found {
-		return "", false, tx.Commit()
-	}
-	now := time.Now().UTC()
-	result, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE tasks SET archived_at = ?, archived_by_cascade_id = ?, updated_at = ?
-		WHERE id = ? AND archived_at IS NULL
-	`), now, cascadeID, now, id)
-	if err != nil {
-		return "", false, err
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
+	if !archived {
 		return "", false, tx.Commit()
 	}
 	sessions, err := r.taskQueueSessionsInTx(ctx, tx, id)
@@ -5350,6 +5978,57 @@ func (r *Repository) ArchiveTaskIfActiveWithVacatedStep(
 	}
 	r.notifyTaskQueuePurged(ctx, id)
 	return vacatedStepID, true, nil
+}
+
+func (r *Repository) archiveTaskRowInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	id, cascadeID, expectedWorkspaceID, expectedWorkflowID string,
+	expectedUpdatedAt time.Time,
+) (string, bool, error) {
+	_, vacatedStepID, found, err := r.readTaskStepInTx(ctx, tx, id)
+	if err != nil {
+		return "", false, err
+	}
+	if !found {
+		return "", false, r.requireTaskWorkspaceInTx(ctx, tx, id, expectedWorkspaceID)
+	}
+	now := time.Now().UTC()
+	updateQuery := `
+		UPDATE tasks SET archived_at = ?, archived_by_cascade_id = ?, updated_at = ?
+		WHERE id = ? AND archived_at IS NULL
+	`
+	updateArgs := []interface{}{now, cascadeID, now, id}
+	if expectedWorkspaceID != "" {
+		updateQuery += taskWorkspaceFencePredicate
+		updateArgs = append(updateArgs, expectedWorkspaceID)
+	}
+	if expectedWorkflowID != "" {
+		updateQuery += " AND workflow_id = ?"
+		updateArgs = append(updateArgs, expectedWorkflowID)
+	}
+	if !expectedUpdatedAt.IsZero() {
+		updateQuery += " AND updated_at = ?"
+		updateArgs = append(updateArgs, expectedUpdatedAt)
+	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return "", false, err
+	}
+	result, err := tx.ExecContext(ctx, r.db.Rebind(updateQuery), updateArgs...)
+	if err != nil {
+		return "", false, err
+	}
+	rows, _ := result.RowsAffected()
+	if rows == 0 {
+		if err := r.requireTaskWorkspaceInTx(ctx, tx, id, expectedWorkspaceID); err != nil {
+			return "", false, err
+		}
+	}
+	if err := recordClosure(); err != nil {
+		return "", false, err
+	}
+	return vacatedStepID, rows > 0, nil
 }
 
 // taskQueueSessionsInTx returns the task's authoritative session set (its
@@ -5388,6 +6067,13 @@ func (r *Repository) purgeTaskQueueInTx(
 	sessions []string,
 	deleteTask bool,
 ) error {
+	if deleteTask {
+		for _, sessionID := range sessions {
+			if err := r.releaseRuntimeReferenceUnlessRunningIn(ctx, tx, sessionID); err != nil {
+				return err
+			}
+		}
+	}
 	r.notifyTaskQueuePurging(ctx, taskID)
 	if dialect.IsPostgres(r.db.DriverName()) {
 		return r.purgeTaskQueuePostgres(ctx, tx, taskID, sessions, deleteTask)
@@ -5481,15 +6167,23 @@ func (r *Repository) purgeQueueSessionPoliciesInTx(
 	tx *sqlx.Tx,
 	sessionIDs []string,
 ) error {
+	// Queue policy storage is optional when task storage is used without the
+	// queue repository. Probe before DELETE: PostgreSQL marks the transaction
+	// failed after a missing-table statement even if the caller treats that
+	// error as an optional no-op.
+	present, err := internaldb.TableExists(tx, "queue_session_state")
+	if err != nil {
+		return fmt.Errorf("check queue session policy table: %w", err)
+	}
+	if !present {
+		return nil
+	}
 	for _, sessionID := range sessionIDs {
 		if _, err := tx.ExecContext(
 			ctx,
 			r.db.Rebind(`DELETE FROM queue_session_state WHERE session_id = ?`),
 			sessionID,
 		); err != nil {
-			if internaldb.IsMissingTableError(err) {
-				return nil
-			}
 			return fmt.Errorf("purge queue session policy for %s: %w", sessionID, err)
 		}
 	}
@@ -5503,9 +6197,36 @@ func (r *Repository) purgeQueueSessionPoliciesInTx(
 // would also un-archive descendants the user had archived manually
 // before the cascade ran.
 func (r *Repository) UnarchiveTaskByCascade(ctx context.Context, id, cascadeID string) (bool, error) {
+	return r.unarchiveTaskByCascadeInWorkspace(ctx, id, cascadeID, "")
+}
+
+// UnarchiveTaskByCascadeInWorkspace retains the observed task workspace
+// through the locked cascade restore write.
+func (r *Repository) UnarchiveTaskByCascadeInWorkspace(
+	ctx context.Context,
+	id, cascadeID, expectedWorkspaceID string,
+) (bool, error) {
+	if expectedWorkspaceID == "" {
+		return false, errors.New("expected workspace id is required")
+	}
+	return r.unarchiveTaskByCascadeInWorkspace(ctx, id, cascadeID, expectedWorkspaceID)
+}
+
+func (r *Repository) unarchiveTaskByCascadeInWorkspace(
+	ctx context.Context,
+	id, cascadeID, expectedWorkspaceID string,
+) (bool, error) {
 	if cascadeID == "" {
 		return false, fmt.Errorf("cascadeID is required")
 	}
+	return r.unarchiveTaskWithWorkspace(ctx, id, cascadeID, expectedWorkspaceID, true)
+}
+
+func (r *Repository) unarchiveTaskWithWorkspace(
+	ctx context.Context,
+	id, cascadeID, expectedWorkspaceID string,
+	cascadeScoped bool,
+) (bool, error) {
 	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
 	if err != nil {
 		return false, err
@@ -5514,31 +6235,19 @@ func (r *Repository) UnarchiveTaskByCascade(ctx context.Context, id, cascadeID s
 	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{id}); err != nil {
 		return false, err
 	}
-	locked, err := r.lockTaskArchiveLifecycleForWrite(ctx, tx, id)
+	changed, err := r.unarchiveTaskRowInTx(ctx, tx, id, cascadeID, expectedWorkspaceID, cascadeScoped)
 	if err != nil {
 		return false, err
 	}
-	if !locked {
-		if err := tx.Commit(); err != nil {
+	if changed {
+		if err := r.reopenTaskArchivedRecoveryBlocksTx(ctx, tx, id); err != nil {
 			return false, err
 		}
-		return false, nil
 	}
-	if err := r.ensureArchiveCleanupAbsentInTx(ctx, tx, id); err != nil {
-		return false, err
-	}
-	result, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE tasks SET archived_at = NULL, archived_by_cascade_id = '', updated_at = ?
-		WHERE id = ? AND archived_by_cascade_id = ?
-	`), time.Now().UTC(), id, cascadeID)
-	if err != nil {
-		return false, err
-	}
-	rows, _ := result.RowsAffected()
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
-	return rows > 0, nil
+	return changed, nil
 }
 
 // UnarchiveTask clears archived_at for a manually/legacy-archived task
@@ -5548,40 +6257,116 @@ func (r *Repository) UnarchiveTaskByCascade(ctx context.Context, id, cascadeID s
 // rows are only restored via UnarchiveTaskByCascade. Returns whether a
 // row was actually updated.
 func (r *Repository) UnarchiveTask(ctx context.Context, id string) (bool, error) {
-	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
-	if err != nil {
-		return false, err
+	return r.unarchiveTaskInWorkspace(ctx, id, "")
+}
+
+// UnarchiveTaskInWorkspace fences a manual restore to the admitted workspace.
+func (r *Repository) UnarchiveTaskInWorkspace(
+	ctx context.Context,
+	id, expectedWorkspaceID string,
+) (bool, error) {
+	if expectedWorkspaceID == "" {
+		return false, errors.New("expected workspace id is required")
 	}
-	defer func() { _ = tx.Rollback() }()
-	if err := r.lockTaskHierarchy(ctx, tx, nil, []string{id}); err != nil {
-		return false, err
-	}
+	return r.unarchiveTaskInWorkspace(ctx, id, expectedWorkspaceID)
+}
+
+func (r *Repository) unarchiveTaskInWorkspace(
+	ctx context.Context,
+	id, expectedWorkspaceID string,
+) (bool, error) {
+	return r.unarchiveTaskWithWorkspace(ctx, id, "", expectedWorkspaceID, false)
+}
+
+func (r *Repository) unarchiveTaskRowInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	id, cascadeID, expectedWorkspaceID string,
+	cascadeScoped bool,
+) (bool, error) {
 	locked, err := r.lockTaskArchiveLifecycleForWrite(ctx, tx, id)
 	if err != nil {
 		return false, err
 	}
 	if !locked {
-		if err := tx.Commit(); err != nil {
-			return false, err
-		}
-		return false, nil
+		return false, r.requireTaskWorkspaceInTx(ctx, tx, id, expectedWorkspaceID)
 	}
 	if err := r.ensureArchiveCleanupAbsentInTx(ctx, tx, id); err != nil {
 		return false, err
 	}
-	result, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE tasks SET archived_at = NULL, archived_by_cascade_id = '', updated_at = ?
-		WHERE id = ? AND archived_at IS NOT NULL
-			AND (archived_by_cascade_id = '' OR archived_by_cascade_id IS NULL)
-	`), time.Now().UTC(), id)
+	updateQuery, updateArgs := unarchiveTaskUpdate(cascadeID, id, cascadeScoped)
+	if expectedWorkspaceID != "" {
+		updateQuery += taskWorkspaceFencePredicate
+		updateArgs = append(updateArgs, expectedWorkspaceID)
+	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, r.db.Rebind(updateQuery), updateArgs...)
 	if err != nil {
 		return false, err
 	}
 	rows, _ := result.RowsAffected()
-	if err := tx.Commit(); err != nil {
+	if rows == 0 {
+		return false, r.requireTaskWorkspaceInTx(ctx, tx, id, expectedWorkspaceID)
+	}
+	if err := recordClosure(); err != nil {
 		return false, err
 	}
-	return rows > 0, nil
+	return true, nil
+}
+
+func unarchiveTaskUpdate(cascadeID, id string, cascadeScoped bool) (string, []interface{}) {
+	updateQuery := `
+		UPDATE tasks SET archived_at = NULL, archived_by_cascade_id = '', updated_at = ?
+		WHERE id = ? AND archived_at IS NOT NULL
+	`
+	updateArgs := []interface{}{time.Now().UTC(), id}
+	if cascadeScoped {
+		updateQuery = `
+			UPDATE tasks SET archived_at = NULL, archived_by_cascade_id = '', updated_at = ?
+			WHERE id = ? AND archived_by_cascade_id = ?
+		`
+		updateArgs = append(updateArgs, cascadeID)
+	} else {
+		updateQuery += ` AND (archived_by_cascade_id = '' OR archived_by_cascade_id IS NULL)`
+	}
+	return updateQuery, updateArgs
+}
+
+func (r *Repository) requireTaskWorkspaceInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	taskID, expectedWorkspaceID string,
+) error {
+	if expectedWorkspaceID == "" {
+		return nil
+	}
+	matches, err := r.taskWorkspaceMatchesInTx(ctx, tx, taskID, expectedWorkspaceID)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("%w: %s", ErrTaskNotFound, taskID)
+	}
+	return nil
+}
+
+func (r *Repository) taskWorkspaceMatchesInTx(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	taskID, expectedWorkspaceID string,
+) (bool, error) {
+	var workspaceID string
+	err := tx.QueryRowContext(ctx, r.db.Rebind(`SELECT workspace_id FROM tasks WHERE id = ?`), taskID).Scan(&workspaceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return workspaceID == expectedWorkspaceID, nil
 }
 
 // lockTaskArchiveLifecycleForWrite orders archive state changes and reclaim
@@ -5809,7 +6594,14 @@ func (r *Repository) updateTaskState(ctx context.Context, id string, state v1.Ta
 	if err := r.guardTaskCompletionStateTx(ctx, tx, id, currentState, state, workflowID, stepID); err != nil {
 		return err
 	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?`), state, r.nowUTC(), id); err != nil {
+		return err
+	}
+	if err := recordClosure(); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -5867,6 +6659,10 @@ func (r *Repository) updateTaskStateIfWorkflowStep(
 		updateQuery += ` AND state = ?`
 		args = append(args, *expectedState)
 	}
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, taskID)
+	if err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(updateQuery), args...)
 	if err != nil {
 		return false, err
@@ -5877,6 +6673,9 @@ func (r *Repository) updateTaskStateIfWorkflowStep(
 	}
 	if rows == 0 {
 		return false, tx.Commit()
+	}
+	if err := recordClosure(); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
@@ -5969,7 +6768,8 @@ func (r *Repository) tryUpdateTaskStateIfSessionState(
 	if err != nil {
 		return "", false, false, err
 	}
-	if oldState == v1.TaskStateCompleted && state == v1.TaskStateInProgress {
+	if oldState == v1.TaskStateCompleted &&
+		(state == v1.TaskStateInProgress || state == v1.TaskStateFailed) {
 		return oldState, false, false, nil
 	}
 	if archivedAt.Valid || currentSessionState != expectedSessionState ||
@@ -5984,6 +6784,10 @@ func (r *Repository) tryUpdateTaskStateIfSessionState(
 		requirePrimaryValue = 1
 	}
 
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, taskID)
+	if err != nil {
+		return "", false, false, err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`
 		UPDATE tasks
 		SET state = ?, updated_at = ?
@@ -6011,6 +6815,9 @@ func (r *Repository) tryUpdateTaskStateIfSessionState(
 	}
 	if rows == 0 {
 		return oldState, false, true, nil
+	}
+	if err := recordClosure(); err != nil {
+		return "", false, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", false, false, err
@@ -6048,6 +6855,10 @@ func (r *Repository) RestoreTaskMessageRollbackIfSessionState(
 	// under concurrent Postgres callers.
 	updatedAt := time.Now().UTC()
 
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, task.ID)
+	if err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`
 		UPDATE tasks
 		SET state = ?, workflow_step_id = ?, updated_at = ?
@@ -6071,6 +6882,9 @@ func (r *Repository) RestoreTaskMessageRollbackIfSessionState(
 	}
 	if rows == 0 {
 		return false, tx.Commit()
+	}
+	if err := recordClosure(); err != nil {
+		return false, err
 	}
 	// workflow_id is not part of this UPDATE — a rollback restore only moves
 	// the step, never the workflow — so to_workflow_id equals from_workflow_id.
@@ -6141,6 +6955,10 @@ func (r *Repository) UpdateTaskStateIfCurrentIn(
 		return currentState, false, err
 	}
 
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return "", false, err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`
 		UPDATE tasks SET state = ?, updated_at = ?
 		WHERE id = ? AND state = ? AND archived_at IS NULL
@@ -6151,6 +6969,9 @@ func (r *Repository) UpdateTaskStateIfCurrentIn(
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
 		return currentState, false, nil
+	}
+	if err := recordClosure(); err != nil {
+		return "", false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", false, err
@@ -6246,6 +7067,10 @@ func (r *Repository) tryUpdateTaskStateIfNotArchived(
 		return currentState, false, false, err
 	}
 
+	recordClosure, err := r.trackTaskClosureTx(ctx, tx, id)
+	if err != nil {
+		return "", false, false, err
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`
 		UPDATE tasks SET state = ?, updated_at = ?
 		WHERE id = ? AND state = ? AND archived_at IS NULL
@@ -6270,6 +7095,9 @@ func (r *Repository) tryUpdateTaskStateIfNotArchived(
 		// archived_at. Retry with a fresh read rather than reporting a
 		// stale old-state/no-op.
 		return currentState, false, true, nil
+	}
+	if err := recordClosure(); err != nil {
+		return "", false, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", false, false, err

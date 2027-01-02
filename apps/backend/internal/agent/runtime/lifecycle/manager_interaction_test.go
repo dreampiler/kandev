@@ -53,6 +53,7 @@ type restartMockAgentctlServer struct {
 	updateStreamCount  int
 	updateStreams      []*websocket.Conn
 	wsActions          []string
+	resetCWD           string
 	setModelIDs        []string
 	setModeIDs         []string
 	setOptions         []restartConfigOption
@@ -61,19 +62,27 @@ type restartMockAgentctlServer struct {
 	onStop                            func(context.Context)
 	failSessionNew                    bool
 	initializeError                   string
+	initializeStartupEvidence         *agentctltypes.ManagedStartupEvidence
 	sessionNewError                   string
 	configureError                    string
 	startError                        string
 	failSessionReset                  bool
+	sessionLoadError                  string
 	failCacheRepair                   bool
 	failMode                          bool
 	modeResult                        *agentctl.ModeResult
 	failModel                         bool
+	setModelResult                    *streams.ConfigurationResult
+	setModelCatalogLateEvent          *agentctl.AgentEvent
+	setModelCatalogLateEventSent      chan struct{}
+	setModelCatalogLateEventReady     <-chan struct{}
 	failConfigOptionID                string
 	stderrLines                       []string
 	stderrConfigured                  bool
 	modelState                        *streams.SessionModelState
 	newModelState                     *streams.SessionModelState
+	resumeModelState                  *streams.SessionModelState
+	loadModelState                    *streams.SessionModelState
 	suppressSessionResetResponse      bool
 	resetResponseDelay                time.Duration
 	updateStreamClosed                chan struct{}
@@ -85,9 +94,17 @@ type restartMockAgentctlServer struct {
 	newLateEventOnce                  sync.Once
 	processGeneration                 uint64
 	supportsManagedRuntimePreparation bool
+	supportsSessionResume             bool
 	supportsSessionLoad               bool
+	replacementProbeResult            string
+	replacementProbeError             string
+	workflowEndpointConnected         bool
+	sessionNewHandshakes              int
 	preparationDirectives             []agentctltypes.ManagedRuntimePreparationDirective
 	loadedSessionIDs                  []string
+	sessionLoadRequests               []restartSessionLoadRequest
+	sessionNewInvocationIDs           []string
+	timeline                          []string
 	promptCalls                       int
 	onReset                           func()
 	onSessionNew                      func()
@@ -192,7 +209,7 @@ func TestFreshSessionModelCatalogReadyAcceptsConfigOptionsWithoutModels(t *testi
 	}))
 }
 
-func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *restartMockAgentctlServer {
+func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool, association ...http.HandlerFunc) *restartMockAgentctlServer {
 	t.Helper()
 
 	m := &restartMockAgentctlServer{
@@ -206,6 +223,9 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 	}
 
 	mux := http.NewServeMux()
+	if len(association) > 0 {
+		mux.HandleFunc("/api/v1/agent/session", association[0])
+	}
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -219,6 +239,17 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 			capabilities = append(capabilities, agentctltypes.ManagedRuntimePrivatePreparationCapability)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": capabilities})
+	})
+	mux.HandleFunc("/api/v1/agent/stop", func(w http.ResponseWriter, r *http.Request) {
+		m.recordHTTP("agent-stop")
+		if m.onStop != nil {
+			m.onStop(r.Context())
+		}
+		if m.failStop {
+			_, _ = w.Write([]byte(`{"success":false,"error":"stop failed"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true}`))
 	})
 	mux.HandleFunc("/api/v1/stop", func(w http.ResponseWriter, r *http.Request) {
 		m.recordHTTP("stop")
@@ -283,6 +314,7 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 		}
 		m.mu.Lock()
 		m.httpActions = append(m.httpActions, "start")
+		m.timeline = append(m.timeline, "http:start")
 		m.processGeneration++
 		generation := m.processGeneration
 		startError := m.startError
@@ -332,27 +364,46 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 			case "agent.initialize":
 				m.mu.Lock()
 				initializeError := m.initializeError
+				initializeStartupEvidence := m.initializeStartupEvidence
+				supportsSessionResume := m.supportsSessionResume
 				supportsSessionLoad := m.supportsSessionLoad
 				m.mu.Unlock()
 				if initializeError != "" {
-					resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
-						"success": false,
-						"error":   initializeError,
-					})
+					if initializeStartupEvidence != nil {
+						resp, _ = ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, initializeError, map[string]interface{}{
+							"startup_evidence": initializeStartupEvidence,
+						})
+					} else {
+						resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
+							"success": false,
+							"error":   initializeError,
+						})
+					}
 					break
 				}
-				payload := map[string]interface{}{
-					"success": true,
-					"agent_info": map[string]string{
-						"name":    "test-agent",
-						"version": "1.0.0",
-					},
+				agentInfo := map[string]interface{}{
+					"name":    "test-agent",
+					"version": "1.0.0",
+				}
+				if supportsSessionResume {
+					agentInfo["supports_session_resume"] = true
 				}
 				if supportsSessionLoad {
-					payload["supports_session_load"] = true
+					agentInfo["supports_session_load"] = true
+				}
+				payload := map[string]interface{}{
+					"success":    true,
+					"agent_info": agentInfo,
 				}
 				resp, _ = ws.NewResponse(msg.ID, msg.Action, payload)
 			case "agent.session.new":
+				var newRequest struct {
+					WorkflowInvocationID string `json:"workflow_invocation_id"`
+				}
+				_ = json.Unmarshal(msg.Payload, &newRequest)
+				m.mu.Lock()
+				m.sessionNewInvocationIDs = append(m.sessionNewInvocationIDs, newRequest.WorkflowInvocationID)
+				m.mu.Unlock()
 				if m.onSessionNew != nil {
 					m.onSessionNew()
 				}
@@ -374,23 +425,71 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 						"success":    true,
 						"session_id": "new-session-123",
 					}
+					var request restartSessionLoadRequest
+					_ = json.Unmarshal(msg.Payload, &request)
+					if request.RequireWorkflowEndpointConnected {
+						m.mu.Lock()
+						m.sessionNewHandshakes++
+						payload["workflow_endpoint_connected"] = m.workflowEndpointConnected
+						m.mu.Unlock()
+					}
 					if m.newModelState != nil {
 						payload["model_state"] = m.newModelState
 					}
 					resp, _ = ws.NewResponse(msg.ID, msg.Action, payload)
 				}
-			case "agent.session.load":
-				var request struct {
-					SessionID string `json:"session_id"`
+			case "agent.session.resume":
+				payload := map[string]interface{}{
+					"success": true, "attachment_attempt_id": "attempt-resume",
 				}
+				m.mu.Lock()
+				modelState := m.resumeModelState
+				m.mu.Unlock()
+				if modelState != nil {
+					payload["model_state"] = modelState
+				}
+				resp, _ = ws.NewResponse(msg.ID, msg.Action, payload)
+			case "agent.session.load":
+				var request restartSessionLoadRequest
 				_ = json.Unmarshal(msg.Payload, &request)
 				m.mu.Lock()
 				m.loadedSessionIDs = append(m.loadedSessionIDs, request.SessionID)
+				m.sessionLoadRequests = append(m.sessionLoadRequests, request)
+				loadError := m.sessionLoadError
+				workflowEndpointConnected := m.workflowEndpointConnected
+				modelState := m.loadModelState
 				m.mu.Unlock()
-				resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
-					"success":    true,
-					"session_id": request.SessionID,
-				})
+				if loadError != "" {
+					resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
+						"success": false, "error": loadError,
+					})
+					break
+				}
+				payload := map[string]interface{}{
+					"success":               true,
+					"session_id":            request.SessionID,
+					"attachment_attempt_id": "attempt-load",
+				}
+				if request.RequireWorkflowEndpointConnected {
+					payload["workflow_endpoint_connected"] = workflowEndpointConnected
+				}
+				if modelState != nil {
+					payload["model_state"] = modelState
+				}
+				resp, _ = ws.NewResponse(msg.ID, msg.Action, payload)
+			case "agent.replacement.probe":
+				m.mu.Lock()
+				result := m.replacementProbeResult
+				probeError := m.replacementProbeError
+				m.mu.Unlock()
+				if probeError != "" {
+					resp, _ = ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, probeError, nil)
+				} else {
+					if result == "" {
+						result = "settled"
+					}
+					resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{"result": result})
+				}
 			case "agent.session.reset":
 				if m.onReset != nil {
 					m.onReset()
@@ -443,9 +542,16 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 				if m.failModel {
 					resp, _ = ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, "model rejected", nil)
 				} else {
-					resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
-						"success": true,
-					})
+					m.mu.Lock()
+					result := m.setModelResult
+					m.mu.Unlock()
+					if result != nil {
+						resp, _ = ws.NewResponse(msg.ID, msg.Action, *result)
+					} else {
+						resp, _ = ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
+							"success": true,
+						})
+					}
 				}
 			case "agent.session.set_config_option":
 				var payload struct {
@@ -501,6 +607,11 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 					m.newLateEventOnce.Do(func() { close(m.newLateEventSent) })
 				}
 			}
+			if msg.Action == "agent.session.set_config_option" {
+				if err := m.sendSetModelCatalogLateEvent(r.Context(), conn); err != nil {
+					return
+				}
+			}
 		}
 	})
 	mux.HandleFunc("/api/v1/workspace/stream", func(w http.ResponseWriter, r *http.Request) {
@@ -526,17 +637,63 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 	return m
 }
 
+func (m *restartMockAgentctlServer) sendSetModelCatalogLateEvent(ctx context.Context, conn *websocket.Conn) error {
+	m.mu.Lock()
+	event := m.setModelCatalogLateEvent
+	m.setModelCatalogLateEvent = nil
+	sent := m.setModelCatalogLateEventSent
+	ready := m.setModelCatalogLateEventReady
+	m.mu.Unlock()
+	if event == nil {
+		return nil
+	}
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	eventData, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, eventData); err != nil {
+		return err
+	}
+	if sent != nil {
+		close(sent)
+	}
+	return nil
+}
+
+type restartSessionLoadRequest struct {
+	SessionID                        string                    `json:"session_id"`
+	WorkflowInvocationID             string                    `json:"workflow_invocation_id"`
+	RequireWorkflowEndpointConnected bool                      `json:"require_workflow_endpoint_connected"`
+	MCPServers                       []agentctltypes.McpServer `json:"mcp_servers"`
+}
+
 func (m *restartMockAgentctlServer) recordHTTP(action string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.httpActions = append(m.httpActions, action)
+	m.timeline = append(m.timeline, "http:"+action)
 }
 
 func (m *restartMockAgentctlServer) recordWS(message ws.Message) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.wsActions = append(m.wsActions, message.Action)
+	m.timeline = append(m.timeline, "ws:"+message.Action)
 	switch message.Action {
+	case "agent.session.reset":
+		var payload struct {
+			CWD string `json:"cwd"`
+		}
+		if err := json.Unmarshal(message.Payload, &payload); err == nil {
+			m.resetCWD = payload.CWD
+		}
 	case "agent.session.set_model":
 		var payload struct {
 			ModelID string `json:"model_id"`
@@ -571,6 +728,24 @@ func (m *restartMockAgentctlServer) getConfiguredProcess() (string, []string, ma
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.configuredCommand, append([]string(nil), m.configuredArgs...), cloneStringMap(m.configuredEnv)
+}
+
+func (m *restartMockAgentctlServer) getSessionLoadRequests() []restartSessionLoadRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]restartSessionLoadRequest(nil), m.sessionLoadRequests...)
+}
+
+func (m *restartMockAgentctlServer) getSessionNewInvocationIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.sessionNewInvocationIDs...)
+}
+
+func (m *restartMockAgentctlServer) getTimeline() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.timeline...)
 }
 
 func (m *restartMockAgentctlServer) getUpdateStreamCount() int {
@@ -648,7 +823,6 @@ func TestManager_RestartAgentProcess_Success(t *testing.T) {
 		SessionID:       "session-1",
 		AgentProfileID:  "profile-1",
 		ResumeAttemptID: "resume-restart",
-		ACPSessionID:    "old-session",
 		AgentCommand:    "auggie --model test",
 		Status:          v1.AgentStatusRunning,
 		WorkspacePath:   "/workspace",
@@ -658,6 +832,7 @@ func TestManager_RestartAgentProcess_Success(t *testing.T) {
 		agentctl:     client,
 		promptDoneCh: make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	initialStartupGeneration := exec.beginStartupAttemptWithID("resume-restart")
 	exec.messageBuffer.WriteString("old-response")
 	exec.thinkingBuffer.WriteString("old-thinking")
@@ -676,12 +851,44 @@ func TestManager_RestartAgentProcess_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	require.Equal(t, "old-session", exec.ACPSessionID(), "expected original ACP session ID before restart")
+
+	type lookupResult struct {
+		id    string
+		found bool
+	}
+	started := make(chan struct{})
+	lookup := make(chan lookupResult, 1)
+	mock.onSessionNew = func() {
+		go func() {
+			close(started)
+			id, found := mgr.GetACPSessionIDForSession(exec.SessionID)
+			lookup <- lookupResult{id: id, found: found}
+		}()
+		<-started
+	}
+
 	if err := mgr.RestartAgentProcess(ctx, exec.ID); err != nil {
 		t.Fatalf("RestartAgentProcess failed: %v", err)
 	}
 
-	if exec.ACPSessionID != "new-session-123" {
-		t.Fatalf("expected new ACP session ID, got %q", exec.ACPSessionID)
+	select {
+	case got := <-lookup:
+		if got.found && got.id != "new-session-123" {
+			t.Fatalf("concurrent lookup = (%q, %v), want (\"\", false) or (\"new-session-123\", true)", got.id, got.found)
+		}
+		if !got.found && got.id != "" {
+			t.Fatalf("concurrent lookup = (%q, %v), want (\"\", false) or (\"new-session-123\", true)", got.id, got.found)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for concurrent ACP session lookup: %v", ctx.Err())
+	}
+
+	if exec.ACPSessionID() != "new-session-123" {
+		t.Fatalf("expected new ACP session ID, got %q", exec.ACPSessionID())
+	}
+	if fresh, ok := mgr.GetACPSessionIDForSession(exec.SessionID); !ok || fresh != "new-session-123" {
+		t.Fatalf("fresh lookup after restart = (%q, %v), want (\"new-session-123\", true)", fresh, ok)
 	}
 	if exec.currentStartupAttemptID() != "resume-restart" {
 		t.Fatalf("restart changed recovery attempt ID to %q", exec.currentStartupAttemptID())
@@ -748,6 +955,73 @@ func TestManager_RestartAgentProcess_Success(t *testing.T) {
 	}
 }
 
+func TestManager_RestartAgentProcess_UnbindsLiveIDDuringSessionNew(t *testing.T) {
+	mgr := newTestManager(t)
+	mock := newRestartMockAgentctlServer(t, false, false)
+	mock.newModelState = restartDefaultModelState()
+	client := createTestClient(t, mock.server.URL)
+	t.Cleanup(client.Close)
+
+	exec := &AgentExecution{
+		ID:              "exec-restart-gap",
+		TaskID:          "task-1",
+		SessionID:       "session-1",
+		AgentProfileID:  "profile-1",
+		ResumeAttemptID: "resume-restart-gap",
+		AgentCommand:    "auggie --model test",
+		Status:          v1.AgentStatusRunning,
+		WorkspacePath:   "/workspace",
+		agentctl:        client,
+		promptDoneCh:    make(chan PromptCompletionSignal, 1),
+	}
+	exec.setACPSessionID("old-session")
+	if err := mgr.executionStore.Add(exec); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	type lookupResult struct {
+		id    string
+		found bool
+		err   error
+	}
+	observed := make(chan lookupResult, 1)
+	mock.onSessionNew = func() {
+		lookup := make(chan lookupResult, 1)
+		go func() {
+			id, found := mgr.GetACPSessionIDForSession(exec.SessionID)
+			lookup <- lookupResult{id: id, found: found}
+		}()
+		lookupCtx, cancelLookup := context.WithTimeout(ctx, 2*time.Second)
+		defer cancelLookup()
+		select {
+		case got := <-lookup:
+			observed <- got
+		case <-lookupCtx.Done():
+			observed <- lookupResult{err: lookupCtx.Err()}
+		}
+	}
+
+	if err := mgr.RestartAgentProcess(ctx, exec.ID); err != nil {
+		t.Fatalf("RestartAgentProcess failed: %v", err)
+	}
+	select {
+	case got := <-observed:
+		if got.err != nil {
+			t.Fatalf("bounded lookup during session/new failed: %v", got.err)
+		}
+		if got.found || got.id != "" {
+			t.Fatalf("lookup during session/new = (%q, %v), want (\"\", false)", got.id, got.found)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for session/new lookup: %v", ctx.Err())
+	}
+	if got := exec.ACPSessionID(); got != "new-session-123" {
+		t.Fatalf("expected new ACP session ID after restart, got %q", got)
+	}
+}
+
 func TestManager_RestartAgentProcessAppliesCursorAuthPreference(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -781,13 +1055,13 @@ func TestManager_RestartAgentProcessAppliesCursorAuthPreference(t *testing.T) {
 		SessionID:      "session-cursor-restart",
 		AgentProfileID: "cursor-profile",
 		ExecutorType:   "local",
-		ACPSessionID:   "old-session",
 		AgentCommand:   "cursor-acp",
 		Status:         v1.AgentStatusRunning,
 		WorkspacePath:  workspace,
 		agentctl:       client,
 		promptDoneCh:   make(chan PromptCompletionSignal, 1),
 	}
+	execution.setACPSessionID("old-session")
 	require.NoError(t, mgr.executionStore.Add(execution))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -836,7 +1110,6 @@ func TestManager_PromptOnRunningCursorSessionKeepsLoadedAuthLink(t *testing.T) {
 		AgentProfileID:     "cursor-profile",
 		ExecutorType:       "local",
 		RuntimeName:        agentruntime.RuntimeStandalone,
-		ACPSessionID:       "existing-session",
 		AgentCommand:       "cursor-acp",
 		AgentID:            "cursor-acp",
 		Status:             v1.AgentStatusRunning,
@@ -845,6 +1118,7 @@ func TestManager_PromptOnRunningCursorSessionKeepsLoadedAuthLink(t *testing.T) {
 		agentctl:           client,
 		promptDoneCh:       make(chan PromptCompletionSignal, 1),
 	}
+	execution.setACPSessionID("existing-session")
 	require.NoError(t, mgr.executionStore.Add(execution))
 
 	if _, err := mgr.PromptAgent(ctx, execution.ID, "continue current session", nil, true); err != nil {
@@ -923,7 +1197,6 @@ func TestManager_RestartAgentProcess_InvalidReplacementLeavesCurrentProcessUntou
 				TaskID:          "task-1",
 				SessionID:       "session-1",
 				AgentProfileID:  "profile-1",
-				ACPSessionID:    "old-acp-session",
 				AgentCommand:    "auggie --resume old-acp-session",
 				ContinueCommand: "auggie continue old-acp-session",
 				AgentArgs:       []string{"auggie", "--resume", "old-acp-session"},
@@ -933,6 +1206,7 @@ func TestManager_RestartAgentProcess_InvalidReplacementLeavesCurrentProcessUntou
 				agentctl:        client,
 				promptDoneCh:    make(chan PromptCompletionSignal, 1),
 			}
+			execution.setACPSessionID("old-acp-session")
 			require.NoError(t, mgr.executionStore.Add(execution))
 
 			err := mgr.RestartAgentProcess(context.Background(), execution.ID)
@@ -942,7 +1216,7 @@ func TestManager_RestartAgentProcess_InvalidReplacementLeavesCurrentProcessUntou
 			current, found := mgr.executionStore.Get(execution.ID)
 			require.True(t, found)
 			require.Equal(t, v1.AgentStatusRunning, current.Status)
-			require.Equal(t, "old-acp-session", current.ACPSessionID)
+			require.Equal(t, "old-acp-session", current.ACPSessionID())
 			require.Equal(t, "auggie --resume old-acp-session", current.AgentCommand)
 			require.Equal(t, []string{"auggie", "--resume", "old-acp-session"}, current.AgentArgs)
 			require.Equal(t, "existing error", current.ErrorMessage)
@@ -988,7 +1262,6 @@ func TestManager_RestartAgentProcess_InvalidBuiltReplacementLeavesCurrentProcess
 				TaskID:         "task-1",
 				SessionID:      "session-1",
 				AgentProfileID: "profile-1",
-				ACPSessionID:   "old-acp-session",
 				AgentCommand:   "agent --resume old-acp-session",
 				AgentArgs:      []string{"agent", "--resume", "old-acp-session"},
 				Status:         v1.AgentStatusRunning,
@@ -996,6 +1269,7 @@ func TestManager_RestartAgentProcess_InvalidBuiltReplacementLeavesCurrentProcess
 				agentctl:       client,
 				promptDoneCh:   make(chan PromptCompletionSignal, 1),
 			}
+			execution.setACPSessionID("old-acp-session")
 			require.NoError(t, mgr.executionStore.Add(execution))
 
 			err := mgr.RestartAgentProcess(context.Background(), execution.ID)
@@ -1005,7 +1279,7 @@ func TestManager_RestartAgentProcess_InvalidBuiltReplacementLeavesCurrentProcess
 			current, found := mgr.executionStore.Get(execution.ID)
 			require.True(t, found)
 			require.Equal(t, v1.AgentStatusRunning, current.Status)
-			require.Equal(t, "old-acp-session", current.ACPSessionID)
+			require.Equal(t, "old-acp-session", current.ACPSessionID())
 			require.Equal(t, []string{"agent", "--resume", "old-acp-session"}, current.AgentArgs)
 			require.Equal(t, "existing error", current.ErrorMessage)
 		})
@@ -1038,13 +1312,21 @@ func TestPromptAgentWithDispatchCallbackTracksExecutionActivityUntilCompletion(t
 
 	dispatched := make(chan struct{})
 	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	go func() {
 		_, err := mgr.PromptAgentWithDispatchCallback(
-			context.Background(), execution.ID, "hello", nil, false, func() { close(dispatched) },
+			ctx, execution.ID, "hello", nil, false, func() { close(dispatched) },
 		)
 		done <- err
 	}()
-	<-dispatched
+	select {
+	case <-dispatched:
+	case err := <-done:
+		t.Fatalf("prompt returned before dispatch: %v", err)
+	case <-ctx.Done():
+		t.Fatal("prompt dispatch did not complete")
+	}
 
 	maintenance, _, err := coordinator.TryAcquireMaintenance(context.Background(), 0)
 	if maintenance != nil {
@@ -1054,7 +1336,9 @@ func TestPromptAgentWithDispatchCallbackTracksExecutionActivityUntilCompletion(t
 		t.Fatalf("maintenance while callback prompt is running: %v, want activity.ErrBusy", err)
 	}
 
-	execution.promptDoneCh <- PromptCompletionSignal{StopReason: "end_turn"}
+	execution.promptDoneCh <- PromptCompletionSignal{
+		StopReason: "end_turn", PromptGeneration: execution.promptGenerationSnapshot(),
+	}
 	if err := <-done; err != nil {
 		t.Fatalf("PromptAgentWithDispatchCallback: %v", err)
 	}
@@ -1163,13 +1447,13 @@ func TestManager_RestartAgentProcess_ReappliesSessionMode(t *testing.T) {
 		TaskID:         "task-1",
 		SessionID:      "session-1",
 		AgentProfileID: "profile-1",
-		ACPSessionID:   "old-session",
 		AgentCommand:   "auggie --model test",
 		Status:         v1.AgentStatusRunning,
 		WorkspacePath:  "/workspace",
 		agentctl:       client,
 		promptDoneCh:   make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	exec.SetModeState(&CachedModeState{
 		CurrentModeID:  "acceptEdits",
 		AvailableModes: []streams.SessionModeInfo{{ID: "default"}, {ID: "acceptEdits"}},
@@ -1210,7 +1494,6 @@ func TestManager_ResetAgentContext_ReappliesSessionMode(t *testing.T) {
 		TaskID:             "task-1",
 		SessionID:          "session-1",
 		AgentProfileID:     "profile-1",
-		ACPSessionID:       "old-session",
 		AgentCommand:       "auggie --model test",
 		Status:             v1.AgentStatusRunning,
 		WorkspacePath:      "/workspace",
@@ -1218,6 +1501,7 @@ func TestManager_ResetAgentContext_ReappliesSessionMode(t *testing.T) {
 		agentctl:           client,
 		promptDoneCh:       make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	exec.SetModeState(&CachedModeState{
 		CurrentModeID:  "acceptEdits",
 		AvailableModes: []streams.SessionModeInfo{{ID: "default"}, {ID: "acceptEdits"}},
@@ -1229,7 +1513,7 @@ func TestManager_ResetAgentContext_ReappliesSessionMode(t *testing.T) {
 
 	require.NoError(t, mgr.ResetAgentContext(ctx, exec.ID))
 
-	require.Equal(t, "reset-session-456", exec.ACPSessionID,
+	require.Equal(t, "reset-session-456", exec.ACPSessionID(),
 		"fast-path reset should create a new ACP session, not restart the process")
 	require.Contains(t, mock.getWSActions(), "agent.session.set_mode",
 		"fast-path reset must re-apply the previously-active session mode")
@@ -1259,7 +1543,6 @@ func TestManager_ResetAgentContext_ClearsIdleDispatchGate(t *testing.T) {
 		TaskID:             "task-1",
 		SessionID:          "session-1",
 		AgentProfileID:     "profile-1",
-		ACPSessionID:       "old-session",
 		AgentCommand:       "auggie --model test",
 		Status:             v1.AgentStatusRunning,
 		WorkspacePath:      "/workspace",
@@ -1267,6 +1550,7 @@ func TestManager_ResetAgentContext_ClearsIdleDispatchGate(t *testing.T) {
 		agentctl:           client,
 		promptDoneCh:       make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	exec.dispatchedPromptPending.Store(true)
 	exec.promptDoneCh <- PromptCompletionSignal{StopReason: "end_turn"}
 	require.NoError(t, mgr.executionStore.Add(exec))
@@ -1310,7 +1594,6 @@ func TestManager_ResetAgentContext_FailsWhenSessionModelCannotBeRestored(t *test
 		TaskID:             "task-1",
 		SessionID:          "session-1",
 		AgentProfileID:     "profile-1",
-		ACPSessionID:       "old-session",
 		AgentCommand:       "auggie --model test",
 		Status:             v1.AgentStatusRunning,
 		WorkspacePath:      "/workspace",
@@ -1318,6 +1601,7 @@ func TestManager_ResetAgentContext_FailsWhenSessionModelCannotBeRestored(t *test
 		agentctl:           client,
 		promptDoneCh:       make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	// The cache may lag a just-persisted workflow/user model change. The
 	// persisted runtime model is the authoritative pre-reset selection.
 	exec.SetModelState(&CachedModelState{CurrentModelID: "mock-fast"})
@@ -1362,7 +1646,6 @@ func TestManager_ResetAgentContext_UsesSynchronousSessionModelCatalog(t *testing
 		TaskID:             "task-1",
 		SessionID:          "session-1",
 		AgentProfileID:     "profile-1",
-		ACPSessionID:       "old-session",
 		AgentCommand:       "auggie --model test",
 		Status:             v1.AgentStatusRunning,
 		WorkspacePath:      "/workspace",
@@ -1370,6 +1653,7 @@ func TestManager_ResetAgentContext_UsesSynchronousSessionModelCatalog(t *testing
 		agentctl:           client,
 		promptDoneCh:       make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	exec.SetModelState(&CachedModelState{CurrentModelID: "mock-fast"})
 	require.NoError(t, mgr.executionStore.Add(exec))
 
@@ -1402,13 +1686,13 @@ func TestManager_RestartAgentProcess_PrefersPersistedModeOverStaleCache(t *testi
 		TaskID:         "task-1",
 		SessionID:      "session-1",
 		AgentProfileID: "profile-1",
-		ACPSessionID:   "old-session",
 		AgentCommand:   "auggie --model test",
 		Status:         v1.AgentStatusRunning,
 		WorkspacePath:  "/workspace",
 		agentctl:       client,
 		promptDoneCh:   make(chan PromptCompletionSignal, 1),
 	}
+	exec.setACPSessionID("old-session")
 	// Stale in-memory cache: the previous (pre-action) mode.
 	exec.SetModeState(&CachedModeState{CurrentModeID: "default"})
 	require.NoError(t, mgr.executionStore.Add(exec))
@@ -1439,12 +1723,12 @@ func TestManager_SetSessionConfigOptionBySessionID(t *testing.T) {
 		TaskID:             "task-1",
 		SessionID:          "session-1",
 		AgentProfileID:     "profile-1",
-		ACPSessionID:       "acp-session-1",
 		Status:             v1.AgentStatusRunning,
 		WorkspacePath:      "/workspace",
 		agentctl:           client,
 		sessionInitialized: true,
 	}
+	exec.setACPSessionID("acp-session-1")
 	require.NoError(t, mgr.executionStore.Add(exec))
 
 	require.NoError(t, mgr.SetSessionConfigOptionBySessionID(ctx, "session-1", "reasoning_effort", "high"))
@@ -1708,12 +1992,12 @@ func TestIsAgentReadyForPrompt(t *testing.T) {
 
 		store := NewExecutionStore()
 		execution := &AgentExecution{
-			ID:           "exec-acp-ready",
-			SessionID:    "session-acp-ready",
-			ACPSessionID: "acp-session-1",
-			Status:       v1.AgentStatusReady,
-			agentctl:     client,
+			ID:        "exec-acp-ready",
+			SessionID: "session-acp-ready",
+			Status:    v1.AgentStatusReady,
+			agentctl:  client,
 		}
+		execution.setACPSessionID("acp-session-1")
 		err := store.Add(execution)
 		require.NoError(t, err)
 
@@ -1741,13 +2025,13 @@ func TestIsAgentReadyForPrompt(t *testing.T) {
 		require.True(t, mgr.IsAgentReadyForPrompt(ctx, "session-acp-ready"))
 
 		err = store.WithLock("exec-acp-ready", func(exec *AgentExecution) {
-			exec.ACPSessionID = ""
+			exec.setACPSessionID("")
 		})
 		require.NoError(t, err)
 		require.False(t, mgr.IsAgentReadyForPrompt(ctx, "session-acp-ready"))
 
 		err = store.WithLock("exec-acp-ready", func(exec *AgentExecution) {
-			exec.ACPSessionID = "acp-session-1"
+			exec.setACPSessionID("acp-session-1")
 		})
 		require.NoError(t, err)
 
@@ -1804,14 +2088,15 @@ func TestRecoverAgentPromptStream(t *testing.T) {
 		}
 		client := createTestClient(t, "http://127.0.0.1:1")
 		t.Cleanup(client.Close)
-		require.NoError(t, mgr.executionStore.Add(&AgentExecution{
+		execution := &AgentExecution{
 			ID:                 "exec-no-stream-manager",
 			SessionID:          "session-no-stream-manager",
-			ACPSessionID:       "acp-session-1",
 			Status:             v1.AgentStatusFailed,
 			agentctl:           client,
 			sessionInitialized: true,
-		}))
+		}
+		execution.setACPSessionID("acp-session-1")
+		require.NoError(t, mgr.executionStore.Add(execution))
 
 		err := mgr.RecoverAgentPromptStream(context.Background(), "session-no-stream-manager")
 		require.ErrorContains(t, err, "stream manager is not configured")
@@ -1837,12 +2122,12 @@ func TestRecoverAgentPromptStream(t *testing.T) {
 		exec := &AgentExecution{
 			ID:                 "exec-preconnected-recover",
 			SessionID:          "session-preconnected-recover",
-			ACPSessionID:       "acp-session-1",
 			Status:             v1.AgentStatusFailed,
 			agentctl:           client,
 			promptDoneCh:       make(chan PromptCompletionSignal, 1),
 			sessionInitialized: true,
 		}
+		exec.setACPSessionID("acp-session-1")
 		require.NoError(t, mgr.executionStore.Add(exec))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1866,12 +2151,12 @@ func TestRecoverAgentPromptStream(t *testing.T) {
 		exec := &AgentExecution{
 			ID:                 "exec-recover",
 			SessionID:          "session-recover",
-			ACPSessionID:       "acp-session-1",
 			Status:             v1.AgentStatusFailed,
 			agentctl:           client,
 			promptDoneCh:       make(chan PromptCompletionSignal, 1),
 			sessionInitialized: true,
 		}
+		exec.setACPSessionID("acp-session-1")
 		require.NoError(t, mgr.executionStore.Add(exec))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1912,12 +2197,12 @@ func TestRecoverAgentPromptStream(t *testing.T) {
 		exec := &AgentExecution{
 			ID:                 "exec-recover-stopped",
 			SessionID:          "session-recover-stopped",
-			ACPSessionID:       "acp-session-1",
 			Status:             v1.AgentStatusFailed,
 			agentctl:           client,
 			promptDoneCh:       make(chan PromptCompletionSignal, 1),
 			sessionInitialized: true,
 		}
+		exec.setACPSessionID("acp-session-1")
 		require.NoError(t, mgr.executionStore.Add(exec))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -25,11 +25,9 @@ export function workloadStateLabelKey(state: RunState): string {
 
 /**
  * Badge styling for a run state. Only verified-live states use the primary
- * treatment; unknown activity stays visually distinct from running, and a
- * failure is destructive.
+ * treatment; historical outcomes stay neutral.
  */
-export function workloadStateBadgeVariant(state: RunState): "default" | "destructive" | "outline" {
-  if (state === "failed") return "destructive";
+export function workloadStateBadgeVariant(state: RunState): "default" | "outline" {
   if (state === "running" || state === "waiting") return "default";
   return "outline";
 }
@@ -50,6 +48,58 @@ export function workloadKindLabelKey(kind: WorkloadKind): string {
   }
 }
 
+export type WorkloadDisplayLabel =
+  | { kind: "text"; text: string }
+  | { kind: "localized"; key: string; values?: Record<string, string> };
+
+const MAX_TIMED_COMMAND_LABEL_LENGTH = 24;
+
+function timedCommandLabel(
+  executable: string,
+  subcommand: string,
+  trailingCommand: string,
+): string {
+  const tokens = [executable, subcommand, ...trailingCommand.split(/\s+/).filter(Boolean)];
+  if (tokens[1] === "--") {
+    tokens.splice(1);
+  } else if (tokens[1]?.startsWith("-")) {
+    tokens.splice(1, 1);
+  }
+  const label: string[] = [];
+
+  for (const token of tokens) {
+    if (token === "--") break;
+    const next = [...label, token].join(" ");
+    if (label.length > 0 && next.length > MAX_TIMED_COMMAND_LABEL_LENGTH) break;
+    label.push(token);
+  }
+
+  return label.join(" ");
+}
+
+/** Use a short label for simple timeout-wrapped commands and keep the raw
+ *  provider title available to details and copy actions. */
+export function workloadDisplayLabel(title: string, kind: WorkloadKind): WorkloadDisplayLabel {
+  const timedCommand =
+    kind === "shell"
+      ? /^\s*timeout\s+(\d+(?:\.\d+)?)([smhd]?)\s+(\S+)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(title)
+      : null;
+  if (timedCommand) {
+    const [, duration, unit, executable, subcommand, trailingCommand = ""] = timedCommand;
+    return {
+      kind: "localized",
+      key: "task:backgroundTimedShellLabel",
+      values: {
+        command: timedCommandLabel(executable, subcommand, trailingCommand),
+        limit: `${duration}${unit.toLowerCase() || "s"}`,
+      },
+    };
+  }
+
+  if (title.trim()) return { kind: "text", text: title };
+  return { kind: "localized", key: workloadKindLabelKey(kind) };
+}
+
 /**
  * The label to show when no output is displayed. A readable surface with
  * nothing to show (for example after a local clear) uses the live-unavailable
@@ -64,4 +114,19 @@ export function workloadOutputUnavailableKey(workload: WorkloadRunObservation): 
 export function workloadExitStatusKey(workload: WorkloadRunObservation): string | null {
   if (workload.exit_code === undefined || workload.exit_code === null) return null;
   return "task:backgroundExitStatus";
+}
+
+/** Use a failed job's nonzero exit code as its history-row label. */
+export function workloadRowStatusLabelKey(
+  workload: Pick<WorkloadRunObservation, "state" | "exit_code">,
+): string {
+  if (
+    workload.state === "failed" &&
+    workload.exit_code !== undefined &&
+    workload.exit_code !== null &&
+    workload.exit_code !== 0
+  ) {
+    return "task:backgroundExitStatus";
+  }
+  return workloadStateLabelKey(workload.state);
 }

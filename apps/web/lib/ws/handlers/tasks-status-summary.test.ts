@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { registerTasksHandlers } from "./tasks";
+import { summaryRunningFlagChanged } from "./task-status-summary";
 import { makeStore } from "./tasks.test-helpers";
 
 const TASK_ID = "task-1";
@@ -152,6 +153,32 @@ describe("archived status summary cache", () => {
 });
 
 describe("status summary sidebar invalidation", () => {
+  it.each(["off-page", "kanban", "snapshot"])(
+    "refreshes on prompt changes for a parked %s task",
+    (source) => {
+      const task = { id: TASK_ID, parkedOnBackgroundWork: true };
+      const summary = { revision: 1, updated_at: UPDATED_AT, last_activity_at: UPDATED_AT };
+      const store = makeStore({
+        kanban: { tasks: source === "kanban" ? [task] : [] },
+        kanbanMulti: {
+          snapshots: source === "snapshot" ? { [WORKFLOW_ID]: { tasks: [task] } } : {},
+        },
+        sidebarArchivedTasks: {
+          itemsByWorkspaceId: {},
+          revisionByWorkspaceId: { [WORKSPACE_ID]: 4 },
+        },
+        sidebarStatusSummaryByWorkspaceId: { [WORKSPACE_ID]: { [TASK_ID]: summary } },
+      } as never);
+      const handle = registerTasksHandlers(store)[STATUS_SUMMARY_UPDATED]!;
+      handle(summaryMessage({ ...summary, revision: 2, pending_action: "permission" }));
+      expect(store.getState().sidebarArchivedTasks.revisionByWorkspaceId[WORKSPACE_ID]).toBe(5);
+      handle(summaryMessage({ ...summary, revision: 3 }));
+      expect(store.getState().sidebarArchivedTasks.revisionByWorkspaceId[WORKSPACE_ID]).toBe(6);
+    },
+  );
+});
+
+describe("status summary sidebar display-only updates", () => {
   it("patches display-only summaries without refreshing the sidebar query", () => {
     const store = makeStore({
       kanban: {
@@ -194,8 +221,19 @@ describe("status summary sidebar invalidation", () => {
     expect(
       store.getState().sidebarStatusSummaryByWorkspaceId[WORKSPACE_ID]?.[TASK_ID],
     ).toMatchObject({ revision: 2, pending_action: "clarification" });
+    registerTasksHandlers(store)[STATUS_SUMMARY_UPDATED]!(
+      summaryMessage({
+        revision: 3,
+        updated_at: SUMMARY_UPDATED_AT,
+        last_activity_at: UPDATED_AT,
+        foreground_activity: "background",
+      }),
+    );
+    expect(store.getState().sidebarArchivedTasks.revisionByWorkspaceId[WORKSPACE_ID]).toBe(5);
   });
+});
 
+describe("status summary sidebar query ordering", () => {
   it("refreshes ordering/filter data only for a newer query-relevant summary", () => {
     const store = makeStore({
       kanban: {
@@ -327,5 +365,29 @@ describe("task.updated summary preservation", () => {
       revision: 4,
       pending_action: "clarification",
     });
+  });
+});
+
+describe("running count invalidation", () => {
+  const next = (hasRunning: boolean | undefined, revision = 1) =>
+    ({
+      revision,
+      updated_at: UPDATED_AT,
+      has_running_session: hasRunning,
+    }) as Parameters<typeof summaryRunningFlagChanged>[1];
+
+  it("invalidates a first observation with unknown prior evidence", () => {
+    expect(summaryRunningFlagChanged(null, next(false))).toBe(true);
+    expect(summaryRunningFlagChanged(null, next(true))).toBe(true);
+    expect(summaryRunningFlagChanged({ revision: 0, updated_at: UPDATED_AT }, next(true))).toBe(
+      true,
+    );
+  });
+
+  it("invalidates only a changed running flag", () => {
+    expect(summaryRunningFlagChanged(next(false), next(true, 2))).toBe(true);
+    expect(summaryRunningFlagChanged(next(true), next(false, 2))).toBe(true);
+    expect(summaryRunningFlagChanged(next(false), next(false, 2))).toBe(false);
+    expect(summaryRunningFlagChanged(next(true), next(true, 2))).toBe(false);
   });
 });

@@ -101,13 +101,14 @@ func getPRFeedback(ctx context.Context, c Client, owner, repo string, number int
 	checksState := selectedPRChecksState(checks, selection.ActiveWorkflowRuns)
 	hasIssues := hasFailingChecks(checks) || hasChangesRequested(reviews)
 	return &PRFeedback{
-		PR:                pr,
-		Reviews:           reviews,
-		Comments:          comments,
-		Checks:            checks,
-		ChecksState:       &checksState,
-		HasIssues:         hasIssues,
-		WorkflowAttention: workflowObservation.Attention,
+		PR:                  pr,
+		Reviews:             reviews,
+		Comments:            comments,
+		Checks:              checks,
+		ChecksState:         &checksState,
+		HasIssues:           hasIssues,
+		WorkflowAttention:   workflowObservation.Attention,
+		checkFailureRecords: selection.FailureRecords,
 	}, nil
 }
 
@@ -136,7 +137,9 @@ func getPRStatus(ctx context.Context, c Client, owner, repo string, number int) 
 	selection := selectCurrentPRChecks(pr, checks, workflowObservation.Runs)
 	checks = selection.Checks
 	state := selectedPRChecksState(checks, selection.ActiveWorkflowRuns)
-	return newPRStatusWithCheckState(pr, reviews, checks, workflowObservation.Attention, &state), nil
+	return newPRStatusWithCheckState(
+		pr, reviews, checks, workflowObservation.Attention, &state, selection.FailureRecords,
+	), nil
 }
 
 // newPRStatus derives the PRStatus rollup from the three upstream reads every
@@ -145,8 +148,8 @@ func getPRStatus(ctx context.Context, c Client, owner, repo string, number int) 
 // drift — feedback fetches a strict superset (it adds comments), so the same
 // derivation is valid for both.
 //
-// Both Populated flags are set because this path genuinely counted: a zero
-// here is a real "no checks" / "no reviews" answer, not "I didn't look".
+// Both Populated flags are set because this path genuinely counted check runs
+// and submitted reviews. Request presence stays on PR.RequestedReviewCount.
 // UnresolvedReviewThreadsPopulated stays false — neither REST caller fetches
 // review threads, so SyncTaskPR must preserve whatever the GraphQL path stored.
 func newPRStatus(pr *PR, reviews []PRReview, checks []CheckRun) *PRStatus {
@@ -154,11 +157,12 @@ func newPRStatus(pr *PR, reviews []PRReview, checks []CheckRun) *PRStatus {
 }
 
 func newPRStatusWithWorkflow(pr *PR, reviews []PRReview, checks []CheckRun, workflowAttention *WorkflowAttention) *PRStatus {
-	return newPRStatusWithCheckState(pr, reviews, checks, workflowAttention, nil)
+	return newPRStatusWithCheckState(pr, reviews, checks, workflowAttention, nil, 0)
 }
 
 func newPRStatusWithCheckState(
 	pr *PR, reviews []PRReview, checks []CheckRun, workflowAttention *WorkflowAttention, checksState *string,
+	failureRecords int,
 ) *PRStatus {
 	reviewState, pendingReviewCount := deriveReviewSyncState(pr, reviews)
 	total, passing := countCheckResults(checks)
@@ -166,9 +170,23 @@ func newPRStatusWithCheckState(
 	if checksState != nil {
 		derivedChecksState = *checksState
 	}
+	observedNone := total == 0 && derivedChecksState == ""
+	observedAt := pr.ObservedAt
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	checkSummary := summarizeSelectedChecks(pr.HeadSHA, checks)
+	checkSummary.Settlement = summarizeCheckSettlement(pr.HeadSHA, checks, observedAt)
 	return &PRStatus{
-		PR:                                    pr,
-		WorkflowAttention:                     workflowAttention,
+		ObservedAt:         observedAt,
+		ChecksObservedNone: &observedNone,
+		PR:                 pr,
+		WorkflowAttention:  workflowAttention,
+		CheckDisplay: &CheckDisplayObservation{
+			State: derivedChecksState, ObservedAt: observedAt,
+			Source: checkDisplaySourceSelected, FailureRecords: failureRecords,
+			HasActiveChecks: derivedChecksState == checkConclusionFail && selectedChecksHaveActivity(checks),
+		},
 		ReviewState:                           reviewState,
 		ChecksState:                           derivedChecksState,
 		MergeableState:                        pr.MergeableState,
@@ -190,7 +208,7 @@ func newPRStatusWithCheckState(
 		PendingReviewCount: pendingReviewCount,
 		ChecksTotal:        total,
 		ChecksPassing:      passing,
-		CheckSummary:       summarizeSelectedChecks(pr.HeadSHA, checks),
+		CheckSummary:       checkSummary,
 		// REST path actually counted check runs + reviews — distinguish
 		// from the batched-GraphQL path that only carries rollup state.
 		ChecksPopulated:       true,
@@ -285,11 +303,24 @@ func reduceReviewSummary(samples []reviewSample) string {
 // countApprovedReviewers returns the number of distinct authors whose latest
 // review state is APPROVED. REST-path adapter over the shared helper.
 func countApprovedReviewers(reviews []PRReview) int {
+	return countApprovedAuthors(reviewSamplesFromPRReviews(reviews))
+}
+
+func reviewSamplesFromPRReviews(reviews []PRReview) []reviewSample {
 	samples := make([]reviewSample, len(reviews))
-	for i, r := range reviews {
-		samples[i] = reviewSample{author: r.Author, state: r.State, at: r.CreatedAt}
+	for i, review := range reviews {
+		samples[i] = reviewSample{author: review.Author, state: review.State, at: review.CreatedAt}
 	}
-	return countApprovedAuthors(samples)
+	return samples
+}
+
+func deriveReviewSyncStateFromSamples(pr *PR, samples []reviewSample) (string, int) {
+	pendingReviewCount := countPendingRequestedReviewers(pr)
+	reviewState := reduceReviewSummary(samples)
+	if reviewState == "" && pendingReviewCount > 0 {
+		reviewState = computedReviewStatePending
+	}
+	return reviewState, pendingReviewCount
 }
 
 // countCheckResults returns (total, passing) counts using the same logic as
@@ -329,16 +360,17 @@ func convertRawCheckRuns(raw []ghCheckRun) []CheckRun {
 			output = *cr.Output.Summary
 		}
 		checks[i] = CheckRun{
-			ID:           cr.ID,
-			Name:         cr.Name,
-			Source:       checkSourceCheckRun,
-			Status:       cr.Status,
-			Conclusion:   conclusion,
-			HTMLURL:      cr.HTMLURL,
-			Output:       output,
-			StartedAt:    parseTimePtr(cr.StartedAt),
-			CompletedAt:  parseTimePtr(cr.CompletedAt),
-			CheckSuiteID: cr.CheckSuite.ID,
+			deploymentEnv: cr.Deployment.Environment,
+			ID:            cr.ID,
+			Name:          cr.Name,
+			Source:        checkSourceCheckRun,
+			Status:        cr.Status,
+			Conclusion:    conclusion,
+			HTMLURL:       cr.HTMLURL,
+			Output:        output,
+			StartedAt:     parseTimePtr(cr.StartedAt),
+			CompletedAt:   parseTimePtr(cr.CompletedAt),
+			CheckSuiteID:  cr.CheckSuite.ID,
 		}
 		if cr.App != nil {
 			checks[i].AppID = cr.App.ID
@@ -424,16 +456,18 @@ func isGitHubBot(userType string) bool {
 
 // ghStatusContext is the JSON shape from /commits/:ref/status.
 type ghStatusContext struct {
-	Context     string `json:"context"`
-	State       string `json:"state"` // error, failure, pending, success
-	TargetURL   string `json:"target_url"`
-	Description string `json:"description"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	Creator     statusCreator `json:"creator"`
+	ID          int64         `json:"id"`
+	Context     string        `json:"context"`
+	State       string        `json:"state"` // error, failure, pending, success
+	TargetURL   string        `json:"target_url"`
+	Description string        `json:"description"`
+	CreatedAt   string        `json:"created_at"`
+	UpdatedAt   string        `json:"updated_at"`
 }
 
 // convertRawStatusContexts converts commit status contexts into CheckRun rows.
-func convertRawStatusContexts(raw []ghStatusContext) []CheckRun {
+func convertRawStatusContexts(raw []ghStatusContext, commitRef string) []CheckRun {
 	checks := make([]CheckRun, len(raw))
 	for i, st := range raw {
 		status := checkStatusCompleted
@@ -448,6 +482,8 @@ func convertRawStatusContexts(raw []ghStatusContext) []CheckRun {
 			conclusion = ""
 		}
 		checks[i] = CheckRun{
+			ID:         st.ID,
+			CommitRef:  commitRef,
 			Name:       st.Context,
 			Source:     checkSourceStatusContext,
 			Status:     status,

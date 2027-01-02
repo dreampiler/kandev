@@ -1,3 +1,4 @@
+import { switchMobileTaskView } from "../../helpers/mobile-task-views";
 import { attachCommentFile } from "../../helpers/comment-attachment";
 import { assertCommentSurvivesForeground } from "./plan-comment-foreground-helpers";
 // Filename starts with "mobile-" so this runs under the mobile-chrome project.
@@ -158,8 +159,8 @@ test.describe("mobile: task-owned plan comments", () => {
       )
       .toEqual([expect.objectContaining({ id: "legacy-diff", source: "diff" })]);
 
-    const pill = testPage.getByTestId("mobile-sessions-pill");
-    await pill.tap();
+    const contextTrigger = testPage.getByTestId("mobile-task-picker-trigger");
+    await contextTrigger.tap();
     await testPage.getByTestId(`mobile-session-row-${secondary.id}`).tap();
     await expect(session.activeChat().getByText("2 plan comments", { exact: true })).toBeVisible();
     const sendComment = "migrated mobile feedback";
@@ -197,14 +198,14 @@ test.describe("mobile: task-owned plan comments", () => {
         timeout: 15_000,
       })
       .toBe(primary.id);
-    await pill.tap();
+    await contextTrigger.tap();
     await expect(
       testPage.getByTestId(`mobile-session-row-${primary.id}`).locator(".tabler-icon-star"),
     ).toBeVisible({ timeout: 15_000 });
     await testPage.getByTestId(`mobile-session-row-${secondary.id}`).tap();
 
     await session.togglePlanMode();
-    await testPage.getByRole("navigation").getByRole("button", { name: "Plan", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Plan");
     const editor = session.planPanel.locator(".ProseMirror:visible");
     await expect(editor).toBeVisible({ timeout: 10_000 });
     await editor.focus();

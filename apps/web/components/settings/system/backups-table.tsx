@@ -1,9 +1,10 @@
 "use client";
 
+import { SettingsFieldError } from "@/components/settings/settings-error";
 import { useEffect, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { Card, CardContent } from "@kandev/ui/card";
+import { CardContent } from "@kandev/ui/card";
 import { Button } from "@kandev/ui/button";
 import { Badge } from "@kandev/ui/badge";
 import { Spinner } from "@kandev/ui/spinner";
@@ -18,12 +19,12 @@ import { formatBytes } from "@/lib/utils/format-bytes";
 import { JobProgressIndicator } from "./job-progress-indicator";
 import { RestoreDialog } from "./restore-dialog";
 import type { SnapshotInfo, SnapshotKind } from "@/lib/types/system";
+import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/settings-card-header";
-import {
-  SettingsErrorText,
-  SettingsFieldDescription,
-} from "@/components/settings/settings-typography";
+import { SettingsFieldDescription } from "@/components/settings/settings-typography";
 import { settingsActionClassName } from "@/components/settings/settings-control";
+import { SYSTEM_SETTINGS_TARGETS } from "@/lib/settings-discovery/catalog/system";
+import { BACKUP_SQL_COMMAND } from "./system-route-shell";
 
 const BACKUP_CREATE_TIMEOUT_MS = 15_000;
 const BACKUP_CREATE_POLL_MS = 250;
@@ -149,7 +150,7 @@ function BackupRow({
           four headers and five cells: an unlabeled column for assistive
           technology and dead width on a phone. */}
       {isAdmin && (
-        <TableCell>
+        <TableCell className="[@media(pointer:coarse)]:px-0">
           <BackupRowActions row={row} onRestore={onRestore} onDelete={onDelete} />
         </TableCell>
       )}
@@ -275,7 +276,7 @@ function isObsoleteScopeError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
-export function BackupsTable() {
+export function BackupsTable({ backupDirectory }: { backupDirectory?: string } = {}) {
   const { t } = useTranslation();
   const query = useBackups();
   const { backups, loaded, isLoading } = query;
@@ -288,12 +289,24 @@ export function BackupsTable() {
   const items = backups;
 
   return (
-    <Card data-testid="system-backups-card">
+    <SettingsCard
+      data-testid="system-backups-card"
+      discoveryTargetId={SYSTEM_SETTINGS_TARGETS.backups}
+      className="min-w-0"
+    >
       <SettingsCardHeader
         title={
           <span className="flex items-center gap-2">
             <IconArchive className="h-4 w-4" /> {t("system:backupsTitle")}
           </span>
+        }
+        description={
+          backupDirectory
+            ? t("system:backupsPageDescription", {
+                command: BACKUP_SQL_COMMAND,
+                path: backupDirectory,
+              })
+            : undefined
         }
         actions={
           isAdmin && (
@@ -319,7 +332,9 @@ export function BackupsTable() {
             {t("system:backupsAdminOnly")}
           </SettingsFieldDescription>
         )}
-        {error && <SettingsErrorText data-testid="system-backups-error">{error}</SettingsErrorText>}
+        {error && (
+          <SettingsFieldError data-testid="system-backups-error">{error}</SettingsFieldError>
+        )}
         {!loaded && isLoading && (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Spinner className="size-4" /> {t("system:backupsLoading")}
@@ -352,6 +367,6 @@ export function BackupsTable() {
           name={restoreName ?? ""}
         />
       </CardContent>
-    </Card>
+    </SettingsCard>
   );
 }

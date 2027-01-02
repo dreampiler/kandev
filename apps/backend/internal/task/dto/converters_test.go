@@ -62,6 +62,28 @@ func TestFromTaskSerializesWorkspaceFolders(t *testing.T) {
 	}
 }
 
+func TestFromTaskSerializesAgentProjectIdentity(t *testing.T) {
+	got := FromTask(&models.Task{
+		ID:               "task-agent-project",
+		AgentProjectID:   "project-1",
+		AgentProjectTier: "coordinator",
+	})
+	if got.AgentProjectID != "project-1" || got.AgentProjectTier != "coordinator" {
+		t.Fatalf("agent project identity = (%q, %q), want (project-1, coordinator)", got.AgentProjectID, got.AgentProjectTier)
+	}
+	payload, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal task DTO: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		t.Fatalf("decode task DTO: %v", err)
+	}
+	if string(fields["agent_project_id"]) != `"project-1"` || string(fields["agent_project_tier"]) != `"coordinator"` {
+		t.Fatalf("agent project fields = %s, want project-1/coordinator", payload)
+	}
+}
+
 func TestFromTaskProjectsWorkflowAgentOverridesOnlyForStoredWorkflow(t *testing.T) {
 	overrides, err := models.NewWorkflowAgentOverrides("wf-1", []models.WorkflowAgentOverrideBinding{
 		{StepID: "implement", SourceProfileID: "profile-a", ReplacementProfileID: "profile-b"},
@@ -284,6 +306,21 @@ func TestFromTaskSession_CopiesRollupColumns(t *testing.T) {
 	}
 }
 
+func TestFromTaskSession_CopiesCopilotManagedPluginsWarning(t *testing.T) {
+	firstSeen := time.Date(2026, 11, 30, 10, 0, 5, 0, time.UTC)
+	session := &models.TaskSession{
+		ID:                             "session-1",
+		TaskID:                         "task-1",
+		CopilotManagedPluginsWarningAt: &firstSeen,
+	}
+
+	got := FromTaskSession(session)
+	if got.CopilotManagedPluginsWarningAt == nil ||
+		!got.CopilotManagedPluginsWarningAt.Equal(firstSeen) {
+		t.Fatalf("warning timestamp = %v, want %v", got.CopilotManagedPluginsWarningAt, firstSeen)
+	}
+}
+
 // TestFromTaskSessionSummary_ExcludesRollupColumns pins the deliberate scope
 // decision (task-cost-ledger plan #11): the cross-task summary projection is
 // NOT widened by this card, only the full TaskSessionDTO is.
@@ -427,6 +464,31 @@ func TestFromTurnPreservesSubsecondOrderingPrecision(t *testing.T) {
 	}
 	if _, err := time.Parse(time.RFC3339, got.StartedAt); err != nil {
 		t.Fatalf("time.Parse(RFC3339, StartedAt): %v", err)
+	}
+}
+
+func TestFromTurnIncludesConcreteExecutionAttribution(t *testing.T) {
+	got := FromTurn(&models.Turn{
+		ID:                 "turn-route",
+		TaskSessionID:      "session-route",
+		TaskID:             "task-route",
+		ExecutionProfileID: "candidate-profile",
+		RouteGeneration:    4,
+	})
+	if got.ExecutionProfileID != "candidate-profile" || got.RouteGeneration != 4 {
+		t.Fatalf("route attribution = (%q, %d), want (candidate-profile, 4)",
+			got.ExecutionProfileID, got.RouteGeneration)
+	}
+	payload, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(TurnDTO): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(TurnDTO): %v", err)
+	}
+	if decoded["execution_profile_id"] != "candidate-profile" || decoded["route_generation"] != float64(4) {
+		t.Fatalf("serialized route attribution = %#v", decoded)
 	}
 }
 

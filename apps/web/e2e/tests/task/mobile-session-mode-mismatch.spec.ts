@@ -1,6 +1,7 @@
 import { expect, test } from "../../fixtures/test-base";
-import { waitForFiniteAnimations } from "../../helpers/animations";
 import { assertNoDocumentHorizontalOverflow } from "../../helpers/layout-assertions";
+import { waitForFiniteAnimations } from "../../helpers/animations";
+import { expectTouchControl, expectTouchSquareControl } from "../../helpers/control-sizing";
 import { SessionPage } from "../../pages/session-page";
 
 type SessionModeStoreWindow = Window & {
@@ -31,7 +32,6 @@ test.describe("session mode mismatch on mobile", () => {
     });
     const { session_id: sessionId } = await apiClient.seedTaskSession(task.task_id, {
       state: "WAITING_FOR_INPUT",
-      agentProfileId: seedData.agentProfileId,
     });
 
     // This synthetic mismatch has no provider process that can replace its mode snapshot.
@@ -54,23 +54,24 @@ test.describe("session mode mismatch on mobile", () => {
     }, sessionId);
 
     const leftActions = testPage.getByTestId("mobile-chat-toolbar-left-actions");
-    const trigger = leftActions.getByTestId("session-mode-selector");
-    await expect(trigger).toContainText("Default");
+    await expect(leftActions.getByTestId("session-mode-selector")).toHaveCount(0);
+    const trigger = leftActions.getByTestId("phone-composer-more");
     await trigger.tap();
-
-    const picker = testPage.getByRole("dialog");
-    await expect(picker).toBeVisible();
+    const picker = testPage.getByRole("dialog", { name: "More actions" });
+    const mode = picker.getByTestId("session-mode-selector");
+    await expect(mode).toContainText("Default");
     await expect(picker).toContainText("Requested Bypass Permissions, running in Default.");
+    await mode.tap();
+
+    await expect(picker).toBeVisible();
     await expect(picker).toContainText("Bypass Permissions");
     await expect(picker).toContainText("Default");
 
     const close = picker.getByRole("button", { name: "Close" });
     await waitForFiniteAnimations(picker);
-    const closeBounds = await close.boundingBox();
-    expect(closeBounds?.height).toBeGreaterThanOrEqual(44);
-    expect(closeBounds?.width).toBeGreaterThanOrEqual(44);
+    await expectTouchSquareControl(close);
     await prCapture.screenshot("phone-session-mode-close-target", {
-      caption: "Phone permission-mode picker with a 48px close target.",
+      caption: "Phone permission-mode choices in More with a touch-sized close target.",
     });
     await close.tap();
     await expect(picker).not.toBeVisible();
@@ -86,7 +87,8 @@ test.describe("session mode mismatch on mobile", () => {
       });
     });
     await trigger.tap();
-    const scrollArea = picker.getByTestId("session-mode-picker-scroll");
+    await mode.tap();
+    const scrollArea = picker.locator("[data-vaul-no-drag]");
     await expect(scrollArea).toBeVisible();
     await waitForFiniteAnimations(picker);
     const scrollStyle = await scrollArea.evaluate((element) => ({
@@ -97,7 +99,8 @@ test.describe("session mode mismatch on mobile", () => {
     expect(scrollStyle.paddingBottom).toBeGreaterThan(0);
 
     const alternateMode = picker.getByRole("button", { name: "Bypass Permissions" });
-    expect((await alternateMode.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await waitForFiniteAnimations(picker);
+    await expectTouchControl(alternateMode);
     await alternateMode.tap();
     await expect(picker).not.toBeVisible();
     await expect(trigger).toBeFocused();

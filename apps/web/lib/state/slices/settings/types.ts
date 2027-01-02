@@ -1,3 +1,9 @@
+import type {
+  SessionDetailsTrigger,
+  SystemMetricIndicator,
+  SystemMetricLabels,
+} from "@/lib/types/system";
+import type { SessionResourceVisibility } from "@/lib/types/session-resources";
 import type { SidebarWorkspaceStateApi } from "@/lib/types/http-user-settings";
 import type {
   Agent,
@@ -12,13 +18,14 @@ import type {
   SavedLayout,
   SidebarTaskColorAutomation,
   ToolStatus,
+  MarkdownPreviewWidth,
   LspStatusLocation,
   LastSeenDisplay,
   MessageTimeDisplay,
   MCPTaskAgentProfileDefault,
   StartupPage,
 } from "@/lib/types/http";
-import type { SidebarLayoutApi } from "@/lib/types/http-user-settings";
+import type { OfficeTaskFiltersApi, SidebarLayoutApi } from "@/lib/types/http-user-settings";
 import type { SidebarView, SidebarViewDraft } from "@/lib/state/slices/ui/sidebar-view-types";
 import type { ThreadView, ThreadViewDraft } from "@/lib/state/slices/ui/thread-view-types";
 import type { SidebarTaskPrefsState } from "@/lib/state/slices/ui/types";
@@ -36,16 +43,25 @@ import type {
   AgentProfileRecentUseRecord,
   AgentProfileRecentUseState,
 } from "@/lib/agent-profile-recent-use";
+import type {
+  RepositoryRecentUseRecord,
+  RepositoryRecentUseState,
+} from "@/lib/repository-recent-use";
 import type { AgentProfileRecentUseContext } from "@/lib/types/http-agent-profile-recent-use";
 import type { TaskColor } from "@/lib/task-colors";
 import type { SSHReachabilityRecord } from "@/lib/types/http-ssh";
 import type { AgentUpdateJob } from "@/lib/api";
 import type { RuntimeUpdateBatchState } from "@/lib/agents/runtime-update-batch";
+import type { TaskCreateLastUsedSourceApi } from "@/lib/types/http-user-settings";
 
 export type {
   AgentProfileRecentUseRecord,
   AgentProfileRecentUseState,
 } from "@/lib/agent-profile-recent-use";
+export type {
+  RepositoryRecentUseRecord,
+  RepositoryRecentUseState,
+} from "@/lib/repository-recent-use";
 
 export type ExecutorsState = {
   items: Executor[];
@@ -83,6 +99,13 @@ export type AgentProfileOption = {
   agent_id: string;
   agent_name: string;
   kind?: AgentProfileKind;
+  auth_env?: {
+    key: string;
+    secret_id?: string;
+    has_literal?: boolean;
+    workspace_provided?: boolean;
+  }[];
+  candidate_profile_ids?: string[];
   cli_passthrough: boolean;
   /** Whether the profile's agent supports sessionless inference. */
   inference_capable?: boolean;
@@ -292,13 +315,36 @@ export function refreshSettingsAgentsCapabilities(
   return changed ? next : settingsAgents;
 }
 
+/** Selection needs binding identity and presence, never literal environment values. */
+export function profileAuthEvidence(
+  profile: Pick<AgentProfile, "envVars" | "dynamic">,
+): Pick<AgentProfileOption, "auth_env" | "candidate_profile_ids"> {
+  const auth_env = profile.envVars
+    ?.map(({ key, value, secret_id, workspace_secret_slot_id, workspace_provided }) => ({
+      key,
+      secret_id: secret_id?.trim() || undefined,
+      has_literal: Boolean(value?.trim()) || undefined,
+      workspace_provided: Boolean(workspace_secret_slot_id || workspace_provided) || undefined,
+    }))
+    .filter((entry) => entry.secret_id || entry.has_literal || entry.workspace_provided);
+  return {
+    auth_env: auth_env?.length ? auth_env : undefined,
+    candidate_profile_ids: profile.dynamic?.candidates
+      .filter((route) => route.enabled)
+      .map((route) => route.executionProfileId),
+  };
+}
+
 /** Single source of truth for mapping an API Agent+Profile to a store AgentProfileOption. */
 export function toAgentProfileOption(
   agent: Pick<
     Agent,
     "id" | "name" | "capability_status" | "capability_error" | "inference_capable"
   >,
-  profile: Pick<AgentProfile, "id" | "agentDisplayName" | "name" | "workspaceId"> & {
+  profile: Pick<
+    AgentProfile,
+    "id" | "agentDisplayName" | "name" | "workspaceId" | "envVars" | "dynamic"
+  > & {
     updatedAt?: string;
     createdAt?: string;
     kind?: AgentProfileKind;
@@ -316,6 +362,7 @@ export function toAgentProfileOption(
     agent_id: agent.id,
     agent_name: agent.name,
     kind: profile.kind,
+    ...profileAuthEvidence(profile),
     cli_passthrough: profile.cliPassthrough ?? false,
     inference_capable: agent.inference_capable,
     model: profile.model ?? undefined,
@@ -390,10 +437,15 @@ export type SecretsState = {
 };
 
 export type SpritesState = {
+  secretId: string | null;
   status: SpritesStatus | null;
   instances: SpritesInstance[];
   loaded: boolean;
   loading: boolean;
+  /** Stays set during a retry, until a load succeeds or the token changes. */
+  loadFailed: boolean;
+  /** Changes with the selected token, so an answer for an earlier selection is ignored. */
+  generation: number;
 };
 
 export type NotificationProvidersState = {
@@ -421,12 +473,18 @@ export type SleepInhibitionStoreState = {
   error: boolean;
 };
 
+export type RepositoryPickerSort = "recent" | "frequent" | "alphabetical";
+
 export type UserSettingsState = {
   revision: number | null;
   workspaceId: string | null;
   kanbanViewMode: string | null;
   startupPage: StartupPage;
   workflowId: string | null;
+  /** Persisted workflow selection; empty means all workflows. */
+  workflowFilterIds: string[];
+  /** Workspace the persisted selections belong to, as stored by the server. */
+  selectionWorkspaceId: string | null;
   repositoryIds: string[];
   tasksListSort: TasksListSortPreference;
   tasksListGroup: TasksListGroupPreference;
@@ -438,10 +496,13 @@ export type UserSettingsState = {
   escapeCancelsAgent: boolean;
   chatSubmitKey: "enter" | "cmd_enter";
   reviewAutoMarkOnScroll: boolean;
+  changesPanelShowIgnored: boolean;
+  filesPanelShowIgnored: boolean;
   confirmTaskArchive: boolean;
   preventAutoStartAgentOnOpen: boolean;
   unreadDivider: boolean;
   unreadTaskDot: boolean;
+  showMediumPriorityIcon: boolean;
   unreadTaskDotHideDelaySeconds: number;
   agentGeneratedTaskTitles: boolean;
   /** Show next-prompt suggestions in the chat composer. */
@@ -462,11 +523,13 @@ export type UserSettingsState = {
   lspAutoInstallLanguages: string[];
   lspServerConfigs: Record<string, Record<string, unknown>>;
   markdownPreviewByDefault: boolean;
+  markdownPreviewWidth: MarkdownPreviewWidth;
   lspStatusLocation: LspStatusLocation;
   savedLayouts: SavedLayout[];
   sidebarViews: SidebarView[];
   sidebarViewsByWorkspace: Record<string, SidebarWorkspaceStateApi>;
   sidebarLayoutsByWorkspace: Record<string, SidebarLayoutApi>;
+  officeTaskFiltersByWorkspace: Record<string, OfficeTaskFiltersApi>;
   sidebarActiveViewId: string | null;
   sidebarDraft: SidebarViewDraft | null;
   threadViews: ThreadView[];
@@ -476,6 +539,7 @@ export type UserSettingsState = {
   sidebarTaskColorAutomation: SidebarTaskColorAutomation;
   sidebarTaskColors: Record<string, TaskColor | null>;
   taskCreateLastUsed: TaskCreateLastUsedState;
+  quickChatLastUsedByWorkspace: Record<string, QuickChatLastUsedState>;
   jiraSavedViews: unknown;
   jiraTaskPresets: unknown;
   githubSavedPresets: unknown;
@@ -490,7 +554,24 @@ export type UserSettingsState = {
   changesPanelLayout: "flat" | "tree";
   lastSeenDisplay: LastSeenDisplay;
   messageTimeDisplay: MessageTimeDisplay;
-  systemMetricsDisplay: { showInTopbar: boolean; simplified: boolean };
+  systemMetricsDisplay: {
+    showInTopbar: boolean;
+    simplified: boolean;
+    /** Composer session meters. Missing means "active". */
+    sessionVisibility?: SessionResourceVisibility;
+    /** Missing means the default labels. */
+    labels?: SystemMetricLabels;
+    /** Missing resolves from simplified (icons for legacy Compact). */
+    indicator?: SystemMetricIndicator;
+    /** Missing resolves from simplified (off for legacy Compact). */
+    rings?: boolean;
+    /** Show percentages beside rings. Missing means true. */
+    values?: boolean;
+    /** Missing means click. */
+    sessionDetailsTrigger?: SessionDetailsTrigger;
+    /** Missing means true. */
+    collectAllSessions?: boolean;
+  };
   appStatusBarEnabled: boolean;
   sidebarFastActionsEnabled: boolean;
   sidebarNewTaskStyle: "simple" | "compact";
@@ -502,6 +583,7 @@ export type UserSettingsState = {
   hiddenWorkflowStepIds: Record<string, string[]>;
   workflowIdsWithAutoHideEmptySteps: string[];
   kanbanSort: KanbanSort;
+  repositoryPickerSort: RepositoryPickerSort;
   kanbanPriorityFilterTokens: TaskPriority[];
   loaded: boolean;
 };
@@ -517,7 +599,15 @@ export type TaskCreateLastUsedState = {
   agentProfileId: string | null;
   executorProfileId: string | null;
   workflowIdsByWorkspace: Record<string, string>;
+  workspaceSourcesByWorkspace?: Record<string, TaskCreateLastUsedSourceApi[]>;
   synced?: boolean;
+};
+
+export type QuickChatLastUsedState = {
+  agentProfileId: string | null;
+  executorId: string | null;
+  executorProfileId: string | null;
+  workspaceSources: TaskCreateLastUsedSourceApi[];
 };
 
 export type SettingsSliceState = {
@@ -543,6 +633,7 @@ export type SettingsSliceState = {
   sleepInhibition: SleepInhibitionStoreState;
   userSettings: UserSettingsState;
   agentProfileRecentUse: AgentProfileRecentUseState;
+  repositoryRecentUse: RepositoryRecentUseState;
   sshReachability: SSHReachabilityStoreState;
 };
 
@@ -594,7 +685,20 @@ export type SettingsSliceActions = {
   setSpritesStatus: (status: SpritesStatus) => void;
   setSpritesInstances: (instances: SpritesInstance[]) => void;
   setSpritesLoading: (loading: boolean) => void;
-  removeSpritesInstance: (name: string) => void;
+  setSpritesSecretId: (secretId: string | null) => void;
+  /**
+   * Starts at most one load and returns its generation, or null. After a failure only a
+   * retry starts another.
+   */
+  beginSpritesLoad: (secretId: string, retry?: boolean) => number | null;
+  setSpritesSnapshot: (
+    generation: number,
+    status: SpritesStatus,
+    instances: SpritesInstance[],
+  ) => void;
+  /** Keeps `status` when it is known, so a failed list does not hide the token state. */
+  setSpritesLoadFailed: (generation: number, status: SpritesStatus | null) => void;
+  removeSpritesInstance: (name: string, secretId?: string) => void;
   setNotificationProviders: (state: NotificationProvidersUpdate) => void;
   setAppriseAvailable: (available: boolean) => void;
   setNotificationProvidersLoading: (loading: boolean) => void;
@@ -608,6 +712,8 @@ export type SettingsSliceActions = {
     context: AgentProfileRecentUseContext,
     record: AgentProfileRecentUseRecord,
   ) => void;
+  setRepositoryRecentUse: (state: RepositoryRecentUseState) => void;
+  applyRepositoryRecentUse: (workspaceId: string, record: RepositoryRecentUseRecord) => void;
   bumpAgentProfilesVersion: () => void;
   /**
    * Applies a reachability record (a fetch response or a pushed

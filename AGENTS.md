@@ -42,7 +42,7 @@ Only required product localization and product data can use another language.
 
 ### Commit Conventions (enforced by CI)
 
-Commits to `main` **must** follow [Conventional Commits](https://www.conventionalcommits.org/) (`type: description`). PRs are squash-merged - the PR title becomes the commit, validated by CI. Changelog is auto-generated from these via git-cliff (`cliff.toml`). See `.agents/skills/commit/SKILL.md` for allowed types and examples.
+Commits to `main` **must** follow [Conventional Commits](https://www.conventionalcommits.org/) (`type: description`). PRs are squash-merged - the PR title becomes the commit, validated by CI. Stable indexes all merged PRs by title. Evaluate every task for a user-facing highlight and follow the [PR skill](.agents/skills/pr/references/release-highlights.md) once the PR number exists. Reserve highlights for significant changes and always include breaking changes. See `.agents/skills/commit/SKILL.md` for allowed types and examples.
 
 The commitlint hook caps the header at **100 characters** (`type(scope): description`). The pre-commit prettier hook reformats staged TS/TSX files, and the `gofmt (backend)` hook can reformat staged Go files; if either hook changes files, the commit fails. Re-stage the reformatted files and create a new commit (don't `--amend`). Before committing, use `git diff --cached --name-only | grep '\.go$' | xargs gofmt -l`; run `gofmt -w` and re-add any files it reports.
 
@@ -62,6 +62,11 @@ When you hit a limit: extract a helper function, custom hook, or sub-component. 
 Production comments state the invariant, not the argument for it: no `AC-NN` reference, no "Review round N", no "BLOCKING FINDING", no narration of a bug's history. That context belongs in the spec, the plan, or the PR body — a comment that has to argue the code is correct usually means the code is not constrained enough to be obviously correct.
 
 ### Testing
+
+Follow [focused verification](VERIFICATION.md) in every workflow. Start with
+the smallest regression and changed-file checks. Batch expensive verification
+on stable inputs before publication. Leave routine Go lint and broad suites
+to confirmed CI coverage. Reuse unaffected evidence during integrated QA.
 
 Cover new or changed behavior with tests. Reuse or extend existing cases first.
 Add a case only for a distinct behavior or failure mode that existing tests miss.
@@ -107,6 +112,14 @@ When a Kandev system message names an MCP tool that is not visible, use runtime 
 
 ### Single-Session Model Workflow
 
+Keep exploratory discussion open until the user requests planning or action.
+At each feature assignment, including resumed sessions, first read
+[feature-workflow](.agents/skills/feature-workflow/SKILL.md), the assigned
+phase reference and its required skills. Do this before editing files or
+running review checks. Read the contents directly. Before a feature handoff
+or completion signal, run the assigned phase's repository check and resolve
+any gaps. Preserve the current step's ownership and authority.
+
 The user-started primary session owns durable artifacts, integration judgment,
 and user communication. Platform-provided investigation and explorer agents
 remain available. Launch planned native implementation subagents only after the
@@ -128,15 +141,13 @@ relevant skills, especially `planner-orchestration`.
 
 Workflow-generated phase text such as `[IMPROVE PHASE]`, "implement the
 requested change", TDD checklists, verification commands, or commit steps does
-not opt a feature or behavior-changing fix out of spec-driven development. If
-the request neither references an existing reviewed package nor explicitly asks
-to implement a package created during a prior design turn, run
-`spec-driven-development` through the plan/work-order checkpoint and stop before
-production or permanent test changes. End that turn at the design-package
-handoff; do not ask for approval or a model switch. A generic implementation
-envelope is not an explicit opt-out; the user must either explicitly ask to
-implement the created package in a later turn or explicitly say to skip
-planning.
+not opt a feature or behavior-changing fix out of spec-driven development.
+Use the prompt-precedence gate in
+`.agents/skills/spec-driven-development/SKILL.md` to determine whether the
+current request authorizes implementation. If that gate fails, run the skill
+through the plan/work-order checkpoint and stop before production or permanent
+test changes. End that turn at the design-package handoff; do not ask for
+approval or a model switch.
 
 ### Kandev Task Creation
 
@@ -167,7 +178,7 @@ the latest direct user instruction remains authoritative.
 
 ### Third-party integrations
 
-Jira and Linear are the model (per-workspace credentials, 90s auth-health poller via `internal/integrations/healthpoll`, settings page with status banner). New integrations should **reuse the shared shapes** rather than copying either. Full layout, file conventions, and Jira-vs-Linear divergence notes in `apps/backend/internal/integrations/AGENTS.md` and the `/add-integration` skill — load either when scaffolding a new integration.
+Use `/add-integration` when scaffolding a third-party integration. Reuse the shared credential storage, auth-health poller, and frontend components. Read the [scoped integration guidance](apps/backend/internal/integrations/AGENTS.md) for workspace authorization and provider-specific requirements.
 
 ### Kandev plugins
 

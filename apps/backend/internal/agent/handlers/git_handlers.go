@@ -16,6 +16,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/task/models"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 	ws "github.com/kandev/kandev/pkg/websocket"
 )
 
@@ -27,6 +28,10 @@ import (
 // under git-pool contention, short enough that a wedged execution can't
 // pin the singleflight slot indefinitely.
 const singleflightComputeTimeout = 60 * time.Second
+
+// historyResolveTimeout ends the execution lookup of a Git history read before
+// the web client gives up on the request after 30 seconds.
+const historyResolveTimeout = 20 * time.Second
 
 // PRCreatedCallback is called after a PR is successfully created. `repo` is
 // the multi-repo subpath (e.g. "kandev"); empty for single-repo workspaces.
@@ -49,6 +54,14 @@ type ExecutionLookup interface {
 	// GetOrEnsureExecution returns an existing execution or creates one on-demand.
 	// Use this for workspace-oriented operations that should survive backend restarts.
 	GetOrEnsureExecution(ctx context.Context, sessionID string) (*lifecycle.AgentExecution, error)
+}
+
+func resolveReadOnlyWorkspaceExecution(
+	ctx context.Context,
+	lookup ExecutionLookup,
+	sessionID string,
+) (*lifecycle.AgentExecution, error) {
+	return lifecycle.ResolveWorkspaceExecutionForRead(ctx, lookup, sessionID)
 }
 
 // SessionReader is a minimal interface for reading session metadata.
@@ -790,9 +803,16 @@ func (h *GitHandlers) wsCommitDiff(ctx context.Context, msg *ws.Message) (*ws.Me
 		return nil, fmt.Errorf("commit_sha is required")
 	}
 
-	client, releaseClient, err := h.getAgentCtlClient(ctx, req.SessionID)
+	client, releaseClient, err := h.getReadOnlyAgentCtlClient(ctx, req.SessionID)
 	defer releaseClient()
 	if err != nil {
+		if errors.Is(err, lifecycle.ErrSessionTerminal) {
+			return ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
+				"success": false,
+				"ready":   false,
+				"reason":  sessionTerminalReason,
+			})
+		}
 		if isSessionNotReadyError(err) {
 			return ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
 				"success":        false,
@@ -821,12 +841,95 @@ func isSessionNotReadyError(err error) bool {
 		strings.Contains(msg, "agent client not available for session")
 }
 
+func (h *GitHandlers) resolveGitHistoryExecution(
+	ctx context.Context,
+	sessionID string,
+) (*lifecycle.AgentExecution, error) {
+	if h.lifecycleMgr == nil {
+		return nil, fmt.Errorf("no agent running for session %s", sessionID)
+	}
+	// The lookup joins a running launch, which lasts as long as the environment
+	// preparation. Giving up does not cancel that launch.
+	readCtx, cancel := context.WithTimeout(ctx, historyResolveTimeout)
+	defer cancel()
+	historyCtx := lifecycle.WithAuthorizedWorkspaceHistoryRead(readCtx)
+	execution, handled, err := lifecycle.ResolveExistingReadOnlyWorkspaceExecution(
+		historyCtx, h.lifecycleMgr, sessionID,
+	)
+	if err == nil && !handled {
+		execution, err = h.lifecycleMgr.GetOrEnsureExecution(readCtx, sessionID)
+	}
+	// A deadline that readCtx did not reach comes from a dependency.
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		h.logger.Debug("workspace still preparing at the git read limit", zap.String("session_id", sessionID))
+		return nil, lifecycle.ErrSessionWorkspaceNotReady
+	}
+	return execution, err
+}
+
+func gitHistoryNotReadyPayload(diff, terminal bool) map[string]any {
+	if diff {
+		payload := map[string]any{"cumulative_diff": nil, "ready": false}
+		if terminal {
+			payload["reason"] = sessionTerminalReason
+		}
+		return payload
+	}
+	payload := map[string]any{"commits": []any{}, "ready": false}
+	if terminal {
+		payload["reason"] = sessionTerminalReason
+	}
+	return payload
+}
+
+func gitHistoryExecutionErrorResponse(
+	msg *ws.Message,
+	diff bool,
+	err error,
+) (*ws.Message, error, bool) {
+	if err == nil {
+		return nil, nil, false
+	}
+	if errors.Is(err, models.ErrTaskSessionNotFound) {
+		response, responseErr := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, "not found", nil)
+		return response, responseErr, true
+	}
+	if errors.Is(err, lifecycle.ErrSessionTerminal) {
+		response, responseErr := ws.NewResponse(msg.ID, msg.Action, gitHistoryNotReadyPayload(diff, true))
+		return response, responseErr, true
+	}
+	if errors.Is(err, lifecycle.ErrSessionWorkspaceNotReady) || isSessionNotReadyError(err) || taskservice.IsForbidden(err) {
+		response, responseErr := ws.NewResponse(msg.ID, msg.Action, gitHistoryNotReadyPayload(diff, false))
+		return response, responseErr, true
+	}
+	return nil, err, true
+}
+
+func gitHistoryNotReadyResponse(msg *ws.Message, diff bool) (*ws.Message, error) {
+	return ws.NewResponse(msg.ID, msg.Action, gitHistoryNotReadyPayload(diff, false))
+}
+
 // getAgentCtlClient gets the agentctl client for a session.
 // Uses GetOrEnsureExecution so git operations survive backend restarts —
 // they're workspace-oriented and don't require a running agent process.
 func (h *GitHandlers) getAgentCtlClient(ctx context.Context, sessionID string) (*client.Client, func(), error) {
 	noRelease := func() {}
 	execution, err := h.lifecycleMgr.GetOrEnsureExecution(ctx, sessionID)
+	if err != nil {
+		return nil, noRelease, fmt.Errorf("no agent running for session %s: %w", sessionID, err)
+	}
+
+	c, releaseClient := execution.AcquireAgentCtlClient()
+	if c == nil {
+		return nil, releaseClient, fmt.Errorf("agent client not available for session %s", sessionID)
+	}
+
+	return c, releaseClient, nil
+}
+
+func (h *GitHandlers) getReadOnlyAgentCtlClient(ctx context.Context, sessionID string) (*client.Client, func(), error) {
+	noRelease := func() {}
+	execution, err := resolveReadOnlyWorkspaceExecution(ctx, h.lifecycleMgr, sessionID)
 	if err != nil {
 		return nil, noRelease, fmt.Errorf("no agent running for session %s: %w", sessionID, err)
 	}
@@ -868,6 +971,13 @@ func (h *GitHandlers) wsGitCommits(ctx context.Context, msg *ws.Message) (*ws.Me
 	if req.SessionID == "" {
 		return nil, fmt.Errorf("session_id is required")
 	}
+	execution, err := h.resolveGitHistoryExecution(ctx, req.SessionID)
+	if response, responseErr, handled := gitHistoryExecutionErrorResponse(msg, false, err); handled {
+		return response, responseErr
+	}
+	if execution == nil {
+		return gitHistoryNotReadyResponse(msg, false)
+	}
 	key := req.SessionID + ":" + strconv.Itoa(req.Limit)
 	ch := h.commitsGroup.DoChan(key, func() (interface{}, error) {
 		detached, cancel := context.WithTimeout(context.Background(), singleflightComputeTimeout)
@@ -898,7 +1008,11 @@ const sessionTerminalReason = "session_terminal"
 // the same `{commits:[], ready:false}` envelope as before, just packaged
 // as a value so all waiters can share it.
 func (h *GitHandlers) computeGitCommits(ctx context.Context, req *GitCommitsRequest) (interface{}, error) {
-	execution, err := h.lifecycleMgr.GetOrEnsureExecution(ctx, req.SessionID)
+	ctx = lifecycle.WithAuthorizedWorkspaceHistoryRead(ctx)
+	execution, handled, err := lifecycle.ResolveExistingReadOnlyWorkspaceExecution(ctx, h.lifecycleMgr, req.SessionID)
+	if !handled && err == nil {
+		return gitHistoryNotReadyPayload(false, false), nil
+	}
 	if err != nil {
 		// Terminal sessions will never recover an execution — return a
 		// distinct reason so clients stop retrying instead of polling forever.
@@ -962,6 +1076,13 @@ func (h *GitHandlers) wsCumulativeDiff(ctx context.Context, msg *ws.Message) (*w
 	if req.SessionID == "" {
 		return nil, fmt.Errorf("session_id is required")
 	}
+	execution, err := h.resolveGitHistoryExecution(ctx, req.SessionID)
+	if response, responseErr, handled := gitHistoryExecutionErrorResponse(msg, true, err); handled {
+		return response, responseErr
+	}
+	if execution == nil {
+		return gitHistoryNotReadyResponse(msg, true)
+	}
 	ch := h.diffGroup.DoChan(req.SessionID, func() (interface{}, error) {
 		detached, cancel := context.WithTimeout(context.Background(), singleflightComputeTimeout)
 		defer cancel()
@@ -985,7 +1106,11 @@ func (h *GitHandlers) wsCumulativeDiff(ctx context.Context, msg *ws.Message) (*w
 // Returns a JSON-ready payload — not-ready / no-base-commit cases keep
 // the same response envelope shape as before.
 func (h *GitHandlers) computeCumulativeDiff(ctx context.Context, req *CumulativeDiffRequest) (interface{}, error) {
-	execution, err := h.lifecycleMgr.GetOrEnsureExecution(ctx, req.SessionID)
+	ctx = lifecycle.WithAuthorizedWorkspaceHistoryRead(ctx)
+	execution, handled, err := lifecycle.ResolveExistingReadOnlyWorkspaceExecution(ctx, h.lifecycleMgr, req.SessionID)
+	if !handled && err == nil {
+		return gitHistoryNotReadyPayload(true, false), nil
+	}
 	if err != nil {
 		// Distinct terminal reason: clients must not treat this as an
 		// authoritative empty diff (that would clear a previously cached

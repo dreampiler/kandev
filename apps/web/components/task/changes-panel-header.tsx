@@ -1,6 +1,15 @@
 "use client";
 
+import type { ReactNode } from "react";
+import { IconSearch } from "@tabler/icons-react";
+import { useTranslation } from "react-i18next";
+import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { PanelHeaderBarSplit } from "./panel-primitives";
+import { PanelSearchHeader } from "./panel-search-header";
+import { PanelToolbarIconButton } from "./panel-toolbar-icon-button";
+import { PanelSettingsMenu } from "./panel-settings-menu";
+import type { ChangesViewSettings } from "./use-changes-ignored";
+import type { ChangesFileFilter } from "./changes-panel-file-filter";
 import type { GitCredentialDisplay } from "./changes-git-credential-display";
 import type { RemoteContributionRelation } from "@/hooks/domains/session/remote-contribution-relation";
 import type { ContributionHistoryExplanationTarget } from "@/hooks/domains/session/use-contribution-history-explanation";
@@ -13,7 +22,7 @@ import { buildBranchRows, type PerRepoStatus } from "./changes-panel-branch-rows
 import {
   BranchHoverCard,
   ChangesPanelHeaderLeft,
-  ChangesPanelHeaderOverflowActions,
+  ChangesPanelHeaderMenuActions,
   PullDropdown,
 } from "./changes-panel-header-actions";
 import type { RenameBranchResult } from "./changes-panel-header-actions";
@@ -32,6 +41,10 @@ function buildHeaderBranchRows(props: ChangesPanelHeaderProps) {
   );
 }
 
+const VIEW_SETTINGS_TEST_ID = "changes-view-settings";
+/** Below this width the full set of 44px phone targets does not fit on one row. */
+const PHONE_OVERFLOW_WIDTH = 370;
+
 type ChangesPanelHeaderProps = {
   refreshStatus: ChangesPanelRefreshStatus;
   hasPriorData: boolean;
@@ -39,6 +52,7 @@ type ChangesPanelHeaderProps = {
   hasChanges: boolean;
   hasCommits: boolean;
   hasPRFiles?: boolean;
+  hasPRCommits?: boolean;
   displayBranch: string | null;
   baseBranchDisplay: string;
   /** Per-repo merge target, keyed by repository_name. Undefined entries fall
@@ -73,15 +87,29 @@ type ChangesPanelHeaderProps = {
   resolutionTarget?: RemoteContributionResolutionTarget | null;
   remoteContributionUrl?: string;
   remoteContributionNumber?: number;
+  fileFilter?: ChangesFileFilter;
+  viewSettings: ChangesViewSettings;
 };
+
+function isSearchAvailable(
+  showSearch: boolean,
+  fileFilter: ChangesFileFilter | undefined,
+): boolean {
+  return Boolean(fileFilter) && (showSearch || Boolean(fileFilter?.hasOpened));
+}
 
 function ChangesPanelHeaderRight({
   props,
   branchRows,
+  showSearch,
+  children,
 }: {
+  children?: ReactNode;
   props: ChangesPanelHeaderProps;
   branchRows: ReturnType<typeof buildHeaderBranchRows>;
+  showSearch: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     displayBranch,
     baseBranchDisplay,
@@ -142,24 +170,53 @@ function ChangesPanelHeaderRight({
         onRepoMerge={onRepoMerge}
         repoDisplayName={repoDisplayName}
       />
+      {props.fileFilter && isSearchAvailable(showSearch, props.fileFilter) ? (
+        <PanelToolbarIconButton
+          ref={props.fileFilter.searchButtonRef}
+          onClick={props.fileFilter.open}
+          label={t("task:searchFiles")}
+          icon={<IconSearch className="h-3.5 w-3.5" />}
+        />
+      ) : null}
+      {children}
     </>
   );
 }
 
 export function ChangesPanelHeader(props: ChangesPanelHeaderProps) {
+  const { t } = useTranslation();
+  const { isMobile } = useResponsiveBreakpoint();
   const {
     hasChanges,
     hasCommits,
     hasPRFiles,
+    hasPRCommits,
     onOpenDiffAll,
     onOpenReview,
     onRequestWalkthrough,
     requestWalkthroughDisabled,
+    fileFilter,
   } = props;
+  if (fileFilter?.active) {
+    return (
+      <PanelSearchHeader
+        query={fileFilter.query}
+        searchInputRef={fileFilter.searchInputRef}
+        onQueryChange={fileFilter.onQueryChange}
+        onClose={fileFilter.close}
+        placeholder={t("task:searchFiles2")}
+        closeLabel={t("task:closeSearch")}
+      />
+    );
+  }
   const branchRows = buildHeaderBranchRows(props);
-  const showDiffReview = hasChanges || hasCommits || !!hasPRFiles;
+  const showDiffReview = hasChanges || hasCommits || !!hasPRFiles || !!hasPRCommits;
+  // Listed ignored files are searchable even when there is nothing to review.
+  const showSearch = showDiffReview || props.viewSettings.showIgnored;
   return (
     <PanelHeaderBarSplit
+      className="max-md:px-2"
+      data-testid="changes-panel-toolbar"
       leftClassName="shrink-0"
       left={
         <ChangesPanelHeaderLeft
@@ -174,18 +231,30 @@ export function ChangesPanelHeader(props: ChangesPanelHeaderProps) {
           requestWalkthroughDisabled={requestWalkthroughDisabled}
         />
       }
-      right={<ChangesPanelHeaderRight props={props} branchRows={branchRows} />}
-      overflow={
-        showDiffReview ? (
-          <ChangesPanelHeaderOverflowActions
-            onOpenDiffAll={onOpenDiffAll}
-            onRequestWalkthrough={onRequestWalkthrough}
-            requestWalkthroughDisabled={requestWalkthroughDisabled}
-          />
-        ) : null
+      right={
+        <ChangesPanelHeaderRight props={props} branchRows={branchRows} showSearch={showSearch}>
+          <PanelSettingsMenu testId={VIEW_SETTINGS_TEST_ID} {...props.viewSettings} />
+        </ChangesPanelHeaderRight>
       }
-      overflowAt={350}
-      hideRightWhenOverflow={false}
+      rightWhenOverflow={
+        <ChangesPanelHeaderRight props={props} branchRows={branchRows} showSearch={showSearch} />
+      }
+      overflow={
+        <PanelSettingsMenu
+          testId={VIEW_SETTINGS_TEST_ID}
+          {...props.viewSettings}
+          actions={
+            showDiffReview ? (
+              <ChangesPanelHeaderMenuActions
+                onOpenDiffAll={onOpenDiffAll}
+                onRequestWalkthrough={onRequestWalkthrough}
+                requestWalkthroughDisabled={requestWalkthroughDisabled}
+              />
+            ) : undefined
+          }
+        />
+      }
+      overflowAt={isMobile ? PHONE_OVERFLOW_WIDTH : 350}
     />
   );
 }

@@ -1,8 +1,9 @@
 ---
-status: draft
+status: current
 system: agents
 created: 2026-11-12
 requirements:
+  - REQ-AGENTS-SESSION-AUTHENTICATION-002
   - REQ-AGENTS-SESSION-AUTHENTICATION-001
   - REQ-AGENTS-AGENT-RESUME-RUNTIME-RECOVERY-006
   - REQ-AGENTS-AGENT-RESUME-RUNTIME-RECOVERY-007
@@ -30,6 +31,7 @@ The [implementation package](../../../plans/cursor-startup-authentication-recove
 | REQ-AGENTS-SESSION-AUTHENTICATION-001 | .1, .5 | Protocol evidence; lifecycle propagation; safety |
 | REQ-AGENTS-SESSION-AUTHENTICATION-001 | .2, .3 | Recovery projection; durable reads; login guidance |
 | REQ-AGENTS-SESSION-AUTHENTICATION-001 | .4, .6 | Retry and identity; desktop and phone |
+| REQ-AGENTS-SESSION-AUTHENTICATION-001 | .4, .7 | Environment naming and launch reservations |
 | REQ-AGENTS-AGENT-RESUME-RUNTIME-RECOVERY-006 | .5, .8, .13, .17, .24-.26, .34 | Durable reads; shared card; safety |
 | REQ-AGENTS-AGENT-RESUME-RUNTIME-RECOVERY-007 | .1, .2, .5 | Retry and identity; ordering |
 
@@ -66,6 +68,15 @@ The client validates this optional projection only for its matching session-oper
 It constructs a typed error that preserves the existing diagnostic through `Unwrap` for backend consumers.
 Unknown, malformed, oversized, or unsupported fields cannot create authentication evidence.
 Older peers without the projection retain existing compatibility behavior; no parser of arbitrary nested error prose is added.
+
+For a Copilot process that received a backend-managed App grant, an ACP
+authentication rejection retires the process instead of retaining it. The
+process environment holds a frozen access token, so the existing
+retain-runtime disposition cannot recover it. Orchestration settles the failed
+prompt once and stops only that execution generation. An explicit Resume then
+resolves the current committed grant, starts a replacement process in the same
+workspace and state layout, and loads the recorded native session ID. Other
+providers keep their existing disposition.
 
 ## Lifecycle propagation
 
@@ -156,10 +167,35 @@ An authentication-rejected first start can leave the task session in `WAITING_FO
 That state is eligible for initial-submission replay only when the durable cause is typed `authentication_required` for `start` and the session has no native conversation identity.
 Generic waiting sessions and sessions with provider identity retain their existing replay eligibility rules.
 
+## Environment naming and launch reservations
+
+The recovery card replaces "the execution host" with the session's environment label.
+Build the label from the session's `executor_name` and a new `executor_profile_name` session projection field, using `formatEnvironmentLabel` from the [Quick Chat environment design](../../tasks/system-design/quick-chat-setup-environment.md#environment-label).
+Thread it from `SessionRecoveryCard` through `RecoveryAuthenticationGuidance`, `ActionMessageDetails`, `AuthMethodsPanel`, and `GenericAuthPanel`, so every `authenticationRequiredOnExecutionHost` call site uses it.
+Use the `task:authenticationRequiredForProvider` and `task:authenticationRequiredOnExecutionHost` variants with an `{{environment}}` argument, and keep the existing strings when no name resolves.
+Names are display labels only.
+
+A task-level dispatch commit in `ceilingEntryDispatchCommits` (`commitCeilingEntryDispatch`) must be released on every startup outcome.
+On the resume path, `session_launch.go` installs `BeforeInitialPromptDispatch` and the executor registers `OnInitialPromptDispatched` / `OnInitialPromptFailed`.
+`task_operations.go` then sets `releaseDispatchOnReturn = false` after readiness, so release depends on one of those callbacks running.
+`startAgentProcess` already calls the failure callback when it returns an error.
+The regression reproduced the leak on the `fresh_start` recovery path. The
+executor reports the rejected bootstrap through `handleAgentStartFailed`
+before the initial-prompt callbacks run, so callback cleanup never releases
+the task's committed dispatch. A later `RecoverSessionWithOptions` then fails
+in `workflowRouteMutationAllowed` with `ErrCeilingEntryDispatchCommitted`
+until the backend restarts.
+
+`handleAgentStartFailed` now releases the commit carried by that attempt's
+context on terminal startup failure. The release is one-shot and removes the
+map entry only when it still points at the same commit, so stale cleanup cannot
+release a successor. `TestFreshStartAfterAuthBootstrapFailureReleasesDispatchCommit`
+proves that an explicit retry succeeds, and the concurrent-dispatch tests keep
+the live reservation fence in place.
+
 ## Desktop and phone
 
-The closest shipped exemplar is the inline `SessionRecoveryCard` with `RecoveryActions`.
-Desktop keeps a wrapping row of eligible controls; phone keeps full-width stacked controls in the Chat composer region.
+The inline `SessionRecoveryCard` arranges its controls as a [recovery notice](recovery-notices.md) on desktop and phone.
 Authentication guidance stays in that card, before technical details, without a new overlay or route.
 The card retains its bounded `50dvh` scroll owner, safe-area wrapper, and separate transcript scroll region.
 Use shared control sizing: 28 pixels for ordinary desktop controls and at least 44 pixels for phone/coarse-pointer controls.
@@ -191,3 +227,29 @@ Existing decisions remain authoritative:
 - [Active recovery ownership](../../../decisions/2026-09-20-active-session-recovery-owner.md)
 
 The existing boundaries and this scoped design preserve the rationale; no separate architectural decision is required.
+
+## ACP status notifications
+
+Session connections and capability probes accept the advisory agent-to-client
+`auth/status_update` notification. Only an operation's actual authentication
+rejection establishes a recovery cause. The v1 connection uses the SDK's
+exact notification allowlist, which leaves request dispatch and authentication
+error responses intact.
+
+The pinned v2 dispatcher does not consult the v1 allowlist. The bounded
+`updateOrderingReader` consumes the exact JSON-RPC 2.0 advisory notification
+before SDK dispatch, without recording its contents or advancing session
+update counters. Forward requests, responses, invalid frames and other
+methods unchanged. Preserve read errors and the ordering barrier for requests.
+
+The reader also consumes `quota/status_update` under the same conditions. The
+v2 dispatcher has no handler for it, and strict logging would report each one
+as an unnamed error. The v1 dispatcher already ignores it without a handler.
+
+## Keep auth status advisory
+
+Delivered for REQ-AGENTS-SESSION-AUTHENTICATION-002. See the [delivery plan](../../../plans/acp-schema-upgrade/plan.md).
+
+Keep the original notification-only scope in Kandev. No polling, account cache or recovery consumer is needed. The SDK offers opt-in status calls and callbacks for external clients. For each pin dispatch a known notification with no handler as success before payload decoding. Preserve request direction checks. In v1 known methods bypass the vendor allowlist, so implement this rule in generated dispatch. Test the task client and both shared utility connection sites. In v2 keep the reader filter until equivalent SDK handling is proven in the same adoption change. Retain the early advisory guard if still needed.
+
+For subscribers replace the full connection snapshot on every delivery, tolerate absent or malformed account arrays and skip bad items individually. Do not log raw parameters on validation failures. Repeated advisories cannot trigger login, retry or a recovery card.

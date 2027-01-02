@@ -130,13 +130,6 @@ func (m *Manager) ProbeProfileCapabilities(
 	}
 	revision := profileContextRevision(m.profileKey, req.Context, agentType, string(cfg.Protocol), command.Args(), cfg.OperatorDefined, agents.StripEnvFor(ia), runtimeGeneration, contextGeneration)
 	key := profileCapabilityKey(m.profileKey, revision)
-	if !req.Refresh {
-		if cached, ok, current := m.getProfileCapabilityIfCurrent(agentType, baseRevision, runtimeGeneration, contextGeneration, key); !current {
-			return ProfileCapabilityResult{}, errProfileContextChanged
-		} else if ok {
-			return cached, nil
-		}
-	}
 	flightKey := key
 	value, err, _ := m.profileGroup.Do(flightKey, func() (interface{}, error) {
 		if !req.Refresh {
@@ -153,7 +146,18 @@ func (m *Manager) ProbeProfileCapabilities(
 			probeCtx, agentType, req.Context.Scope, baseRevision, runtimeGeneration, contextGeneration,
 		)
 		defer finishFlight()
-		return m.probeProfileCapabilitiesFlight(flightCtx, inst, ia, cfg, command, localEnv, req, key, baseRevision, revision, runtimeGeneration, contextGeneration)
+		reuseContext := req.Context
+		reuseContext.Scope = req.Context.ReuseScope
+		reuseKey := "recent-baseline:" + profileContextRevision(m.profileKey, reuseContext, agentType, string(cfg.Protocol), command.Args(), cfg.OperatorDefined, agents.StripEnvFor(ia), runtimeGeneration, 0)
+		if req.Context.ReuseScope == "" {
+			reuseKey = ""
+		}
+		return m.withRecentBaseline(reuseKey, agentType, req.Refresh, func(result ProfileCapabilityResult) (ProfileCapabilityResult, error) {
+			result.ContextRevision = revision
+			return result, nil
+		}, func() (ProfileCapabilityResult, error) {
+			return m.probeProfileCapabilitiesFlight(flightCtx, inst, ia, cfg, command, localEnv, req, key, baseRevision, revision, runtimeGeneration, contextGeneration)
+		})
 	})
 	if err != nil {
 		return ProfileCapabilityResult{}, err
@@ -194,6 +198,9 @@ func (m *Manager) probeProfileCapabilitiesFlight(
 	probeReq := buildProbeRequest(inst, ia, req.Refresh, command)
 	probeReq.ProfileContext = true
 	probeReq.InferenceConfig.Env = mergeInferenceEnv(cloneStringMap(req.Context.Env), localEnv)
+	probeReq.CopilotAppToken = takeCopilotProbeToken(
+		probeReq.InferenceConfig.Env, req.Context.CredentialIdentity != "",
+	)
 	probeReq.InstallContext = managedRuntimeProbeInstallContext(
 		probeReq.InferenceConfig,
 		managedruntime.RepairOwnerScopeProfile(req.Context.Scope),
@@ -202,7 +209,7 @@ func (m *Manager) probeProfileCapabilitiesFlight(
 	if pluginFlags != nil {
 		cliFlags = pluginFlags
 	}
-	probeReq.InferenceConfig.CLIFlags = append([]string(nil), cliFlags...)
+	probeReq.InferenceConfig.CLIFlags = agents.ChatCLIFlagsFor(ia, cliFlags)
 	probeReq.InferenceConfig.LaunchWrapper = launchwrapper.Profile(req.Context.CommandPrefix)
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -240,6 +247,12 @@ func (m *Manager) probeProfileCapabilitiesFlight(
 		caps.Error = profileProbeError(resp)
 	}
 	result := ProfileCapabilityResult{Capabilities: caps, ContextRevision: revision}
+	if inst.agentType == agents.CopilotACPAgentID && resp.Success && !cfg.OperatorDefined {
+		result.CopilotFusionTiers = m.profileFusionTiers(ctx, req.Context, inst.workDir, command.Args(), caps.Models)
+	}
+	if inst.agentType == agents.OpenCodeACPAgentID && resp.Success {
+		result.OverriddenEnvKey = m.openCodeSavedLoginOverride(ctx, command.Args(), req.Context, localEnv, inst.workDir)
+	}
 	if !m.setProfileCapabilityIfCurrent(inst.agentType, req.Context.Scope, baseRevision, runtimeGeneration, contextGeneration, key, result) {
 		return ProfileCapabilityResult{}, errProfileContextChanged
 	}
@@ -376,6 +389,9 @@ func (m *Manager) resolveProfileModelConfigFlight(
 	probeReq.Mode = req.Mode
 	probeReq.ConfigOptions = cloneStringMap(req.ConfigOptions)
 	probeReq.InferenceConfig.Env = mergeInferenceEnv(cloneStringMap(req.ProfileContext.Env), localEnv)
+	probeReq.CopilotAppToken = takeCopilotProbeToken(
+		probeReq.InferenceConfig.Env, req.ProfileContext.CredentialIdentity != "",
+	)
 	probeReq.InstallContext = managedRuntimeProbeInstallContext(
 		probeReq.InferenceConfig,
 		managedruntime.RepairOwnerScopeProfile(req.ProfileContext.Scope),
@@ -384,7 +400,7 @@ func (m *Manager) resolveProfileModelConfigFlight(
 	if pluginFlags != nil {
 		cliFlags = pluginFlags
 	}
-	probeReq.InferenceConfig.CLIFlags = append([]string(nil), cliFlags...)
+	probeReq.InferenceConfig.CLIFlags = agents.ChatCLIFlagsFor(ia, cliFlags)
 	probeReq.InferenceConfig.LaunchWrapper = launchwrapper.Profile(req.ProfileContext.CommandPrefix)
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -566,8 +582,38 @@ func (m *Manager) setProfileCapabilityIfCurrent(agentType, scope, baseRevision s
 	if !m.profileDiscoveryFlightIsCurrentLocked(agentType, scope, baseRevision, runtimeGeneration, contextGeneration) {
 		return false
 	}
-	m.profileCache.setCapability(key, agentType, result, time.Now())
+	now := time.Now()
+	m.profileCache.setCapability(key, agentType, result, now)
+	m.seedProfileResolutionLocked(agentType, result, now)
 	return true
+}
+
+// seedProfileResolutionLocked seeds the default model's option snapshot from a
+// successful baseline capability probe. The caller holds modelGenerationMu and
+// profileFlightMu, so the entry shares the capability's currency checks.
+func (m *Manager) seedProfileResolutionLocked(agentType string, result ProfileCapabilityResult, now time.Time) {
+	caps := result.Capabilities
+	if caps.Status != StatusOK || caps.CurrentModelID == "" || result.ContextRevision == "" {
+		return
+	}
+	resolution := ModelConfigResolution{
+		AgentType:       agentType,
+		Model:           caps.CurrentModelID,
+		Status:          StatusOK,
+		ConfigOptions:   caps.ConfigOptions,
+		ContextRevision: result.ContextRevision,
+	}
+	request := ModelConfigResolutionRequest{Model: caps.CurrentModelID}
+	m.profileCache.setResolution(
+		profileModelConfigKey(m.profileKey, result.ContextRevision, request), agentType, resolution, now,
+	)
+	if caps.CurrentModeID == "" {
+		return
+	}
+	request.Mode = caps.CurrentModeID
+	m.profileCache.setResolution(
+		profileModelConfigKey(m.profileKey, result.ContextRevision, request), agentType, resolution, now,
+	)
 }
 
 func (m *Manager) setProfileResolutionIfCurrent(agentType, scope, baseRevision string, runtimeGeneration, contextGeneration uint64, key string, resolution ModelConfigResolution) bool {
@@ -617,4 +663,21 @@ func profileProbeError(resp *agentctlutil.ProbeResponse) string {
 	default:
 		return "profile discovery failed"
 	}
+}
+
+func (m *Manager) withRecentBaseline(key, agentType string, refresh bool, reuse func(ProfileCapabilityResult) (ProfileCapabilityResult, error), probe func() (ProfileCapabilityResult, error)) (ProfileCapabilityResult, error) {
+	if key == "" {
+		return probe()
+	}
+	generation := m.profileCache.beginRecentBaseline(key, refresh)
+	if !refresh {
+		if cached, ok := m.profileCache.getCapability(key, time.Now()); ok {
+			return reuse(cached)
+		}
+	}
+	result, err := probe()
+	if err == nil {
+		m.profileCache.setRecentBaseline(key, agentType, result, time.Now(), generation)
+	}
+	return result, err
 }

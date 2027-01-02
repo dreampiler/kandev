@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,6 +56,7 @@ func newGitHubCredentialBrokerClient(
 		Owner:             strings.TrimSpace(getenv(githubauth.CredentialOwnerEnv)),
 		Repo:              strings.TrimSuffix(strings.TrimSpace(getenv(githubauth.CredentialRepoEnv)), ".git"),
 		Host:              strings.ToLower(strings.TrimSpace(getenv(githubauth.CredentialHostEnv))),
+		Protocol:          strings.ToLower(strings.TrimSpace(getenv(githubauth.CredentialProtocolEnv))),
 	}
 	endpoint := strings.TrimSpace(getenv(githubauth.CredentialBrokerURLEnv))
 	for name, value := range map[string]string{
@@ -286,9 +288,19 @@ func newGitHubCredentialBrokerClientForInput(
 	if err := json.Unmarshal([]byte(rawScopes), &scopes); err != nil {
 		return nil, fmt.Errorf("GitHub credential scopes are invalid: %w", err)
 	}
+	var account *githubBrokerResolveRequest
 	for _, scope := range scopes {
+		if scope.AccountScope {
+			account = &scope
+			continue
+		}
 		request, err := gitCredentialRequestForInput(input, scope)
 		if err == nil {
+			return newGitHubCredentialBrokerClientForRequest(getenv, httpClient, request)
+		}
+	}
+	if account != nil && !namesAttachedRepository(input, scopes) {
+		if request, err := gitCredentialRequestForInput(input, *account); err == nil {
 			return newGitHubCredentialBrokerClientForRequest(getenv, httpClient, request)
 		}
 	}
@@ -301,11 +313,14 @@ func newGitHubCredentialBrokerClientForRequest(
 	request githubBrokerResolveRequest,
 ) (*githubCredentialBrokerClient, error) {
 	endpoint := strings.TrimSpace(getenv(githubauth.CredentialBrokerURLEnv))
-	for name, value := range map[string]string{
+	required := map[string]string{
 		"broker URL": endpoint, "lease": request.Lease, "task": request.TaskID,
-		"session": request.SessionID, "repository": request.RepositoryID,
-		"owner": request.Owner, "repo": request.Repo, "host": request.Host,
-	} {
+		"session": request.SessionID, "host": request.Host,
+	}
+	if !request.ScratchCLI && !request.AccountScope {
+		required["repository"], required["owner"], required["repo"] = request.RepositoryID, request.Owner, request.Repo
+	}
+	for name, value := range required {
 		if strings.TrimSpace(value) == "" {
 			return nil, fmt.Errorf("GitHub credential %s is not configured", name)
 		}
@@ -344,12 +359,23 @@ func readGitCredentialInput(input io.Reader) (map[string]string, error) {
 // through to the broker. Git uses owner/repo fields on this compatibility
 // endpoint, so Repo retains any provider namespace after the first segment.
 func gitCredentialRequestForInput(input map[string]string, scope githubBrokerResolveRequest) (githubBrokerResolveRequest, error) {
-	protocol := strings.TrimSpace(input["protocol"])
-	if !strings.EqualFold(protocol, "https") {
+	if scope.ScratchCLI {
+		return githubBrokerResolveRequest{}, fmt.Errorf("CLI credentials cannot be used for Git")
+	}
+	if scope.AccountScope {
+		return accountCredentialRequestForInput(input, scope)
+	}
+	protocol := strings.ToLower(strings.TrimSpace(input["protocol"]))
+	scopeProtocol := strings.ToLower(strings.TrimSpace(scope.Protocol))
+	if scopeProtocol == "" {
+		scopeProtocol = "https"
+	}
+	if protocol != scopeProtocol || (protocol != "https" && protocol != "http") {
 		return githubBrokerResolveRequest{}, fmt.Errorf("git credential protocol %q is not supported", protocol)
 	}
-	host := strings.TrimSpace(input["host"])
-	if host == "" || !strings.EqualFold(host, scope.Host) {
+	host := normalizeCredentialHost(input["host"], protocol)
+	scopeHost := normalizeCredentialHost(scope.Host, protocol)
+	if host == "" || !strings.EqualFold(host, scopeHost) {
 		return githubBrokerResolveRequest{}, fmt.Errorf("git credential host does not match credential lease scope")
 	}
 	path, err := url.PathUnescape(strings.TrimSpace(input["path"]))
@@ -379,5 +405,62 @@ func gitCredentialRequestForInput(input map[string]string, scope githubBrokerRes
 		scope.Repo = repo
 	}
 	scope.Path = path
+	scope.Host = scopeHost
+	scope.Protocol = protocol
 	return scope, nil
+}
+
+// accountCredentialRequestForInput admits any repository on the account host.
+// The redemption names no repository, so the request carries none.
+func accountCredentialRequestForInput(input map[string]string, account githubBrokerResolveRequest) (githubBrokerResolveRequest, error) {
+	protocol := strings.ToLower(strings.TrimSpace(input["protocol"]))
+	host := normalizeCredentialHost(input["host"], protocol)
+	owner, repo, _ := strings.Cut(canonicalInputRepository(input), "/")
+	if protocol != "https" || !strings.EqualFold(host, normalizeCredentialHost(account.Host, protocol)) ||
+		owner == "" || repo == "" {
+		return githubBrokerResolveRequest{}, fmt.Errorf("git repository does not match credential lease scope")
+	}
+	account.Protocol = protocol
+	return account, nil
+}
+
+// namesAttachedRepository keeps an attached repository off the account lease
+// even when its own lease rejects the request, for example on a case mismatch.
+func namesAttachedRepository(input map[string]string, scopes []githubBrokerResolveRequest) bool {
+	protocol := strings.ToLower(strings.TrimSpace(input["protocol"]))
+	host := normalizeCredentialHost(input["host"], protocol)
+	requested := canonicalInputRepository(input)
+	for _, scope := range scopes {
+		sameHost := strings.EqualFold(host, normalizeCredentialHost(scope.Host, protocol))
+		if !scope.AccountScope && sameHost && strings.EqualFold(requested, scope.Owner+"/"+scope.Repo) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalInputRepository(input map[string]string) string {
+	path, err := url.PathUnescape(strings.TrimSpace(input["path"]))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Trim(path, "/"), ".git")
+}
+
+// normalizeCredentialHost removes the protocol's default port so Git's
+// explicit :443/:80 credential request matches a canonical lease host. Other
+// ports stay significant, including :80 under HTTPS and :443 under HTTP.
+func normalizeCredentialHost(raw, protocol string) string {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	hostname, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return host
+	}
+	if (protocol == "https" && port == "443") || (protocol == "http" && port == "80") {
+		if strings.Contains(hostname, ":") {
+			return "[" + hostname + "]"
+		}
+		return hostname
+	}
+	return host
 }

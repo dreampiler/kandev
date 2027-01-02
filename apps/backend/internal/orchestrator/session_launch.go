@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
+	runtimekind "github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/automation"
 	"github.com/kandev/kandev/internal/orchestrator/executor"
 	taskdto "github.com/kandev/kandev/internal/task/dto"
@@ -30,6 +31,7 @@ const (
 	recoveryActionFreshStart               = executor.RecoveryActionFreshStart
 	recoveryActionRuntimeRetry             = "runtime_retry"
 	recoveryActionContinueHistory          = "continue_from_history"
+	historyContinuationOutcome             = "context_continued"
 )
 
 // sessionTerminalErrText mirrors lifecycle.ErrSessionTerminal's message. It is
@@ -180,15 +182,17 @@ func (e *sessionRecoveryRequiredError) DispatchDeferred() string {
 }
 
 type continuationCheckpoint struct {
-	store         sessionContinuityStore
-	attemptID     string
-	snapshotID    string
-	submissionID  string
-	sessionID     string
-	incarnationID string
-	expectedGen   int64
-	workspace     string
-	nativeID      string
+	store               historyContinuationStore
+	taskID              string
+	attemptID           string
+	snapshotID          string
+	submissionID        string
+	sessionID           string
+	incarnationID       string
+	expectedGen         int64
+	workspace           string
+	nativeID            string
+	predecessorNativeID string
 	// The candidate execution is deliberately tracked separately from the
 	// committed harness generation. A candidate must be torn down, and the
 	// pre-recovery session state restored, if the generation CAS loses after
@@ -200,6 +204,8 @@ type continuationCheckpoint struct {
 
 // LaunchSessionRequest is the unified request for session.launch.
 type LaunchSessionRequest struct {
+	AdHoc             bool   `json:"ad_hoc,omitempty"`
+	StartupOpenIntent string `json:"startup_open_intent,omitempty"`
 	// reusePreparedPrimary is reserved for the recorded dependency launch consumer.
 	reusePreparedPrimary   bool
 	transientLaunchFailure *transientLaunchFailureIdentity
@@ -207,7 +213,10 @@ type LaunchSessionRequest struct {
 	Intent                 SessionIntent                 `json:"intent,omitempty"`
 	SessionID              string                        `json:"session_id,omitempty"`
 	SessionSettingsPolicy  executor.ResumeSettingsPolicy `json:"-"`
-	AgentProfileID         string                        `json:"agent_profile_id,omitempty"`
+	// journalReplacement is set only by an explicit recovery of a damaged
+	// delivery journal.
+	journalReplacement journalReplacement
+	AgentProfileID     string `json:"agent_profile_id,omitempty"`
 	// Explicit MCP spawn intent also sets ProfileExplicit, even for an empty
 	// profile. Workflow session-target routing is bypassed; normal empty-profile
 	// defaults still apply.
@@ -228,8 +237,12 @@ type LaunchSessionRequest struct {
 	AutoStart         bool   `json:"auto_start,omitempty"`
 	// Origin is server-owned launch provenance. It is excluded from the wire
 	// request so clients cannot request an automatic capacity policy.
-	Origin       string   `json:"-"`
-	MCPServerIDs []string `json:"mcp_server_ids,omitempty"`
+	Origin string `json:"-"`
+	// AgentRequested distinguishes an explicit MCP task-start request from a
+	// workflow-triggered auto-start. Capacity admission remains automatic; the
+	// flag only controls workflow auto-start eligibility during replay.
+	AgentRequested bool     `json:"-"`
+	MCPServerIDs   []string `json:"mcp_server_ids,omitempty"`
 	// NoAgentLaunch marks a prepare request that must NEVER be upgraded into an
 	// agent launch, even for passthrough profiles (whose prepare would normally
 	// be eagerly upgraded so the PTY exists). It backs the session.ensure
@@ -321,6 +334,12 @@ type LaunchSessionRequest struct {
 	// ActivationSource distinguishes passive task opening from an explicit
 	// launch action. An omitted value preserves the existing behavior.
 	ActivationSource LaunchActivationSource `json:"activation_source,omitempty"`
+	// ReturnOnAccept makes IntentStart respond once the session is accepted,
+	// before environment preparation and agent startup. Later failures are
+	// recorded on the session.
+	ReturnOnAccept bool `json:"return_on_accept,omitempty"`
+	// onStartAccepted is called once, immediately before runtime launch.
+	onStartAccepted func(sessionID, agentProfileID string) error
 }
 
 // SpawnOrigin describes the agent session that spawned a new sibling session.
@@ -444,6 +463,22 @@ func IsWorkflowSwitchLaunchSuperseded(err error) bool {
 	return executor.IsSessionStateSwitched(err)
 }
 
+var ErrInvalidAdHocLaunch = errors.New("ad_hoc requires a user start or prepare without session, workflow or recovery options")
+
+var ErrAdHocOfficeSessionUnsupported = errors.New("ad hoc sessions are not supported for Office tasks; start or wake the task through Office")
+
+func (req *LaunchSessionRequest) ValidateAdHoc() error {
+	if !req.AdHoc {
+		return nil
+	}
+	intent := ResolveIntent(req)
+	if (intent != IntentStart && intent != IntentPrepare) || req.SessionID != "" || req.WorkflowStepID != "" ||
+		req.AutoStart || req.RecoveryAction != "" || (req.ActivationSource != "" && req.ActivationSource != LaunchActivationSourceUserAction) {
+		return ErrInvalidAdHocLaunch
+	}
+	return nil
+}
+
 func (s *Service) prepareLaunchRequest(
 	ctx context.Context,
 	req *LaunchSessionRequest,
@@ -453,6 +488,9 @@ func (s *Service) prepareLaunchRequest(
 	}
 	ctx = worktree.WithRecoveryLifecycleContext(ctx, s.recoveryLifecycleContext())
 	req.Prompt = strings.TrimSpace(req.Prompt)
+	if err := req.ValidateAdHoc(); err != nil {
+		return nil, "", err
+	}
 	if err := validateLaunchActivationSource(req.ActivationSource); err != nil {
 		return nil, "", err
 	}
@@ -467,12 +505,21 @@ func (s *Service) prepareLaunchRequest(
 		return nil, "", err
 	}
 	if intent != IntentRestoreWorkspace {
-		if err := s.authorizeTaskPrompt(ctx, req.TaskID); err != nil {
+		if err := s.authorizeTaskPrompt(ctx, req.TaskID, req.SessionID); err != nil {
 			return nil, "", err
 		}
 	}
 	if err := s.authorizeTaskSessionPair(ctx, req.TaskID, req.SessionID); err != nil {
 		return nil, "", err
+	}
+	if req.AdHoc || req.PreserveWorkflowSourceBinding {
+		isOfficeTask, err := s.lookupOfficeTask(ctx, req.TaskID)
+		if err != nil {
+			return nil, "", fmt.Errorf("check Office ownership for ad hoc launch: %w", err)
+		}
+		if isOfficeTask {
+			return nil, "", ErrAdHocOfficeSessionUnsupported
+		}
 	}
 	return ctx, intent, nil
 }
@@ -487,6 +534,30 @@ func (s *Service) LaunchSession(ctx context.Context, req *LaunchSessionRequest) 
 		return nil, err
 	}
 	ctx = preparedCtx
+	if intent == IntentResume && req.ActivationSource == LaunchActivationSourceSessionOpen && req.StartupOpenIntent != "" &&
+		req.RecoveryAction == "" && req.InitialPromptSubmission == nil && req.InitialPromptOverride == nil &&
+		!req.ForceContextContinuation && !req.RequireIdleSuspensionProvenance {
+		request := *req
+		resp, err := s.startRecoveryRound(ctx, req.TaskID, req.SessionID, req.StartupOpenIntent, false, func(runCtx context.Context) (*LaunchSessionResponse, error) {
+			return s.LaunchSession(runCtx, &request)
+		})
+		if err != nil || resp != nil {
+			return resp, err
+		}
+	}
+	if intent == IntentResume && req.RecoveryAction == "" && startupRoundFromContext(ctx) == nil {
+		if round := s.startupRound(req.SessionID); round != nil && round.taskID == req.TaskID {
+			return round.response(), nil
+		}
+	}
+	if req.SessionID != "" {
+		admittedCtx, releaseAdmission, admitErr := s.acquireSessionLaunchAdmission(ctx, req.SessionID)
+		if admitErr != nil {
+			return nil, admitErr
+		}
+		defer releaseAdmission()
+		ctx = admittedCtx
+	}
 	if req.QuickChatInitialStart {
 		releaseLifecycleLock, handleStartFailure, err := s.beginQuickChatStartFailureOwnership(ctx, req)
 		if err != nil {
@@ -525,6 +596,9 @@ func (s *Service) prepareLaunchIntent(
 	if response := s.passiveLaunchResponse(ctx, req, intent); response != nil {
 		return response, nil
 	}
+	if response, err := s.prepareForegroundRecoveryLaunch(ctx, req, intent); response != nil || err != nil {
+		return response, err
+	}
 	if intent != IntentRestoreWorkspace && req.RecoveryAction == "" {
 		if err := s.checkSessionRecoveryBlock(ctx, req.SessionID); err != nil {
 			return nil, err
@@ -541,13 +615,20 @@ func (s *Service) dispatchLaunchIntent(
 	req *LaunchSessionRequest,
 	intent SessionIntent,
 ) (*LaunchSessionResponse, error) {
+	if req.ActivationSource == LaunchActivationSourceSessionOpen || req.ActivationSource == LaunchActivationSourceSessionFocus {
+		ctx = runtimekind.WithPassiveSandboxAccess(ctx)
+	}
 	var response *LaunchSessionResponse
 	var err error
 	switch intent {
 	case IntentPrepare:
 		response, err = s.launchPrepare(ctx, req)
 	case IntentStart:
-		response, err = s.launchStart(ctx, req)
+		if req.ReturnOnAccept {
+			response, err = s.launchStartUntilAccepted(ctx, req)
+		} else {
+			response, err = s.launchStart(ctx, req)
+		}
 	case IntentStartCreated:
 		response, err = s.launchStartCreated(ctx, req)
 	case IntentResume:
@@ -570,7 +651,7 @@ func (s *Service) finishLaunchIntent(
 	err error,
 ) (*LaunchSessionResponse, error) {
 	if err != nil {
-		if req.RecoveryAction == "" {
+		if req.RecoveryAction == "" && startupRoundFromContext(ctx) == nil {
 			if blockErr := s.recordRecoveryBlockForError(ctx, req, err); blockErr != nil {
 				err = errors.Join(err, blockErr)
 			}
@@ -674,6 +755,13 @@ func (s *Service) resolveSessionRecoveryBlock(ctx context.Context, sessionID, ac
 	if !ok {
 		return nil
 	}
+	if action == sessionRecoveryActionContinueFromHistory {
+		blocks, err := s.listHistoryContinuationBlocks(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		return s.resolveHistoryContinuationBlocks(ctx, sessionID, blocks)
+	}
 	incarnationID, generation, err := s.recoverySessionIdentity(ctx, sessionID)
 	if err != nil {
 		return err
@@ -706,6 +794,78 @@ func (s *Service) resolveSessionRecoveryBlock(ctx context.Context, sessionID, ac
 		return fmt.Errorf("resolve session recovery block: block changed or recovery evidence is incomplete")
 	}
 	return s.finishSessionRecovery(ctx, sessionID)
+}
+
+func (s *Service) resolveHistoryContinuationBlocks(
+	ctx context.Context,
+	sessionID string,
+	blocks []*models.SessionRecoveryBlock,
+) error {
+	store, ok := s.repo.(sessionRecoveryBlockStore)
+	if !ok {
+		return fmt.Errorf("resolve session recovery blocks: repository does not support block resolution")
+	}
+	completedAt := time.Now().UTC()
+	resolvedAny := false
+	for _, block := range blocks {
+		if block == nil || !supportsHistoryContinuationReason(block.Reason) {
+			continue
+		}
+		resolved, err := store.ResolveSessionRecoveryBlock(
+			ctx, block.ID, sessionRecoveryActionContinueFromHistory, completedAt,
+		)
+		if err != nil {
+			return fmt.Errorf("resolve session recovery block: %w", err)
+		}
+		if !resolved {
+			return fmt.Errorf("resolve session recovery block: block changed or recovery evidence is incomplete")
+		}
+		resolvedAny = true
+	}
+	if !resolvedAny {
+		return nil
+	}
+	return s.finishSessionRecovery(ctx, sessionID)
+}
+
+func (s *Service) listHistoryContinuationBlocks(
+	ctx context.Context,
+	sessionID string,
+) ([]*models.SessionRecoveryBlock, error) {
+	blockLister, ok := s.repo.(taskrepo.SessionRecoveryBlockListRepository)
+	if !ok {
+		return nil, fmt.Errorf("list session recovery blocks for resolution: repository does not support block listing")
+	}
+	incarnationID, generation, err := s.recoverySessionIdentity(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	blocks, err := blockLister.ListOpenSessionRecoveryBlocks(ctx, sessionID, incarnationID, generation)
+	if err != nil {
+		return nil, fmt.Errorf("load session recovery blocks for resolution: %w", err)
+	}
+	return blocks, nil
+}
+
+func (s *Service) hasUnsupportedOpenSessionRecoveryBlock(ctx context.Context, sessionID string) (bool, error) {
+	blockLister, ok := s.repo.(taskrepo.SessionRecoveryBlockListRepository)
+	if !ok {
+		return true, nil
+	}
+	incarnationID, generation, err := s.recoverySessionIdentity(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	blocks, err := blockLister.ListOpenSessionRecoveryBlocks(ctx, sessionID, incarnationID, generation)
+	if err != nil {
+		return false, fmt.Errorf("load open session recovery blocks before releasing Send Now claims: %w", err)
+	}
+	for _, block := range blocks {
+		if block != nil && !supportsHistoryContinuationReason(block.Reason) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Service) finishSessionRecovery(ctx context.Context, sessionID string) error {
@@ -872,11 +1032,17 @@ func validateFocusActivationIntent(req *LaunchSessionRequest) error {
 func (s *Service) passiveLaunchResponse(
 	ctx context.Context, req *LaunchSessionRequest, intent SessionIntent,
 ) *LaunchSessionResponse {
-	if req == nil || req.ActivationSource != LaunchActivationSourceSessionOpen || s.repo == nil {
+	if req == nil || s.repo == nil {
+		return nil
+	}
+	if req.ActivationSource != LaunchActivationSourceSessionOpen && req.ActivationSource != LaunchActivationSourceSessionFocus {
 		return nil
 	}
 	switch intent {
-	case IntentPrepare, IntentRestoreWorkspace, IntentWorkflowStep:
+	case IntentPrepare, IntentWorkflowStep:
+		return nil
+	}
+	if req.SessionID == "" && intent == IntentRestoreWorkspace {
 		return nil
 	}
 	if req.SessionID == "" {
@@ -897,7 +1063,10 @@ func (s *Service) passiveLaunchResponse(
 		}
 	}
 	allowed, reason := s.autoResumeEligibility(ctx, task, session)
-	if allowed {
+	if req.ActivationSource == LaunchActivationSourceSessionFocus && reason != autoResumeBlockedStoppedSandbox {
+		return nil
+	}
+	if allowed || (intent == IntentRestoreWorkspace && reason != autoResumeBlockedStoppedSandbox) {
 		return nil
 	}
 	disposition := activationDispositionSuppressed
@@ -973,7 +1142,10 @@ func (s *Service) launchPrepare(ctx context.Context, req *LaunchSessionRequest) 
 	ctx = models.WithExplicitManualCreation(ctx, manualTaskID)
 	prepareCtx := withInitialPromptPreview(ctx, req.InitialPromptPreview)
 	prepareCtx = withInitialPromptSubmission(prepareCtx, req.InitialPromptSubmission)
-	if s.shouldUpgradePassthroughPrepare(ctx, req) {
+	if req.AdHoc {
+		prepareCtx = context.WithValue(prepareCtx, adHocPrepareKey{}, true)
+	}
+	if !req.AdHoc && s.shouldUpgradePassthroughPrepare(ctx, req) {
 		return s.launchStart(prepareCtx, req)
 	}
 	sessionID, err := s.PrepareTaskSession(
@@ -1050,11 +1222,15 @@ func (s *Service) launchStart(ctx context.Context, req *LaunchSessionRequest) (*
 		req.ExecutorProfileID, req.Priority, req.Prompt,
 		req.WorkflowStepID, req.PlanMode, autoStart, req.Attachments,
 		startTaskOptions{
+			AdHoc:                         req.AdHoc,
 			ProfileExplicit:               req.ProfileExplicit,
 			SpawnOrigin:                   req.SpawnOrigin,
+			Origin:                        agentLaunchOrigin(req),
+			AgentRequested:                req.AgentRequested,
 			PreserveWorkflowSourceBinding: req.PreserveWorkflowSourceBinding,
 			MCPServerIDs:                  req.MCPServerIDs,
 			reusePreparedPrimary:          req.reusePreparedPrimary,
+			onAccepted:                    req.onStartAccepted,
 		},
 	)
 	if errors.Is(err, ErrCeilingLaunchDeferred) {
@@ -1116,7 +1292,7 @@ func (s *Service) launchStartCreated(ctx context.Context, req *LaunchSessionRequ
 	}
 	autoStart := req.AutoStart || req.ActivationSource == LaunchActivationSourceSessionOpen
 	parkingStamp := s.captureWorkflowParkingStamp(ctx, req.SessionID)
-	options := startCreatedSessionOptions{lifecycleLockHeld: req.QuickChatInitialStart}
+	options := startCreatedSessionOptions{lifecycleLockHeld: req.QuickChatInitialStart, origin: agentLaunchOrigin(req)}
 	if req.Prompt != "" && !req.PromptIsTaskDescription {
 		// The launching caller supplied an explicit instruction, not the
 		// task-description transport used by internals. Select the existing
@@ -1215,11 +1391,19 @@ func (s *Service) launchResume(ctx context.Context, req *LaunchSessionRequest) (
 		StartAgentSynchronously: req.transientLaunchFailure != nil ||
 			(req.DeferRecoveryResolution && (req.ForceContextContinuation || req.RecoveryAction == recoveryActionResume)),
 	}
+	round := startupRoundFromContext(resumeCtx)
+	if round != nil {
+		resumeOptions.RequiredNativeConversationID = round.nativeID
+		resumeOptions.NoInitialPrompt = true
+		resumeOptions.SuppressInitialMessageBackfill = true
+	}
+
 	if req.transientLaunchFailure != nil {
 		resumeOptions.TransientRetryAttemptID = req.transientLaunchFailure.attemptID
 		resumeOptions.TransientRetryErrorStamp = req.transientLaunchFailure.errorStamp
 		resumeOptions.TransientRetryUpdatedAt = req.transientLaunchFailure.updatedAt
 	}
+	req.journalReplacement.apply(&resumeOptions)
 	if resumeOptions.InitialPromptOverride != nil {
 		s.installLegacyRecoveryPromptGuard(ctx, req.TaskID, &resumeOptions)
 	}
@@ -1240,6 +1424,9 @@ func (s *Service) launchResume(ctx context.Context, req *LaunchSessionRequest) (
 		)
 	} else {
 		execution, err = s.ResumeTaskSessionWithOptions(resumeCtx, req.TaskID, req.SessionID, resumeOptions)
+	}
+	if err != nil && round != nil {
+		return nil, err
 	}
 	if err != nil {
 		if req.InitialPromptSubmission != nil {
@@ -1327,6 +1514,16 @@ func launchOriginForActivation(req *LaunchSessionRequest) launchOrigin {
 		return launchOriginAutomatic
 	}
 	return originFromAutoStart(req != nil && req.AutoStart)
+}
+
+// agentLaunchOrigin is the admission origin a server-owned automatic launch
+// (for example an agent's MCP start_agent) carries into startTask or
+// startCreatedSession. Empty keeps their autoStart-derived origin.
+func agentLaunchOrigin(req *LaunchSessionRequest) launchOrigin {
+	if req != nil && req.Origin == string(launchOriginAutomatic) {
+		return launchOriginAutomatic
+	}
+	return ""
 }
 
 func (s *Service) deferredLaunchResponse(
@@ -1514,6 +1711,9 @@ func (s *Service) launchRestoreWorkspace(ctx context.Context, req *LaunchSession
 		return nil, err
 	}
 
+	if err := s.retireStartupRecovery(ctx, req.TaskID, req.SessionID); err != nil {
+		return nil, err
+	}
 	agentExecutionID, err := s.ensureRestoreWorkspaceExecutionReady(ctx, req.TaskID, req.SessionID)
 	if err != nil {
 		return nil, err
@@ -1587,6 +1787,9 @@ func (s *Service) ensureWorkspaceExecutionForRestore(ctx context.Context, taskID
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, executor.ErrTaskCleanupActive) {
+		return executor.ErrTaskArchived
+	}
 	var projectionErr *agentruntime.WorkspaceRecoveryProjectionError
 	if errors.As(err, &projectionErr) {
 		if projectionErr.PersistFailed {
@@ -1608,10 +1811,13 @@ func waitForRestoreWorkspaceRetry(ctx context.Context, retry <-chan time.Time) e
 
 // RecoverSessionOptions carries action-specific recovery authority.
 type RecoverSessionOptions struct {
-	IdempotencyKey         string
-	SettingsPolicy         executor.ResumeSettingsPolicy
-	ErrorStamp             string
-	Origin                 string
+	IdempotencyKey string
+	SettingsPolicy executor.ResumeSettingsPolicy
+	ErrorStamp     string
+	Origin         string
+	// ManualAttempt marks a user's own recovery action, which may start one
+	// turn during a provider wait.
+	ManualAttempt          bool
 	transientLaunchFailure *transientLaunchFailureIdentity
 }
 
@@ -1642,7 +1848,13 @@ func (s *Service) RecoverSessionWithOptions(
 	ctx context.Context,
 	taskID, sessionID, action string,
 	options RecoverSessionOptions,
-) (*LaunchSessionResponse, error) {
+) (_ *LaunchSessionResponse, recoverErr error) {
+	undoAttempt := func() {}
+	defer func() {
+		if recoverErr != nil {
+			undoAttempt()
+		}
+	}()
 	if err := validateSessionRecoverySettingsPolicyAction(action, options.SettingsPolicy); err != nil {
 		return nil, err
 	}
@@ -1662,6 +1874,13 @@ func (s *Service) RecoverSessionWithOptions(
 	action, err = normalizeSessionRecoveryAction(ctx, sessionID, action, s.wasResumeAttempt)
 	if err != nil {
 		return nil, err
+	}
+
+	if action == recoveryActionResume || action == recoveryActionRuntimeRetry {
+		response, handled, err := s.foregroundRemoteRecoveryLaunchResponse(ctx, taskID, session)
+		if err != nil || handled {
+			return response, err
+		}
 	}
 	if action == recoveryActionResume {
 		if response, handled, err := s.resumePrunedDelivery(ctx, session); handled || err != nil {
@@ -1683,6 +1902,18 @@ func (s *Service) RecoverSessionWithOptions(
 	} else if response != nil {
 		return response, nil
 	}
+	if action == recoveryActionResume && options.ManualAttempt && options.SettingsPolicy == "" &&
+		startupRoundFromContext(ctx) == nil {
+		resp, err := s.startRecoveryRound(ctx, taskID, sessionID, "", true, func(runCtx context.Context) (*LaunchSessionResponse, error) {
+			return s.RecoverSessionWithOptions(runCtx, taskID, sessionID, action, options)
+		})
+		if err != nil || resp != nil {
+			return resp, err
+		}
+	}
+	if err := s.retireStartupRecovery(ctx, taskID, sessionID); err != nil {
+		return nil, err
+	}
 	recoveryObservation, launchCtx, err := s.prepareSessionRecoveryLaunchContext(ctx, session, action, options.ErrorStamp)
 	if err != nil {
 		return nil, err
@@ -1701,9 +1932,19 @@ func (s *Service) RecoverSessionWithOptions(
 		if isOfficeTask {
 			return s.recoverOfficeSessionThroughScheduler(ctx, taskID, sessionID, action)
 		}
+		if options.ManualAttempt {
+			undoAttempt = s.grantRecoveryAttempt(ctx, session)
+		}
 	}
 	resumeOptions := executor.ResumeOptions{}
 	resumeOptions.Origin = options.Origin
+	var replacement journalReplacement
+	if action == recoveryActionResume && options.ManualAttempt {
+		replacement, err = s.damagedJournalReplacement(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if options.transientLaunchFailure != nil {
 		resumeOptions.TransientRetryAttemptID = options.transientLaunchFailure.attemptID
 		resumeOptions.TransientRetryErrorStamp = options.transientLaunchFailure.errorStamp
@@ -1711,12 +1952,31 @@ func (s *Service) RecoverSessionWithOptions(
 	}
 	var checkpoint *continuationCheckpoint
 	var continuation executor.ContextContinuation
+	var continuationBlocks []*models.SessionRecoveryBlock
 	if action == recoveryActionContinueHistory {
+		if _, active := s.historyContinuationInFlight.LoadOrStore(sessionID, struct{}{}); active {
+			return nil, fmt.Errorf("%w: history continuation already in progress", ErrSessionRecoveryRequired)
+		}
+		defer s.historyContinuationInFlight.Delete(sessionID)
+		session, err = s.loadSessionForRecovery(ctx, taskID, sessionID, options.SettingsPolicy)
+		if err != nil {
+			return nil, err
+		}
+		if response, err := s.recoverCommittedHistoryContinuation(ctx, session); err != nil || response != nil {
+			return response, err
+		}
+		continuationBlocks, err = s.listHistoryContinuationBlocks(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateHistoryContinuationBlocks(continuationBlocks); err != nil {
+			return nil, err
+		}
 		continuation, err = s.buildContextContinuationPrompt(ctx, taskID, sessionID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to build context continuation: %w", err)
 		}
-		checkpoint, err = s.persistContinuationCheckpoint(ctx, taskID, sessionID, continuation)
+		checkpoint, err = s.persistContinuationCheckpoint(ctx, taskID, sessionID, continuation, continuationBlocks)
 		if err != nil {
 			return nil, fmt.Errorf("failed to persist context continuation: %w", err)
 		}
@@ -1802,7 +2062,7 @@ func (s *Service) RecoverSessionWithOptions(
 		}
 	}
 
-	resp, err := s.LaunchSession(launchCtx, &LaunchSessionRequest{
+	launchRequest := &LaunchSessionRequest{
 		TaskID:                           taskID,
 		SessionID:                        sessionID,
 		Intent:                           IntentResume,
@@ -1813,6 +2073,7 @@ func (s *Service) RecoverSessionWithOptions(
 		SessionSettingsPolicy:            options.SettingsPolicy,
 		Origin:                           options.Origin,
 		transientLaunchFailure:           options.transientLaunchFailure,
+		journalReplacement:               replacement,
 		ForceContextContinuation:         resumeOptions.ForceContextContinuation,
 		ContinuationPrompt:               resumeOptions.ContinuationPrompt,
 		RecoveryAction:                   action,
@@ -1820,7 +2081,16 @@ func (s *Service) RecoverSessionWithOptions(
 		InitialPromptSubmission:          initialSubmission,
 		InitialPromptOverride:            initialPromptOverride,
 		initialPromptRecovery:            initialPromptRecovery,
-	})
+	}
+	replacesDamaged := action == recoveryActionResume && options.ManualAttempt
+	firstCtx := launchCtx
+	if replacesDamaged && launchRequest.journalReplacement.recoveryID == "" {
+		firstCtx = executor.WithDamagedJournalRetry(launchCtx)
+	}
+	resp, err := s.LaunchSession(firstCtx, launchRequest)
+	if err != nil && replacesDamaged {
+		resp, err = s.launchReplacingDamagedJournal(launchCtx, launchRequest, err)
+	}
 	if err == nil && action == recoveryActionResume {
 		err = s.acknowledgeNativeResumeDelivery(launchCtx, sessionID)
 	}
@@ -1850,10 +2120,13 @@ func (s *Service) RecoverSessionWithOptions(
 		}
 		return resp, nil
 	}
+	if resp == nil || !resp.Success || resp.AgentExecutionID == "" {
+		return s.handleContinuationLaunchError(context.WithoutCancel(ctx), checkpoint, errors.New("history continuation has no replacement execution"))
+	}
 	checkpoint.candidateExecutionID = resp.AgentExecutionID
 	if err := s.commitContinuationGeneration(ctx, checkpoint); err != nil {
 		rollbackErr := s.rollbackContinuationCandidate(ctx, checkpoint)
-		settleErr := s.settleContinuationCheckpoint(ctx, checkpoint, models.ContinuitySnapshotUncertain)
+		settleErr := s.finishContinuationCheckpoint(context.WithoutCancel(ctx), checkpoint, models.ContinuitySnapshotUncertain)
 		if rollbackErr != nil {
 			err = errors.Join(err, rollbackErr)
 		}
@@ -1862,25 +2135,10 @@ func (s *Service) RecoverSessionWithOptions(
 		}
 		return nil, normalizeRecoverSessionError(err)
 	}
-	if _, err := s.promptTask(
-		context.WithoutCancel(ctx), taskID, sessionID, continuation.Prompt, "", false, nil, true, launchOriginManual,
-		promptTaskOptions{
-			recoveryAction:             action,
-			preservePromptContext:      true,
-			deliverySubmissionID:       checkpoint.submissionID,
-			expectedDeliveryGeneration: checkpoint.expectedGen + 1,
-		},
-	); err != nil {
-		settleErr := s.settleContinuationCheckpoint(ctx, checkpoint, models.ContinuitySnapshotUncertain)
-		if settleErr != nil {
-			err = errors.Join(err, settleErr)
-		}
-		return nil, normalizeRecoverSessionError(err)
+	for _, block := range continuationBlocks {
+		block.ExpectedGeneration = checkpoint.expectedGen + 1
 	}
-	if err := s.settleContinuationCheckpoint(ctx, checkpoint, models.ContinuitySnapshotConsumed); err != nil {
-		return nil, normalizeRecoverSessionError(err)
-	}
-	if err := s.resolveSessionRecoveryBlock(ctx, sessionID, action); err != nil {
+	if err := s.dispatchHistoryContinuation(ctx, checkpoint, continuation.Prompt, continuationBlocks); err != nil {
 		return nil, normalizeRecoverSessionError(err)
 	}
 	continuationSucceeded = true
@@ -2439,8 +2697,9 @@ func (s *Service) persistContinuationCheckpoint(
 	ctx context.Context,
 	taskID, sessionID string,
 	continuation executor.ContextContinuation,
+	blocks []*models.SessionRecoveryBlock,
 ) (*continuationCheckpoint, error) {
-	store, ok := s.repo.(sessionContinuityStore)
+	store, ok := s.repo.(historyContinuationStore)
 	if !ok {
 		return nil, errors.New("continuation checkpoint store is unavailable")
 	}
@@ -2456,9 +2715,11 @@ func (s *Service) persistContinuationCheckpoint(
 		incarnationID = session.ID
 	}
 	var expectedGeneration int64
+	var predecessorNativeID string
 	current, err := store.GetCurrentHarnessSessionGeneration(ctx, session.ID, incarnationID)
 	if err == nil && current != nil {
 		expectedGeneration = current.Generation
+		predecessorNativeID = current.NativeSessionID
 	} else if err != nil && !errors.Is(err, models.ErrTaskSessionNotFound) {
 		return nil, fmt.Errorf("load current harness generation: %w", err)
 	}
@@ -2494,6 +2755,7 @@ func (s *Service) persistContinuationCheckpoint(
 		ContentHash:      continuation.ContentHash,
 		Status:           models.ContinuitySnapshotPrepared,
 		CreatedAt:        now,
+		AuthorizedBlocks: append([]*models.SessionRecoveryBlock{}, blocks...),
 	}); err != nil {
 		return nil, err
 	}
@@ -2502,12 +2764,14 @@ func (s *Service) persistContinuationCheckpoint(
 	}
 	return &continuationCheckpoint{
 		store:                store,
+		taskID:               taskID,
 		attemptID:            attemptID,
 		snapshotID:           snapshotID,
 		submissionID:         submissionID,
 		sessionID:            session.ID,
 		incarnationID:        incarnationID,
 		expectedGen:          expectedGeneration,
+		predecessorNativeID:  predecessorNativeID,
 		workspace:            session.WorkspacePath,
 		previousState:        session.State,
 		previousErrorMessage: session.ErrorMessage,
@@ -2603,33 +2867,30 @@ func (s *Service) commitContinuationGeneration(ctx context.Context, checkpoint *
 	}
 	now := time.Now().UTC()
 	acpSessionID := s.currentACPSessionID(checkpoint.sessionID)
-	if acpSessionID == "" {
-		return errors.New("continuation candidate has no native session identity")
+	if acpSessionID == "" || acpSessionID == checkpoint.predecessorNativeID {
+		return errors.New("continuation candidate has no replacement native session identity")
 	}
-	committed, err := checkpoint.store.CommitHarnessSessionGeneration(ctx, &models.HarnessSessionGeneration{
-		SessionID:             checkpoint.sessionID,
-		IncarnationID:         checkpoint.incarnationID,
-		Generation:            checkpoint.expectedGen + 1,
-		PredecessorGeneration: checkpoint.expectedGen,
-		NativeSessionID:       acpSessionID,
-		OriginalWorkspace:     checkpoint.workspace,
-		CurrentWorkspace:      checkpoint.workspace,
-		CreationReason:        "context_continued",
-		CreatedAt:             now,
-		CommittedAt:           now,
-	}, checkpoint.expectedGen)
-	if err == nil && !committed {
-		// The ACP session-created event may have filled the absent initial row
-		// before this continuation checkpoint reaches its CAS. Treat that exact
-		// native identity as success, but never accept an unrelated generation.
-		current, currentErr := checkpoint.store.GetCurrentHarnessSessionGeneration(
-			ctx, checkpoint.sessionID, checkpoint.incarnationID,
-		)
-		if currentErr == nil && current != nil &&
-			current.Generation == checkpoint.expectedGen+1 && current.NativeSessionID == acpSessionID {
-			committed = true
-		}
+	running, err := s.repo.GetExecutorRunningBySessionID(ctx, checkpoint.sessionID)
+	if err != nil {
+		return err
 	}
+	if running == nil || running.TaskID != checkpoint.taskID || running.AgentExecutionID != checkpoint.candidateExecutionID ||
+		(running.ResumeToken != "" && running.ResumeToken != acpSessionID) {
+		return errors.New("continuation candidate execution changed")
+	}
+	committed, err := checkpoint.store.CommitHarnessSessionGenerationForExecution(ctx, &models.HarnessSessionGeneration{
+		SessionID:                     checkpoint.sessionID,
+		IncarnationID:                 checkpoint.incarnationID,
+		Generation:                    checkpoint.expectedGen + 1,
+		PredecessorGeneration:         checkpoint.expectedGen,
+		NativeSessionID:               acpSessionID,
+		OriginalWorkspace:             checkpoint.workspace,
+		CurrentWorkspace:              checkpoint.workspace,
+		HistoryContinuationSnapshotID: checkpoint.snapshotID,
+		CreationReason:                historyContinuationOutcome,
+		CreatedAt:                     now,
+		CommittedAt:                   now,
+	}, checkpoint.expectedGen, checkpoint.taskID, checkpoint.candidateExecutionID)
 	if err != nil || !committed {
 		if err != nil {
 			return fmt.Errorf("commit continuation generation: %w", err)
@@ -2652,8 +2913,8 @@ func (s *Service) finishContinuationCheckpoint(ctx context.Context, checkpoint *
 	attemptOutcome := "blocked"
 	metricOutcome := "blocked"
 	if status == models.ContinuitySnapshotConsumed {
-		attemptOutcome = "context_continued"
-		metricOutcome = "context_continued"
+		attemptOutcome = historyContinuationOutcome
+		metricOutcome = historyContinuationOutcome
 	}
 	if err := checkpoint.store.CompleteRestoreAttempt(ctx, checkpoint.attemptID, attemptOutcome, now); err != nil {
 		resultErr = errors.Join(resultErr, fmt.Errorf("settle restore attempt: %w", err))
@@ -2662,26 +2923,6 @@ func (s *Service) finishContinuationCheckpoint(ctx context.Context, checkpoint *
 		agentruntime.RecordRestoreAttempt(metricOutcome, "native_state_missing", "")
 	}
 	return resultErr
-}
-
-// settleContinuationCheckpoint never reports a consumed snapshot after a
-// persistence failure. If the success settlement is ambiguous, the
-// conservative outcome is uncertain, which keeps the recovery block closed
-// and prevents a retry from replaying the same context automatically.
-func (s *Service) settleContinuationCheckpoint(
-	ctx context.Context,
-	checkpoint *continuationCheckpoint,
-	status string,
-) error {
-	err := s.finishContinuationCheckpoint(ctx, checkpoint, status)
-	if err == nil || status != models.ContinuitySnapshotConsumed {
-		return err
-	}
-	uncertainErr := s.finishContinuationCheckpoint(ctx, checkpoint, models.ContinuitySnapshotUncertain)
-	if uncertainErr != nil {
-		return errors.Join(err, uncertainErr)
-	}
-	return err
 }
 
 // normalizeRecoverSessionError maps a missing-profile resume failure to a

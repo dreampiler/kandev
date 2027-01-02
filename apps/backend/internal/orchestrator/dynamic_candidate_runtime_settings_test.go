@@ -188,6 +188,8 @@ func TestSessionModelsEventFromPreviousCandidateIsIgnoredAfterSwitch(t *testing.
 	}); err != nil {
 		t.Fatalf("persist candidate switch: %v", err)
 	}
+	// The switch itself publishes route_changing; the late models event must not publish.
+	eventBus.events = nil
 	svc.handleSessionModelsEvent(ctx, &lifecycle.AgentStreamEventPayload{
 		TaskID:             "task-candidate-late-models",
 		SessionID:          "session-candidate-late-models",
@@ -225,7 +227,7 @@ func TestPersistDynamicCandidateSwitchRejectsChangedSessionRevision(t *testing.T
 	}
 	staleRevision := session.UpdatedAt.Add(-time.Minute)
 	session.ExecutionProfileID = nextCandidateProfileID
-	changed, err := svc.PersistDynamicCandidateSwitch(ctx, session, session.State, staleRevision)
+	changed, err := svc.PersistDynamicCandidateSwitch(ctx, session, previousCandidateProfileID, session.State, staleRevision)
 	if err != nil || changed {
 		t.Fatalf("stale switch = (%v, %v), want (false, nil)", changed, err)
 	}
@@ -236,7 +238,7 @@ func TestPersistDynamicCandidateSwitchRejectsChangedSessionRevision(t *testing.T
 	}
 	expectedRevision := session.UpdatedAt
 	session.ExecutionProfileID = nextCandidateProfileID
-	changed, err = svc.PersistDynamicCandidateSwitch(ctx, session, session.State, expectedRevision)
+	changed, err = svc.PersistDynamicCandidateSwitch(ctx, session, previousCandidateProfileID, session.State, expectedRevision)
 	if err != nil || !changed {
 		t.Fatalf("current switch = (%v, %v), want (true, nil)", changed, err)
 	}

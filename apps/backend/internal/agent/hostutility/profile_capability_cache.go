@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"github.com/kandev/kandev/internal/common/launchwrapper"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
+	profileRecentBaselineTTL         = 30 * time.Second
 	profileCapabilityCacheTTL        = 5 * time.Minute
 	profileCapabilityCacheMaxEntries = 256
 )
@@ -25,9 +27,10 @@ type profileCapabilityEntry struct {
 }
 
 type profileCapabilityCache struct {
-	mu    sync.Mutex
-	items map[string]*list.Element
-	lru   *list.List
+	recentGeneration uint64
+	mu               sync.Mutex
+	items            map[string]*list.Element
+	lru              *list.List
 }
 
 func newProfileCapabilityCache() *profileCapabilityCache {
@@ -87,6 +90,10 @@ func (c *profileCapabilityCache) setResolution(key, agentType string, resolution
 func (c *profileCapabilityCache) set(key string, entry *profileCapabilityEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.setLocked(key, entry)
+}
+
+func (c *profileCapabilityCache) setLocked(key string, entry *profileCapabilityEntry) {
 	if element := c.items[key]; element != nil {
 		element.Value = profileCapabilityCacheItem{key: key, entry: entry}
 		c.lru.MoveToFront(element)
@@ -136,18 +143,20 @@ func (c *profileCapabilityCache) entry(element *list.Element) *profileCapability
 }
 
 type profileContextIdentity struct {
-	Scope             string             `json:"scope"`
-	AgentType         string             `json:"agent_type"`
-	Protocol          string             `json:"protocol"`
-	Command           []string           `json:"command"`
-	OperatorDefined   bool               `json:"operator_defined"`
-	CLIFlags          []string           `json:"cli_flags"`
-	CopilotPlugins    []string           `json:"copilot_selected_plugins"`
-	LaunchWrapper     launchwrapper.Spec `json:"launch_wrapper,omitzero"`
-	Env               []profileEnvValue  `json:"env"`
-	StripEnv          []string           `json:"strip_env"`
-	RuntimeGeneration uint64             `json:"runtime_generation"`
-	ContextGeneration uint64             `json:"context_generation"`
+	Scope              string             `json:"scope"`
+	AgentType          string             `json:"agent_type"`
+	Protocol           string             `json:"protocol"`
+	Command            []string           `json:"command"`
+	OperatorDefined    bool               `json:"operator_defined"`
+	CLIFlags           []string           `json:"cli_flags"`
+	CopilotPlugins     []string           `json:"copilot_selected_plugins"`
+	LaunchWrapper      launchwrapper.Spec `json:"launch_wrapper,omitzero"`
+	Env                []profileEnvValue  `json:"env"`
+	StripEnv           []string           `json:"strip_env"`
+	CredentialIdentity string             `json:"credential_identity,omitempty"`
+	CredentialRevision string             `json:"credential_revision,omitempty"`
+	RuntimeGeneration  uint64             `json:"runtime_generation"`
+	ContextGeneration  uint64             `json:"context_generation"`
 }
 
 type profileEnvValue struct {
@@ -163,7 +172,13 @@ func profileContextRevision(key []byte, context ProfileProbeContext, agentType, 
 	sort.Strings(envKeys)
 	env := make([]profileEnvValue, 0, len(envKeys))
 	for _, name := range envKeys {
-		env = append(env, profileEnvValue{Key: name, Value: context.Env[name]})
+		value := context.Env[name]
+		if strings.EqualFold(name, "COPILOT_GITHUB_TOKEN") && context.CredentialRevision != "" {
+			// Managed grants are keyed by their opaque identity and revision.
+			// Legacy profile tokens keep their HMACed value in the identity.
+			value = ""
+		}
+		env = append(env, profileEnvValue{Key: name, Value: value})
 	}
 	identity := profileContextIdentity{
 		Scope: context.Scope, AgentType: agentType, Protocol: protocol,
@@ -171,8 +186,10 @@ func profileContextRevision(key []byte, context ProfileProbeContext, agentType, 
 		CLIFlags:       append([]string(nil), context.CLIFlags...),
 		CopilotPlugins: append([]string(nil), context.CopilotSelectedPlugins...),
 		LaunchWrapper:  launchwrapper.Profile(context.CommandPrefix), Env: env,
-		StripEnv:          append([]string(nil), stripEnv...),
-		RuntimeGeneration: runtimeGeneration, ContextGeneration: contextGeneration,
+		StripEnv:           append([]string(nil), stripEnv...),
+		CredentialIdentity: context.CredentialIdentity,
+		CredentialRevision: context.CredentialRevision,
+		RuntimeGeneration:  runtimeGeneration, ContextGeneration: contextGeneration,
 	}
 	data, _ := json.Marshal(identity)
 	return profileHMAC(key, append([]byte("profile-context-v2:"), data...))
@@ -210,6 +227,7 @@ func profileHMAC(key, data []byte) string {
 func ptrProfileCapabilityResult(in ProfileCapabilityResult) *ProfileCapabilityResult { return &in }
 
 func cloneProfileCapabilityResult(in ProfileCapabilityResult) ProfileCapabilityResult {
+	in.CopilotFusionTiers = append([]string(nil), in.CopilotFusionTiers...)
 	in.Capabilities = cloneAgentCapabilities(in.Capabilities)
 	return in
 }
@@ -224,4 +242,29 @@ func cloneAgentCapabilities(in AgentCapabilities) AgentCapabilities {
 		return in
 	}
 	return out
+}
+
+func (c *profileCapabilityCache) setRecentBaseline(key, agentType string, result ProfileCapabilityResult, now time.Time, generation uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.recentGeneration || result.Capabilities.Status != StatusOK {
+		return
+	}
+	c.setLocked(key, &profileCapabilityEntry{
+		agentType: agentType, expiresAt: now.Add(profileRecentBaselineTTL),
+		capability: ptrProfileCapabilityResult(cloneProfileCapabilityResult(result)),
+	})
+}
+
+// Refresh fences pending shared-baseline writes without retaining per-key tombstones.
+func (c *profileCapabilityCache) beginRecentBaseline(key string, refresh bool) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if refresh {
+		c.recentGeneration++
+		if element := c.items[key]; element != nil {
+			c.remove(key, element)
+		}
+	}
+	return c.recentGeneration
 }

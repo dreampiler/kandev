@@ -203,15 +203,17 @@ func TestValidate_PostgresSSLMode(t *testing.T) {
 	})
 }
 
-// TestFeatures_ProductionDefaults pins the production policy: new and
-// in-progress features remain off until a deployment explicitly opts in.
+// TestFeatures_ProductionDefaults pins the production policy: opted-in features
+// remain off, while Canvases, Inbox, and Dynamic agent routing ship on.
 func TestFeatures_ProductionDefaults(t *testing.T) {
 	// Force a clean env so KANDEV_FEATURES_* and profile-selector vars from the
 	// host shell cannot change the production-profile defaults under test.
 	t.Setenv("KANDEV_FEATURES_OFFICE", "")
 	unsetEnv(t, "KANDEV_FEATURES_AUTH")
 	unsetEnv(t, "KANDEV_FEATURES_CANVASES")
-	unsetEnv(t, "KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF")
+	unsetEnv(t, "KANDEV_FEATURES_NEEDS_YOU_INBOX")
+	unsetEnv(t, "KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING")
+	unsetEnv(t, "KANDEV_FEATURES_USAGE_HISTORY")
 	t.Setenv("KANDEV_DEBUG_DEV_MODE", "")
 	t.Setenv("KANDEV_DEBUG_PPROF_ENABLED", "")
 	t.Setenv("KANDEV_E2E_MOCK", "")
@@ -227,8 +229,17 @@ func TestFeatures_ProductionDefaults(t *testing.T) {
 	if cfg.Features.Auth {
 		t.Error("Features.Auth = true, want false (authentication must remain opt-in by default)")
 	}
-	if cfg.Features.ClaudeBackgroundPromptHandoff {
-		t.Error("Features.ClaudeBackgroundPromptHandoff = true, want false (experiment must remain opt-in by default)")
+	if !cfg.Features.Canvases {
+		t.Error("Features.Canvases = false, want true in the production profile")
+	}
+	if cfg.Features.NeedsYouInbox {
+		t.Error("Features.NeedsYouInbox = true, want false in the production profile")
+	}
+	if !cfg.Features.DynamicAgentRouting {
+		t.Error("Features.DynamicAgentRouting = false, want true in the production profile")
+	}
+	if !cfg.Features.UsageHistory {
+		t.Error("Features.UsageHistory = false, want true in the production profile")
 	}
 }
 
@@ -249,15 +260,33 @@ func TestFeatures_OfficeEnabledByEnv(t *testing.T) {
 	}
 }
 
-func TestFeatures_ClaudeBackgroundPromptHandoffEnabledByEnv(t *testing.T) {
+func TestFeatures_RetiredClaudeEnvIgnored(t *testing.T) {
 	t.Setenv("KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF", "true")
+	t.Setenv("KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING", "true")
+	t.Setenv("KANDEV_FEATURES_PROVIDER_KEYWORD_CONTEXT", "true")
+	t.Setenv("KANDEV_FEATURES_INTEGRATED_CONTROL", "true")
 
 	cfg, err := LoadWithPath(t.TempDir())
 	if err != nil {
 		t.Fatalf("LoadWithPath: %v", err)
 	}
-	if !cfg.Features.ClaudeBackgroundPromptHandoff {
-		t.Error("Features.ClaudeBackgroundPromptHandoff = false, want true")
+	raw, err := json.Marshal(cfg.Features)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var response map[string]bool
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	for _, key := range []string{
+		"claudeBackgroundPromptHandoff",
+		"claudeMidTurnSteering",
+		"providerKeywordContext",
+		"integratedControl",
+	} {
+		if _, ok := response[key]; ok {
+			t.Errorf("retired feature %s still exposed", key)
+		}
 	}
 }
 
@@ -315,7 +344,8 @@ func TestResolvedBinds(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "single host", host: "127.0.0.1", want: []string{"127.0.0.1"}},
-		{name: "empty falls back to wildcard default", host: "", want: []string{"0.0.0.0"}},
+		{name: "empty falls back to loopback", want: []string{"127.0.0.1"}},
+		{name: "empty entries fall back to loopback", host: " , ", hosts: []string{" "}, want: []string{"127.0.0.1"}},
 		{name: "comma separated list", host: "127.0.0.1,100.64.0.1", want: []string{"127.0.0.1", "100.64.0.1"}},
 		{name: "whitespace trimmed", host: " 127.0.0.1 , 100.64.0.1 ", want: []string{"127.0.0.1", "100.64.0.1"}},
 		{name: "duplicates dropped", host: "127.0.0.1,127.0.0.1,::1", want: []string{"127.0.0.1", "::1"}},
@@ -577,5 +607,34 @@ func TestAuthCookieNameEnvOverridesFile(t *testing.T) {
 	}
 	if got := cfg.Auth.CookieName; got != "env_session" {
 		t.Fatalf("auth.cookieName = %q, want env override %q", got, "env_session")
+	}
+}
+
+func TestLoadWithPathCapturesLegacyDynamicProfileTiers(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(
+		"features:\n  dynamic_profile_tiers: true\n",
+	), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadWithPath(dir)
+	if err != nil {
+		t.Fatalf("LoadWithPath: %v", err)
+	}
+	value, ok := cfg.LegacyDynamicProfileTiers()
+	if !ok || !value {
+		t.Fatalf("LegacyDynamicProfileTiers = (%v, %v), want (true, true)", value, ok)
+	}
+
+	emptyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyDir, "config.yaml"), []byte("server:\n  port: 38429\n"), 0o600); err != nil {
+		t.Fatalf("write empty config: %v", err)
+	}
+	empty, err := LoadWithPath(emptyDir)
+	if err != nil {
+		t.Fatalf("LoadWithPath empty: %v", err)
+	}
+	if value, ok := empty.LegacyDynamicProfileTiers(); ok || value {
+		t.Fatalf("LegacyDynamicProfileTiers without YAML key = (%v, %v), want (false, false)", value, ok)
 	}
 }

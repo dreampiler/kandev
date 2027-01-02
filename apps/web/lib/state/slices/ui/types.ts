@@ -19,6 +19,7 @@ import type {
   ThreadView,
 } from "./thread-view-types";
 import type { RuntimeUpdateSummaryMember } from "@/lib/types/backend";
+import type { EnvironmentApplyActions, EnvironmentApplyState } from "./environment-apply-actions";
 
 export type PreviewStage = "closed" | "logs" | "preview";
 export type PreviewViewMode = "preview" | "output";
@@ -45,6 +46,14 @@ export type ConnectionState = {
   status: ConnectionStatus;
   error: string | null;
   issueSeverity: ConnectionIssueSeverity;
+  /** Increments on every transport status transition; resource flights fence on it. */
+  generation?: number;
+};
+
+export type MobileKanbanFollowedTask = {
+  taskId: string;
+  workflowId: string;
+  stepId: string;
 };
 
 export type MobileKanbanState = {
@@ -57,6 +66,8 @@ export type MobileKanbanState = {
    * phone kanban.
    */
   focusedWorkflowId: string | null;
+  /** A created task whose first step change the phone board follows. */
+  followedTask?: MobileKanbanFollowedTask | null;
   isMenuOpen: boolean;
   isSearchOpen: boolean;
 };
@@ -71,7 +82,11 @@ export type MobileSessionCorePanel =
   | "files"
   | "terminal"
   | "review"
-  | "background-work";
+  | "background-work"
+  | "agents"
+  | "environment"
+  | "environment-setup"
+  | "subscriptions";
 
 /** A plugin task panel id on mobile, `plugin:<pluginId>:<panelKey>` — see
  *  lib/state/layout-manager/plugin-panels.ts's pluginPanelId. */
@@ -342,6 +357,7 @@ export type UISliceState = {
   connection: ConnectionState;
   mobileKanban: MobileKanbanState;
   mobileSession: MobileSessionState;
+  tabletSession: { activeTabBySessionId: Record<string, string> };
   chatInput: ChatInputState;
   transcriptAutoScroll: TranscriptAutoScrollState;
   reviewPRSelection: ReviewPRSelectionState;
@@ -388,7 +404,7 @@ export type UISliceState = {
    * stale, without hiding the chat banner.
    */
   acknowledgedAgentErrors: Record<string, string>;
-};
+} & EnvironmentApplyState;
 
 export type UISliceActions = {
   commitImagePreviewsExpandedByDefault: (enabled: boolean) => void;
@@ -406,7 +422,9 @@ export type UISliceActions = {
   setMobileKanbanMenuOpen: (open: boolean) => void;
   setMobileKanbanSearchOpen: (open: boolean) => void;
   setMobileKanbanFocusedWorkflow: (workflowId: string | null) => void;
+  setMobileKanbanFollowedTask: (followedTask: MobileKanbanFollowedTask | null) => void;
   setMobileSessionPanel: (sessionId: string, panel: MobileSessionPanel) => void;
+  setTabletSessionTab: (sessionId: string, tab: string) => void;
   setMobileSessionReview: (sessionId: string, reviewItemId: string | null) => void;
   setMobileSessionTaskSwitcherOpen: (open: boolean) => void;
   setPlanMode: (sessionId: string, enabled: boolean) => void;
@@ -594,7 +612,7 @@ export type UISliceActions = {
   acknowledgeAgentErrors: (stamps: Record<string, string>) => void;
   /** Record that `stamp` has been dismissed for `sessionId`. */
   dismissAgentError: (sessionId: string, stamp: string) => void;
-};
+} & EnvironmentApplyActions;
 
 export type { SidebarView, SidebarViewDraft };
 

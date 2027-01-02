@@ -4,6 +4,7 @@ import type { AppState } from "@/lib/state/store";
 import type { UserSettingsUpdatedPayload } from "@/lib/types/backend";
 import type { WsHandlers } from "@/lib/ws/handlers/types";
 import { mapUserSettingsData } from "@/lib/ssr/user-settings";
+import { guardPendingSave } from "@/lib/settings/display-settings-payload";
 import { fromApiSidebarDraft, fromApiSidebarView } from "@/lib/state/slices/ui/sidebar-view-wire";
 import { fromApiThreadDraft, fromApiThreadView } from "@/lib/state/slices/ui/thread-view-wire";
 import { normalizeThreadViews } from "@/lib/state/slices/ui/thread-view-builtins";
@@ -14,6 +15,10 @@ import {
   mapAgentProfileRecentUseApiRecords,
   mergeAgentProfileRecentUseState,
 } from "@/lib/agent-profile-recent-use";
+import {
+  mapRepositoryRecentUseApiRecord,
+  mergeRepositoryRecentUseState,
+} from "@/lib/repository-recent-use";
 
 export function registerUsersHandlers(store: StoreApi<AppState>): WsHandlers {
   return {
@@ -24,6 +29,16 @@ export function registerUsersHandlers(store: StoreApi<AppState>): WsHandlers {
           state.agentProfileRecentUse,
           mapAgentProfileRecentUseApiRecords([message.payload]),
         ),
+      }));
+    },
+    "user.repository_recent_use.updated": (message) => {
+      const { workspace_id: workspaceId } = message.payload;
+      const record = mapRepositoryRecentUseApiRecord(message.payload);
+      store.setState((state) => ({
+        ...state,
+        repositoryRecentUse: mergeRepositoryRecentUseState(state.repositoryRecentUse, {
+          records: { [workspaceId]: record },
+        }),
       }));
     },
     "user.settings.updated": (message) => {
@@ -51,7 +66,8 @@ export function registerUsersHandlers(store: StoreApi<AppState>): WsHandlers {
 }
 
 function buildUserSettingsState(state: AppState, payload: UserSettingsUpdatedPayload) {
-  return mapUserSettingsData(payload, state.userSettings);
+  const incoming = mapUserSettingsData(payload, state.userSettings);
+  return guardPendingSave(incoming, state.userSettings);
 }
 
 function buildSidebarTaskPrefsState(state: AppState, payload: UserSettingsUpdatedPayload) {

@@ -2,11 +2,14 @@ import type { StoreApi } from "zustand";
 import { fetchTaskSessionConditional } from "@/lib/api";
 import { buildSessionModelsState } from "@/lib/state/slices/session-runtime/model-hydration";
 import type { AppState } from "@/lib/state/store";
+import type { TaskSession } from "@/lib/types/http";
 import { captureTaskSessionHydrationEpoch } from "@/lib/state/slices/session/hydration-epochs";
 import { isStaleSessionStateEvent } from "@/lib/session-state";
+import { mergeCopilotManagedPluginsWarningAt } from "@/lib/copilot-managed-plugins-warning";
+import { mergeSessionNotices } from "@/lib/session-notices";
 
 const BUSY_SESSION_STATES = new Set(["STARTING", "RUNNING", "CREATED"]);
-const RECONCILE_POLL_INTERVAL_MS = 750;
+const RECONCILE_POLL_INITIAL_DELAY_MS = 750;
 const RECONCILE_POLL_MAX_MS = 30_000;
 
 type Reconciliation = {
@@ -15,6 +18,7 @@ type Reconciliation = {
   startedAt: number;
   etag: string | null;
   requestGeneration: number;
+  nextDelayMs: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -54,7 +58,10 @@ export function acquireSessionStateReconciliation(
   const reconciliations = reconciliationMap(store);
   const existing = reconciliations.get(sessionId);
   if (existing) {
-    if (existing.consumers === 0) existing.startedAt = Date.now();
+    if (existing.consumers === 0) {
+      existing.startedAt = Date.now();
+      existing.nextDelayMs = RECONCILE_POLL_INITIAL_DELAY_MS;
+    }
     existing.consumers += 1;
     return () => releaseReconciliation(reconciliations, sessionId, existing);
   }
@@ -65,6 +72,7 @@ export function acquireSessionStateReconciliation(
     startedAt: Date.now(),
     etag: null,
     requestGeneration: 0,
+    nextDelayMs: RECONCILE_POLL_INITIAL_DELAY_MS,
   };
   reconciliations.set(sessionId, reconciliation);
 
@@ -78,13 +86,18 @@ export function acquireSessionStateReconciliation(
     if (requestGeneration !== reconciliation.requestGeneration) {
       reconciliation.startedAt = Date.now();
       reconciliation.etag = null;
+      reconciliation.nextDelayMs = RECONCILE_POLL_INITIAL_DELAY_MS;
       reconcile();
       return;
     }
     const current = store.getState().taskSessions.items[sessionId];
     if (current && !BUSY_SESSION_STATES.has(current.state)) return;
-    if (Date.now() - reconciliation.startedAt >= RECONCILE_POLL_MAX_MS) return;
-    reconciliation.timer = setTimeout(reconcile, RECONCILE_POLL_INTERVAL_MS);
+    const elapsed = Date.now() - reconciliation.startedAt;
+    if (elapsed >= RECONCILE_POLL_MAX_MS) return;
+    const delay = reconciliation.nextDelayMs;
+    if (elapsed + delay > RECONCILE_POLL_MAX_MS) return;
+    reconciliation.nextDelayMs = Math.min(delay * 2, RECONCILE_POLL_MAX_MS);
+    reconciliation.timer = setTimeout(reconcile, delay);
   };
 
   function reconcile() {
@@ -139,20 +152,77 @@ async function readAndReconcile(
   const session = result.data.session;
   if (!session) return;
 
-  const current = store.getState().taskSessions.items[sessionId];
-  if (isStaleSessionStateEvent(current, session.updated_at)) {
+  if (result.etag && result.etag === reconciliation.etag) return;
+  if (!applySessionSnapshot(store, sessionId, session, hydrationEpochAtRequestStart)) {
     if (result.etag !== reconciliation.etag) reconciliation.etag = null;
     return;
   }
+  reconciliation.etag = result.etag;
+}
 
-  if (result.etag && result.etag === reconciliation.etag) return;
-
+function applySessionSnapshot(
+  store: StoreApi<AppState>,
+  sessionId: string,
+  session: TaskSession,
+  hydrationEpochAtRequestStart: ReturnType<typeof captureTaskSessionHydrationEpoch>,
+): boolean {
+  const current = store.getState().taskSessions.items[sessionId];
+  if (isStaleSessionStateEvent(current, session.updated_at)) {
+    if (current) {
+      const warningSnapshot = mergeStaleSessionWarnings(current, session);
+      if (warningSnapshot) {
+        store
+          .getState()
+          .setTaskSession({ ...current, ...warningSnapshot }, hydrationEpochAtRequestStart);
+      }
+    }
+    return false;
+  }
   store.getState().setTaskSession(session, hydrationEpochAtRequestStart);
   const modelState = buildSessionModelsState(session);
   if (modelState.sessionModels && !store.getState().sessionModels.bySessionId[sessionId]) {
     store.getState().hydrate(modelState);
   }
-  reconciliation.etag = result.etag;
+  return true;
+}
+
+function mergeStaleSessionWarnings(
+  current: TaskSession,
+  incoming: TaskSession,
+): Partial<TaskSession> | null {
+  const managedPluginsAt = mergeCopilotManagedPluginsWarningAt(
+    current.copilot_managed_plugins_warning_at,
+    incoming.copilot_managed_plugins_warning_at,
+  );
+  const notices = mergeSessionNotices(current.session_notices, incoming.session_notices);
+  if (
+    notices === current.session_notices &&
+    managedPluginsAt === current.copilot_managed_plugins_warning_at
+  ) {
+    return null;
+  }
+  return {
+    session_notices: notices,
+    copilot_managed_plugins_warning_at: managedPluginsAt,
+  };
+}
+
+/**
+ * Reconciles one warning-bearing session snapshot after the WebSocket
+ * subscription becomes ready. This closes the gap between the initial detail
+ * read and server-side subscription registration without publishing again.
+ */
+export async function reconcileSessionStateNow(
+  store: StoreApi<AppState>,
+  sessionId: string,
+): Promise<void> {
+  const hydrationEpochAtRequestStart = captureTaskSessionHydrationEpoch(
+    store.getState(),
+    sessionId,
+  );
+  const result = await fetchTaskSessionConditional(sessionId);
+  if (result.status !== "ok" || !result.data.session) return;
+  applySessionSnapshot(store, sessionId, result.data.session, hydrationEpochAtRequestStart);
 }
 
 function releaseReconciliation(
@@ -165,6 +235,7 @@ function releaseReconciliation(
   if (reconciliation.consumers > 0) return;
   reconciliation.requestGeneration += 1;
   reconciliation.etag = null;
+  reconciliation.nextDelayMs = RECONCILE_POLL_INITIAL_DELAY_MS;
   if (reconciliation.timer) clearTimeout(reconciliation.timer);
   // Keep an in-flight owner registered until its request settles. React can
   // replace one useSession consumer with another during the same navigation;

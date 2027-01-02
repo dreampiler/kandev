@@ -31,6 +31,33 @@ func TestMapUserSettingsStateIncludesAgentGeneratedTaskTitles(t *testing.T) {
 	}
 }
 
+func TestMapUserSettingsStateIncludesQuickChatLastUsedByWorkspace(t *testing.T) {
+	state := mapUserSettingsState(userdto.UserSettingsResponse{
+		Settings: userdto.UserSettingsDTO{
+			QuickChatLastUsedByWorkspace: map[string]usermodels.QuickChatLastUsed{
+				"workspace-1": {
+					AgentProfileID:    "agent-1",
+					ExecutorID:        "executor-1",
+					ExecutorProfileID: "profile-1",
+					WorkspaceSources:  []usermodels.TaskCreateLastUsedSource{},
+				},
+			},
+		},
+	}, "workspace-1")
+
+	all, ok := state["quickChatLastUsedByWorkspace"].(map[string]any)
+	if !ok {
+		t.Fatalf("quickChatLastUsedByWorkspace = %#v, want map", state["quickChatLastUsedByWorkspace"])
+	}
+	remembered, ok := all["workspace-1"].(map[string]any)
+	if !ok || remembered["agentProfileId"] != "agent-1" || remembered["executorId"] != "executor-1" || remembered["executorProfileId"] != "profile-1" {
+		t.Fatalf("workspace remembered setup = %#v, want resolved bindings", all["workspace-1"])
+	}
+	if sources, ok := remembered["workspaceSources"].([]usermodels.TaskCreateLastUsedSource); !ok || sources == nil || len(sources) != 0 {
+		t.Fatalf("workspace sources = %#v, want present empty slice", remembered["workspaceSources"])
+	}
+}
+
 // TestMapUserSettingsStateIncludesTasksListShowDetails verifies boot state carries the tasks-list show-details flag.
 func TestMapUserSettingsStateIncludesTasksListShowDetails(t *testing.T) {
 	state := mapUserSettingsState(userdto.UserSettingsResponse{
@@ -346,6 +373,21 @@ func TestMapUserSettingsStateIncludesSystemMetricsDisplayPreference(t *testing.T
 	if simplified, ok := got["simplified"].(bool); !ok || !simplified {
 		t.Fatalf("simplified = %#v, want true", got["simplified"])
 	}
+	if indicator, ok := got["indicator"].(string); !ok || indicator != usermodels.SystemMetricsIndicatorIcons {
+		t.Fatalf("indicator = %#v, want icons", got["indicator"])
+	}
+	if rings, ok := got["rings"].(bool); !ok || rings {
+		t.Fatalf("rings = %#v, want false", got["rings"])
+	}
+	if values, ok := got["values"].(bool); !ok || !values {
+		t.Fatalf("values = %#v, want true by default", got["values"])
+	}
+	if trigger, ok := got["sessionDetailsTrigger"].(string); !ok || trigger != usermodels.SessionDetailsTriggerClick {
+		t.Fatalf("sessionDetailsTrigger = %#v, want click", got["sessionDetailsTrigger"])
+	}
+	if collectAll, ok := got["collectAllSessions"].(bool); !ok || !collectAll {
+		t.Fatalf("collectAllSessions = %#v, want true by default", got["collectAllSessions"])
+	}
 }
 
 // TestMapUserSettingsStateIncludesPromptSuggestions verifies boot state carries the prompt suggestion flag.
@@ -361,7 +403,10 @@ func TestMapUserSettingsStateIncludesPromptSuggestions(t *testing.T) {
 
 func TestMarkdownPreviewBootProjection(t *testing.T) {
 	for _, value := range []bool{true, false} {
-		state := mapUserSettingsState(userdto.UserSettingsResponse{Settings: userdto.UserSettingsDTO{MarkdownPreviewByDefault: value}}, "workspace-1")
+		state := mapUserSettingsState(userdto.UserSettingsResponse{Settings: userdto.UserSettingsDTO{MarkdownPreviewByDefault: value, MarkdownPreviewWidth: "full"}}, "workspace-1")
+		if state["markdownPreviewWidth"] != "full" {
+			t.Fatalf("width = %v", state["markdownPreviewWidth"])
+		}
 		if state["markdownPreviewByDefault"] != value {
 			t.Fatalf("boot = %#v", state["markdownPreviewByDefault"])
 		}

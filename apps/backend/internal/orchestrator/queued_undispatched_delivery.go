@@ -10,17 +10,61 @@ import (
 	"github.com/kandev/kandev/internal/orchestrator/messagequeue"
 )
 
-// requeueUndispatchedDelivery returns a comment-bearing receipt whose dispatch
-// failed before prompt transport to its FIFO position, instead of
-// acknowledging a message the agent never received. It reports whether the
-// receipt was handled; false leaves the caller's at-most-once handling.
+// markQueuedDispatchStoppedByUser records an explicit Stop on the session's
+// unaccepted queue dispatches. A cancellation that another agent or an internal
+// flow requests leaves the mark unset, so its unsent message is kept.
+func (s *Service) markQueuedDispatchStoppedByUser(sessionID string) {
+	for _, reservation := range []*queuedDispatchReservation{
+		s.pendingQueuedDispatch(sessionID),
+		s.acceptedQueuedDispatchForSession(sessionID),
+	} {
+		if reservation != nil && !reservation.providerAccepted.Load() {
+			reservation.stoppedByUser.Store(true)
+		}
+	}
+}
+
+// userStoppedBeforeDispatch reports whether the user's Stop kept this queue
+// dispatch from the agent.
+func (reservation *queuedDispatchReservation) userStoppedBeforeDispatch(dispatchErr error) bool {
+	return reservation != nil && reservation.stoppedByUser.Load() &&
+		errors.Is(dispatchErr, agentruntime.ErrPromptCancelledBeforeDispatch)
+}
+
+// acknowledgeStoppedQueueEntry removes a queue entry whose dispatch the user stopped.
+func (s *Service) acknowledgeStoppedQueueEntry(
+	ctx context.Context,
+	reservedSessionID string,
+	queuedMsg *messagequeue.QueuedMessage,
+	reservation *queuedDispatchReservation,
+) {
+	s.logger.Info("queued message was stopped before dispatch",
+		zap.String("task_id", queuedMsg.TaskID),
+		zap.String("session_id", queuedMsg.SessionID),
+		zap.String("queue_id", queuedMsg.ID))
+	switch {
+	case !queuedMsg.IsDurableDelivery():
+		s.acknowledgeOrdinaryQueueEntry(ctx, reservedSessionID, queuedMsg)
+	case reservation.identity.SessionIncarnationID != "":
+		s.acknowledgeLifecycleQueueEntryForSession(ctx, reservation.identity, queuedMsg)
+	default:
+		s.acknowledgeLifecycleQueueEntry(ctx, reservedSessionID, queuedMsg)
+	}
+}
+
+// requeueUndispatchedDelivery returns a retained receipt whose dispatch failed
+// before prompt transport to its FIFO position, instead of acknowledging a
+// message the agent never received. It reports whether the receipt was
+// handled; false leaves the caller's at-most-once handling.
 func (s *Service) requeueUndispatchedDelivery(
 	ctx context.Context,
 	identity messagequeue.QueueSessionIdentity,
 	queuedMsg *messagequeue.QueuedMessage,
 	dispatchErr error,
 ) bool {
-	if !queuedMsg.IsDurablePlanComment() || !errors.Is(dispatchErr, agentruntime.ErrPromptNotDispatched) ||
+	_, managedInput := managedInputIDFromQueueMessage(queuedMsg)
+	if (!queuedMsg.IsDurablePlanComment() && !managedInput) ||
+		!errors.Is(dispatchErr, agentruntime.ErrPromptNotDispatched) ||
 		s.messageQueue == nil {
 		return false
 	}
@@ -37,7 +81,7 @@ func (s *Service) requeueUndispatchedDelivery(
 		return false
 	}
 	delete(queuedMsg.Metadata, messagequeue.MetadataDeliveryAttempted)
-	s.logger.Warn("comment-bearing queued message failed before dispatch; keeping it queued",
+	s.logger.Warn("queued message failed before dispatch; keeping it queued",
 		zap.String("task_id", queuedMsg.TaskID),
 		zap.String("session_id", queuedMsg.SessionID),
 		zap.String("queue_id", queuedMsg.ID),

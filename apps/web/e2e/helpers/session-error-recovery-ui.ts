@@ -1,10 +1,16 @@
 import type { Page } from "@playwright/test";
 import type { AppState } from "@/lib/state/store";
 import { expect, test } from "../fixtures/test-base";
+import { waitForTaskSessionsSettled } from "./session-store";
 import { waitForSessionDone } from "./session";
 import { SessionPage } from "../pages/session-page";
 import { assertNoDocumentHorizontalOverflow } from "./layout-assertions";
 import { waitForFiniteAnimations } from "./pr-capture";
+import {
+  checkRecoveryNoticeAction,
+  expectRecoveryNoticeActionAbsent,
+  openRecoveryTechnicalDetails,
+} from "./recovery-notice";
 
 export function runtimeCleanupFailureScenario() {
   test("runtime cleanup guidance survives reload and a blocked retry", async ({
@@ -128,7 +134,7 @@ export function runtimeCleanupFailureScenario() {
     await expect(resume).toBeEnabled();
     await expect(card).toHaveCount(1);
     await expect(card).toContainText(message);
-    await card.getByText("Technical details", { exact: true }).click();
+    await openRecoveryTechnicalDetails(testPage, card);
     await expect(card.locator("pre")).toContainText("runtime_cleanup_failed");
     await expect(card).not.toContainText("already has an agent running");
     rejectRetry = undefined;
@@ -149,7 +155,7 @@ export function runtimeCleanupFailureScenario() {
     await testPage.reload();
     await expect(card.getByRole("heading", { name: "Resume could not finish" })).toBeVisible();
     await expect(card).toHaveCount(1);
-    await expect(testPage.getByTestId("session-recovery-history")).toHaveCount(1);
+    await expect(testPage.getByTestId("session-recovery-history")).toHaveCount(0);
     await assertNoDocumentHorizontalOverflow(testPage, "reloaded cleanup failure");
     const resolvedAt = new Date().toISOString();
     await apiClient.seedTaskSession(task.id, {
@@ -180,7 +186,12 @@ export function runtimeCleanupFailureScenario() {
 }
 
 export function sessionErrorDetailsScenario() {
-  test("details wrap and copy safely", async ({ testPage, apiClient, seedData }, testInfo) => {
+  test("details wrap and copy safely", async ({
+    testPage,
+    apiClient,
+    seedData,
+    prCapture,
+  }, testInfo) => {
     const task = await apiClient.createTaskWithAgent(
       seedData.workspaceId,
       "Recovery diagnostic layout",
@@ -196,6 +207,7 @@ export function sessionErrorDetailsScenario() {
     await waitForSessionDone(apiClient, task.id, task.session_id, "diagnostic fixture settled");
     const stamp = "diagnostic-layout-fixture";
     const occurredAt = new Date().toISOString();
+    const bootstrapClass = "agentctl_unreachable";
     const diagnostics =
       "Authorization: Bearer synthetic-private-value\n" +
       "Resume: connection refused. 恢復失敗。\n" +
@@ -215,6 +227,7 @@ export function sessionErrorDetailsScenario() {
           code: "generic_launch_failure",
           details: diagnostics,
           causes: [
+            { operation: "start", code: "unknown", reason: bootstrapClass },
             {
               operation: "start",
               code: "model_unavailable",
@@ -279,13 +292,22 @@ export function sessionErrorDetailsScenario() {
       testInfo.project.name === "mobile-chrome" ? 44 : 27,
     );
     if (testInfo.project.name === "chromium") expect(primaryBox!.height).toBeLessThanOrEqual(29);
-    await expect(testPage.getByTestId("recovery-fresh-button")).toBeVisible();
+    await checkRecoveryNoticeAction(testPage, row, "recovery-fresh-button", (action) =>
+      expect(action).toBeVisible(),
+    );
     await expect(testPage.getByTestId("recovery-resume-button")).toHaveCount(1);
     await expect(row.getByRole("button", { name: "More options" })).toHaveCount(0);
-    await row.getByText("Technical details", { exact: true }).click();
+    await openRecoveryTechnicalDetails(testPage, row);
     const text = row.locator("pre");
     await expect(text).toContainText("connection refused");
+    await expect(text).toContainText(bootstrapClass);
     await expect(row).not.toContainText("synthetic-private-value");
+    if (testInfo.project.name === "chromium" && prCapture.capturing) {
+      await prCapture.screenshot("bootstrap-class-recovery-details", {
+        caption: "Recovery details retain the bounded agentctl failure class.",
+        fullPage: true,
+      });
+    }
     const box = await text.boundingBox();
     expect(box!.width).toBeGreaterThan(150);
     await expect(text).toHaveCSS("overflow-y", "visible");
@@ -293,8 +315,7 @@ export function sessionErrorDetailsScenario() {
     if (testInfo.project.name === "chromium") {
       for (const width of [2048, 767, 768, 769, 1440]) {
         await testPage.setViewportSize({ width, height: 1000 });
-        if (!(await text.isVisible()))
-          await row.getByText("Technical details", { exact: true }).click();
+        if (!(await text.isVisible())) await openRecoveryTechnicalDetails(testPage, row);
         await expect(text).toBeVisible();
         await expect.poll(async () => (await text.boundingBox())?.width ?? 0).toBeGreaterThan(150);
         await assertNoDocumentHorizontalOverflow(testPage, `recovery at ${width}px`);
@@ -335,7 +356,9 @@ export function sessionErrorDetailsScenario() {
       await testPage.setViewportSize({ width: 1024, height: 900 });
       await expect(primary).toBeVisible();
       expect((await primary.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-      await expect(row.getByTestId("recovery-fresh-button")).toBeVisible();
+      await checkRecoveryNoticeAction(testPage, row, "recovery-fresh-button", (action) =>
+        expect(action).toBeVisible(),
+      );
       await assertNoDocumentHorizontalOverflow(testPage, "coarse-pointer tablet recovery");
       await testPage.screenshot({
         path: testInfo.outputPath("recovery-tablet-options.png"),
@@ -390,7 +413,12 @@ export function uniformRecoveryCases() {
           error_output: "Authorization: Bearer synthetic-private-value\nConnection refused",
         },
       });
-      if (scenario.name === "startup guard") await refuseRecoveryWithGuard(testPage, sessionId);
+      if (scenario.name === "startup guard") {
+        await refuseRecoveryWithGuard(testPage, sessionId, [
+          "executor_plugin_unavailable",
+          "remote_recovery_failed",
+        ]);
+      }
       await testPage.goto(`/t/${task.id}`);
       const card = testPage.getByTestId("session-recovery-card");
       await expect(card).toBeVisible();
@@ -403,7 +431,9 @@ export function uniformRecoveryCases() {
       ).toHaveCount(0);
       if (scenario.kind === "generic") {
         await expect(testPage.getByTestId("recovery-resume-button")).toHaveCount(1);
-        await expect(card.getByTestId("recovery-fresh-button")).toBeVisible();
+        await checkRecoveryNoticeAction(testPage, card, "recovery-fresh-button", (action) =>
+          expect(action).toBeVisible(),
+        );
       } else if (scenario.kind === "managed_runtime_npm_resolution") {
         await expect(card.getByTestId("managed-runtime-npm-retry-button")).toBeVisible();
         await expect(testPage.getByTestId("recovery-resume-button")).toHaveCount(0);
@@ -414,12 +444,16 @@ export function uniformRecoveryCases() {
         await expect(providerLink).toHaveAttribute("href", "https://opencode.ai/workspace/demo/go");
         await providerLink.click({ trial: true });
         await expect(card.getByTestId("recovery-resume-button")).toBeVisible();
-        await expect(card.getByTestId("recovery-fresh-button")).toHaveCount(0);
+        await expectRecoveryNoticeActionAbsent(testPage, card, "recovery-fresh-button");
         await expect(card.getByRole("button", { name: /Delete|Archive|Change model/ })).toHaveCount(
           0,
         );
       }
-      await card.getByText("Technical details", { exact: true }).click();
+      if (scenario.kind === "provider_quota_limited") {
+        await openRecoveryTechnicalDetails(testPage, card);
+      } else {
+        await openRecoveryTechnicalDetails(testPage, card);
+      }
       await expect(card.locator("pre")).toContainText("Connection refused");
       await expect(card).not.toContainText("synthetic-private-value");
       await assertNoDocumentHorizontalOverflow(testPage, scenario.name);
@@ -428,13 +462,23 @@ export function uniformRecoveryCases() {
         fullPage: true,
       });
       if (scenario.name === "startup guard") {
+        const recoveryError = card.getByTestId("session-recovery-error");
         await card.getByTestId("recovery-resume-button").click();
-        await expect(card.getByTestId("session-recovery-error")).toBeVisible();
+        await expect(recoveryError).toBeVisible();
+        await expect(recoveryError).toContainText("The executor plugin is unavailable.");
         await expect(card.getByTestId("recovery-resume-button")).toBeEnabled();
-        await expect(card.getByTestId("recovery-restore-workspace-button")).toHaveCount(0);
+        await expectRecoveryNoticeActionAbsent(testPage, card, "recovery-restore-workspace-button");
+
+        await card.getByTestId("recovery-resume-button").click();
+        await expect(recoveryError).toContainText("The last recovery attempt failed.");
+        await expect(card.getByTestId("recovery-resume-button")).toBeEnabled();
+        await assertNoDocumentHorizontalOverflow(testPage, `${scenario.name} failed reasons`);
       }
       await testPage.reload();
       await expect(card).toHaveCount(1);
+      if (scenario.name === "startup guard") {
+        await expect(card.getByTestId("session-recovery-error")).toHaveCount(0);
+      }
     });
   }
 }
@@ -523,6 +567,7 @@ export function recoveryDraftScenario() {
         buffer: Buffer.from("Preserve this attachment"),
       });
     await expect(testPage.getByText("recovery-draft.txt", { exact: false })).toBeVisible();
+    await waitForTaskSessionsSettled(testPage, task.id);
     await setDraftSessionError(testPage, task.session_id, "Connection lost");
     const card = testPage.getByTestId("session-recovery-card");
     await expect(card).toBeVisible();
@@ -570,7 +615,14 @@ async function setDraftSessionError(
   );
 }
 
-async function refuseRecoveryWithGuard(page: Page, sessionId: string) {
+type SessionRecoveryGuardReason = "executor_plugin_unavailable" | "remote_recovery_failed";
+
+export async function refuseRecoveryWithGuard(
+  page: Page,
+  sessionId: string,
+  reasons: (SessionRecoveryGuardReason | undefined)[],
+) {
+  let attempt = 0;
   await page.routeWebSocket(/\/ws$/, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
@@ -582,6 +634,7 @@ async function refuseRecoveryWithGuard(page: Page, sessionId: string) {
           frame.action === "session.recover" &&
           frame.payload?.session_id === sessionId
         ) {
+          const reason = reasons[Math.min(attempt++, reasons.length - 1)];
           socket.send(
             JSON.stringify({
               id: frame.id,
@@ -594,6 +647,7 @@ async function refuseRecoveryWithGuard(page: Page, sessionId: string) {
                   kind: "session_recovery_in_progress",
                   retryable: true,
                   session_id: sessionId,
+                  ...(reason === undefined ? {} : { reason }),
                 },
               },
             }),

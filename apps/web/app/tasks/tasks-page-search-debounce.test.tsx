@@ -13,6 +13,8 @@ const controls = vi.hoisted(() => ({
   display: {
     activeWorkspaceId: "ws1",
     activeWorkflowId: "wf1",
+    workflowFilterIds: ["wf1"],
+    repositoryIds: ["repo1"],
     repositories: [],
     selectedRepositoryId: "repo1",
   },
@@ -99,7 +101,7 @@ vi.mock("./tasks-list-view", () => ({
   ),
 }));
 
-import { TasksPageClient } from "./tasks-page-client";
+import { TasksPageDesktopClient } from "./tasks-page-desktop-client";
 
 let testStore: ReturnType<typeof useAppStoreApi>;
 function CaptureStore() {
@@ -107,7 +109,7 @@ function CaptureStore() {
   return null;
 }
 
-function page(fromBoot = true, metadataLoaded = fromBoot) {
+function page(fromBoot = true, metadataLoaded = fromBoot, hiddenLoaded = metadataLoaded) {
   return (
     <StateProvider
       initialState={{
@@ -115,18 +117,20 @@ function page(fromBoot = true, metadataLoaded = fromBoot) {
         workflows: {
           items: fromBoot ? [{ id: "wf1", workspaceId: "ws1", name: "Workflow" } as never] : [],
           activeId: "wf1",
+          hiddenLoadedByWorkspaceId: hiddenLoaded ? { ws1: true } : {},
         },
         userSettings: {
           ...defaultSettingsState.userSettings,
           workspaceId: "ws1",
           workflowId: "wf1",
+          workflowFilterIds: ["wf1"],
           repositoryIds: ["repo1"],
           loaded: true,
         },
       }}
     >
       <CaptureStore />
-      <TasksPageClient
+      <TasksPageDesktopClient
         workspaces={[]}
         initialWorkspaceId="ws1"
         initialRepositories={[{ id: "repo1", name: "Repository" } as Repository]}
@@ -189,27 +193,23 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
 
-describe("List search admission", () => {
+describe("Desktop List search admission", () => {
   // @covers AC-UI-TASK-LISTING-DISPLAY-PREFERENCES-001.13
-  it.each([false, true])(
-    "admits the last input after one debounce window (mobile=%s)",
-    async (mobile) => {
-      controls.mobile = mobile;
-      await mount();
-      expect(controls.list).not.toHaveBeenCalled();
-      type("Alpha");
-      expect(input().value).toBe("Alpha");
-      await advance(299);
-      expect(controls.list).not.toHaveBeenCalled();
-      await advance(1);
-      expect(controls.list).toHaveBeenCalledTimes(1);
-      expect(controls.list).toHaveBeenCalledWith(
-        "ws1",
-        expect.objectContaining({ query: "Alpha", page: 1 }),
-        { init: { signal: expect.any(AbortSignal) } },
-      );
-    },
-  );
+  it("admits the last input after one debounce window", async () => {
+    await mount();
+    expect(controls.list).not.toHaveBeenCalled();
+    type("Alpha");
+    expect(input().value).toBe("Alpha");
+    await advance(299);
+    expect(controls.list).not.toHaveBeenCalled();
+    await advance(1);
+    expect(controls.list).toHaveBeenCalledTimes(1);
+    expect(controls.list).toHaveBeenCalledWith(
+      "ws1",
+      expect.objectContaining({ query: "Alpha", page: 1 }),
+      { init: { signal: expect.any(AbortSignal) } },
+    );
+  });
 
   it("replaces queued edits with the latest input", async () => {
     await mount();
@@ -285,6 +285,7 @@ it("waits for metadata before treating a saved workflow as unavailable", async (
       workflows: {
         items: [{ id: "wf1", workspaceId: "ws1", name: "Workflow" } as never],
         activeId: "wf1",
+        hiddenLoadedByWorkspaceId: { ws1: true },
       },
     });
     state.setWorkspaceContextRead("workflows", "ws1", generation, "success");
@@ -296,9 +297,17 @@ it("waits for metadata before treating a saved workflow as unavailable", async (
   expect(screen.getByLabelText("Loading").textContent).toBe("false");
   expect(controls.list).toHaveBeenCalledWith(
     "ws1",
-    expect.objectContaining({ workflowId: "wf1", repositoryId: "repo1" }),
+    expect.objectContaining({ workflowIds: ["wf1"], repositoryIds: ["repo1"] }),
     expect.anything(),
   );
+});
+
+// @covers AC-UI-BOARD-MULTI-SELECT-FILTERS-004.6
+it("does not judge a saved workflow against a visible-only workflow list", async () => {
+  render(page(true, true, false));
+  await act(async () => {});
+  expect(screen.getByLabelText(UNAVAILABLE_FILTER_LABEL).textContent).toBe("");
+  expect(controls.list).not.toHaveBeenCalled();
 });
 
 // @covers AC-TASKS-LIST-ARCHIVE-FILTERS-004.5
@@ -322,7 +331,7 @@ it("waits for a fresh repository read before rejecting an ID absent from cached 
   expect(screen.getByLabelText("Loading").textContent).toBe("false");
   expect(controls.list).toHaveBeenCalledWith(
     "ws1",
-    expect.objectContaining({ workflowId: null, repositoryId: "repo2" }),
+    expect.objectContaining({ workflowIds: [], repositoryIds: ["repo2"] }),
     expect.anything(),
   );
 });
@@ -348,8 +357,8 @@ describe("List search scope and reply ownership", () => {
         pageSize: 10,
         query: "Alpha",
         includeArchived: true,
-        workflowId: "wf1",
-        repositoryId: "repo1",
+        workflowIds: ["wf1"],
+        repositoryIds: ["repo1"],
         sort: "title_asc",
       },
       { init: { signal: expect.any(AbortSignal) } },

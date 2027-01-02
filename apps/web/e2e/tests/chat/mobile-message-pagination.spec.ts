@@ -1,6 +1,7 @@
 import { test, expect } from "../../fixtures/test-base";
 import { dwell } from "../../helpers/causal-waits";
 import { SessionPage } from "../../pages/session-page";
+import { stabilizeTranscriptLayout, waitForTranscriptEnd } from "./reading-stability-helpers";
 import {
   DEEP_PROMPT_MARKER,
   EAGER_HISTORY_PROMPT_MARKER,
@@ -47,10 +48,15 @@ test.describe("Mobile chat message pagination", () => {
     await session.waitForLoad();
     await session.waitForChatIdle({ timeout: 30_000 });
     const list = session.activeChat().locator(".chat-message-list");
-    await list.evaluate((element) => {
-      element.scrollTop = 0;
-    });
-    expect(await list.evaluate((element) => element.scrollTop)).toBe(0);
+    await waitForTranscriptEnd(list);
+    await stabilizeTranscriptLayout(testPage, list);
+    await expect(async () => {
+      await list.evaluate((element) => {
+        element.scrollTop = 0;
+      });
+      await stabilizeTranscriptLayout(testPage, list);
+      expect(await list.evaluate((element) => element.scrollTop)).toBe(0);
+    }).toPass({ timeout: 10_000 });
 
     await list.dispatchEvent("touchstart", { touches: [{ identifier: 1, clientY: 300 }] });
     await list.dispatchEvent("touchmove", { touches: [{ identifier: 1, clientY: 350 }] });
@@ -79,11 +85,18 @@ test.describe("Mobile chat message pagination", () => {
     const chat = session.activeChat();
 
     await expect(chat.getByText(TASK_DESCRIPTION_MARKER, { exact: true })).toHaveCount(0);
-    await expect(chat.getByText(EAGER_HISTORY_PROMPT_MARKER, { exact: true })).toHaveCount(0);
+    await expect(chat.getByText(EAGER_HISTORY_PROMPT_MARKER, { exact: true })).toHaveCount(1);
     expect(olderRequests).toHaveLength(0);
+
+    const list = chat.locator(".chat-message-list");
+    await list.dispatchEvent("touchstart", { touches: [{ identifier: 1, clientY: 300 }] });
+    await list.dispatchEvent("touchmove", { touches: [{ identifier: 1, clientY: 350 }] });
+    await expect(chat.getByText(EAGER_HISTORY_PROMPT_MARKER, { exact: true })).toBeVisible({
+      timeout: 15_000,
+    });
   });
 
-  test("continues through more than twenty older pages in one upward reach", async ({
+  test("crosses over twenty raw pages in one projected upward read", async ({
     testPage,
     apiClient,
     seedData,
@@ -115,7 +128,8 @@ test.describe("Mobile chat message pagination", () => {
         intervals: [100],
         message: "Long mobile history reaches the deep stored prompt",
       })
-      .toBeGreaterThan(20);
+      .toBe(1);
+    expect(new URL(olderRequests[0]).searchParams.get("projection")).toBe("timeline_v1");
     await expect(chat.getByText(DEEP_PROMPT_MARKER, { exact: true })).toBeVisible({
       timeout: 30_000,
     });
@@ -279,7 +293,8 @@ test.describe("Mobile chat message pagination", () => {
 
     const afterLoadTop = await readStandaloneMessageTop(list, RECENT_AGENT_MARKER);
     expect(Math.abs(afterLoadTop - edge.rowTop)).toBeLessThanOrEqual(8);
-    expect(olderRequests.length).toBeGreaterThan(1);
+    expect(olderRequests).toHaveLength(1);
+    expect(new URL(olderRequests[0]).searchParams.get("projection")).toBe("timeline_v1");
 
     await expect(chat.getByText(INITIAL_PROMPT_MARKER, { exact: true })).toBeVisible();
     await expect(chat.getByText(TASK_DESCRIPTION_MARKER, { exact: true })).toHaveCount(0);

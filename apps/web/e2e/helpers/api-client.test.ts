@@ -1,7 +1,47 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, removeRoutingProfileReferences } from "./api-client";
+import { ApiClient } from "./api-client";
 import { loadInterimSettingsInterlockToken } from "./interim-settings-interlock";
 import type { Agent } from "../../lib/types/http-agents";
+
+describe("ApiClient.createTaskWithAgent prepare_session", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([true, false, undefined])(
+    "forwards prepare_session=%s without starting the agent",
+    async (prepareSession) => {
+      let requestBody: Record<string, unknown> | undefined;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input).endsWith("/api/v1/app-state?path=%2Fsettings%2Fagents")) {
+            return Response.json({ interimSettingsInterlockToken: "test-token" });
+          }
+          expect(String(input)).toBe("http://backend.test/api/v1/tasks");
+          requestBody = JSON.parse(String(init?.body));
+          return Response.json({ id: "task" });
+        }),
+      );
+      const options = { start_agent: false, prepare_session: prepareSession };
+      await new ApiClient("http://backend.test").createTaskWithAgent(
+        "workspace",
+        "Retained usage",
+        "profile",
+        options,
+      );
+
+      expect(requestBody).toEqual({
+        workspace_id: "workspace",
+        title: "Retained usage",
+        description: "",
+        agent_profile_id: "profile",
+        start_agent: false,
+        ...(prepareSession === undefined ? {} : { prepare_session: prepareSession }),
+      });
+    },
+  );
+});
 
 describe("ApiClient.cleanupTestProfiles", () => {
   afterEach(() => {
@@ -34,6 +74,35 @@ describe("ApiClient.cleanupTestProfiles", () => {
     expect(requests).toEqual([
       "http://backend.test/api/v1/app-state?path=%2Fsettings%2Fagents",
       "http://backend.test/api/v1/agent-profiles/profile-1?force=true",
+    ]);
+  });
+
+  it("treats a profile deleted since the snapshot as already cleaned", async () => {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requests.push(url);
+        if (url.endsWith("/api/v1/app-state?path=%2Fsettings%2Fagents")) {
+          return Response.json({ interimSettingsInterlockToken: "test-token" });
+        }
+        if (url.endsWith("/api/v1/agent-profiles/stale-profile?force=true")) {
+          return Response.json({ error: "agent profile not found" }, { status: 404 });
+        }
+        throw new Error(`unexpected request: ${url}`);
+      }),
+    );
+    const agents = [
+      { id: "mock-agent", profiles: [{ id: "stale-profile" }] },
+    ] as unknown as Agent[];
+
+    await expect(
+      new ApiClient("http://backend.test").cleanupTestProfiles(["keep"], agents),
+    ).resolves.toBeUndefined();
+    expect(requests).toEqual([
+      "http://backend.test/api/v1/app-state?path=%2Fsettings%2Fagents",
+      "http://backend.test/api/v1/agent-profiles/stale-profile?force=true",
     ]);
   });
 });
@@ -219,54 +288,6 @@ describe("loadInterimSettingsInterlockToken", () => {
       "ready-token",
     );
     expect(attempts).toBe(3);
-  });
-});
-
-describe("removeRoutingProfileReferences", () => {
-  it("removes role-tier overrides whose last execution profile was deleted", () => {
-    const updated = removeRoutingProfileReferences(
-      {
-        enabled: true,
-        provider_order: ["claude-acp", "codex-acp"],
-        default_tier: "balanced",
-        provider_profiles: {
-          "claude-acp": {
-            execution_profile_ids: { balanced: "profile-1", economy: "economy-1" },
-            tier_map: { balanced: "balanced-model", economy: "economy-model" },
-          },
-          "codex-acp": {
-            execution_profile_ids: { balanced: "profile-2" },
-          },
-        },
-        role_tiers: { ceo: "balanced", worker: "economy" },
-      },
-      "profile-1",
-    );
-
-    expect(updated?.role_tiers).toEqual({ ceo: "balanced", worker: "economy" });
-    expect(updated?.provider_profiles["claude-acp"]).toEqual({
-      execution_profile_ids: { economy: "economy-1" },
-      tier_map: { economy: "economy-model" },
-    });
-  });
-
-  it("drops a role-tier override when no provider still maps that tier", () => {
-    const updated = removeRoutingProfileReferences(
-      {
-        enabled: true,
-        provider_order: ["claude-acp"],
-        default_tier: "balanced",
-        provider_profiles: {
-          "claude-acp": {
-            execution_profile_ids: { balanced: "profile-1" },
-          },
-        },
-        role_tiers: { ceo: "balanced" },
-      },
-      "profile-1",
-    );
-
-    expect(updated?.role_tiers).toEqual({});
   });
 });
 

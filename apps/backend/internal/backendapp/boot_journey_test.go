@@ -3,6 +3,7 @@ package backendapp
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/kandev/kandev/internal/task/models"
 	userdto "github.com/kandev/kandev/internal/user/dto"
@@ -25,6 +26,34 @@ func TestBootTaskDetailSessionSelectionRequiresTaskMembership(t *testing.T) {
 	}
 	if got := resolveTaskDetailSessionID(task, sessions, ""); got != "session-primary" {
 		t.Fatalf("default session = %q, want task primary", got)
+	}
+	sessions[0].DefaultSessionID = "session-sibling"
+	if got := resolveTaskDetailSessionID(task, sessions, ""); got != "session-sibling" {
+		t.Fatalf("default session = %q, want projected destination", got)
+	}
+	if got := resolveTaskDetailSessionID(task, sessions, "session-primary"); got != "session-primary" {
+		t.Fatalf("explicit session = %q, want requested primary", got)
+	}
+}
+
+func TestBootTaskDetailSessionSelectionUsesCurrentAndRecentActivity(t *testing.T) {
+	older := time.Date(2026, time.December, 30, 12, 0, 0, 0, time.UTC)
+	recent := older.Add(time.Hour)
+	task := &models.Task{ID: "task-activity"}
+	sessions := []*models.TaskSession{
+		{ID: "primary", TaskID: task.ID, IsPrimary: true, LastActivityAt: &older},
+		{ID: "recent", TaskID: task.ID, LastActivityAt: &recent},
+		{ID: "running", TaskID: task.ID, State: models.TaskSessionStateRunning},
+	}
+	if got := resolveTaskDetailSessionID(task, sessions, ""); got != "running" {
+		t.Fatalf("default session = %q, want running session", got)
+	}
+	sessions[2].State = models.TaskSessionStateWaitingForInput
+	if got := resolveTaskDetailSessionID(task, sessions, ""); got != "recent" {
+		t.Fatalf("default session = %q, want latest active session", got)
+	}
+	if got := resolveTaskDetailSessionID(task, sessions, "primary"); got != "primary" {
+		t.Fatalf("explicit session = %q, want primary", got)
 	}
 }
 

@@ -1,9 +1,13 @@
 import type { Window as HappyDOMWindow } from "happy-dom";
 import * as React from "react";
+import { configure } from "@testing-library/react";
 import { afterEach, beforeEach } from "vitest";
 
 import { initI18nForTests } from "./lib/i18n";
 import { NoopWebSocket } from "./lib/test-support/noop-websocket";
+
+// Generic text queries target visible toast copy; announcement tests inspect the status node directly.
+configure({ defaultIgnore: 'script, style, [data-testid="toast-announcer"]' });
 
 // Guards against `react` production build or duplicate copy — both make `act` unavailable;
 // vitest.config.ts pins NODE_ENV=test for the common case. Namespace import is deliberate.
@@ -29,9 +33,9 @@ if (typeof React.act !== "function") {
  * The real `en` catalog is loaded, so assertions on English copy pass exactly as
  * they did before the migration.
  *
- * Only `en` is loaded for the default browser project. Suites that change
- * locale are assigned to the browser-locales project, whose second setup file
- * awaits every catalog before test execution.
+ * Only `en` is loaded for browser suites by default. Suites that call
+ * `i18n.changeLanguage` directly are assigned to the browser-locales project,
+ * whose second setup file awaits every catalog before test execution.
  */
 initI18nForTests();
 

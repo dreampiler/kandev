@@ -111,7 +111,8 @@ var (
 )
 
 func samePortableProfile(a, b *models.AgentProfilePortable) bool {
-	if a == nil || b == nil || a.AgentName != b.AgentName || a.Model != b.Model || a.Mode != b.Mode {
+	if a == nil || b == nil || a.AgentName != b.AgentName || a.ProfileName != b.ProfileName ||
+		a.Model != b.Model || a.Mode != b.Mode {
 		return false
 	}
 	if a.ConfigOptions == nil || b.ConfigOptions == nil {
@@ -358,7 +359,7 @@ func (s *Service) importProfilePreviewData(
 		Skipped:  selection.skipped,
 		Profiles: make([]ImportProfileCandidate, 0),
 		Steps:    collectImportProfileSteps(export, selection.indexes),
-		Warnings: s.exclusionWarnings(ctx, workspaceID, selectedWorkflows(export, selection.indexes)),
+		Warnings: s.importWarnings(ctx, workspaceID, selectedWorkflows(export, selection.indexes)),
 	}
 	if len(preview.Steps) == 0 {
 		return preview, nil
@@ -572,7 +573,7 @@ func (s *Service) ImportWorkflowsWithBindings(
 	if err := s.persistImportedWorkflows(ctx, workspaceID, prepared); err != nil {
 		return nil, err
 	}
-	result.Warnings = s.exclusionWarnings(ctx, workspaceID, selectedWorkflows(export, selection.indexes))
+	result.Warnings = s.importWarnings(ctx, workspaceID, selectedWorkflows(export, selection.indexes))
 	s.logger.Info("imported workflows",
 		zap.String("workspace_id", workspaceID),
 		zap.Int("created", len(result.Created)),

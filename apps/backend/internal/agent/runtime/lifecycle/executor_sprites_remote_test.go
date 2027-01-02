@@ -4,31 +4,58 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	sprites "github.com/superfly/sprites-go"
 
 	"github.com/kandev/kandev/internal/agent/agents"
 	"github.com/kandev/kandev/internal/agent/executor"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	spritesutil "github.com/kandev/kandev/internal/sprites"
+	"github.com/kandev/kandev/internal/task/models"
+	"github.com/stretchr/testify/require"
 )
 
 // spritesAPIServer stands in for the Sprites control-plane REST API. Only the
 // plain-HTTP endpoints the executor uses are served; the WebSocket exec channel
 // is deliberately out of scope (see the package test notes).
 type spritesAPIServer struct {
-	mu           sync.Mutex
-	created      []string
-	getStatus    int
-	getBody      string
-	createStatus int
-	server       *httptest.Server
+	mu                     sync.Mutex
+	created                []string
+	fileWrites             []spritesFileWrite
+	fileStatuses           []int
+	fileDisconnects        int
+	execCommands           [][]string
+	requestURLs            []string
+	operations             []string
+	fileStatus             int
+	fileError              string
+	execHandler            http.Handler
+	getStatus              int
+	getBody                string
+	createStatus           int
+	createDisconnect       bool
+	deleteStatus           int
+	deleteRequests         []string
+	deleted                map[string]bool
+	createAfterFirstDelete string
+	server                 *httptest.Server
+}
+
+type spritesFileWrite struct {
+	path    string
+	mode    string
+	content []byte
 }
 
 func newSpritesAPIServer(t *testing.T) *spritesAPIServer {
@@ -36,11 +63,14 @@ func newSpritesAPIServer(t *testing.T) *spritesAPIServer {
 	s := &spritesAPIServer{
 		getStatus:    http.StatusOK,
 		createStatus: http.StatusCreated,
-		getBody:      `{"name":"kandev-abc","id":"sprite-1","status":"running"}`,
+		getBody:      `{"name":"kandev-abc","id":"sprite-1","status":"running","backend":"sprites_1"}`,
+		deleted:      make(map[string]bool),
 	}
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.requestURLs = append(s.requestURLs, r.URL.String())
+		s.mu.Unlock()
+		s.mu.Lock()
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sprites":
 			var body struct {
@@ -48,19 +78,290 @@ func newSpritesAPIServer(t *testing.T) *spritesAPIServer {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			s.created = append(s.created, body.Name)
-			w.WriteHeader(s.createStatus)
-			_, _ = w.Write([]byte(`{"name":"` + body.Name + `"}`))
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/sprites/"):
-			w.WriteHeader(s.getStatus)
-			if s.getStatus == http.StatusOK {
-				_, _ = w.Write([]byte(s.getBody))
+			status := s.createStatus
+			disconnect := s.createDisconnect
+			if status < http.StatusBadRequest && (!disconnect || s.createAfterFirstDelete == "") {
+				s.deleted[body.Name] = true
 			}
+			s.mu.Unlock()
+			if disconnect {
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("Sprite test server does not support connection reset")
+					return
+				}
+				connection, _, err := hijacker.Hijack()
+				if err != nil {
+					t.Errorf("hijack Sprite create connection: %v", err)
+					return
+				}
+				_ = connection.Close()
+				return
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"name":"` + body.Name + `"}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/fs/write"):
+			content, _ := io.ReadAll(r.Body)
+			s.fileWrites = append(s.fileWrites, spritesFileWrite{
+				path: r.URL.Query().Get("path"), mode: r.URL.Query().Get("mode"), content: content,
+			})
+			s.operations = append(s.operations, "write")
+			status, message := s.fileStatus, s.fileError
+			disconnect := len(s.fileWrites) <= s.fileDisconnects
+			if writeIndex := len(s.fileWrites) - 1; writeIndex < len(s.fileStatuses) {
+				status = s.fileStatuses[writeIndex]
+			}
+			s.mu.Unlock()
+			if disconnect {
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("Sprite test server does not support connection reset")
+					return
+				}
+				connection, _, err := hijacker.Hijack()
+				if err != nil {
+					t.Errorf("hijack Sprite test connection: %v", err)
+					return
+				}
+				_ = connection.Close()
+				return
+			}
+			if status == 0 {
+				status = http.StatusNotFound
+			}
+			w.WriteHeader(status)
+			if message != "" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+			}
+		case (r.Method == http.MethodGet || r.Method == http.MethodPost) && strings.HasSuffix(r.URL.Path, "/exec"):
+			handler := s.execHandler
+			s.execCommands = append(s.execCommands, append([]string(nil), r.URL.Query()["cmd"]...))
+			s.operations = append(s.operations, "exec")
+			s.mu.Unlock()
+			if handler == nil {
+				http.NotFound(w, r)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/sprites/"):
+			status, body := s.getStatus, s.getBody
+			s.mu.Unlock()
+			w.WriteHeader(status)
+			if status == http.StatusOK {
+				_, _ = w.Write([]byte(body))
+			}
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/sprites/"):
+			name := strings.TrimPrefix(r.URL.Path, "/v1/sprites/")
+			s.deleteRequests = append(s.deleteRequests, name)
+			s.operations = append(s.operations, "delete")
+			status := s.deleteStatus
+			if status == 0 {
+				if s.deleted[name] {
+					status = http.StatusNoContent
+					s.deleted[name] = false
+				} else {
+					status = http.StatusNotFound
+				}
+			}
+			if s.createAfterFirstDelete == name && len(s.deleteRequests) == 1 {
+				status = http.StatusNotFound
+				// Simulate a create request that committed after the first name-based
+				// cleanup check observed that the sandbox was absent.
+				s.deleted[name] = true
+			}
+			s.mu.Unlock()
+			w.WriteHeader(status)
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			s.mu.Unlock()
+			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(s.server.Close)
 	return s
+}
+
+func TestSpritesCreateInstanceClassifiesControllerUploadFailure(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		uploadExitCode    int
+		probeExitCode     int
+		cleanupExitCode   int
+		uploadProviderErr bool
+		wantReason        string
+		wantDetail        string
+	}{
+		{
+			name:           "size verification",
+			uploadExitCode: 36,
+			wantReason:     models.AgentErrorCauseReasonSpriteControllerSizeMismatch,
+			wantDetail:     "The agent controller upload did not match the expected size. Check the Sprite's available storage, then retry.",
+		},
+		{
+			name:           "digest verification",
+			uploadExitCode: 37,
+			wantReason:     models.AgentErrorCauseReasonSpriteControllerDigestMismatch,
+			wantDetail:     "The agent controller checksum did not match after upload. Retry the upload and check Sprite storage and network stability if it repeats.",
+		},
+		{
+			name:          "executable probe",
+			probeExitCode: 1,
+			wantReason:    models.AgentErrorCauseReasonSpriteControllerProbeFailed,
+			wantDetail:    "The agent controller was uploaded, but Sprites could not confirm it is executable. Check the Sprite token's command access and retry.",
+		},
+		{
+			name:            "cleanup failure",
+			uploadExitCode:  80,
+			cleanupExitCode: 81,
+			wantReason:      models.AgentErrorCauseReasonSpriteControllerCleanupFailed,
+			wantDetail:      "The agent controller upload failed and temporary files could not be removed. Check Sprite command access before retrying.",
+		},
+		{
+			name:              "provider error is unknown and redacted",
+			uploadProviderErr: true,
+			wantReason:        models.AgentErrorCauseReasonSpriteControllerUnknown,
+			wantDetail:        "The agent controller could not be uploaded to Sprites. Check the Sprite token's command access and retry.",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := newSpritesAPIServer(t)
+			const instanceID = "abcdef0123456789"
+			spriteName := spritesNamePrefix + instanceID[:12]
+			api.mu.Lock()
+			api.getBody = `{"name":"` + spriteName + `","id":"sprite-1","status":"running","backend":"sprites_2"}`
+			api.mu.Unlock()
+
+			bundle := t.TempDir()
+			binaryPath := filepath.Join(bundle, "bin", agentctlBinaryName(SSHRemotePlatform{GOOS: "linux", GOARCH: "amd64"}))
+			require.NoError(t, os.MkdirAll(filepath.Dir(binaryPath), 0o755))
+			require.NoError(t, os.WriteFile(binaryPath, []byte("agentctl provider sentinel"), 0o755))
+
+			api.execHandler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				command := strings.Join(req.URL.Query()["cmd"], " ")
+				connection, upgradeErr := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).
+					Upgrade(w, req, nil)
+				if upgradeErr != nil {
+					return
+				}
+				defer func() { _ = connection.Close() }()
+				if err := connection.WriteJSON(map[string]any{"type": "session_info", "session_id": "fixture", "tty": false}); err != nil {
+					return
+				}
+				for {
+					frameType, frame, readErr := connection.ReadMessage()
+					if readErr != nil || frameType != websocket.BinaryMessage || len(frame) == 0 {
+						return
+					}
+					if frame[0] == 4 {
+						break
+					}
+				}
+				if strings.Contains(command, spritePreflightScript()) {
+					_ = connection.WriteMessage(websocket.BinaryMessage, append([]byte{1}, []byte("/root\n")...))
+				}
+				exitCode := byte(0)
+				switch {
+				case strings.Contains(command, spriteUploadScript()):
+					if test.uploadProviderErr {
+						_ = connection.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":"agentctl provider sentinel"}`))
+						return
+					}
+					exitCode = byte(test.uploadExitCode)
+				case strings.Contains(command, spriteCleanupScript()):
+					exitCode = byte(test.cleanupExitCode)
+				case strings.Contains(command, "test -x"):
+					exitCode = byte(test.probeExitCode)
+				}
+				_ = connection.WriteMessage(websocket.BinaryMessage, []byte{3, exitCode})
+			})
+
+			executor := newTestSpritesExecutor(nil)
+			executor.spriteAPIBaseURL = api.server.URL
+			executor.agentctlResolver = NewAgentctlResolverWithOptions(newResolverTestLogger(t), AgentctlResolverOptions{BundleDir: bundle})
+			var steps []PrepareStep
+			_, err := executor.CreateInstance(t.Context(), &ExecutorCreateRequest{
+				InstanceID:   instanceID,
+				TaskID:       "task-sprite-upload",
+				SessionID:    "session-sprite-upload",
+				ExecutorType: string(models.ExecutorTypeSprites),
+				Env:          map[string]string{"SPRITES_API_TOKEN": "fixture-token"},
+				OnProgress:   func(step PrepareStep, _, _ int) { steps = append(steps, step) },
+			})
+
+			require.Error(t, err)
+			var failure *BootstrapFailure
+			require.ErrorAs(t, err, &failure)
+			cause, ok := failure.SafeAgentErrorCause(models.AgentErrorCauseOperationStart)
+			require.True(t, ok)
+			require.Equal(t, test.wantReason, cause.Reason)
+			require.Equal(t, test.wantDetail, failure.SafeDetail())
+			require.NotContains(t, err.Error(), "agentctl provider sentinel")
+			normalizedCause := models.NormalizeAgentErrorCauses([]models.AgentErrorCause{cause})
+			require.Len(t, normalizedCause, 1)
+			require.Equal(t, test.wantReason, normalizedCause[0].Reason)
+			require.NotContains(t, normalizedCause[0].Detail, "agentctl provider sentinel")
+			var uploadStep *PrepareStep
+			for index := range steps {
+				if steps[index].Name == "Uploading agent controller" && steps[index].Status == PrepareStepFailed {
+					uploadStep = &steps[index]
+				}
+			}
+			require.NotNil(t, uploadStep)
+			require.Equal(t, failure.SafeDetail(), uploadStep.Error)
+			require.NotContains(t, uploadStep.Error, "agentctl provider sentinel")
+
+			manager, eventBus := newPrepareEventsTestManager(t, "profile-sprite-upload-failure")
+			recorder := newPrepareProgressRecorder(nil)
+			recorder.SeedSteps(steps)
+			recorder.preparationID = "preparation-sprite-upload-failure"
+			prepareResult := &EnvPrepareResult{Success: true}
+			manager.publishLaunchPrepareCompleted(
+				&LaunchRequest{TaskID: "task-sprite-upload", SessionID: "session-sprite-upload", ExecutorType: string(models.ExecutorTypeSprites)},
+				prepareResult,
+				recorder,
+				"/workspace",
+				false,
+				err,
+			)
+			completed := prepareCompletedPayloads(eventBus)
+			require.Len(t, completed, 1)
+			require.Equal(t, failure.SafeDetail(), completed[0].ErrorMessage)
+			require.Equal(t, failure.SafeDetail(), prepareResult.ErrorMessage)
+			completedStep := findPrepareStep(completed[0].Steps, "Uploading agent controller", PrepareStepFailed)
+			resultStep := findPrepareStep(prepareResult.Steps, "Uploading agent controller", PrepareStepFailed)
+			require.NotNil(t, completedStep)
+			require.NotNil(t, resultStep)
+			require.Equal(t, failure.SafeDetail(), completedStep.Error)
+			require.Equal(t, failure.SafeDetail(), resultStep.Error)
+			require.Empty(t, completedStep.Output)
+			require.Empty(t, resultStep.Output)
+			require.NotContains(t, completed[0].ErrorMessage, "agentctl provider sentinel")
+			encoded, marshalErr := json.Marshal(completed[0])
+			require.NoError(t, marshalErr)
+			require.NotContains(t, string(encoded), "agentctl provider sentinel")
+
+			api.mu.Lock()
+			created := append([]string(nil), api.created...)
+			operations := append([]string(nil), api.operations...)
+			api.mu.Unlock()
+			require.Len(t, created, 1, "the failure scenario should create one disposable Sprite")
+			require.NotEmpty(t, operations)
+			require.Equal(
+				t,
+				"delete",
+				operations[len(operations)-1],
+				"failed provisioning must remove the disposable Sprite",
+			)
+		})
+	}
+}
+
+func findPrepareStep(steps []PrepareStep, name string, status PrepareStepStatus) *PrepareStep {
+	for index := range steps {
+		if steps[index].Name == name && steps[index].Status == status {
+			return &steps[index]
+		}
+	}
+	return nil
 }
 
 func (s *spritesAPIServer) client() *sprites.Client {
@@ -103,7 +404,7 @@ func TestSpritesExecutorCreateSprite(t *testing.T) {
 	api := newSpritesAPIServer(t)
 	exec := newTestSpritesExecutor(nil)
 
-	sprite, err := exec.createSprite(context.Background(), api.client(), "kandev-abc123456789")
+	sprite, err := exec.createSprite(context.Background(), api.client(), "token", "kandev-abc123456789", nil)
 	if err != nil {
 		t.Fatalf("createSprite: %v", err)
 	}
@@ -121,7 +422,7 @@ func TestSpritesExecutorCreateSprite(t *testing.T) {
 		api.mu.Lock()
 		api.createStatus = http.StatusInternalServerError
 		api.mu.Unlock()
-		_, err := exec.createSprite(context.Background(), api.client(), "kandev-fail")
+		_, err := exec.createSprite(context.Background(), api.client(), "token", "kandev-fail", nil)
 		if err == nil || !strings.Contains(err.Error(), "failed to create sprite") {
 			t.Fatalf("error = %v", err)
 		}
@@ -161,7 +462,7 @@ func TestSpritesExecutorStepCreateSpriteReportsProgress(t *testing.T) {
 			steps = append(steps, step)
 		}, newSpritesProgressPlan(false))
 
-		_, err := exec.stepCreateSprite(context.Background(), api.client(), "kandev-abc", false, report)
+		_, err := exec.stepCreateSprite(context.Background(), api.client(), "token", "kandev-abc", nil, false, report)
 		if err != nil {
 			t.Fatalf("stepCreateSprite: %v", err)
 		}
@@ -179,7 +480,7 @@ func TestSpritesExecutorStepCreateSpriteReportsProgress(t *testing.T) {
 			steps = append(steps, step)
 		}, newSpritesProgressPlan(true))
 
-		_, err := exec.stepCreateSprite(context.Background(), api.client(), "kandev-abc", true, report)
+		_, err := exec.stepCreateSprite(context.Background(), api.client(), "token", "kandev-abc", nil, true, report)
 		if err != nil {
 			t.Fatalf("stepCreateSprite: %v", err)
 		}
@@ -197,7 +498,7 @@ func TestSpritesExecutorStepCreateSpriteReportsProgress(t *testing.T) {
 			steps = append(steps, step)
 		}, newSpritesProgressPlan(true))
 
-		_, err := exec.stepCreateSprite(context.Background(), api.client(), "kandev-gone", true, report)
+		_, err := exec.stepCreateSprite(context.Background(), api.client(), "token", "kandev-gone", nil, true, report)
 		if err == nil {
 			t.Fatal("expected the reconnect to fail")
 		}
@@ -344,7 +645,7 @@ func TestSpritesBuildInstanceResult(t *testing.T) {
 
 	instance := exec.buildInstanceResult(&ExecutorCreateRequest{
 		InstanceID: "instance-1", TaskID: "task-1", SessionID: "session-1",
-	}, "kandev-abc", sprite, 51234, &agentctl.CreateInstanceResponse{ID: "instance-1", Port: 8765, ScopedMCPRoutes: true}, true)
+	}, "kandev-abc", spriteBackendV1, sprite, 51234, &agentctl.CreateInstanceResponse{ID: "instance-1", Port: 8765, ScopedMCPRoutes: true}, true)
 
 	if instance.InstanceID != "instance-1" || instance.TaskID != "task-1" || instance.SessionID != "session-1" {
 		t.Fatalf("identity = %+v", instance)
@@ -360,6 +661,9 @@ func TestSpritesBuildInstanceResult(t *testing.T) {
 	}
 	if instance.Metadata[MetadataKeySpriteName] != "kandev-abc" {
 		t.Fatalf("sprite name metadata = %v", instance.Metadata[MetadataKeySpriteName])
+	}
+	if instance.Metadata[MetadataKeySpriteBackend] != string(spriteBackendV1) {
+		t.Fatalf("sprite backend metadata = %v", instance.Metadata[MetadataKeySpriteBackend])
 	}
 	if instance.Metadata[MetadataKeySpriteState] != "running" {
 		t.Fatalf("sprite state metadata = %v, want it trimmed", instance.Metadata[MetadataKeySpriteState])
@@ -405,7 +709,7 @@ func TestSpriteCreateInstanceRequestMapsEveryField(t *testing.T) {
 	if got.AgentType != "codex" || !got.RequiresProcessKill {
 		t.Fatalf("agent fields = %+v", got)
 	}
-	if !equalStrings(got.StripEnv, []string{"NODE_OPTIONS"}) {
+	if !equalStrings(got.StripEnv, []string{"NODE_OPTIONS", "SPRITES_API_TOKEN"}) {
 		t.Fatalf("StripEnv = %v", got.StripEnv)
 	}
 	if got.AutoApprovePermissions == nil || *got.AutoApprovePermissions {
@@ -561,8 +865,8 @@ func TestSpritesExecutorStopInstanceEarlyReturns(t *testing.T) {
 			StopReason: StopReasonTaskDeleted,
 			Metadata:   map[string]interface{}{MetadataKeySpriteName: "kandev-abc"},
 		}, false)
-		if err != nil {
-			t.Fatalf("StopInstance without a token must not error: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "no API token") {
+			t.Fatalf("StopInstance without a token error = %v, want missing token error", err)
 		}
 	})
 }
@@ -626,6 +930,168 @@ func TestSpritesExecutorCleanupOnFailure(t *testing.T) {
 			t.Fatal("the cached token must be dropped")
 		}
 	})
+
+	t.Run("failed delete is bounded and ignores caller cancellation", func(t *testing.T) {
+		api := newSpritesAPIServer(t)
+		api.deleteStatus = http.StatusInternalServerError
+		exec := newTestSpritesExecutor(nil)
+		exec.spriteAPIBaseURL = api.server.URL
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := exec.cleanupOnFailure(ctx, api.client().Sprite("kandev-exact"), "i", true)
+		if err == nil {
+			t.Fatal("cleanup should report an unconfirmed delete")
+		}
+		api.mu.Lock()
+		deletes := append([]string(nil), api.deleteRequests...)
+		api.mu.Unlock()
+		if len(deletes) != 3 {
+			t.Fatalf("delete requests = %d, want three attempts", len(deletes))
+		}
+		for _, name := range deletes {
+			if name != "kandev-exact" {
+				t.Fatalf("delete targeted %q, want exact sandbox name", name)
+			}
+		}
+	})
+}
+
+func TestSpritesAmbiguousCreateDeletesSandbox(t *testing.T) {
+	for _, test := range []struct {
+		name                   string
+		createAfterFirstDelete bool
+	}{
+		{name: "create committed before response was dropped"},
+		{name: "create committed after first delete", createAfterFirstDelete: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := newSpritesAPIServer(t)
+			api.createDisconnect = true
+			exec := newTestSpritesExecutor(nil)
+			exec.spriteAPIBaseURL = api.server.URL
+			const sandbox = "kandev-exact-attempt"
+			if test.createAfterFirstDelete {
+				api.createAfterFirstDelete = sandbox
+			}
+			var steps []PrepareStep
+			exec.tokens["instance"] = "cached-token"
+			sprite, err := exec.stepCreateSprite(context.Background(), exec.newSpritesClient("test-token"), "test-token", sandbox, nil, false,
+				func(_ spritesStepKey, step PrepareStep) { steps = append(steps, step) })
+			if err == nil || sprite != nil {
+				t.Fatalf("stepCreateSprite() = (%v, %v), want an ambiguous create error", sprite, err)
+			}
+			api.mu.Lock()
+			deletes := append([]string(nil), api.deleteRequests...)
+			remaining := api.deleted[sandbox]
+			api.mu.Unlock()
+			if remaining {
+				t.Fatalf("sandbox %q remains after cleanup", sandbox)
+			}
+			if len(deletes) == 0 {
+				t.Fatal("ambiguous create did not trigger delete by name")
+			}
+			for _, name := range deletes {
+				if name != sandbox {
+					t.Fatalf("delete targeted %q, want exact sandbox name %q", name, sandbox)
+				}
+			}
+			if test.createAfterFirstDelete && len(deletes) < 2 {
+				t.Fatalf("late create was not checked after the first delete: %v", deletes)
+			}
+			if len(steps) < 2 {
+				t.Fatalf("create step progress updates = %d, want start and completion", len(steps))
+			}
+			_ = exec.cleanupOnFailure(context.Background(), sprite, "instance", true)
+			if _, ok := exec.tokens["instance"]; ok {
+				t.Fatal("cached token was not dropped after failed create")
+			}
+		})
+	}
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity} {
+		t.Run(fmt.Sprintf("HTTP %d refusal does not delete", status), func(t *testing.T) {
+			api := newSpritesAPIServer(t)
+			api.createStatus = status
+			exec := newTestSpritesExecutor(nil)
+			exec.spriteAPIBaseURL = api.server.URL
+			_, err := exec.stepCreateSprite(context.Background(), exec.newSpritesClient("test-token"), "test-token", "kandev-refused", nil, false,
+				func(spritesStepKey, PrepareStep) {})
+			if err == nil {
+				t.Fatal("create should return the provider refusal")
+			}
+			api.mu.Lock()
+			deletes := len(api.deleteRequests)
+			api.mu.Unlock()
+			if deletes != 0 {
+				t.Fatalf("delete requests = %d, want none for definite refusal", deletes)
+			}
+		})
+	}
+
+	t.Run("unconfirmed cleanup names the remaining sandbox", func(t *testing.T) {
+		api := newSpritesAPIServer(t)
+		api.getStatus = http.StatusInternalServerError
+		api.deleteStatus = http.StatusInternalServerError
+		exec := newTestSpritesExecutor(nil)
+		exec.spriteAPIBaseURL = api.server.URL
+		const sandbox = "kandev-abcdef012345"
+		var steps []PrepareStep
+		_, err := exec.CreateInstance(context.Background(), &ExecutorCreateRequest{
+			InstanceID: "abcdef0123456789",
+			Env:        map[string]string{"SPRITES_API_TOKEN": "test-token"},
+			OnProgress: func(step PrepareStep, _, _ int) { steps = append(steps, step) },
+		})
+		if err == nil || !strings.Contains(err.Error(), sandbox) {
+			t.Fatalf("CreateInstance error = %v, want sandbox name", err)
+		}
+		var createStep *PrepareStep
+		for i := range steps {
+			if steps[i].Kind == string(spriteStepCreateSprite) {
+				createStep = &steps[i]
+			}
+		}
+		if createStep == nil || createStep.Warning == "" || !strings.Contains(createStep.WarningDetail, sandbox) {
+			t.Fatalf("final create step did not warn with sandbox name: %#v", steps)
+		}
+	})
+}
+
+func TestSpritesSlowProxyCloseDoesNotHoldLock(t *testing.T) {
+	exec := newTestSpritesExecutor(nil)
+	done := make(chan struct{})
+	exec.proxies["closing"] = &SpritesProxySession{done: done}
+	exec.tokens["other"] = "available"
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		_ = exec.cleanupOnFailure(context.Background(), &sprites.Sprite{}, "closing", false)
+		close(cleanupDone)
+	}()
+
+	readDone := make(chan string, 1)
+	go func() {
+		exec.mu.RLock()
+		readDone <- exec.tokens["other"]
+		exec.mu.RUnlock()
+	}()
+	select {
+	case got := <-readDone:
+		if got != "available" {
+			t.Fatalf("other instance token = %q", got)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(done)
+		<-cleanupDone
+		t.Fatal("another instance could not read its token while a proxy was closing")
+	}
+
+	close(done)
+	select {
+	case <-cleanupDone:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not finish after proxy close completed")
+	}
 }
 
 func TestSpritesCloseProxySessionIsNilSafe(t *testing.T) {
@@ -665,7 +1131,7 @@ func TestSpritesApplyNetworkPolicy(t *testing.T) {
 
 	t.Run("no rules configured is a no-op", func(t *testing.T) {
 		api := newSpritesAPIServer(t)
-		if err := exec.applyNetworkPolicy(context.Background(), api.client(), "kandev-abc",
+		if err := exec.applyNetworkPolicy(context.Background(), api.client(), "test-token", spriteBackendV1, "kandev-abc",
 			&ExecutorCreateRequest{Metadata: map[string]interface{}{}}); err != nil {
 			t.Fatalf("applyNetworkPolicy: %v", err)
 		}
@@ -673,7 +1139,7 @@ func TestSpritesApplyNetworkPolicy(t *testing.T) {
 
 	t.Run("an empty rule list is a no-op", func(t *testing.T) {
 		api := newSpritesAPIServer(t)
-		if err := exec.applyNetworkPolicy(context.Background(), api.client(), "kandev-abc",
+		if err := exec.applyNetworkPolicy(context.Background(), api.client(), "test-token", spriteBackendV1, "kandev-abc",
 			&ExecutorCreateRequest{Metadata: map[string]interface{}{
 				"sprites_network_policy_rules": `[]`,
 			}}); err != nil {
@@ -683,11 +1149,11 @@ func TestSpritesApplyNetworkPolicy(t *testing.T) {
 
 	t.Run("malformed rules are rejected", func(t *testing.T) {
 		api := newSpritesAPIServer(t)
-		err := exec.applyNetworkPolicy(context.Background(), api.client(), "kandev-abc",
+		err := exec.applyNetworkPolicy(context.Background(), api.client(), "test-token", spriteBackendV1, "kandev-abc",
 			&ExecutorCreateRequest{Metadata: map[string]interface{}{
 				"sprites_network_policy_rules": `{not json`,
 			}})
-		if err == nil || !strings.Contains(err.Error(), "failed to parse network policy rules") {
+		if err == nil || !strings.Contains(err.Error(), "sprite network policy rules are invalid") {
 			t.Fatalf("error = %v", err)
 		}
 	})

@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
 
 // SSH executor metadata keys read off executor_running rows when a terminal
@@ -17,18 +18,23 @@ import (
 // re-declared here as literals because the task service does not import the
 // lifecycle package, the same way buildSSHLiveStatus already reads them.
 const (
-	sshMetaHost            = "ssh_host"
-	sshMetaHostAlias       = "ssh_host_alias"
-	sshMetaPort            = "ssh_port"
-	sshMetaUser            = "ssh_user"
-	sshMetaHostFingerprint = "ssh_host_fingerprint"
-	sshMetaIdentitySource  = "ssh_identity_source"
-	sshMetaIdentityFile    = "ssh_identity_file"
-	sshMetaProxyJump       = "ssh_proxy_jump"
-	sshMetaShell           = "ssh_shell"
-	sshMetaWorkdirRoot     = "ssh_workdir_root"
-	sshMetaRemoteTaskDir   = "ssh_remote_task_dir"
-	sshMetaReclaimTaskDir  = "ssh_reclaim_task_dir"
+	sshMetaConnectionID              = "ssh_connection_id"
+	sshMetaRouteStamp                = "ssh_route_stamp"
+	sshMetaIdentityGeneration        = "ssh_identity_generation"
+	sshMetaBastionIdentityGeneration = "ssh_bastion_identity_generation"
+	sshMetaHost                      = "ssh_host"
+	sshMetaHostAlias                 = "ssh_host_alias"
+	sshMetaPort                      = "ssh_port"
+	sshMetaUser                      = "ssh_user"
+	sshMetaHostFingerprint           = "ssh_host_fingerprint"
+	sshMetaIdentitySource            = "ssh_identity_source"
+	sshMetaIdentityAgent             = "ssh_identity_agent"
+	sshMetaIdentityFile              = "ssh_identity_file"
+	sshMetaProxyJump                 = "ssh_proxy_jump"
+	sshMetaShell                     = "ssh_shell"
+	sshMetaWorkdirRoot               = "ssh_workdir_root"
+	sshMetaRemoteTaskDir             = "ssh_remote_task_dir"
+	sshMetaReclaimTaskDir            = "ssh_reclaim_task_dir"
 
 	// sshReclaimEnabledValue is the only value that opts a profile in. It is
 	// compared, never displayed, and is written by the executor-profile
@@ -38,7 +44,8 @@ const (
 
 // Skip reasons decided by this phase. The probe-decided reasons
 // (dirty_worktree, unpushed_commits, stash_present, not_a_checkout,
-// probe_failed) are produced by the reclaimer and passed through verbatim.
+// probe_failed, unsupported_platform) are produced by the reclaimer and passed
+// through verbatim.
 //
 // Every skip is a *success* for the cleanup job: the directory is preserved on
 // purpose, and retrying would not change the verdict.
@@ -52,16 +59,23 @@ const (
 // mutated so the job stays self-contained across a backend restart, exactly
 // like the session, worktree and environment records beside it.
 type sshReclaimTarget struct {
-	Host            string `json:"host"`
-	Port            int    `json:"port,omitempty"`
-	User            string `json:"user,omitempty"`
-	HostFingerprint string `json:"host_fingerprint,omitempty"`
-	IdentitySource  string `json:"identity_source,omitempty"`
-	IdentityFile    string `json:"identity_file,omitempty"`
-	ProxyJump       string `json:"proxy_jump,omitempty"`
-	Shell           string `json:"shell,omitempty"`
-	WorkdirRoot     string `json:"workdir_root"`
-	TaskDir         string `json:"task_dir"`
+	ConnectionID              string `json:"connection_id,omitempty"`
+	RouteStamp                string `json:"route_stamp,omitempty"`
+	IdentityGeneration        string `json:"identity_generation,omitempty"`
+	BastionIdentityGeneration string `json:"bastion_identity_generation,omitempty"`
+	HostAlias                 string `json:"host_alias,omitempty"`
+	LegacyRouteRecorded       bool   `json:"legacy_route_recorded,omitempty"`
+	IdentityAgent             string `json:"identity_agent,omitempty"`
+	Host                      string `json:"host"`
+	Port                      int    `json:"port,omitempty"`
+	User                      string `json:"user,omitempty"`
+	HostFingerprint           string `json:"host_fingerprint,omitempty"`
+	IdentitySource            string `json:"identity_source,omitempty"`
+	IdentityFile              string `json:"identity_file,omitempty"`
+	ProxyJump                 string `json:"proxy_jump,omitempty"`
+	Shell                     string `json:"shell,omitempty"`
+	WorkdirRoot               string `json:"workdir_root"`
+	TaskDir                   string `json:"task_dir"`
 	// Enabled records the profile's opt-in as it stood when the directory was
 	// launched. The profile is the sole source of truth; a task can never set
 	// it, because the executor projection treats the key as authoritative.
@@ -96,16 +110,25 @@ func (t sshReclaimTarget) usable() bool {
 // reclamation attempt. It deliberately mirrors the SSH connection tuple rather
 // than importing the lifecycle types, keeping the dependency one-directional.
 type SSHTaskDirReclaimRequest struct {
-	Host            string
-	Port            int
-	User            string
-	HostFingerprint string
-	IdentitySource  string
-	IdentityFile    string
-	ProxyJump       string
-	Shell           string
-	WorkdirRoot     string
-	TaskDir         string
+	// CheckOwnership re-reads current claims while the workspace lock is held.
+	CheckOwnership            func(context.Context) (bool, string, error)
+	ConnectionID              string
+	RouteStamp                string
+	IdentityGeneration        string
+	BastionIdentityGeneration string
+	HostAlias                 string
+	LegacyRouteRecorded       bool
+	IdentityAgent             string
+	Host                      string
+	Port                      int
+	User                      string
+	HostFingerprint           string
+	IdentitySource            string
+	IdentityFile              string
+	ProxyJump                 string
+	Shell                     string
+	WorkdirRoot               string
+	TaskDir                   string
 }
 
 // SSHTaskDirReclaimResult reports what an attempt did. Removed and SkipReason
@@ -182,17 +205,24 @@ func containsRemoteDir(targets []sshReclaimTarget, candidate sshReclaimTarget) b
 // reclamation target. Pure function so the projection contract is unit-testable.
 func sshReclaimTargetFromMetadata(md map[string]interface{}) sshReclaimTarget {
 	return sshReclaimTarget{
-		Host:            strings.TrimSpace(mdString(md, sshMetaHost)),
-		Port:            mdInt(md, sshMetaPort),
-		User:            strings.TrimSpace(mdString(md, sshMetaUser)),
-		HostFingerprint: strings.TrimSpace(mdString(md, sshMetaHostFingerprint)),
-		IdentitySource:  strings.TrimSpace(mdString(md, sshMetaIdentitySource)),
-		IdentityFile:    strings.TrimSpace(mdString(md, sshMetaIdentityFile)),
-		ProxyJump:       strings.TrimSpace(mdString(md, sshMetaProxyJump)),
-		Shell:           strings.TrimSpace(mdString(md, sshMetaShell)),
-		WorkdirRoot:     strings.TrimSpace(mdString(md, sshMetaWorkdirRoot)),
-		TaskDir:         strings.TrimSpace(mdString(md, sshMetaRemoteTaskDir)),
-		Enabled:         strings.TrimSpace(mdString(md, sshMetaReclaimTaskDir)) == sshReclaimEnabledValue,
+		ConnectionID:              mdString(md, sshMetaConnectionID),
+		RouteStamp:                mdString(md, sshMetaRouteStamp),
+		IdentityGeneration:        mdString(md, sshMetaIdentityGeneration),
+		BastionIdentityGeneration: mdString(md, sshMetaBastionIdentityGeneration),
+		HostAlias:                 mdString(md, sshMetaHostAlias),
+		LegacyRouteRecorded:       true,
+		IdentityAgent:             mdString(md, sshMetaIdentityAgent),
+		Host:                      strings.TrimSpace(mdString(md, sshMetaHost)),
+		Port:                      mdInt(md, sshMetaPort),
+		User:                      strings.TrimSpace(mdString(md, sshMetaUser)),
+		HostFingerprint:           strings.TrimSpace(mdString(md, sshMetaHostFingerprint)),
+		IdentitySource:            strings.TrimSpace(mdString(md, sshMetaIdentitySource)),
+		IdentityFile:              strings.TrimSpace(mdString(md, sshMetaIdentityFile)),
+		ProxyJump:                 strings.TrimSpace(mdString(md, sshMetaProxyJump)),
+		Shell:                     strings.TrimSpace(mdString(md, sshMetaShell)),
+		WorkdirRoot:               strings.TrimSpace(mdString(md, sshMetaWorkdirRoot)),
+		TaskDir:                   strings.TrimSpace(mdString(md, sshMetaRemoteTaskDir)),
+		Enabled:                   strings.TrimSpace(mdString(md, sshMetaReclaimTaskDir)) == sshReclaimEnabledValue,
 	}
 }
 
@@ -251,7 +281,7 @@ func (s *Service) reclaimSSHTaskDirs(
 			s.recordSSHReclaimOutcome(target, sshReclaimOutcomeSkipped, sshReclaimSkipShared, detail)
 			s.logSSHReclaim(job.TaskID, *target, sshReclaimOutcomeSkipped, sshReclaimSkipShared, detail)
 		default:
-			if err := s.reclaimOneSSHTaskDir(ctx, job.TaskID, target); err != nil {
+			if err := s.reclaimOneSSHTaskDir(ctx, job.TaskID, snapshot.TaskEnvironment, target); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -259,18 +289,49 @@ func (s *Service) reclaimSSHTaskDirs(
 	return errs
 }
 
-func (s *Service) reclaimOneSSHTaskDir(ctx context.Context, taskID string, target *sshReclaimTarget) error {
+func (s *Service) reclaimOneSSHTaskDir(ctx context.Context, taskID string, env *models.TaskEnvironment, target *sshReclaimTarget) error {
 	result, err := s.sshTaskDirReclaimer.ReclaimTaskDir(ctx, SSHTaskDirReclaimRequest{
-		Host:            target.Host,
-		Port:            target.Port,
-		User:            target.User,
-		HostFingerprint: target.HostFingerprint,
-		IdentitySource:  target.IdentitySource,
-		IdentityFile:    target.IdentityFile,
-		ProxyJump:       target.ProxyJump,
-		Shell:           target.Shell,
-		WorkdirRoot:     target.WorkdirRoot,
-		TaskDir:         target.TaskDir,
+		CheckOwnership: func(ctx context.Context) (bool, string, error) {
+			current := env
+			if env != nil {
+				stored, err := s.taskEnvironments.GetTaskEnvironment(ctx, env.ID)
+				if err != nil && !errors.Is(err, repoerrors.ErrTaskEnvironmentNotFound) {
+					return false, "", err
+				}
+				if err == nil {
+					current = stored
+				}
+			}
+			owned, detail := s.taskOwnsItsWorkspace(ctx, taskID, current)
+			if !owned {
+				return false, detail, nil
+			}
+			claims, err := s.remoteTaskDirsClaimedByOtherTasks(ctx, taskID)
+			if err != nil {
+				return false, "", err
+			}
+			if containsRemoteDir(claims, *target) {
+				return false, "another task still holds this remote directory", nil
+			}
+			return true, "", nil
+		},
+		ConnectionID:              target.ConnectionID,
+		RouteStamp:                target.RouteStamp,
+		IdentityGeneration:        target.IdentityGeneration,
+		BastionIdentityGeneration: target.BastionIdentityGeneration,
+		HostAlias:                 target.HostAlias,
+		LegacyRouteRecorded:       target.LegacyRouteRecorded,
+		IdentityAgent:             target.IdentityAgent,
+		Host:                      target.Host,
+		Port:                      target.Port,
+		User:                      target.User,
+		HostFingerprint:           target.HostFingerprint,
+		IdentitySource:            target.IdentitySource,
+		IdentityFile:              target.IdentityFile,
+		ProxyJump:                 target.ProxyJump,
+		Shell:                     target.Shell,
+		WorkdirRoot:               target.WorkdirRoot,
+		TaskDir:                   target.TaskDir,
 	})
 	if err != nil {
 		s.recordSSHReclaimOutcome(target, sshReclaimOutcomeFailed, "", err.Error())

@@ -196,8 +196,16 @@ func TestDeliveryRetentionStorageReloadReuseAndReadiness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Give each batch a test deadline so this exercises statement reuse
+			// independently of the separately tested worker time limit.
+			runBatch := func(maxCandidates int) (models.AgentDeliveryRetentionBatchResult, error) {
+				options := normalizeAgentDeliveryRetentionOptions(models.AgentDeliveryRetentionBatchOptions{MaxCandidates: maxCandidates})
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				return repo.runAgentDeliveryRetentionBatch(ctx, options)
+			}
 			for _, count := range []int{1, 17, 200} {
-				result, err := repo.RunAgentDeliveryRetentionBatch(t.Context(), models.AgentDeliveryRetentionBatchOptions{MaxCandidates: count})
+				result, err := runBatch(count)
 				if err != nil || result.EventRowsRetired != count {
 					t.Fatalf("reused statement batch limit %d: %+v %v", count, result, err)
 				}
@@ -215,7 +223,7 @@ func TestDeliveryRetentionStorageReloadReuseAndReadiness(t *testing.T) {
 			if err := repo.initAgentDeliveryRetentionSchema(); err != nil {
 				t.Fatal(err)
 			}
-			result, err := repo.RunAgentDeliveryRetentionBatch(t.Context(), models.AgentDeliveryRetentionBatchOptions{})
+			result, err := runBatch(0)
 			if err != nil || result.EventRowsRetired != 82 {
 				t.Fatalf("cached statement must revalidate after schema repair: %+v %v", result, err)
 			}

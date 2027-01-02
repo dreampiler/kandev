@@ -45,7 +45,7 @@ var logicalStatsTables = [...]logicalStatsTable{
 	},
 	{
 		name: "task_session_git_snapshots", key: "id",
-		expressions: []string{"LENGTH(files) + LENGTH(metadata)"},
+		expressions: []string{"LENGTH(files) + COALESCE(LENGTH(files_packed), 0) + LENGTH(metadata)"},
 	},
 }
 
@@ -268,5 +268,8 @@ func acquireLogicalStatsAdmission(pool *db.Pool) (func(), error) {
 }
 
 func (s *Service) persistenceHealthy() bool {
-	return s.healthy == nil || s.healthy()
+	s.healthMu.RLock()
+	healthy := s.healthy
+	s.healthMu.RUnlock()
+	return healthy == nil || healthy()
 }

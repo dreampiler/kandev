@@ -3,14 +3,16 @@ package github
 import (
 	"context"
 	"errors"
-	"github.com/kandev/kandev/internal/common/githubhost"
+	"github.com/kandev/kandev/internal/integrations/workspacescope"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/kandev/kandev/internal/common/githubhost"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/credentialrefresh"
 	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/watchreset"
 )
@@ -121,11 +123,27 @@ type WorkspaceGroupOwnerSessionResolver interface {
 	GetWorkspaceGroupOwnerTaskIDForSession(ctx context.Context, taskID, sessionID string) (string, error)
 }
 
+type SubscribedPRTarget struct {
+	WorkspaceID string
+	TaskID      string
+	GitHubHost  string
+	Owner       string
+	Repo        string
+	PRNumber    int
+	Events      []string
+}
+
+type SubscribedPRProvider interface {
+	ListSubscribedPRTargets(context.Context) ([]SubscribedPRTarget, error)
+}
+
 // Service coordinates GitHub integration operations.
 type Service struct {
+	teamManagement              workspacescope.Management
+	installationActorContext    func(context.Context, string) (context.Context, error)
 	executorContext             func(context.Context, string, string) (context.Context, error)
 	mu                          sync.Mutex
-	connectionMutationLocks     [64]sync.Mutex
+	connectionMutationLocks     [64]sync.RWMutex
 	legacyCredentialMu          sync.Mutex
 	legacyCredentialRevision    string
 	prWatchLifecycleLocksMu     sync.Mutex
@@ -136,6 +154,13 @@ type Service struct {
 	secretManager               SecretManager
 	connectionSecrets           ConnectionSecretStore
 	personalConnections         *StorePersonalConnectionRepository
+	personalPending             *personalPendingStore
+	credentialRefresh           *credentialrefresh.Coordinator
+	copilotGrantMu              sync.Mutex
+	copilotRetryMu              sync.Mutex
+	copilotRetry                map[string]copilotGrantBundle
+	newCopilotGrantClient       func(clientID, clientSecret string) *GitHubOAuthClient
+	newPersonalOAuth            func(host githubhost.Host, clientID, clientSecret string) personalOAuth
 	resolver                    *CredentialResolver
 	appRegistrationRuntimes     map[string]*githubAppRuntime
 	appRegistrationLifecycle    *AppRegistrationLifecycleService
@@ -147,8 +172,17 @@ type Service struct {
 	taskRepositoryUpdater       TaskRepositoryBaseBranchUpdater
 	comparisonTargetObserver    ComparisonTargetObserver
 	taskIssueStore              TaskIssueStore
+	workflowPolicyReader        WorkflowPolicyReader
 	workspaceGroupOwnerResolver WorkspaceGroupOwnerResolver
 	taskActivityProvider        TaskActivityProvider
+	inboxTaskReader             InboxTaskReader
+	inboxItemSidecarReader      InboxItemSidecarReader
+	subscribedPRProvider        SubscribedPRProvider
+	inboxHealthMu               sync.Mutex
+	inboxHealth                 map[string]InboxAttentionHealth
+	inboxRefreshCursor          map[string]string
+	inboxMonitorCursor          string
+	startedAt                   time.Time
 	clockMu                     sync.RWMutex
 	clock                       func() time.Time
 	// cascadeTaskDeleter is the cascade-delete entry point used by the
@@ -189,6 +223,10 @@ type Service struct {
 	// in different goroutines, and the map is shared between them.
 	cleanupFailureMu     sync.Mutex
 	cleanupFailureCounts map[string]int
+
+	// prFailureEscalationMu guards the latest batch validation per scoped PR target.
+	prFailureEscalationMu sync.Mutex
+	prFailureEscalations  map[string]*batchedFailureEscalation
 
 	// inflightWorkspaceRefreshes tracks workspaces whose stale-PR background
 	// refresh is currently running, so overlapping ListWorkspaceTaskPRs polls
@@ -231,6 +269,10 @@ type Service struct {
 	stopCancel context.CancelFunc
 	bgWG       sync.WaitGroup
 	stopOnce   sync.Once
+	// bgMu fences new background admission against Stop's drain. A callback
+	// that starts after shutdown must not add work the drain cannot see.
+	bgMu      sync.Mutex
+	bgStopped bool
 }
 
 // SetWorkspaceAuthorizer installs the workspace access boundary used before
@@ -274,6 +316,7 @@ func NewService(client Client, authMethod string, secrets SecretProvider, store 
 		rateCoordinator:              rateCoordinator,
 		prDiscoveryHealth:            newPRDiscoveryHealth(eventBus, log),
 		prDiscoveryAttempts:          make(map[string]*prDiscoveryAttemptResult),
+		prFailureEscalations:         make(map[string]*batchedFailureEscalation),
 		prWatchLifecycleLocks:        make(map[string]*prWatchLifecycleLock),
 		tokenClientFactory:           func(token string) Client { return NewPATClient(token) },
 		ghAccountLister:              ListGHAccounts,
@@ -281,12 +324,22 @@ func NewService(client Client, authMethod string, secrets SecretProvider, store 
 		passiveFallbackTargetCursors: make(map[string]int),
 		passiveWorkspaceRefreshAt:    make(map[string]time.Time),
 		appRegistrationRuntimes:      make(map[string]*githubAppRuntime),
+		personalPending:              newPersonalPendingStore(),
 		stopCtx:                      stopCtx,
 		stopCancel:                   stopCancel,
 		clock:                        time.Now,
+		startedAt:                    time.Now(),
 	}
 	if store != nil {
 		service.resolver = NewCredentialResolver(store, secrets)
+		service.resolver.SetWorkspacePATReadLock(func(ctx context.Context, workspaceID string) func() {
+			if service.holdsWorkspaceMutation(ctx, workspaceID) {
+				return func() {}
+			}
+			lock := service.workspaceConnectionMutationLock(workspaceID)
+			lock.RLock()
+			return lock.RUnlock
+		})
 		service.resolver.SetRateCoordinator(service.rateCoordinator)
 		service.resolver.SetLegacyFactory(func(ctx context.Context) (Client, string, error) {
 			return NewClient(ctx, secrets, log)
@@ -328,6 +381,9 @@ func (s *Service) Stop() {
 		return
 	}
 	s.stopOnce.Do(func() {
+		s.bgMu.Lock()
+		s.bgStopped = true
+		s.bgMu.Unlock()
 		s.stopCancel()
 		s.bgWG.Wait()
 		if s.prDiscoveryHealth != nil {
@@ -468,6 +524,27 @@ func (s *Service) SetClock(clock func() time.Time) {
 // SetSecretManager sets the secret manager for token configuration operations.
 func (s *Service) SetSecretManager(m SecretManager) { s.secretManager = m }
 
+// SetCredentialRefreshCoordinator shares one process-owned refresh coordinator
+// with every App runtime built for this service, including runtimes that were
+// already constructed at wiring time.
+func (s *Service) SetCredentialRefreshCoordinator(coordinator *credentialrefresh.Coordinator) {
+	if s == nil || coordinator == nil {
+		return
+	}
+	s.mu.Lock()
+	s.credentialRefresh = coordinator
+	runtimes := make([]*githubAppRuntime, 0, len(s.appRegistrationRuntimes))
+	for _, runtime := range s.appRegistrationRuntimes {
+		runtimes = append(runtimes, runtime)
+	}
+	s.mu.Unlock()
+	for _, runtime := range runtimes {
+		if runtime != nil && runtime.personalAuth != nil {
+			runtime.personalAuth.SetCredentialRefreshCoordinator(coordinator)
+		}
+	}
+}
+
 // SetConnectionSecretStore wires deterministic workspace/user secret storage.
 func (s *Service) SetConnectionSecretStore(store ConnectionSecretStore) {
 	s.connectionSecrets = store
@@ -505,7 +582,11 @@ func (s *Service) ListTaskPRsByTaskIDs(ctx context.Context, taskIDs []string) (m
 	if s.store == nil {
 		return map[string][]*TaskPR{}, nil
 	}
-	return s.store.ListTaskPRsByTaskIDs(ctx, taskIDs)
+	result, err := s.store.ListTaskPRsByTaskIDs(ctx, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	return s.filterAuthorizedTaskPRs(ctx, result), nil
 }
 
 // ListTaskPRAutomationOptionsByTaskIDs forwards bounded per-PR automation

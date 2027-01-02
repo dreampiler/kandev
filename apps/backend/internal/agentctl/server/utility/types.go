@@ -100,6 +100,10 @@ type ProbeRequest struct {
 	// request. It prevents launch settings and provider diagnostics from entering
 	// command logs or client-visible errors.
 	ProfileContext bool `json:"profile_context,omitempty"`
+	// CopilotAppToken is a one-shot managed grant value for a Copilot probe.
+	// It is accepted only on an authenticated control request and is added to
+	// the child environment after command preparation.
+	CopilotAppToken string `json:"copilot_app_token,omitempty"`
 	// RuntimeObservation contains trusted descriptors supplied by backend
 	// registration. It never comes from a browser request.
 	RuntimeObservation *agents.RuntimeObservationDescriptor `json:"runtime_observation,omitempty"`
@@ -121,6 +125,7 @@ type ProbeResponse struct {
 	// handle without receiving raw subprocess diagnostics.
 	FailureCode   ProbeFailureCode                           `json:"failure_code,omitempty"`
 	CacheEvidence *agentctltypes.ManagedRuntimeCacheEvidence `json:"cache_evidence,omitempty"`
+	SetupAuth     *ProbeSetupAuth                            `json:"setup_auth,omitempty"`
 
 	// DurationMs is the probe duration in milliseconds.
 	DurationMs int `json:"duration_ms,omitempty"`
@@ -159,6 +164,19 @@ type ProbeResponse struct {
 	LoadSession bool `json:"load_session,omitempty"`
 	// PromptCapabilities reports which content block types the agent accepts.
 	PromptCapabilities ProbePromptCapabilities `json:"prompt_capabilities,omitempty"`
+}
+
+type ProbeSetupAuthState string
+
+const (
+	ProbeSetupAuthUnknown   ProbeSetupAuthState = "unknown"
+	ProbeSetupAuthSignedIn  ProbeSetupAuthState = "signed_in"
+	ProbeSetupAuthSignedOut ProbeSetupAuthState = "signed_out"
+)
+
+type ProbeSetupAuth struct {
+	State      ProbeSetupAuthState `json:"state"`
+	ReasonCode string              `json:"reason_code"`
 }
 
 // ProbeFailureCode identifies a bounded, machine-actionable probe failure.

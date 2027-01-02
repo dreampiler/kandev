@@ -4,7 +4,7 @@ system: integrations
 requirements:
   - REQ-INTEGRATIONS-GITLAB-INTEGRATION-001
 created: 2026-05-04
-updated: 2026-10-22
+updated: 2026-10-27
 owners:
   - tbd
 ---
@@ -25,7 +25,27 @@ This design preserves the technical source detail for `REQ-INTEGRATIONS-GITLAB-I
 | `REQ-INTEGRATIONS-GITLAB-INTEGRATION-001` (AC .24-.27) | [Merge API source-head compatibility](#merge-api-source-head-compatibility) |
 | `REQ-INTEGRATIONS-GITLAB-INTEGRATION-001` (AC .28-.30) | [Default merge squash choice](#default-merge-squash-choice) |
 | `REQ-INTEGRATIONS-GITLAB-INTEGRATION-001` (AC .31-.35) | [Draft merge requests](gitlab-integration-03.md#draft-merge-requests) |
+| `REQ-INTEGRATIONS-GITLAB-INTEGRATION-001` (AC .36-.37) | [Task repository selection and branches](#task-repository-selection-and-branches) |
 
+## Task repository selection and branches
+
+`task/service.resolveRepoInputRemote` reuses `verifyRemoteRepositoryOrigin`
+before resolving a self-managed GitLab URL. The backend's existing
+`GitLabRepositoryOriginVerifier` reads only the selected workspace's connection
+metadata and verifies the normalized scheme, host, and port. Public GitLab and
+internally trusted contribution inputs retain their existing paths. Typed
+selection errors propagate through the existing task error handling.
+
+`backendapp.codeHostBranchListerAdapter` routes GitLab repositories to the
+first-party GitLab service. It requires a persisted provider host and calls
+`ClientForWorkspaceHost` with the repository's workspace and origin before
+`ListProjectBranches` with its full namespace/name. Branches retain the task
+service's existing remote branch shape. GitHub and plugin providers keep their
+existing routes. No credential resolution or provider routing moves into the
+task service.
+
+The [repair plan](../../../plans/gitlab-task-repositories/plan.md) records
+regressions for task persistence, origin validation, and branch routing.
 
 ## Merge API source-head compatibility
 
@@ -202,7 +222,7 @@ ordinary sync. Do not migrate rows, force refreshes, or change polling.
 identity and permission checks.
 
 The real `MRCIPopover` owns its existing gated `useMRFeedback` read. When the
-latest pipeline contains jobs it uses `bucketJobCounts` for its pass-rate bar
+latest pipeline contains jobs it uses `bucketJobCounts` for its check rows
 and `groupJobsByStage` for stage counts, icons and links. With no live job list,
 including before feedback or on an unavailable initial read, it uses the
 `TaskMR` aggregate counts and renders no invented stage rows. Live job data
@@ -421,18 +441,21 @@ existing lifecycle.
 - **GIVEN** a linked MR reaches `merged`, `closed`, or `locked`, **WHEN**
   auto-fix is still enabled, **THEN** no further auto-fix prompt is
   dispatched for that MR.
-- **GIVEN** a task with exactly one linked MR on desktop, **WHEN** the user
-  hovers the topbar button past the open delay, **THEN** a preview popover
-  shows the pass-rate bar, approval row, unresolved-discussions row,
-  Automation controls, a merge action when ready, and link/open/unlink
-  actions, all without a click.
+- **GIVEN** a task with a linked MR on desktop, **WHEN** the user hovers the
+  topbar button past the open delay, **THEN** a preview popover shows the check
+  rows, approval row, unresolved-discussions row, Automation controls, a merge
+  action when ready, and link/open/unlink actions, all without a click.
 - **GIVEN** a task with exactly one linked MR on desktop, **WHEN** the user
   clicks the topbar button, **THEN** the MR detail panel opens directly (no
   dropdown) and any open hover popover closes.
-- **GIVEN** a task with two or more linked MRs, or any touch/coarse-pointer
-  viewport regardless of MR count, **WHEN** the user interacts with the
-  topbar button, **THEN** no hover popover is ever rendered and
-  clicking/tapping opens the existing per-MR dropdown.
+- **GIVEN** a task with two or more linked MRs on desktop, **WHEN** the user
+  hovers the topbar button, **THEN** the popover shows one pill per MR and the
+  selected MR's details; clicking the button lists the MRs to review.
+- **GIVEN** an open popover, **WHEN** the user opens its actions menu or a
+  pill's context menu and rests the pointer, **THEN** the popover and menu stay
+  open.
+- **GIVEN** a touch/coarse-pointer viewport, **WHEN** the user taps the topbar
+  button, **THEN** no hover popover is rendered and the per-MR dropdown opens.
 - **GIVEN** a task with two linked MRs, one merged and one open with a failing
   pipeline, **WHEN** the Kanban card renders its MR badge, **THEN** the badge
   shows a count of two and the open MR's (red) colour, not the merged MR's.
@@ -475,9 +498,6 @@ existing lifecycle.
 - OAuth-based Kandev sign-in, GitLab Duo, repository migration between hosts,
   and Bitbucket parity.
 - Multiple named GitLab connections inside one Kandev workspace.
-- A multi-MR aggregate hover preview (the popover only covers the single-MR
-  topbar case; a task with 2+ linked MRs keeps the existing click-only
-  dropdown).
 - GitLab's per-reviewer `requested_changes` states as a three-way review
   label; "awaiting review" is approvals-count-based only (version/tier
   dependent otherwise).

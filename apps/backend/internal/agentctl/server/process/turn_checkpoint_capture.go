@@ -8,12 +8,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/kandev/kandev/internal/common/subproc"
 	"github.com/kandev/kandev/internal/common/turnchanges"
+	"go.uber.org/zap"
+)
+
+// Platforms whose POSIX path rules apply to turn checkpoint paths.
+const (
+	turnCheckpointGOOSDarwin = "darwin"
+	turnCheckpointGOOSLinux  = "linux"
 )
 
 const (
@@ -65,11 +75,25 @@ func (g *GitOperator) CaptureTurnCheckpoint(
 	}
 	operationCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
+	timings := &turnCheckpointCaptureTimings{}
+	operationCtx = context.WithValue(operationCtx, turnCheckpointCaptureTimingsContextKey{}, timings)
+	captureStarted := time.Now()
+	defer func() {
+		g.logger.Debug("turn checkpoint capture timings",
+			zap.String("boundary", string(request.Boundary)),
+			zap.Duration("total", time.Since(captureStarted)),
+			zap.Duration("lock_wait", timings.lockWait),
+			zap.Duration("index_build", timings.indexBuild),
+			zap.Duration("git_subprocess", timings.gitSubprocess),
+		)
+	}()
 	gitDir, hashAlgorithm, err := g.turnCheckpointRepository(operationCtx)
 	if err != nil {
 		return turnchanges.CheckpointResult{}, err
 	}
+	lockStarted := time.Now()
 	unlock, err := acquireTurnCheckpointLock(operationCtx, gitDir)
+	timings.lockWait = time.Since(lockStarted)
 	if err != nil {
 		return turnchanges.CheckpointResult{}, turnCheckpointFailure(turnchanges.ReasonCaptureFailed, err)
 	}
@@ -109,18 +133,23 @@ func (g *GitOperator) captureTurnCheckpointLocked(
 	if err != nil {
 		return turnchanges.CheckpointResult{}, err
 	}
+	indexBuildStarted := time.Now()
 	indexPath, err := createTurnCheckpointIndex(gitDir)
 	if err != nil {
+		addTurnCheckpointIndexBuildDuration(ctx, time.Since(indexBuildStarted))
 		return turnchanges.CheckpointResult{}, turnCheckpointFailure(turnchanges.ReasonCaptureFailed, err)
 	}
 	defer removeTurnCheckpointIndex(indexPath)
 	indexPresent, err := copyTurnCheckpointIndex(filepath.Join(gitDir, "index"), indexPath)
 	if err != nil {
+		addTurnCheckpointIndexBuildDuration(ctx, time.Since(indexBuildStarted))
 		return turnchanges.CheckpointResult{}, turnCheckpointFailure(turnchanges.ReasonUnsafeGitState, err)
 	}
-	if err := g.prepareTurnCheckpointIndex(ctx, indexPath, indexPresent); err != nil {
+	if err := g.prepareTurnCheckpointIndex(ctx, indexPath, indexPresent, !provenance.Unborn); err != nil {
+		addTurnCheckpointIndexBuildDuration(ctx, time.Since(indexBuildStarted))
 		return turnchanges.CheckpointResult{}, err
 	}
+	addTurnCheckpointIndexBuildDuration(ctx, time.Since(indexBuildStarted))
 	treeOID, commitOID, capturedAt, err := g.writeTurnCheckpointCommit(ctx, indexPath, hashAlgorithm, provenance)
 	if err != nil {
 		return turnchanges.CheckpointResult{}, err
@@ -227,14 +256,21 @@ func turnCheckpointCommitEnvironment(capturedAt time.Time) map[string]string {
 }
 
 func (g *GitOperator) turnCheckpointRepository(ctx context.Context) (string, string, error) {
-	gitDirOutput, err := g.turnCheckpointOutput(ctx, "", "rev-parse", "--absolute-git-dir")
+	repositoryOutput, err := g.turnCheckpointOutput(ctx, "", "rev-parse", "--absolute-git-dir", "--show-object-format")
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
 			return "", "", turnCheckpointFailure(turnchanges.ReasonNoGitRepository, err)
 		}
 		return "", "", turnCheckpointFailure(turnchanges.ReasonCheckoutUnavailable, err)
 	}
-	gitDir, err := filepath.Abs(strings.TrimSpace(string(gitDirOutput)))
+	gitDirOutput, hashAlgorithm, ok := splitTurnCheckpointRepositoryOutput(repositoryOutput)
+	if !ok {
+		return "", "", turnCheckpointFailure(turnchanges.ReasonCheckoutUnavailable, errors.New("git repository identity output is invalid"))
+	}
+	if hashAlgorithm != turnCheckpointSHA1 && hashAlgorithm != turnCheckpointSHA256 {
+		return "", "", turnCheckpointFailure(turnchanges.ReasonUnsupportedExecutor, fmt.Errorf("unsupported Git object format %q", hashAlgorithm))
+	}
+	gitDir, err := filepath.Abs(gitDirOutput)
 	if err != nil {
 		return "", "", turnCheckpointFailure(turnchanges.ReasonCheckoutUnavailable, err)
 	}
@@ -242,15 +278,21 @@ func (g *GitOperator) turnCheckpointRepository(ctx context.Context) (string, str
 	if err != nil {
 		return "", "", turnCheckpointFailure(turnchanges.ReasonCheckoutUnavailable, err)
 	}
-	formatOutput, err := g.turnCheckpointOutput(ctx, "", "rev-parse", "--show-object-format")
-	if err != nil {
-		return "", "", turnCheckpointFailure(turnchanges.ReasonCheckoutUnavailable, err)
-	}
-	hashAlgorithm := strings.TrimSpace(string(formatOutput))
-	if hashAlgorithm != turnCheckpointSHA1 && hashAlgorithm != turnCheckpointSHA256 {
-		return "", "", turnCheckpointFailure(turnchanges.ReasonUnsupportedExecutor, fmt.Errorf("unsupported Git object format %q", hashAlgorithm))
-	}
 	return gitDir, hashAlgorithm, nil
+}
+
+func splitTurnCheckpointRepositoryOutput(output []byte) (string, string, bool) {
+	output = bytes.TrimSuffix(output, []byte{'\n'})
+	separator := bytes.LastIndexByte(output, '\n')
+	if separator < 0 {
+		return "", "", false
+	}
+	gitDir := strings.TrimSuffix(string(output[:separator]), "\r")
+	hashAlgorithm := strings.TrimSpace(string(output[separator+1:]))
+	if gitDir == "" || hashAlgorithm == "" {
+		return "", "", false
+	}
+	return gitDir, hashAlgorithm, true
 }
 
 func (g *GitOperator) existingTurnCheckpoint(
@@ -304,46 +346,33 @@ func (g *GitOperator) readTurnCheckpointProvenance(ctx context.Context, commitOI
 	return parseTurnCheckpointProvenance(string(bodyOutput))
 }
 
-func (g *GitOperator) prepareTurnCheckpointIndex(ctx context.Context, indexPath string, indexPresent bool) error {
+func (g *GitOperator) prepareTurnCheckpointIndex(
+	ctx context.Context,
+	indexPath string,
+	indexPresent, headAvailable bool,
+) error {
 	if indexPresent {
 		if _, err := g.turnCheckpointOutput(ctx, indexPath, "update-index", "--no-split-index"); err != nil {
 			return turnCheckpointFailure(turnchanges.ReasonUnsafeGitState, err)
 		}
 	}
-	if err := g.prepareTurnCheckpointHead(ctx, indexPath, indexPresent); err != nil {
-		return err
+	if headAvailable && !indexPresent {
+		if _, err := g.turnCheckpointOutput(ctx, indexPath, "read-tree", "HEAD"); err != nil {
+			return turnCheckpointFailure(turnchanges.ReasonCaptureFailed, err)
+		}
 	}
 	sparse, err := g.turnCheckpointSparseMode(ctx)
 	if err != nil {
 		return err
 	}
-	if err := g.refreshTurnCheckpointIndexFlags(ctx, indexPath); err != nil {
+	stagedListing, reusable, err := g.refreshTurnCheckpointIndexFlags(ctx, indexPath)
+	if err != nil {
 		if errors.Is(err, ErrTurnCheckpointOutputLimit) {
 			return turnCheckpointFailure(turnchanges.ReasonSizeLimit, err)
 		}
 		return turnCheckpointFailure(turnchanges.ReasonUnsafeGitState, err)
 	}
-	return g.stageTurnCheckpointIndex(ctx, indexPath, sparse)
-}
-
-func (g *GitOperator) prepareTurnCheckpointHead(ctx context.Context, indexPath string, indexPresent bool) error {
-	_, headErr := g.turnCheckpointOutput(ctx, indexPath, "rev-parse", "--verify", "HEAD")
-	if headErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		unbornOutput, unbornErr := g.turnCheckpointOutput(ctx, "", "symbolic-ref", "-q", "HEAD")
-		if unbornErr != nil || !strings.HasPrefix(strings.TrimSpace(string(unbornOutput)), "refs/heads/") {
-			return turnCheckpointFailure(turnchanges.ReasonCheckoutUnavailable, errors.New("repository HEAD is neither valid nor an unborn branch"))
-		}
-		return nil
-	}
-	if !indexPresent {
-		if _, err := g.turnCheckpointOutput(ctx, indexPath, "read-tree", "HEAD"); err != nil {
-			return turnCheckpointFailure(turnchanges.ReasonCaptureFailed, err)
-		}
-	}
-	return nil
+	return g.stageTurnCheckpointIndex(ctx, indexPath, sparse, stagedListing, reusable)
 }
 
 func (g *GitOperator) turnCheckpointSparseMode(ctx context.Context) (bool, error) {
@@ -364,11 +393,17 @@ func (g *GitOperator) turnCheckpointSparseMode(ctx context.Context) (bool, error
 	return true, nil
 }
 
-func (g *GitOperator) stageTurnCheckpointIndex(ctx context.Context, indexPath string, sparse bool) error {
+func (g *GitOperator) stageTurnCheckpointIndex(ctx context.Context, indexPath string, sparse bool, stagedListing []byte, reusable bool) error {
 	if err := g.preflightTurnCheckpointBlobs(ctx, indexPath); err != nil {
 		return err
 	}
-	preservedEntries, err := g.missingTurnCheckpointIndexEntries(ctx, indexPath)
+	var preservedEntries []byte
+	var err error
+	if reusable {
+		preservedEntries, err = preserveMissingTurnCheckpointEntries(ctx, stagedListing, g.workDir)
+	} else {
+		preservedEntries, err = g.missingTurnCheckpointIndexEntries(ctx, indexPath)
+	}
 	if err != nil {
 		if errors.Is(err, ErrTurnCheckpointOutputLimit) {
 			return turnCheckpointFailure(turnchanges.ReasonSizeLimit, err)
@@ -412,12 +447,13 @@ func preserveMissingTurnCheckpointEntries(ctx context.Context, output []byte, wo
 	if output[len(output)-1] != 0 {
 		return nil, errors.New("git ls-files returned an incomplete staged-entry record")
 	}
-	entries := bytes.Split(output[:len(output)-1], []byte{0})
 	var preserved bytes.Buffer
-	for _, entry := range entries {
+	for remaining := output; len(remaining) > 0; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		entry, rest, _ := bytes.Cut(remaining, []byte{0})
+		remaining = rest
 		record, preserve, err := missingTurnCheckpointIndexEntry(entry, workDir)
 		if err != nil {
 			return nil, err
@@ -429,17 +465,54 @@ func preserveMissingTurnCheckpointEntries(ctx context.Context, output []byte, wo
 	return preserved.Bytes(), nil
 }
 
+// turnCheckpointMetadataFields returns exactly three whitespace-delimited fields.
+func turnCheckpointMetadataFields(input []byte) ([3][]byte, bool) {
+	var fields [3][]byte
+	count, start := 0, -1
+	for offset := 0; offset < len(input); {
+		width := 1
+		ch := input[offset]
+		space := ch == ' ' || (ch >= '\t' && ch <= '\r')
+		if ch >= utf8.RuneSelf {
+			var r rune
+			r, width = utf8.DecodeRune(input[offset:])
+			space = unicode.IsSpace(r)
+		}
+		if space {
+			if start >= 0 {
+				if count == len(fields) {
+					return fields, false
+				}
+				fields[count] = input[start:offset]
+				count++
+				start = -1
+			}
+		} else if start < 0 {
+			start = offset
+		}
+		offset += width
+	}
+	if start >= 0 {
+		if count == len(fields) {
+			return fields, false
+		}
+		fields[count] = input[start:]
+		count++
+	}
+	return fields, count == len(fields)
+}
+
 func missingTurnCheckpointIndexEntry(entry []byte, workDir string) ([]byte, bool, error) {
 	separator := bytes.IndexByte(entry, '\t')
 	if len(entry) < 4 || entry[1] != ' ' || separator < 0 {
 		return nil, false, errors.New("git ls-files returned an invalid staged-entry record")
 	}
-	metadata := strings.Fields(string(entry[2:separator]))
+	metadata, valid := turnCheckpointMetadataFields(entry[2:separator])
 	path := entry[separator+1:]
-	if len(metadata) != 3 || !safeTurnCheckpointPath(workDir, path) {
+	if !valid || !safeTurnCheckpointPath(workDir, path) {
 		return nil, false, errors.New("git index contains invalid staged-entry metadata")
 	}
-	if metadata[0] != "160000" && entry[0] != 'S' && entry[0] != 's' {
+	if !bytes.Equal(metadata[0], []byte("160000")) && entry[0] != 'S' && entry[0] != 's' {
 		return nil, false, nil
 	}
 	_, err := os.Lstat(filepath.Join(workDir, filepath.FromSlash(string(path))))
@@ -450,7 +523,12 @@ func missingTurnCheckpointIndexEntry(entry []byte, workDir string) ([]byte, bool
 		return nil, false, err
 	}
 	record := make([]byte, 0, separator+len(path)+1)
-	record = append(record, strings.Join(metadata, " ")...)
+	for i, field := range metadata {
+		if i > 0 {
+			record = append(record, ' ')
+		}
+		record = append(record, field...)
+	}
 	record = append(record, '\t')
 	record = append(record, path...)
 	record = append(record, 0)
@@ -475,12 +553,13 @@ func validateTurnCheckpointCandidateBytes(output []byte, workDir string, limit i
 	if output[len(output)-1] != 0 {
 		return turnCheckpointFailure(turnchanges.ReasonCaptureFailed, errors.New("git ls-files returned an incomplete candidate path"))
 	}
-	paths := bytes.Split(output[:len(output)-1], []byte{0})
-	if len(paths) > turnCheckpointEntryLimit {
+	if bytes.Count(output, []byte{0}) > turnCheckpointEntryLimit {
 		return turnCheckpointFailure(turnchanges.ReasonEntryLimit, ErrTurnCheckpointOutputLimit)
 	}
 	var total int64
-	for _, path := range paths {
+	for remaining := output; len(remaining) > 0; {
+		path, rest, _ := bytes.Cut(remaining, []byte{0})
+		remaining = rest
 		if !safeTurnCheckpointPath(workDir, path) {
 			return turnCheckpointFailure(turnchanges.ReasonUnsafeGitState, errors.New("git index contains a path outside the checkout"))
 		}
@@ -505,7 +584,35 @@ func validateTurnCheckpointCandidateBytes(output []byte, workDir string, limit i
 	return nil
 }
 
-func (g *GitOperator) refreshTurnCheckpointIndexFlags(ctx context.Context, indexPath string) error {
+func (g *GitOperator) refreshTurnCheckpointIndexFlags(ctx context.Context, indexPath string) ([]byte, bool, error) {
+	staged, err := g.turnCheckpointOutput(ctx, indexPath, "ls-files", "-v", "--stage", "-z")
+	if err == nil {
+		assumePaths, skipPaths, parseErr := turnCheckpointFlaggedStagedPaths(ctx, staged, g.workDir)
+		if parseErr == nil {
+			return g.applyTurnCheckpointStagedFlags(ctx, indexPath, staged, assumePaths, skipPaths)
+		}
+	}
+	if err := g.refreshTurnCheckpointIndexFlagsLegacy(ctx, indexPath); err != nil {
+		return nil, false, err
+	}
+	return nil, false, nil
+}
+
+// applyTurnCheckpointStagedFlags clears the assume-unchanged flags for a parsed
+// staged listing and reports whether that listing can be reused.
+func (g *GitOperator) applyTurnCheckpointStagedFlags(ctx context.Context, indexPath string, staged, assumePaths, skipPaths []byte) ([]byte, bool, error) {
+	if err := g.clearTurnCheckpointIndexFlags(ctx, indexPath, assumePaths, skipPaths); err != nil {
+		return nil, false, err
+	}
+	// Clearing assume-unchanged only changes the flag's case; staged
+	// metadata and skip-worktree preservation remain unchanged.
+	if len(skipPaths) == 0 {
+		return staged, true, nil
+	}
+	return nil, false, nil
+}
+
+func (g *GitOperator) refreshTurnCheckpointIndexFlagsLegacy(ctx context.Context, indexPath string) error {
 	output, err := g.turnCheckpointOutput(ctx, indexPath, "ls-files", "-v", "-z")
 	if err != nil {
 		return err
@@ -514,6 +621,10 @@ func (g *GitOperator) refreshTurnCheckpointIndexFlags(ctx context.Context, index
 	if err != nil {
 		return err
 	}
+	return g.clearTurnCheckpointIndexFlags(ctx, indexPath, assumePaths, skipPaths)
+}
+
+func (g *GitOperator) clearTurnCheckpointIndexFlags(ctx context.Context, indexPath string, assumePaths, skipPaths []byte) error {
 	if len(assumePaths) > 0 {
 		if _, err := g.turnCheckpointOutputWithInput(ctx, indexPath, nil, assumePaths, "update-index", "--no-assume-unchanged", "-z", "--stdin"); err != nil {
 			return err
@@ -535,11 +646,12 @@ func turnCheckpointFlaggedPaths(ctx context.Context, output []byte, workDir stri
 		return nil, nil, errors.New("git ls-files returned an incomplete NUL record")
 	}
 	var assumePaths, skipPaths bytes.Buffer
-	entries := bytes.Split(output[:len(output)-1], []byte{0})
-	for _, entry := range entries {
+	for remaining := output; len(remaining) > 0; {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
+		entry, rest, _ := bytes.Cut(remaining, []byte{0})
+		remaining = rest
 		path, assume, skip, err := turnCheckpointIndexFlagAction(entry, workDir)
 		if err != nil {
 			return nil, nil, err
@@ -560,7 +672,10 @@ func turnCheckpointIndexFlagAction(entry []byte, workDir string) ([]byte, bool, 
 	if len(entry) < 3 || entry[1] != ' ' {
 		return nil, false, false, errors.New("git ls-files returned an invalid index flag record")
 	}
-	flag, path := entry[0], entry[2:]
+	return turnCheckpointFlagAction(entry[0], entry[2:], workDir)
+}
+
+func turnCheckpointFlagAction(flag byte, path []byte, workDir string) ([]byte, bool, bool, error) {
 	if !safeTurnCheckpointPath(workDir, path) {
 		return nil, false, false, errors.New("git index contains a path outside the checkout")
 	}
@@ -578,9 +693,51 @@ func turnCheckpointIndexFlagAction(entry []byte, workDir string) ([]byte, bool, 
 	return nil, false, false, err
 }
 
+func turnCheckpointFlaggedStagedPaths(ctx context.Context, output []byte, workDir string) ([]byte, []byte, error) {
+	if len(output) == 0 {
+		return nil, nil, nil
+	}
+	if output[len(output)-1] != 0 {
+		return nil, nil, errors.New("git ls-files returned an incomplete staged-entry record")
+	}
+	var assumePaths, skipPaths bytes.Buffer
+	for remaining := output; len(remaining) > 0; {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		entry, rest, _ := bytes.Cut(remaining, []byte{0})
+		remaining = rest
+		separator := bytes.IndexByte(entry, '\t')
+		if len(entry) < 4 || entry[1] != ' ' || separator < 0 {
+			return nil, nil, errors.New("git ls-files returned an invalid staged-entry record")
+		}
+		path, assume, skip, err := turnCheckpointFlagAction(entry[0], entry[separator+1:], workDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if assume {
+			assumePaths.Write(path)
+			assumePaths.WriteByte(0)
+		}
+		if skip {
+			skipPaths.Write(path)
+			skipPaths.WriteByte(0)
+		}
+	}
+	return assumePaths.Bytes(), skipPaths.Bytes(), nil
+}
+
 func safeTurnCheckpointPath(workDir string, path []byte) bool {
 	if len(path) == 0 {
 		return false
+	}
+	if runtime.GOOS == turnCheckpointGOOSDarwin || runtime.GOOS == turnCheckpointGOOSLinux {
+		if path[0] == '/' {
+			return false
+		}
+		if !bytes.Contains(path, []byte("..")) && filepath.IsAbs(workDir) && filepath.Clean(workDir) == workDir {
+			return true
+		}
 	}
 	value := string(path)
 	if filepath.IsAbs(value) || filepath.IsAbs(filepath.FromSlash(value)) {
@@ -621,6 +778,7 @@ func (g *GitOperator) turnCheckpointOutputWithInput(
 	stderr := &boundedGitOutput{limit: turnCheckpointStderrLimit}
 	environment := turnCheckpointEnvironment(g.environmentValues(), indexPath, environmentOverrides)
 	checkpointArgs := append([]string{"-c", "core.fsync=" + turnCheckpointFsync}, args...)
+	gitStarted := time.Now()
 	runErr, contextErr := subproc.RunGitAfterAcquire(ctx, subproc.GitLifecycle, 30*time.Second, func(execCtx context.Context) *exec.Cmd {
 		cmd := subproc.NewGitCommand(execCtx, checkpointArgs...)
 		cmd.Dir = g.workDir
@@ -632,6 +790,7 @@ func (g *GitOperator) turnCheckpointOutputWithInput(
 		}
 		return cmd
 	})
+	addTurnCheckpointGitSubprocessDuration(ctx, time.Since(gitStarted))
 	if contextErr != nil {
 		return nil, contextErr
 	}

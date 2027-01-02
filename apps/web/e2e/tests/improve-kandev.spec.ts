@@ -56,6 +56,7 @@ type BootstrapOverrides = {
    * anywhere"; anything else is scoped to something this flow never uses.
    */
   healthIssues?: Array<Record<string, string>>;
+  healthAuthentication?: "available" | "not_configured" | "unusable" | "unknown";
 };
 
 function githubHealthIssue(id: string, message: string): Record<string, string> {
@@ -91,6 +92,9 @@ async function mockImproveKandevApis(
       body: JSON.stringify({
         healthy: (overrides.healthIssues ?? []).length === 0,
         issues: overrides.healthIssues ?? [],
+        ...(overrides.healthAuthentication
+          ? { github_authentication: overrides.healthAuthentication }
+          : {}),
       }),
     }),
   );
@@ -164,8 +168,12 @@ test.describe("Improve Kandev dialog", () => {
     await titleInput.fill(title);
     await descriptionInput.fill(description);
     await failedStatusRead;
-    await expect(createDialog.getByText("Temporary bootstrap failure")).toBeVisible();
-    await expect(testPage.getByText("Could not prepare Improve Kandev")).toBeHidden();
+    await expect(
+      createDialog.getByTestId("task-create-form-body").getByText("Temporary bootstrap failure"),
+    ).toBeVisible();
+    await expect(
+      testPage.getByTestId("toast-message").filter({ hasText: "Could not prepare Improve Kandev" }),
+    ).toBeVisible();
     await prCapture.screenshot("desktop-bootstrap-retry", {
       caption: "Desktop Improve Kandev form with its draft preserved and inline Retry",
     });
@@ -517,8 +525,8 @@ test.describe("Improve Kandev dialog", () => {
     await expect(createDialog.getByText("/commit", { exact: true })).toBeVisible();
     await expect(createDialog.getByText("/pr-fixup", { exact: true })).toBeVisible();
 
-    // Remote-tab toggle is hidden because the repository is locked to kandev
-    await expect(createDialog.getByTestId("source-mode-remote")).toHaveCount(0);
+    // The shared repository picker is hidden because the repository is locked to kandev.
+    await expect(createDialog.getByTestId("add-repository")).toHaveCount(0);
   });
 
   test("contributor banner shows direct-push copy when user has write access", async ({
@@ -649,12 +657,11 @@ test.describe("Improve Kandev dialog", () => {
     // probe already locked in.
     await expect(createDialog.getByTestId("workflow-selector-trigger")).toHaveCount(0);
 
-    // Source-mode switch must be hidden entirely when the repo is locked:
-    // neither the Remote nor the None ("scratch") modes can be reached, so
-    // the dialog can only ever submit against the bootstrapped kandev repo.
-    await expect(createDialog.getByTestId("source-mode-remote")).toHaveCount(0);
-    await expect(createDialog.getByTestId("source-mode-scratch")).toHaveCount(0);
-    await expect(createDialog.getByTestId("source-mode-workspace")).toHaveCount(0);
+    // The repository picker and row-management controls stay hidden when the
+    // repository is locked, so the dialog can only submit against the
+    // bootstrapped kandev repo.
+    await expect(createDialog.getByTestId("add-repository")).toHaveCount(0);
+    await expect(createDialog.getByTestId("remove-repo-chip")).toHaveCount(0);
   });
 
   test("submit button stays disabled with bootstrap reason while bootstrap is in flight", async ({
@@ -877,5 +884,78 @@ test.describe("Improve Kandev dialog", () => {
     await prCapture.screenshot("gh-auth-notice", {
       caption: "The gh-auth notice renders the CLI name instead of {{binary}}",
     });
+  });
+
+  test("saved skip-intro recovers after GitHub setup is completed", async ({
+    testPage,
+    apiClient,
+    seedData,
+    prCapture,
+  }) => {
+    for (const workspace of (await apiClient.listWorkspaces()).workspaces.filter(
+      (item) => item.name === "Improve Kandev",
+    )) {
+      await apiClient.deleteWorkspace(workspace.id, "Improve Kandev");
+    }
+    await apiClient.createWorkspace("Improve Kandev");
+    await mockImproveKandevApis(testPage, seedData, {
+      healthAuthentication: "not_configured",
+    });
+    await testPage.addInitScript(() =>
+      window.localStorage.setItem("kandev.improveKandev.skipIntro", "true"),
+    );
+    let healthAuthentication: "available" | "not_configured" = "not_configured";
+    await testPage.unroute(HEALTH_URL);
+    await testPage.route(HEALTH_URL, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          healthy: healthAuthentication === "available",
+          issues: [],
+          checks: [],
+          github_authentication: healthAuthentication,
+        }),
+      }),
+    );
+    let bootstrapRequests = 0;
+    testPage.on("request", (request) => {
+      if (request.method() === "POST" && BOOTSTRAP_PATH.test(new URL(request.url()).pathname)) {
+        bootstrapRequests += 1;
+      }
+    });
+
+    await testPage.goto("/");
+    await testPage.getByTestId("sidebar-footer-more-button").click();
+    await testPage.getByTestId("sidebar-improve-kandev-button").click();
+
+    const dialog = testPage.getByRole("dialog", { name: "Improve Kandev" });
+    await expect(dialog.getByText("Configure a GitHub connection for a workspace.")).toBeVisible();
+    const configure = dialog.getByRole("link", { name: "Configure GitHub" });
+    await expect(configure).toBeVisible();
+    await expect(dialog.getByTestId("improve-kandev-proceed")).toHaveCount(0);
+    expect(bootstrapRequests).toBe(0);
+    await prCapture.screenshot("skip-intro-github-setup-required", {
+      caption: "Saved skip-intro opens the GitHub setup recovery guidance",
+    });
+
+    await configure.click();
+    await expect(testPage).toHaveURL(/\/settings\/integrations\/github$/);
+
+    healthAuthentication = "available";
+    await testPage.goto("/");
+    await testPage.getByTestId("sidebar-footer-more-button").click();
+    await testPage.getByTestId("sidebar-improve-kandev-button").click();
+
+    const recoveredDialog = testPage.getByTestId("create-task-dialog");
+    await expect(recoveredDialog).toBeVisible({ timeout: 10_000 });
+    await recoveredDialog.getByTestId("task-title-input").fill("GitHub setup recovery");
+    await recoveredDialog
+      .getByTestId("task-description-input")
+      .fill("Confirm Improve Kandev resumes after GitHub setup.");
+    await expect(recoveredDialog.getByTestId("submit-start-agent")).toBeEnabled({
+      timeout: 10_000,
+    });
+    await expect.poll(() => bootstrapRequests).toBe(1);
   });
 });

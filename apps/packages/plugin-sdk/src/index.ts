@@ -153,10 +153,24 @@ export type PluginComposerSubmitResult =
   | { status: "blocked"; reason?: string }
   | { status: "unavailable" };
 
+export type PluginComposerInterruptResult = { status: "cancelled" | "idle" | "unavailable" };
+
 export interface PluginComposerCapability {
   insertText(text: string): { status: "inserted" | "ignored" | "unavailable" };
   focus(): { status: "focused" | "unavailable" };
   submit(): Promise<PluginComposerSubmitResult>;
+  /** Inserts one newline at the caret. */
+  insertLineBreak?(): { status: "inserted" | "unavailable" };
+  /**
+   * Reverts the latest change made through this capability. Call it again for
+   * earlier changes. Returns "nothing" when no change is left or the draft was
+   * edited since, so user edits are never overwritten. A send clears the history.
+   */
+  undo?(): { status: "undone" | "nothing" | "unavailable" };
+  /** Empties the draft text and keeps attachments. `undo` restores the text. */
+  clear?(): { status: "cleared" | "nothing" | "unavailable" };
+  /** Requests interruption for the current verified turn on supported chat composers. */
+  interrupt?(signal: AbortSignal): Promise<PluginComposerInterruptResult>;
 }
 
 /** Typed context passed to native composer action slots. */
@@ -379,6 +393,12 @@ export interface RepositoryIdentityInput {
   providerRepositoryId: string;
 }
 
+/** Display name for a workspace that is currently available to the user. */
+export interface PluginWorkspaceLabel {
+  id: string;
+  label: string;
+}
+
 /** Provider-neutral reads that replace knowledge of Kandev's private app store. */
 export interface PluginContextApi {
   getActiveWorkspaceId(): string | undefined;
@@ -387,6 +407,12 @@ export interface PluginContextApi {
   getWorkspaceIds(): readonly string[];
   /** Notifies the plugin when the available workspace ids change. */
   subscribeWorkspaces(listener: (workspaceIds: readonly string[]) => void): () => void;
+  /** Optional on older Hosts; returns labels only for currently available workspaces. */
+  getWorkspaceLabels?(): readonly PluginWorkspaceLabel[];
+  /** Optional on older Hosts; notifies when a visible workspace label changes. */
+  subscribeWorkspaceLabels?(
+    listener: (workspaces: readonly PluginWorkspaceLabel[]) => void,
+  ): () => void;
   getTaskCreationContext(workspaceId: string): TaskCreationContext | null;
   subscribeTaskCreationContext(
     workspaceId: string,
@@ -409,10 +435,21 @@ export interface RepositoryInspection {
   pullRequest?: { number: number; title: string };
 }
 
+export interface RepositoryProviderAvailability {
+  configured: boolean;
+  enabled: boolean;
+  tested: boolean;
+}
+
 export interface RepositoryProviderRegistration {
   id: string;
   label: string;
   icon?: PluginIcon;
+  /** Credential-free workspace readiness. All three values must be true to browse. */
+  getAvailability?(context: {
+    workspaceId: string;
+    signal: AbortSignal;
+  }): Promise<RepositoryProviderAvailability>;
   listRepositories(context: {
     workspaceId: string;
     query?: string;
@@ -827,6 +864,11 @@ export interface PluginTaskPanelConversationCapability {
 
 export interface PluginTaskPanelContext {
   taskId: string;
+  /**
+   * Workspace of `taskId`, not the workspace that is active in global
+   * navigation. Use it for the task's workspace settings.
+   */
+  workspaceId: string;
   sessionId: string | null;
   sessionKind: PluginSessionKind;
   presentation: "desktop" | "mobile";
@@ -975,6 +1017,66 @@ export interface PluginStorageApi {
   ): () => void;
 }
 
+export type PluginSettingsRowProps = {
+  label: unknown;
+  description?: unknown;
+  descriptionId?: string;
+  control: unknown;
+  controlId?: string;
+  touchTarget?: "switch";
+};
+
+/** Structural mouse event for a host-owned plugin shortcut link. */
+export type PluginShortcutLinkEvent = {
+  button: number;
+  metaKey: boolean;
+  altKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  defaultPrevented: boolean;
+  preventDefault(): void;
+};
+
+export type PluginShortcutLink = {
+  href: string;
+  onClick(event: PluginShortcutLinkEvent): void;
+};
+
+export type PluginShortcutEditorMount = {
+  /** Stable for each binding across renders. */
+  ref: (node: HTMLDivElement | null) => void;
+};
+
+export type PluginStatusName = "registered" | "active" | "error" | "disabled" | "uninstalled";
+
+/**
+ * Context supplied to a plugin's `plugin-personal-settings` contribution on
+ * its owner's standard detail page. `shortcutLink` returns the href and reveal
+ * action for a declared shortcut editor, or null when the binding is not
+ * declared.
+ */
+export type PluginPersonalSettingsSlotProps = {
+  /** Admin only. Attach ref to an empty div to place the host's schema form here. */
+  installationForm?: {
+    ref: (node: HTMLDivElement | null) => void;
+    dirty: boolean;
+    savedRevision: number;
+  };
+  pluginId: string;
+  status: PluginStatusName;
+  isAdministrator: boolean;
+  /** Scoped link and reveal action for a declared shortcut binding. */
+  shortcutLink(bindingId: string): PluginShortcutLink | null;
+  /**
+   * Places the host's recorder for one declared binding inside this
+   * contribution. Attach `ref` to an empty div beside your own visible label.
+   * Returns null for a binding the manifest does not declare. Kandev owns the
+   * recorder, its conflict warnings and the Save action. Bindings that are not
+   * placed stay in the separate shortcuts card.
+   */
+  shortcutEditor?(bindingId: string): PluginShortcutEditorMount | null;
+};
+
 /** Named host components. Values are runtime-owned and rendered through host.jsx. */
 interface PluginUIShape {
   Accordion: unknown;
@@ -1107,6 +1209,7 @@ interface PluginUIShape {
   IntegrationAuthStatusBanner: unknown;
   IntegrationEnabledControl: unknown;
   SettingsSection: unknown;
+  SettingsRow: Component<PluginSettingsRowProps>;
   SettingsCard: unknown;
   WorkspaceScopedSection: unknown;
   WorkspaceAgentChat: Component<PluginWorkspaceAgentChatProps>;
@@ -1422,6 +1525,8 @@ export interface PluginHostApi {
   api: {
     readonly baseUrl: string;
     fetch(path: string, init?: RequestInit): Promise<Response>;
+    /** Per-user supplemental estimates via the cost-estimates HTTP resource. */
+    readonly supportsCostEstimates?: boolean;
     invokeAction<T>(
       key: string,
       input?: ActionInput,
@@ -1507,14 +1612,25 @@ export interface FileViewerProps {
   file: { name: string; sizeBytes: number; generation: string };
   readBytes(signal: AbortSignal): Promise<ArrayBuffer>;
 }
+export interface RangeFileViewerProps {
+  file: FileViewerProps["file"];
+  /** Read at most 256 KiB from this generation. Await each read before starting another. */
+  readRange(offset: number, length: number, signal: AbortSignal): Promise<ArrayBuffer>;
+}
+export interface RangeFileViewerRegistration {
+  id: string;
+  readMode: "range";
+  Component: Component<RangeFileViewerProps>;
+}
 export interface FileViewerRegistration {
+  readMode?: never;
   id: string;
   Component: Component<FileViewerProps>;
 }
 
 export interface PluginRegistry {
   /** Register a viewer declared in ui.file_viewers. */
-  registerFileViewer(registration: FileViewerRegistration): void;
+  registerFileViewer(registration: FileViewerRegistration | RangeFileViewerRegistration): void;
   registerTranslations(catalogs: PluginTranslationCatalogs): void;
   registerRoute(path: string, component: Component, options?: PluginRouteOptions): void;
   registerNavItem(item: {
@@ -1523,6 +1639,12 @@ export interface PluginRegistry {
     path: string;
     icon?: PluginIcon;
     section?: PluginNavSection;
+    /**
+     * Optional integration registration id owned by this plugin. Applies only
+     * to an `"integrations"` item, and lets Kandev follow the registration's
+     * per-workspace enabled state when the user hides disabled integrations.
+     */
+    integrationId?: string;
   }): void;
   registerSettingsRoute(path: string, component: Component): void;
   registerComponent<Props = { slotProps?: unknown }>(

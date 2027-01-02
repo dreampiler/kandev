@@ -73,6 +73,7 @@ type fakeSSHServer struct {
 	// sftpEnabled serves the "sftp" subsystem against the real filesystem, so
 	// tests point remote paths at a t.TempDir() and assert on real bytes.
 	sftpEnabled bool
+	sftpHandler *sftp.Handlers
 
 	// tcpTarget maps a requested direct-tcpip port onto a real local address.
 	// Returning "" rejects the channel.
@@ -520,6 +521,14 @@ func (s *fakeSSHServer) runExec(channel ssh.Channel, command string) {
 }
 
 func (s *fakeSSHServer) runSFTP(channel ssh.Channel) {
+	if s.sftpHandler != nil {
+		reqServer := sftp.NewRequestServer(channel, *s.sftpHandler)
+		defer func() { _ = reqServer.Close() }()
+		if err := reqServer.Serve(); err != nil && !errors.Is(err, io.EOF) {
+			s.t.Logf("fake request sftp server: %v", err)
+		}
+		return
+	}
 	server, err := sftp.NewServer(channel)
 	if err != nil {
 		return
@@ -623,7 +632,30 @@ func unwrapLoginShell(t *testing.T, shell, command string) string {
 		t.Fatalf("command is not wrapped in %s -lc '...': %q", shell, command)
 	}
 	inner := strings.TrimSuffix(strings.TrimPrefix(command, prefix), "'")
-	return strings.ReplaceAll(inner, `'\''`, "'")
+	inner = unquoteCrossShell(inner)
+	if strings.HasPrefix(inner, "sh -c '") && strings.HasSuffix(inner, "'") {
+		return unquoteCrossShell(strings.TrimSuffix(strings.TrimPrefix(inner, "sh -c '"), "'"))
+	}
+	if strings.HasPrefix(inner, `sh -c "`) && strings.HasSuffix(inner, `"`) {
+		inner = strings.TrimSuffix(strings.TrimPrefix(inner, `sh -c "`), `"`)
+		return unescapeShellDoubleQuoted(inner)
+	}
+	return inner
+}
+
+func unquoteCrossShell(value string) string {
+	return strings.NewReplacer(`'\''`, "'", `'\\'`, `\`).Replace(value)
+}
+
+func unescapeShellDoubleQuoted(value string) string {
+	var result strings.Builder
+	for index := 0; index < len(value); index++ {
+		if value[index] == '\\' && index+1 < len(value) {
+			index++
+		}
+		result.WriteByte(value[index])
+	}
+	return result.String()
 }
 
 // sshOK is the canned success result for commands whose output is irrelevant.

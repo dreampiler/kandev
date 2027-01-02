@@ -48,6 +48,18 @@ changing its upload, preview URL, delivery, and removal behavior. The chip
 exposes its main button for focus restoration without inserting a wrapper into
 the composer's context row.
 
+## Rich output gallery
+
+For AC-AGENTS-SHARED-IMAGE-INSPECTION-001.7, each rich output owns a gallery
+provider keyed by its view identity, so sessions and messages never share
+entries. A ready image card registers its already-loaded source while it is
+mounted and removes it on collapse or removal. Entries are ordered by document
+position because reads can finish in any order. `ImagePreviewDialog` supplies
+the existing handles, counter, keyboard and swipe behavior.
+
+The card header responds to its own width, not the viewport width (AC .8):
+below 26rem the action labels are visually hidden.
+
 ## Failure and verification
 
 Retain the existing loading and decoding behavior and always expose dismissal.
@@ -59,3 +71,14 @@ natural dimensions, internal scrolling, focus, and containment on desktop and
 phone; they also check no extra file read. The
 [work order](../../../plans/shared-image-inspection/task-01-shared-inspection.md)
 records exact evidence and commands.
+
+## Phone controls
+
+For AC-AGENTS-SHARED-IMAGE-INSPECTION-001.6, ImageInspection in
+image-preview-dialog.tsx currently renders a Close row above the canvas
+and mode buttons below. Group the existing buttons in one fixed top row
+on phones. Preserve the accessible title, pressed states and single close
+owner. Remove the redundant footer space. The image region takes all
+remaining height. Check both ImagePreviewDialog and the direct composer
+consumer. Preserve desktop placement. The separate question viewer follows
+its [own control contract](../../tasks/system-design/question-image-previews.md).

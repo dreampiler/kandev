@@ -14,6 +14,7 @@ const (
 	MaxSidebarViewClauses       = 20
 	MaxSidebarViewListValues    = 1000
 	MaxSidebarViewValueBytes    = 256
+	MaxSidebarTaskSearchBytes   = 256
 	MaxSidebarViewPreferenceIDs = 10000
 	MaxSidebarViewSortRules     = 10
 )
@@ -24,6 +25,7 @@ var ErrSidebarGroupingUnavailable = errors.New("sidebar grouping unavailable")
 // sidebar client. Workspace authorization is performed by the service and is
 // never inferred from this value.
 type SidebarTaskViewQuery struct {
+	SearchQuery        string                  `json:"query,omitempty"`
 	Filters            []SidebarTaskViewClause `json:"filters"`
 	Sort               SidebarTaskViewSort     `json:"sort"`
 	Group              string                  `json:"group"`
@@ -73,6 +75,7 @@ type SidebarTaskViewClause struct {
 // SidebarTaskViewPreferences are authenticated user settings. They are
 // supplied by the settings service, not accepted from the query body.
 type SidebarTaskViewPreferences struct {
+	ParkedTaskIDs           []string                  `json:"-"`
 	PinnedTaskIDs           []string                  `json:"pinned_task_ids"`
 	OrderedTaskIDs          []string                  `json:"ordered_task_ids"`
 	SubtaskOrderByParentID  map[string][]string       `json:"subtask_order_by_parent_id"`
@@ -113,6 +116,8 @@ type SidebarTaskPageEntry struct {
 	WIPQueuePosition int    `json:"wip_queue_position,omitempty"`
 	WIPQueueTotal    int    `json:"wip_queue_total,omitempty"`
 	SubtaskCount     int    `json:"subtask_count,omitempty"`
+	// RunningSubtaskCount counts included descendants that have a running session.
+	RunningSubtaskCount int `json:"running_subtask_count,omitempty"`
 }
 
 type SidebarTaskPageResult struct {
@@ -155,6 +160,9 @@ func sidebarValidationError(reason, message string, limit int) *SidebarQueryVali
 }
 
 func (q SidebarTaskViewQuery) Validate() error {
+	if len(q.SearchQuery) > MaxSidebarTaskSearchBytes {
+		return sidebarValidationError("search_length", "search query is too long", MaxSidebarTaskSearchBytes)
+	}
 	if q.Page < 1 {
 		return sidebarValidationError("page_bounds", "page must be positive", 0)
 	}
@@ -183,7 +191,7 @@ func (q SidebarTaskViewQuery) Validate() error {
 			return err
 		}
 	}
-	if !oneOf(q.Locale, "en", "pt-pt", "zh-cn", "zh-hk", "zh-tw", "ja", "ko", "pseudo") {
+	if !oneOf(q.Locale, "en", "pt-pt", "zh-cn", "zh-hk", "zh-tw", "ja", "ko", "fr", "ru", "pseudo") {
 		return sidebarValidationError("locale", "unsupported locale", 0)
 	}
 	return nil
@@ -215,7 +223,7 @@ func validateSidebarSortCriterion(
 	index, criteriaCount int,
 	seenKeys, seenColors map[string]struct{},
 ) *SidebarQueryValidationError {
-	if !oneOf(criterion.Key, "state", "updatedAt", "lastActivityAt", "createdAt", "title", "running", "color", "custom") {
+	if !oneOf(criterion.Key, "state", "updatedAt", "lastActivityAt", "createdAt", "title", "priority", "running", "color", "custom") {
 		return sidebarSortValidationError("unsupported sort key", index)
 	}
 	if criterion.Key == "custom" && criteriaCount != 1 {

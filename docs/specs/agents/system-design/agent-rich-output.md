@@ -76,7 +76,7 @@ closed Zod property schemas. It must not import React components or app state.
 | Text | `text` (1 to 500 code points) | None |
 | Chart | Catalog chart properties, with inline data or a CSV source | None |
 | Metrics | Current `items` property | None |
-| FilePreview | `path`, optional `repo`, `title`, `caption` | None |
+| FilePreview | `path`, optional `repo`, `title`, `caption`, `sandboxUri` | None |
 
 The catalog has no agent-callable actions, functions, styling properties,
 remote resources, forms, or dynamic bindings. Local preview and chart controls
@@ -92,7 +92,7 @@ locale catalogs and generate Traditional Chinese with the repository helper.
 
 ## Version 2 contract
 
-Keep the tool name, read-only annotation, and task/Office profile visibility.
+Keep Task/Office visibility. Publishing writes chat. Set ReadOnlyHint false.
 New calls require this closed envelope:
 
 ```json
@@ -166,7 +166,9 @@ The TypeScript catalog is the source of component names and property contracts.
 The deterministic generator under `apps/web/scripts/` exports property schemas
 from the catalog components and applies the closed Kandev envelope and literal
 restrictions. Its `spec` declares only `root` and `elements`; library exports
-cannot widen that boundary. It writes the embedded backend schema and examples.
+cannot widen that boundary. It writes the embedded backend schema and a
+separate example fixture for backend tests. The schema omits example payloads
+to reduce the catalog size for agents that load full tool definitions.
 Check artifacts for drift in the frontend build/CI path. `--check` does not write.
 
 Do not change the shared portable-schema contract to accommodate this feature.
@@ -196,11 +198,10 @@ validators and compile through Kandev's portable-root validator.
 
 ## Persistence and CSV snapshots
 
-Retain existing message metadata as the durable source: input at
+Replay input at
 `metadata.normalized.generic.input` and result at
-`metadata.normalized.generic.output`. There is no new table or message rewrite.
-Inline version 2 presentations replay from accepted arguments and return the
-existing short text acknowledgement.
+`metadata.normalized.generic.output`. New [publications](rich-output-publication.md) own these fields.
+Legacy rows replay unchanged.
 
 Before reading any source, validate the entire composition. For each CSV Chart,
 resolve once through the existing session-authorized workspace read. Reuse the
@@ -276,10 +277,10 @@ presentation; malformed component failures show the localized unavailable state.
 
 ## Native components and local state
 
-The native Chart component retains direct Recharts axes, grid, and tooltip children, local
-legend filtering, formatting helpers, deferred plot mounting, and motion
-preferences. Library tree composition must not insert wrappers inside the
-Recharts plot's discovery boundary.
+Chart has Recharts axes, grid, tooltip children, legend filtering, formatting
+and motion. Observer batches check every entry; intersection grants persistent
+plot eligibility. First mount waits for a visible tab. Do not wrap Recharts
+children inside its discovery boundary.
 
 Key `FilePreview` by view, session, repository, and path within its registry
 element. Each element owns its preview state. A target change unmounts that
@@ -296,22 +297,25 @@ changes. Native controls use localized names and host callbacks.
 
 ## Provider identity
 
-Preserve existing normalized MCP identity and arguments. Codex uses explicitly
-marked MCP envelopes with `{server, tool, arguments}`; Cursor and Grok use
-complete `{providerIdentifier, toolName, args}` envelopes. The generic name
-retains `<provider>/<tool>`. Historic `kandev: <tool>_kandev` titles and nested
-`raw_input.args`/`arguments` retain their existing compatibility helpers.
+Codex MCP opening updates follow the same rules as opening calls.
 
-| Evidence shape | Intended behavior | Verification |
+Keep `<provider>/<tool>` and arguments through completion. Promote tracked
+calls before result normalization, preserving accumulated output. Retain
+historic `kandev: <tool>_kandev` and nested `raw_input.args`/`arguments` helpers.
+Antigravity's canonical Kandev server name requires host-injection evidence for
+the exact session. Matching terminal wrappers may replace partial opening
+arguments.
+
+| Evidence | Handling | Verification |
 | --- | --- | --- |
-| Canonical trusted Kandev tool input/result | v1 and v2 share the library renderer | Full-consumer renderer fixtures and MCP E2E |
-| Codex marked envelope | Preserve actual tool identity and composition input | Existing adapter tests plus v2 renderer envelope fixtures |
-| Cursor/Grok complete envelope or historic Kandev title | Resolve stored arguments and result without rewriting history | Existing normalization tests plus v1/v2 renderer fixtures |
-| Claude/bare Kandev tool title accepted by existing matcher | Use existing matcher; no new provider inference | Existing identity tests and renderer fixture |
-| Foreign provider, incomplete envelope, or unknown tool | Generic activity; never native composition | Matcher and full-consumer negative controls |
+| Trusted Kandev input/result | Shared v1/v2 renderer | Renderer fixtures and MCP E2E |
+| Antigravity ACP `call_mcp_tool` with `ServerName`, `ToolName`, object `Arguments`, and matching backend session provenance | Override execute with MCP, and accept complete correlated arguments on terminal updates | Adapter session-provenance and lifecycle fixtures |
+| Codex marked `{server, tool, arguments}` | Preserve identity and composition | Adapter and v2 fixtures |
+| Cursor/Grok complete `{providerIdentifier, toolName, args}` on open or correlated update, or historic Kandev title | Resolve input and result without rewriting history | Normalization and v1/v2 fixtures |
+| Claude/bare Kandev title | Existing matcher only | Identity and renderer fixtures |
+| Foreign, incomplete or unknown | Ordinary activity, no native composition | Matcher and renderer controls |
 
-Do not claim a live provider run from fixture coverage. Any new provider shape
-requires evidence and a separately reviewed normalization change.
+Fixtures cannot prove live runs. New shapes require evidence and separate normalization review.
 
 ## Responsive composition
 
@@ -513,23 +517,21 @@ information. These components have no controls, external links, callbacks,
 animations, polling, or agent-selected styles. Local interactions in existing
 components retain their authorization and identity semantics.
 
-Guidance requires the [Rich Output binding](builtin-mcp-management.md).
+The [Rich Output binding](builtin-mcp-management.md) enables the launch
+instructions and tool discovery. Guide agents to Table for comparisons,
+StatusList for checks, and Callout for findings. Use prose or small Markdown
+tables for simple answers. `lib/rich-output/examples.ts` has a composed report.
+Keep the tool description within 650 runes and each launch entry within 750.
+Generate shape guidance from the catalog with `generate-rich-output-catalog.ts`.
+Keep routing text separate from the generated shapes.
+The generator checks drift and budget. The backend embeds the generated text.
 
-Schema examples in `lib/rich-output/examples.ts` cover inline and CSV Table,
-StatusList and Callout, including a composed report. Descriptions tell agents:
-use Table for multi-row/structured comparisons, StatusList for reported checks,
-and Callout for a main finding, limitation or recommended investigation. Update
-the tool description and both task/Office guidance without exceeding their
-650-/750-rune budgets. Generate compact element/property guidance from the
-catalog schema and validated examples with `generate-rich-output-catalog.ts`;
-embed its checked artifact alongside the schema in the backend. Keep routing
-policy separate from generated shape metadata. Put component-local examples
-on the corresponding schema variants so discovery does not rely solely on
-root examples. Generation must fail on drift or budget overflow, rather than
-silently truncating guidance. Remove the handwritten duplicate shape recipe.
-Prose and small Markdown tables remain available; do not
-require every answer to become a dashboard. Discovery teaches shape and limits;
-user prompts describe the question, not components or JSON.
+For screenshots, tell agents to save the image in the current workspace and
+pass its relative path to `FilePreview`. Give a complete image example in the
+[authoring guide](../../../public/automation-and-mcp.md#native-rich-output).
+Task instructions without the binding show `![Screenshot](previews/view.png)`.
+Both forms use session-authorized file reads. The Markdown URL policy treats
+unmatched `sandbox:` as an unsupported scheme.
 
 Add deterministic integration/E2E evidence for composition, empty states,
 source deletion plus reload, invalid snapshot binding, phone row labels,

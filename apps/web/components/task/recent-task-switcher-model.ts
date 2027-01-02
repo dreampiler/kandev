@@ -1,9 +1,10 @@
 import { t } from "@/lib/i18n";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import type { KanbanState, WorkflowSnapshotData } from "@/lib/state/slices/kanban/types";
-import type { Repository, TaskSession, TaskSessionState, TaskState } from "@/lib/types/http";
-import { getRepositoryDisplayName } from "@/lib/utils";
-import { getSessionInfoForTask } from "@/lib/utils/session-info";
+import type { Repository, TaskSessionState, TaskState } from "@/lib/types/http";
+import type { TaskStatusSummary } from "@/lib/types/task-status-summary";
+import { resolveTaskRepositorySlugs } from "@/lib/sidebar/sidebar-task-repositories";
+import { repositorySlug } from "@/lib/repository-slug";
 
 type KanbanTask = KanbanState["tasks"][number];
 
@@ -13,19 +14,17 @@ export type RecentTaskBuildContext = {
   kanbanWorkflowId: string | null;
   kanbanTasks: KanbanTask[];
   kanbanSteps: KanbanState["steps"];
+  taskOverviewById?: Record<string, KanbanTask>;
   snapshots: Record<string, WorkflowSnapshotData>;
   workflows: Array<{ id: string; workspaceId: string; name: string }>;
   repositoriesByWorkspace: Record<string, Repository[]>;
-  sessionsByTaskId: Record<string, TaskSession[]>;
-  gitStatusByEnvId: Record<
-    string,
-    {
-      files?: Record<string, { additions?: number; deletions?: number }>;
-      branch_additions?: number;
-      branch_deletions?: number;
-    }
-  >;
-  environmentIdBySessionId: Record<string, string>;
+  statusByTaskId?: Record<string, RecentTaskStatusSource | undefined>;
+};
+
+export type RecentTaskStatusSource = {
+  taskState?: TaskState;
+  summary?: TaskStatusSummary | null;
+  primarySessionState?: TaskSessionState | null;
 };
 
 export type RecentTaskBadge = {
@@ -45,13 +44,13 @@ export type RecentTaskDisplayItem = {
   title: string;
   visitedAt: string;
   isCurrent: boolean;
-  taskState?: TaskState;
-  sessionState?: TaskSessionState;
   repositoryPath?: string;
+  /** Every repository of the task in attachment order, primary first. */
+  repositories?: string[];
   workflowId?: string;
   workflowName?: string;
   workflowStepTitle?: string;
-  statusBadge: RecentTaskBadge;
+  statusBadge?: RecentTaskBadge;
 };
 
 type LiveTask = {
@@ -68,8 +67,6 @@ type RecentTaskDisplayMaps = {
 type DisplayResolution = {
   live: LiveTask | null;
   task: KanbanTask | undefined;
-  taskState: TaskState | undefined;
-  sessionState: TaskSessionState | undefined;
   workflowId: string | undefined;
 };
 
@@ -114,34 +111,25 @@ function buildRepositoryMap(ctx: RecentTaskBuildContext): Map<string, Repository
   return map;
 }
 
-function formatRepository(repository: Repository | undefined): string | undefined {
-  if (!repository) return undefined;
-  if (repository.provider_owner && repository.provider_name) {
-    return `${repository.provider_owner}/${repository.provider_name}`;
-  }
-  return (
-    repository.name || getRepositoryDisplayName(repository.local_path) || repository.local_path
-  );
+function getRepositorySlug(repositoryId: string | undefined, maps: RecentTaskDisplayMaps) {
+  const repository = repositoryId ? maps.repositoryById.get(repositoryId) : undefined;
+  return repository ? repositorySlug(repository) : undefined;
 }
 
-function getResolvedSessionState(
-  taskId: string,
-  liveTask: KanbanTask | undefined,
-  entry: RecentTaskEntry,
-  ctx: RecentTaskBuildContext,
-): TaskSessionState | undefined {
-  const sessionInfo = getSessionInfoForTask(
-    taskId,
-    ctx.sessionsByTaskId,
-    ctx.gitStatusByEnvId,
-    ctx.environmentIdBySessionId,
-  );
-  return (
-    sessionInfo.sessionState ??
-    (liveTask?.primarySessionState as TaskSessionState | undefined) ??
-    entry.sessionState ??
-    undefined
-  );
+function resolveSessionState(source: RecentTaskStatusSource): TaskSessionState | undefined {
+  const { summary, primarySessionState } = source;
+  if (!summary) return primarySessionState ?? undefined;
+  if (summary.has_running_session === true) return "RUNNING";
+  const primaryState = summary.primary_session?.state;
+  if (summary.has_running_session === false && primaryState === "RUNNING") return undefined;
+  return primaryState;
+}
+
+function resolveStatusBadge(source?: RecentTaskStatusSource): RecentTaskBadge | undefined {
+  if (!source) return undefined;
+  const sessionState = resolveSessionState(source);
+  if (!source.taskState && !sessionState) return undefined;
+  return getTaskStatusBadge(source.taskState, sessionState);
 }
 
 const TASK_STATUS_BADGES: Partial<Record<TaskState, RecentTaskBadge>> = {
@@ -181,12 +169,9 @@ export function getTaskStatusBadge(
 function resolveDisplay(entry: RecentTaskEntry, ctx: RecentTaskBuildContext): DisplayResolution {
   const live = findLiveTask(entry.taskId, ctx);
   const task = live?.task;
-  const taskState = task?.state ?? entry.taskState ?? undefined;
   return {
     live,
     task,
-    taskState,
-    sessionState: getResolvedSessionState(entry.taskId, task, entry, ctx),
     workflowId: live?.workflowId ?? entry.workflowId ?? undefined,
   };
 }
@@ -194,13 +179,28 @@ function resolveDisplay(entry: RecentTaskEntry, ctx: RecentTaskBuildContext): Di
 function resolveRepositoryPath(
   entry: RecentTaskEntry,
   task: KanbanTask | undefined,
+  canonicalTask: KanbanTask | undefined,
   maps: RecentTaskDisplayMaps,
 ): string | undefined {
   return (
-    formatRepository(maps.repositoryById.get(task?.repositoryId ?? "")) ??
+    getRepositorySlug(canonicalTask?.repositoryId ?? task?.repositoryId, maps) ??
     entry.repositoryPath ??
     undefined
   );
+}
+
+function resolveRepositories(
+  entry: RecentTaskEntry,
+  task: KanbanTask | undefined,
+  canonicalTask: KanbanTask | undefined,
+  maps: RecentTaskDisplayMaps,
+): string[] | undefined {
+  const repositoryTask = canonicalTask?.repositories !== undefined ? canonicalTask : task;
+  const names = resolveTaskRepositorySlugs(repositoryTask?.repositories, {
+    get: (id) => getRepositorySlug(id, maps),
+  });
+  const hasNoRepositories = repositoryTask?.repositories?.length === 0;
+  return names.length > 0 || hasNoRepositories ? names : entry.repositories;
 }
 
 function resolveWorkflowName(
@@ -230,18 +230,22 @@ function buildDisplayItem(
   maps: RecentTaskDisplayMaps,
 ): RecentTaskDisplayItem {
   const resolution = resolveDisplay(entry, ctx);
+  const canonicalTask = ctx.taskOverviewById?.[entry.taskId];
+  const repositories = resolveRepositories(entry, resolution.task, canonicalTask, maps);
   return {
     taskId: entry.taskId,
     title: resolution.task?.title ?? entry.title,
     visitedAt: entry.visitedAt,
     isCurrent: entry.taskId === ctx.activeTaskId,
-    taskState: resolution.taskState,
-    sessionState: resolution.sessionState,
-    repositoryPath: resolveRepositoryPath(entry, resolution.task, maps),
+    repositoryPath:
+      repositories?.length === 0
+        ? undefined
+        : resolveRepositoryPath(entry, resolution.task, canonicalTask, maps),
+    repositories,
     workflowId: resolution.workflowId,
     workflowName: resolveWorkflowName(resolution, entry, ctx),
     workflowStepTitle: resolveWorkflowStepTitle(entry, resolution.task, maps),
-    statusBadge: getTaskStatusBadge(resolution.taskState, resolution.sessionState),
+    statusBadge: resolveStatusBadge(ctx.statusByTaskId?.[entry.taskId]),
   };
 }
 
@@ -319,9 +323,8 @@ function buildEntryMetadata(
   previous: RecentTaskEntry | undefined,
 ) {
   return {
-    taskState: pickNullable(displayItem?.taskState, previous?.taskState),
-    sessionState: pickNullable(displayItem?.sessionState, previous?.sessionState),
     repositoryPath: pickNullable(displayItem?.repositoryPath, previous?.repositoryPath),
+    repositories: displayItem?.repositories ?? previous?.repositories,
     workflowId: pickNullable(displayItem?.workflowId, previous?.workflowId),
     workflowName: pickNullable(displayItem?.workflowName, previous?.workflowName),
     workflowStepTitle: pickNullable(displayItem?.workflowStepTitle, previous?.workflowStepTitle),

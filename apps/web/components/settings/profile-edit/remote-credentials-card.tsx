@@ -2,23 +2,31 @@
 
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { IconLoader2 } from "@tabler/icons-react";
 import { CardContent, CardHeader, CardTitle, CardDescription } from "@kandev/ui/card";
-import { Accordion } from "@kandev/ui/accordion";
 import { SettingsCard } from "@/components/settings/settings-card";
-import {
-  GitIdentityAccordionItem,
-  type GitIdentityMode,
-  type GitIdentityState,
-} from "./git-identity-fields";
+import type { GitIdentityMode, GitIdentityState } from "./git-identity-fields";
 import { listRemoteCredentials, type RemoteAuthSpec } from "@/lib/api/domains/settings-api";
 import { listAgentConfigBundles, type AgentConfigBundle } from "@/lib/api/domains/agent-config-api";
+import type { ExecutorType } from "@/lib/types/http";
 import type { SecretListItem } from "@/lib/types/http-secrets";
-import { AuthSection } from "./remote-auth-section";
+import {
+  LLMProxyBindingsProvider,
+  type LLMProxyCredentialsConfig,
+} from "./llm-proxy-credentials-context";
+import { llmProxyBindingsEqual } from "./llm-proxy-binding-draft";
+import { splitSpriteLogin, type AgentAuthMode } from "./executor-profile-baselines";
+import { SpriteHostLogin } from "./sprite-host-login";
+import { RemoteCredentialsCardBody } from "./remote-credentials-card-body";
 export type { GitIdentityMode, GitIdentityState } from "./git-identity-fields";
+export type { AgentAuthMode } from "./executor-profile-baselines";
 
-type RemoteCredentialsCardProps = {
+export type RemoteCredentialsCardProps = {
   isRemote: boolean;
+  executorType?: ExecutorType;
+  authMode?: AgentAuthMode | null;
+  authModeInvalid?: boolean;
+  baselineAuthMode?: AgentAuthMode | null;
+  onAuthModeChange?: (mode: AgentAuthMode) => void;
   selectedIds: string[];
   baselineSelectedIds?: string[];
   onChange: (ids: string[]) => void;
@@ -27,6 +35,7 @@ type RemoteCredentialsCardProps = {
   onConfigBundleChange: (ids: string[]) => void;
   isSSH?: boolean;
   agentEnvVars: Record<string, string | null>;
+  hasGitHubToken?: boolean;
   baselineAgentEnvVars?: Record<string, string | null>;
   onAgentEnvVarChange: (methodId: string, secretId: string | null) => void;
   secrets: SecretListItem[];
@@ -40,10 +49,48 @@ type RemoteCredentialsCardProps = {
   onGitUserNameChange: (value: string) => void;
   onGitUserEmailChange: (value: string) => void;
   localGitIdentity: GitIdentityState;
+  llmProxy?: LLMProxyCredentialsConfig;
+  discoveryTargetId?: string;
 };
 
-export function RemoteCredentialsCard({
+export function RemoteCredentialsCard(props: RemoteCredentialsCardProps) {
+  const { authSpecs, configBundles, loading } = useRemoteCredentialCatalog();
+  const { secrets, llmProxy } = props;
+  const dirty =
+    hasRemoteCredentialsChanges(props) ||
+    (llmProxy ? !llmProxyBindingsEqual(llmProxy.bindings, llmProxy.baselineBindings) : false);
+  const card = (
+    <RemoteCredentialsCardView
+      {...props}
+      authSpecs={authSpecs}
+      configBundles={configBundles}
+      loading={loading}
+      dirty={dirty}
+      hasGitHubToken={Boolean(props.agentEnvVars.gh_cli_env || props.hasGitHubToken)}
+    />
+  );
+  if (!llmProxy) return card;
+  return (
+    <LLMProxyBindingsProvider config={llmProxy} secrets={secrets}>
+      {card}
+    </LLMProxyBindingsProvider>
+  );
+}
+
+type RemoteCredentialsCardViewProps = RemoteCredentialsCardProps & {
+  authSpecs: RemoteAuthSpec[];
+  configBundles: AgentConfigBundle[];
+  loading: boolean;
+  dirty: boolean;
+};
+
+function RemoteCredentialsCardView({
   isRemote,
+  executorType,
+  authMode,
+  authModeInvalid = false,
+  baselineAuthMode = null,
+  onAuthModeChange,
   selectedIds,
   baselineSelectedIds = [],
   onChange,
@@ -52,6 +99,7 @@ export function RemoteCredentialsCard({
   onConfigBundleChange,
   isSSH = false,
   agentEnvVars,
+  hasGitHubToken,
   baselineAgentEnvVars = {},
   onAgentEnvVarChange,
   secrets,
@@ -65,74 +113,64 @@ export function RemoteCredentialsCard({
   onGitUserNameChange,
   onGitUserEmailChange,
   localGitIdentity,
-}: RemoteCredentialsCardProps) {
-  const { authSpecs, configBundles, loading } = useRemoteCredentialCatalog();
-  const isDirty = hasRemoteCredentialsChanges({
-    selectedIds,
-    baselineSelectedIds,
-    configBundleIds,
-    baselineConfigBundleIds,
-    agentEnvVars,
-    baselineAgentEnvVars,
-    gitIdentityMode,
-    baselineGitIdentityMode,
-    gitUserName,
-    gitUserEmail,
-    baselineGitUserName,
-    baselineGitUserEmail,
-  });
-  const selectedSet = new Set(selectedIds);
-  const baselineSelectedSet = new Set(baselineSelectedIds);
-  const agentSections = mergeAgentSections(authSpecs, configBundles);
-
-  if (loading) {
-    return <RemoteCredentialsLoading isDirty={isDirty} />;
-  }
-
+  llmProxy,
+  discoveryTargetId,
+  authSpecs,
+  configBundles,
+  loading,
+  dirty,
+}: RemoteCredentialsCardViewProps) {
   return (
-    <SettingsCard isDirty={isDirty}>
+    <SettingsCard isDirty={dirty} discoveryTargetId={discoveryTargetId}>
       <RemoteCredentialsHeader />
       <CardContent className="space-y-4">
-        {agentSections.length > 0 || isRemote ? (
-          <>
-            <Accordion type="multiple">
-              {isRemote && (
-                <GitIdentityAccordionItem
-                  mode={gitIdentityMode}
-                  baselineMode={baselineGitIdentityMode}
-                  onModeChange={onGitIdentityModeChange}
-                  gitUserName={gitUserName}
-                  gitUserEmail={gitUserEmail}
-                  baselineGitUserName={baselineGitUserName}
-                  baselineGitUserEmail={baselineGitUserEmail}
-                  onGitUserNameChange={onGitUserNameChange}
-                  onGitUserEmailChange={onGitUserEmailChange}
-                  localGitIdentity={localGitIdentity}
-                />
-              )}
-              {agentSections.map(({ spec, configBundles: agentConfigBundles }) => (
-                <AuthSection
-                  key={spec.id}
-                  spec={spec}
-                  selectedIds={selectedSet}
-                  baselineSelectedIds={baselineSelectedSet}
-                  onCredentialsChange={onChange}
-                  agentEnvVars={agentEnvVars}
-                  baselineAgentEnvVars={baselineAgentEnvVars}
-                  onMethodSecretChange={onAgentEnvVarChange}
-                  secrets={secrets}
-                  configBundles={agentConfigBundles}
-                  configBundleIds={configBundleIds}
-                  baselineConfigBundleIds={baselineConfigBundleIds}
-                  onConfigBundleChange={onConfigBundleChange}
-                  isSSH={isSSH}
-                />
-              ))}
-            </Accordion>
-          </>
-        ) : (
-          <NoTransferableCredentials />
+        {executorType === "sprites" && (
+          <SpriteHostLogin
+            ids={selectedIds}
+            onChange={onChange}
+            hasSecret={Boolean(hasGitHubToken)}
+          />
         )}
+        <RemoteCredentialsCardBody
+          isRemote={isRemote}
+          executorType={executorType}
+          authMode={authMode ?? null}
+          authModeInvalid={authModeInvalid}
+          baselineAuthMode={baselineAuthMode}
+          onAuthModeChange={onAuthModeChange}
+          selectedIds={selectedIds}
+          selectedSet={new Set(selectedIds)}
+          baselineSelectedSet={new Set(baselineSelectedIds)}
+          onChange={onChange}
+          configBundleIds={configBundleIds}
+          baselineConfigBundleIds={baselineConfigBundleIds}
+          onConfigBundleChange={onConfigBundleChange}
+          isSSH={isSSH}
+          agentEnvVars={agentEnvVars}
+          baselineAgentEnvVars={baselineAgentEnvVars}
+          onAgentEnvVarChange={onAgentEnvVarChange}
+          secrets={secrets}
+          gitIdentityMode={gitIdentityMode}
+          baselineGitIdentityMode={baselineGitIdentityMode}
+          onGitIdentityModeChange={onGitIdentityModeChange}
+          gitUserName={gitUserName}
+          gitUserEmail={gitUserEmail}
+          baselineGitUserName={baselineGitUserName}
+          baselineGitUserEmail={baselineGitUserEmail}
+          onGitUserNameChange={onGitUserNameChange}
+          onGitUserEmailChange={onGitUserEmailChange}
+          localGitIdentity={localGitIdentity}
+          authSpecs={
+            executorType === "sprites" &&
+            splitSpriteLogin(selectedIds).login &&
+            !agentEnvVars.gh_cli_env
+              ? authSpecs.filter((spec) => spec.id !== "gh_cli")
+              : authSpecs
+          }
+          configBundles={configBundles}
+          loading={loading}
+          llmProxy={llmProxy}
+        />
       </CardContent>
     </SettingsCard>
   );
@@ -148,31 +186,7 @@ function RemoteCredentialsHeader() {
   );
 }
 
-function NoTransferableCredentials() {
-  const { t } = useTranslation();
-  return (
-    <p className="text-sm text-muted-foreground">{t("executors:noTransferableCredentialsFound")}</p>
-  );
-}
-
-function RemoteCredentialsLoading({ isDirty }: { isDirty: boolean }) {
-  const { t } = useTranslation();
-  return (
-    <SettingsCard isDirty={isDirty}>
-      <CardHeader>
-        <CardTitle>{t("executors:remoteCredentials")}</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <IconLoader2 className="h-4 w-4 animate-spin" />
-          {t("executors:loading")}
-        </div>
-      </CardContent>
-    </SettingsCard>
-  );
-}
-
-function useRemoteCredentialCatalog() {
+export function useRemoteCredentialCatalog() {
   const [authSpecs, setAuthSpecs] = useState<RemoteAuthSpec[]>([]);
   const [configBundles, setConfigBundles] = useState<AgentConfigBundle[]>([]);
   const [loading, setLoading] = useState(true);
@@ -190,42 +204,9 @@ function useRemoteCredentialCatalog() {
   return { authSpecs, configBundles, loading };
 }
 
-type RemoteAgentSection = {
-  spec: RemoteAuthSpec;
-  configBundles: AgentConfigBundle[];
-};
-
-function mergeAgentSections(
-  authSpecs: RemoteAuthSpec[],
-  configBundles: AgentConfigBundle[],
-): RemoteAgentSection[] {
-  const sections = new Map<string, RemoteAgentSection>();
-
-  for (const spec of authSpecs) {
-    sections.set(spec.id, { spec, configBundles: [] });
-  }
-
-  for (const bundle of configBundles) {
-    const section = sections.get(bundle.agent_id);
-    if (section) {
-      section.configBundles.push(bundle);
-      continue;
-    }
-
-    sections.set(bundle.agent_id, {
-      spec: {
-        id: bundle.agent_id,
-        display_name: bundle.display_name,
-        methods: [],
-      },
-      configBundles: [bundle],
-    });
-  }
-
-  return [...sections.values()];
-}
-
-function hasRemoteCredentialsChanges({
+export function hasRemoteCredentialsChanges({
+  authMode,
+  baselineAuthMode,
   selectedIds,
   baselineSelectedIds,
   configBundleIds,
@@ -240,6 +221,8 @@ function hasRemoteCredentialsChanges({
   baselineGitUserEmail,
 }: Pick<
   RemoteCredentialsCardProps,
+  | "authMode"
+  | "baselineAuthMode"
   | "selectedIds"
   | "baselineSelectedIds"
   | "configBundleIds"
@@ -253,6 +236,7 @@ function hasRemoteCredentialsChanges({
   | "baselineGitUserName"
   | "baselineGitUserEmail"
 >): boolean {
+  const authModeDirty = (authMode ?? null) !== (baselineAuthMode ?? null);
   const credentialsDirty = !sameStringSet(new Set(selectedIds), new Set(baselineSelectedIds));
   const configBundlesDirty = !sameStringSet(
     new Set(configBundleIds),
@@ -263,7 +247,9 @@ function hasRemoteCredentialsChanges({
     gitIdentityMode !== baselineGitIdentityMode ||
     (gitIdentityMode === "override" &&
       (gitUserName !== baselineGitUserName || gitUserEmail !== baselineGitUserEmail));
-  return credentialsDirty || configBundlesDirty || agentEnvVarsDirty || gitIdentityDirty;
+  return (
+    authModeDirty || credentialsDirty || configBundlesDirty || agentEnvVarsDirty || gitIdentityDirty
+  );
 }
 
 function sameStringSet(left: Set<string>, right: Set<string>): boolean {

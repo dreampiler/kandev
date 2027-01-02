@@ -10,11 +10,20 @@ export type EnvironmentLiveSnapshot = {
   notFound: boolean;
 };
 
-type EnvironmentLiveRequester = (taskId: string) => Promise<TaskEnvironmentLiveResponse>;
+type EnvironmentLiveRequester = (
+  taskId: string,
+  sessionId?: string | null,
+) => Promise<TaskEnvironmentLiveResponse>;
+
+type EnvironmentLiveSubscriptionOptions = {
+  active?: boolean;
+  sessionId?: string | null;
+};
 
 type Entry = {
   owner: object | null;
   taskId: string;
+  sessionId: string | null;
   snapshot: EnvironmentLiveSnapshot;
   consumers: Map<symbol, boolean>;
   listeners: Map<symbol, () => void>;
@@ -31,12 +40,14 @@ const EMPTY_SNAPSHOT: EnvironmentLiveSnapshot = {
   notFound: false,
 };
 const ACTIVE_INTERVAL_MS = 3000;
-const BACKGROUND_INTERVAL_MS = 7000;
+const BACKGROUND_INTERVAL_MS = 30_000;
 
 type Registry = {
   requester: EnvironmentLiveRequester;
   fallbackEntries: Map<string, Entry>;
   storeEntries: WeakMap<object, Map<string, Entry>>;
+  mountedEntries: Set<Entry>;
+  visibilityHandler: (() => void) | null;
 };
 
 function entriesFor(registry: Registry, owner: object | null, create: boolean) {
@@ -48,14 +59,29 @@ function entriesFor(registry: Registry, owner: object | null, create: boolean) {
   return entries;
 }
 
-function getEntry(registry: Registry, owner: object | null, taskId: string) {
-  return entriesFor(registry, owner, false)?.get(taskId);
+function resourceKey(taskId: string, sessionId?: string | null) {
+  return JSON.stringify([taskId, sessionId ?? ""]);
 }
 
-function createEntry(registry: Registry, owner: object | null, taskId: string): Entry {
+function getEntry(
+  registry: Registry,
+  owner: object | null,
+  taskId: string,
+  sessionId?: string | null,
+) {
+  return entriesFor(registry, owner, false)?.get(resourceKey(taskId, sessionId));
+}
+
+function createEntry(
+  registry: Registry,
+  owner: object | null,
+  taskId: string,
+  sessionId?: string | null,
+): Entry {
   const entry: Entry = {
     owner,
     taskId,
+    sessionId: sessionId ?? null,
     snapshot: EMPTY_SNAPSHOT,
     consumers: new Map(),
     listeners: new Map(),
@@ -65,12 +91,19 @@ function createEntry(registry: Registry, owner: object | null, taskId: string): 
     generation: 0,
     refreshAfterRequest: false,
   };
-  entriesFor(registry, owner, true)!.set(taskId, entry);
+  entriesFor(registry, owner, true)!.set(resourceKey(taskId, sessionId), entry);
   return entry;
 }
 
-function entryFor(registry: Registry, owner: object | null, taskId: string): Entry {
-  return getEntry(registry, owner, taskId) ?? createEntry(registry, owner, taskId);
+function entryFor(
+  registry: Registry,
+  owner: object | null,
+  taskId: string,
+  sessionId?: string | null,
+): Entry {
+  return (
+    getEntry(registry, owner, taskId, sessionId) ?? createEntry(registry, owner, taskId, sessionId)
+  );
 }
 
 function setSnapshot(entry: Entry, snapshot: EnvironmentLiveSnapshot): void {
@@ -84,10 +117,40 @@ function stopTimer(entry: Entry): void {
   entry.intervalMs = null;
 }
 
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+function syncMountedEntry(registry: Registry, entry: Entry): void {
+  if (entry.consumers.size > 0) {
+    registry.mountedEntries.add(entry);
+    if (!registry.visibilityHandler && typeof document !== "undefined") {
+      registry.visibilityHandler = () => {
+        if (document.visibilityState !== "visible") return;
+        for (const mounted of registry.mountedEntries) {
+          void loadEntry(registry, mounted);
+        }
+      };
+      document.addEventListener("visibilitychange", registry.visibilityHandler);
+    }
+    return;
+  }
+  registry.mountedEntries.delete(entry);
+  if (
+    registry.mountedEntries.size === 0 &&
+    registry.visibilityHandler &&
+    typeof document !== "undefined"
+  ) {
+    document.removeEventListener("visibilitychange", registry.visibilityHandler);
+    registry.visibilityHandler = null;
+  }
+}
+
 function retireIfUnused(registry: Registry, entry: Entry): void {
   if (entry.consumers.size !== 0 || entry.request) return;
   const entries = entriesFor(registry, entry.owner, false);
-  if (entries?.get(entry.taskId) === entry) entries.delete(entry.taskId);
+  const key = resourceKey(entry.taskId, entry.sessionId);
+  if (entries?.get(key) === entry) entries.delete(key);
 }
 
 function updateTimer(registry: Registry, entry: Entry): void {
@@ -95,13 +158,19 @@ function updateTimer(registry: Registry, entry: Entry): void {
     stopTimer(entry);
     return;
   }
+  const sampleSeconds = entry.snapshot.response?.remote_metrics?.interval_seconds;
+  const activeMs =
+    sampleSeconds && sampleSeconds >= 1
+      ? Math.min(ACTIVE_INTERVAL_MS, sampleSeconds * 1000)
+      : ACTIVE_INTERVAL_MS;
   const intervalMs = [...entry.consumers.values()].some(Boolean)
-    ? ACTIVE_INTERVAL_MS
+    ? activeMs
     : BACKGROUND_INTERVAL_MS;
   if (entry.intervalMs === intervalMs && entry.timer !== null) return;
   stopTimer(entry);
   entry.intervalMs = intervalMs;
   entry.timer = setInterval(() => {
+    if (isDocumentHidden()) return;
     void loadEntry(registry, entry);
   }, intervalMs);
 }
@@ -110,12 +179,16 @@ function loadEntry(registry: Registry, entry: Entry): Promise<void> {
   if (entry.request) return entry.request;
   const generation = entry.generation;
   setSnapshot(entry, { ...entry.snapshot, loading: true });
-  const request = registry
-    .requester(entry.taskId)
+  const request = (
+    entry.sessionId
+      ? registry.requester(entry.taskId, entry.sessionId)
+      : registry.requester(entry.taskId)
+  )
     .then(
       (response) => {
         if (generation === entry.generation) {
           setSnapshot(entry, { response, loading: false, notFound: false });
+          updateTimer(registry, entry);
         }
       },
       (error: unknown) => {
@@ -142,28 +215,37 @@ function loadEntry(registry: Registry, entry: Entry): Promise<void> {
 
 /** Shares raw task-environment reads within one store and task identity. */
 export function createEnvironmentLiveResource(
-  requester: EnvironmentLiveRequester = fetchTaskEnvironmentLive,
+  requester: EnvironmentLiveRequester = (taskId, sessionId) =>
+    fetchTaskEnvironmentLive(taskId, sessionId),
 ) {
   const registry: Registry = {
     requester,
     fallbackEntries: new Map(),
     storeEntries: new WeakMap(),
+    mountedEntries: new Set(),
+    visibilityHandler: null,
   };
   return {
-    getSnapshot(owner: object | null, taskId: string | null | undefined): EnvironmentLiveSnapshot {
+    getSnapshot(
+      owner: object | null,
+      taskId: string | null | undefined,
+      sessionId?: string | null,
+    ): EnvironmentLiveSnapshot {
       if (!taskId) return EMPTY_SNAPSHOT;
-      return getEntry(registry, owner, taskId)?.snapshot ?? EMPTY_SNAPSHOT;
+      return getEntry(registry, owner, taskId, sessionId)?.snapshot ?? EMPTY_SNAPSHOT;
     },
     subscribe(
       owner: object | null,
       taskId: string,
       consumerId: symbol,
       listener: () => void,
-      active = false,
+      options: EnvironmentLiveSubscriptionOptions = {},
     ) {
-      const entry = entryFor(registry, owner, taskId);
+      const { active = false, sessionId } = options;
+      const entry = entryFor(registry, owner, taskId, sessionId);
       entry.consumers.set(consumerId, active);
       entry.listeners.set(consumerId, listener);
+      syncMountedEntry(registry, entry);
       updateTimer(registry, entry);
       if (!entry.snapshot.response && !entry.snapshot.notFound && !entry.request) {
         void loadEntry(registry, entry);
@@ -171,24 +253,39 @@ export function createEnvironmentLiveResource(
       return () => {
         entry.consumers.delete(consumerId);
         entry.listeners.delete(consumerId);
+        syncMountedEntry(registry, entry);
         updateTimer(registry, entry);
         retireIfUnused(registry, entry);
       };
     },
-    setActive(owner: object | null, taskId: string, consumerId: symbol, active: boolean): void {
-      const entry = getEntry(registry, owner, taskId);
+    setActive(
+      owner: object | null,
+      taskId: string,
+      consumerId: symbol,
+      active: boolean,
+      sessionId?: string | null,
+    ): void {
+      const entry = getEntry(registry, owner, taskId, sessionId);
       if (!entry || !entry.consumers.has(consumerId)) return;
       entry.consumers.set(consumerId, active);
       updateTimer(registry, entry);
     },
-    refresh(owner: object | null, taskId: string | null | undefined): Promise<void> {
+    refresh(
+      owner: object | null,
+      taskId: string | null | undefined,
+      sessionId?: string | null,
+    ): Promise<void> {
       if (!taskId) return Promise.resolve();
-      const entry = getEntry(registry, owner, taskId);
+      const entry = getEntry(registry, owner, taskId, sessionId);
       return entry ? loadEntry(registry, entry) : Promise.resolve();
     },
-    invalidate(owner: object | null, taskId: string | null | undefined): void {
+    invalidate(
+      owner: object | null,
+      taskId: string | null | undefined,
+      sessionId?: string | null,
+    ): void {
       if (!taskId) return;
-      const entry = getEntry(registry, owner, taskId);
+      const entry = getEntry(registry, owner, taskId, sessionId);
       if (!entry) return;
       entry.generation += 1;
       setSnapshot(entry, EMPTY_SNAPSHOT);

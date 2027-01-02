@@ -32,7 +32,10 @@ const mockStore = {
   getState: () => ({ updateMessage: mockUpdateMessage }),
   subscribe: () => () => {},
 };
+const mockUserSettings: { chatSubmitKey: "enter" | "cmd_enter" } = { chatSubmitKey: "enter" };
 vi.mock("@/components/state-provider", () => ({
+  useAppStore: (selector: (state: unknown) => unknown) =>
+    selector({ userSettings: mockUserSettings }),
   useAppStoreApi: () => mockStore,
   useOptionalAppStoreApi: () => mockStore,
   useOptionalAppStore: (_selector: unknown, fallback: unknown) => fallback,
@@ -431,6 +434,56 @@ describe("ClarificationInputOverlay — labelled Skip button", () => {
   });
 });
 
+describe("ClarificationInputOverlay — Cmd/Ctrl+Enter submit setting", () => {
+  beforeEach(() => {
+    mockUserSettings.chatSubmitKey = "cmd_enter";
+  });
+  afterEach(() => {
+    mockUserSettings.chatSubmitKey = "enter";
+  });
+
+  it("walks through the questions with one key and sends after the last answer", async () => {
+    renderOverlay([
+      clarMessage({ id: "m1", questionId: "q1", index: 0, total: 2 }),
+      clarMessage({ id: "m2", questionId: "q2", index: 1, total: 2 }),
+    ]);
+
+    fireEvent.change(screen.getByTestId(TESTID_INPUT), { target: { value: "first" } });
+    fireEvent.keyDown(screen.getByTestId(TESTID_INPUT), { key: "Enter" });
+    expect(screen.getByText("Question 1?")).toBeTruthy();
+    fireEvent.keyDown(screen.getByTestId(TESTID_INPUT), { key: "Enter", ctrlKey: true });
+    expect(screen.getByText("Question 2?")).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId(TESTID_INPUT), { target: { value: "second" } });
+    fireEvent.keyDown(screen.getByTestId(TESTID_INPUT), { key: "Enter", ctrlKey: true });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(body.answers.map((answer: { custom_text: string }) => answer.custom_text)).toEqual([
+      "first",
+      "second",
+    ]);
+  });
+
+  it("goes back from the last question to one that was skipped", () => {
+    renderOverlay([
+      clarMessage({ id: "m1", questionId: "q1", index: 0, total: 3 }),
+      clarMessage({ id: "m2", questionId: "q2", index: 1, total: 3 }),
+      clarMessage({ id: "m3", questionId: "q3", index: 2, total: 3 }),
+    ]);
+
+    fireEvent.change(screen.getByTestId(TESTID_INPUT), { target: { value: "first" } });
+    fireEvent.keyDown(screen.getByTestId(TESTID_INPUT), { key: "Enter", ctrlKey: true });
+    fireEvent.click(screen.getByTestId("clarification-next"));
+    expect(screen.getByText("Question 3?")).toBeTruthy();
+    fireEvent.change(screen.getByTestId(TESTID_INPUT), { target: { value: "third" } });
+    fireEvent.keyDown(screen.getByTestId(TESTID_INPUT), { key: "Enter", ctrlKey: true });
+
+    expect(screen.getByText("Question 2?")).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 // eslint-disable-next-line max-lines-per-function -- submit failure cases share one overlay harness.
 describe("ClarificationInputOverlay — submit failure feedback", () => {
   it("shows a retry banner on a failed submit, preserves the answer, and never resolves", async () => {
@@ -484,6 +537,26 @@ describe("ClarificationInputOverlay — submit failure feedback", () => {
     expect((screen.getByTestId(TESTID_SKIP) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.keyDown(scopeRef.current!, { key: "Escape" });
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "session_resuming",
+      "The session is still resuming. Your answer is kept. Try again in a moment.",
+    ],
+    [
+      "session_recovery_required",
+      "The agent session needs recovery. Your answer is kept. Open the task to recover it, then try again.",
+    ],
+  ])("shows the localized %s retry message", async (code, message) => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "retry", code }), { status: 503 }),
+    );
+    renderOverlay([clarMessage({ id: "m1", questionId: "q1", index: 0, total: 1 })]);
+    fireEvent.click(screen.getByTestId(TESTID_OPTION));
+    await submitSingleOverlayAnswer();
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByTestId(TESTID_RETRY)).toBeTruthy();
   });
 
   it("uses response-neutral copy when a Skip request fails", async () => {

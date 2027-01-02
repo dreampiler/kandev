@@ -1,3 +1,4 @@
+import { revealTurnRow } from "../../helpers/chat-activity";
 import { test, expect, type Page } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 
@@ -67,7 +68,8 @@ test.describe("Prevent auto-start on open", () => {
       // Clicking the button starts the agent, which then answers prompts.
       await startButton.click();
       const session = new SessionPage(testPage);
-      await expect(testPage.getByText("Started agent", { exact: false })).toBeVisible({
+      // The turn can complete and fold the boot row away before chat shows it.
+      await expect(testPage.getByText("Started agent", { exact: false })).toBeAttached({
         timeout: 30_000,
       });
       await session.sendMessage("/e2e:simple-message");
@@ -108,12 +110,12 @@ test.describe("Prevent auto-start on open", () => {
 
       await testPage.goto(`/t/${task.id}`);
 
-      // Default behavior: the agent auto-starts and no Start button is shown.
+      // Opening the task starts the agent without a Start button. The boot
+      // row may already be inside the completed turn by the time chat loads.
       const session = new SessionPage(testPage);
       await session.waitForLoad();
-      await expect(testPage.getByText("Started agent", { exact: false })).toBeVisible({
-        timeout: 30_000,
-      });
+      const chat = session.activeChat();
+      await revealTurnRow(chat, chat.getByText("Started agent", { exact: false }), false);
       await expect(testPage.getByTestId("task-description-start-button")).toHaveCount(0);
     } finally {
       if (taskId) await apiClient.deleteTask(taskId);

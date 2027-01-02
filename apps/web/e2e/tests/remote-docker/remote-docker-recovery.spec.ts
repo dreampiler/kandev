@@ -11,7 +11,11 @@ import {
   seedInterruptedPrompt,
   withDatabase,
 } from "../../helpers/interrupted-prompt-recovery";
-import { waitForAgentMessage, waitForLatestSessionDone } from "../../helpers/session";
+import {
+  waitForAgentMessage,
+  waitForLatestSessionDone,
+  waitForSessionState,
+} from "../../helpers/session";
 import { SessionPage } from "../../pages/session-page";
 import { assertNoDocumentHorizontalOverflow } from "../../helpers/layout-assertions";
 import { watchWs } from "../../helpers/causal-waits";
@@ -553,6 +557,11 @@ async function seedRemoteLossAndRestart(
   const localJournalDir = path.join(backend.tmpDir, ".kandev", "agentctl-journals", sessionId);
   fs.mkdirSync(localJournalDir, { recursive: true });
   const localJournal = path.join(localJournalDir, "delivery.bbolt");
+  execFileSync("docker", [
+    "cp",
+    `${containerId}:${path.posix.dirname(journalPath(sessionId))}/.owner`,
+    path.join(localJournalDir, ".owner"),
+  ]);
   execFileSync("docker", ["cp", `${containerId}:${journalPath(sessionId)}`, localJournal]);
   const interrupted = seedInterruptedPrompt(backend.tmpDir, sessionId, executionId, {
     allowUnverifiableRuntimeIdentity: true,
@@ -792,6 +801,14 @@ async function waitForResumedSession(apiClient: ApiClient, taskId: string, sessi
   ).toEqual([]);
 }
 
+async function expectFailedSessionRecovery(page: Page, session: SessionPage) {
+  const card = page.getByTestId("session-recovery-card");
+  await expect(card).toBeVisible();
+  await expect(card.getByRole("heading", { name: "The agent stopped" })).toBeVisible();
+  await expect(card).toContainText("Agent process exited");
+  await expect(session.recoveryResumeButton()).toBeVisible();
+}
+
 async function killFixtureBackend(backend: BackendContext): Promise<number> {
   const pid = backend.pid();
   expect(pid, "the test-owned backend PID is unavailable").toBeTruthy();
@@ -813,6 +830,12 @@ async function sendMarkerTurn(
   const marker = `resume-marker-${randomUUID()}`;
   await apiClient.addUserMessage(taskId, sessionId, `e2e:message("${marker}")`);
   await waitForAgentMessage(apiClient, sessionId, marker, 120_000);
+  await waitForSessionState(apiClient, {
+    taskId,
+    sessionId,
+    expectedState: "WAITING_FOR_INPUT",
+    message: "Wait for the marker turn to finish",
+  });
   return marker;
 }
 
@@ -911,16 +934,10 @@ test.describe("remote docker executor — recoverable resume", () => {
       await testPage.goto(`/t/${task.id}?sessionId=${sessionId}`);
       const session = new SessionPage(testPage);
       await session.waitForLoad();
-      const recoveryFailure = testPage.getByRole("heading", { name: "Session recovery failed" });
-      await expect(recoveryFailure).toBeVisible();
-      await expect(testPage.getByRole("button", { name: /Agent failed/ })).toBeVisible();
-      await expect(session.recoveryResumeButton()).toBeVisible();
+      await expectFailedSessionRecovery(testPage, session);
       await testPage.reload();
       await session.waitForLoad();
-      await expect(
-        testPage.getByRole("heading", { name: "Session recovery failed" }),
-      ).toBeVisible();
-      await expect(testPage.getByRole("button", { name: /Agent failed/ })).toBeVisible();
+      await expectFailedSessionRecovery(testPage, session);
       await session.recoveryResumeButton().click();
       await waitForResumedSession(apiClient, task.id, sessionId);
       await testPage.reload();
@@ -1000,16 +1017,10 @@ test.describe("remote docker executor — recoverable resume", () => {
       await testPage.goto(`/t/${task.id}?sessionId=${sessionId}`);
       const session = new SessionPage(testPage);
       await session.waitForLoad();
-      await expect(
-        testPage.getByRole("heading", { name: "Session recovery failed" }),
-      ).toBeVisible();
-      await expect(testPage.getByRole("button", { name: /Agent failed/ })).toBeVisible();
+      await expectFailedSessionRecovery(testPage, session);
       await testPage.reload();
       await session.waitForLoad();
-      await expect(
-        testPage.getByRole("heading", { name: "Session recovery failed" }),
-      ).toBeVisible();
-      await expect(testPage.getByRole("button", { name: /Agent failed/ })).toBeVisible();
+      await expectFailedSessionRecovery(testPage, session);
     } finally {
       if (backendStopped) await backend.restart();
     }

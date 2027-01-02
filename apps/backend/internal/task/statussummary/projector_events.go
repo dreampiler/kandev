@@ -332,6 +332,9 @@ func (p *Projector) restorePersistedState(ctx context.Context, taskID string, st
 	if err := p.restoreCompletionGate(ctx, taskID, state); err != nil {
 		return err
 	}
+	if err := p.restoreWorkflowCompletion(ctx, taskID, state); err != nil {
+		return err
+	}
 	if err := p.restoreQuotaWait(ctx, taskID, state); err != nil {
 		return err
 	}
@@ -344,6 +347,8 @@ func applySummaryBaseline(state *projectionState, summary *TaskStatusSummary) {
 	state.launchQueueObserved = summary.LaunchQueue != nil
 	state.completionGate = cloneCompletionGate(summary.CompletionGate)
 	state.completionGateObserved = summary.CompletionGate != nil
+	state.workflowCompletion = cloneWorkflowCompletion(summary.WorkflowCompletion)
+	state.workflowCompletionObserved = summary.WorkflowCompletion != nil
 	state.unreadBaseline = slices.Clone(summary.UnreadSessionIDs)
 	state.quotaWait = cloneQuotaWait(summary.QuotaWait)
 	state.quotaWaitObserved = summary.QuotaWait != nil
@@ -381,6 +386,30 @@ func applySummaryBaseline(state *projectionState, summary *TaskStatusSummary) {
 	if summary.PullRequest != nil {
 		copy := *summary.PullRequest
 		state.prBaseline = &copy
+	}
+}
+
+func (p *Projector) restoreWorkflowCompletion(ctx context.Context, taskID string, state *projectionState) error {
+	if p.loadWorkflowCompletion == nil {
+		return nil
+	}
+	completion, err := p.loadWorkflowCompletion(ctx, taskID)
+	if err != nil {
+		return fmt.Errorf("load workflow completion status for task status summary %q: %w", taskID, err)
+	}
+	state.workflowCompletion = cloneWorkflowCompletion(completion)
+	state.workflowCompletionObserved = true
+	return nil
+}
+
+func isWorkflowCompletionRefreshEvent(eventType string) bool {
+	switch eventType {
+	case events.TaskCreated, events.TaskUpdated, events.TaskStateChanged,
+		events.GitHubTaskPRUpdated, events.GitHubTaskPRDeleted, events.MessageAdded,
+		events.MessageUpdated, events.MessageDeleted, events.WorkflowCompletionUpdated:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -969,25 +998,32 @@ func (p *Projector) applyPREventLocked(state *projectionState, data map[string]i
 	}
 	attention, _ := data["workflow_attention"].(map[string]interface{})
 	attentionStale, _ := attention["stale"].(bool)
+	checkDisplayState, checkDisplayAuthoritative, checkDisplayActive := prEventCheckDisplay(data)
 	observation := pullRequestObservation{
-		state:                    stringField(data, "state"),
-		owner:                    stringField(data, "owner"),
-		repo:                     stringField(data, "repo"),
-		number:                   intValueOrZero(data["pr_number"]),
-		url:                      stringField(data, "pr_url"),
-		reviewState:              stringField(data, "review_state"),
-		checksState:              stringField(data, "checks_state"),
-		mergeableState:           stringField(data, "mergeable_state"),
-		hasMergeConflicts:        boolPointerField(data, "has_merge_conflicts"),
-		mergeQueueState:          stringField(data, "merge_queue_state"),
-		unresolvedReviewCount:    intValueOrZero(data["unresolved_review_threads"]),
-		pendingReviewCount:       intValueOrZero(data["pending_review_count"]),
-		checksTotal:              intValueOrZero(data["checks_total"]),
-		checksPassing:            intValueOrZero(data["checks_passing"]),
-		headSHA:                  boundedWorkflowValue(stringField(data, "head_sha")),
-		workflowAttentionState:   boundedWorkflowValue(stringField(attention, "state")),
-		workflowAttentionHeadSHA: boundedWorkflowValue(stringField(attention, "head_sha")),
-		workflowAttentionStale:   attentionStale,
+		state:                     stringField(data, "state"),
+		isDraft:                   boolPointerField(data, "is_draft"),
+		owner:                     stringField(data, "owner"),
+		repo:                      stringField(data, "repo"),
+		number:                    intValueOrZero(data["pr_number"]),
+		url:                       stringField(data, "pr_url"),
+		reviewState:               stringField(data, "review_state"),
+		checksState:               stringField(data, "checks_state"),
+		checkDisplayState:         checkDisplayState,
+		checkDisplayAuthoritative: checkDisplayAuthoritative,
+		checkDisplayActive:        checkDisplayActive,
+		mergeableState:            stringField(data, "mergeable_state"),
+		hasMergeConflicts:         boolPointerField(data, "has_merge_conflicts"),
+		mergeQueueState:           stringField(data, "merge_queue_state"),
+		unresolvedReviewCount:     intValueOrZero(data["unresolved_review_threads"]),
+		reviewCount:               intValueOrZero(data["review_count"]),
+		pendingReviewCount:        intValueOrZero(data["pending_review_count"]),
+		requiredReviewsUnmet:      boolPointerField(data, "review_decision_required"),
+		checksTotal:               intValueOrZero(data["checks_total"]),
+		checksPassing:             intValueOrZero(data["checks_passing"]),
+		headSHA:                   boundedWorkflowValue(stringField(data, "head_sha")),
+		workflowAttentionState:    boundedWorkflowValue(stringField(attention, "state")),
+		workflowAttentionHeadSHA:  boundedWorkflowValue(stringField(attention, "head_sha")),
+		workflowAttentionStale:    attentionStale,
 	}
 	// PR refresh events do not carry the per-PR automation switches. Preserve
 	// the last authoritative values from the CI-options projection instead of
@@ -1016,6 +1052,38 @@ func (p *Projector) applyPREventLocked(state *projectionState, data map[string]i
 
 func pullRequestObservationsEqual(left, right pullRequestObservation) bool {
 	return reflect.DeepEqual(left, right)
+}
+
+// prEventCheckDisplay selects the display state carried by the event's
+// head-scoped check summary. A missing or wrong-head display keeps the
+// provider aggregate.
+func prEventCheckDisplay(data map[string]interface{}) (string, bool, bool) {
+	summary, _ := data["check_summary"].(map[string]interface{})
+	if summary == nil {
+		return "", false, false
+	}
+	headSHA := stringField(data, "head_sha")
+	if headSHA == "" || stringField(summary, "head_sha") != headSHA {
+		return "", false, false
+	}
+	display, _ := summary["display"].(map[string]interface{})
+	if display == nil {
+		return "", false, false
+	}
+	state := strings.ToLower(strings.TrimSpace(stringField(display, "state")))
+	switch state {
+	case prStateFailure:
+		active, _ := display["has_active_checks"].(bool)
+		if !active || stringField(display, "source") != "selected" {
+			return state, true, false
+		}
+		at, err := time.Parse(time.RFC3339Nano, stringField(display, "observed_at"))
+		return state, true, err == nil && !at.IsZero()
+	case "", prStateSuccess, prStatePending, prStateUnstable:
+		return state, true, false
+	default:
+		return "", false, false
+	}
 }
 
 func boolPointerField(data map[string]interface{}, key string) *bool {

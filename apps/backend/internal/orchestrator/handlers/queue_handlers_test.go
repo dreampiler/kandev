@@ -311,10 +311,12 @@ func TestWsQueueMessage(t *testing.T) {
 		ctx := context.Background()
 
 		msg := createTestMessage(t, ws.ActionMessageQueueAdd, map[string]interface{}{
-			"session_id": "session-1",
-			"task_id":    "task-1",
-			"content":    "test message",
-			"user_id":    "user-1",
+			"session_id":       "session-1",
+			"task_id":          "task-1",
+			"content":          "test message",
+			"user_id":          "user-1",
+			"admission_reason": "session_capacity",
+			"metadata":         map[string]interface{}{"admission_reason": "session_capacity"},
 			"context_files": []map[string]interface{}{
 				{"path": "src/components", "name": "components", "is_directory": true},
 			},
@@ -325,6 +327,8 @@ func TestWsQueueMessage(t *testing.T) {
 		assert.Equal(t, ws.MessageTypeResponse, response.Type)
 		entries := svc.GetStatus(ctx, "session-1").Entries
 		require.Len(t, entries, 1)
+		assert.Equal(t, true, entries[0].Metadata[messagequeue.MetadataDirectUserInput])
+		require.NotContains(t, entries[0].Metadata, "admission_reason")
 		files, ok := entries[0].Metadata[messagequeue.MetadataContextFiles].([]v1.ContextFileMeta)
 		require.True(t, ok)
 		require.Len(t, files, 1)
@@ -466,6 +470,21 @@ func TestWsQueueMessage(t *testing.T) {
 		assert.Equal(t, 1, validator.calls)
 		assert.Zero(t, svc.GetStatus(ctx, "passthrough-session").Count)
 	})
+}
+
+func TestWsQueueMessageRejectsExternalAdmissionIdentity(t *testing.T) {
+	handlers, svc := setupQueueHandlers(t)
+	ctx := context.Background()
+	response, err := handlers.wsQueueMessage(ctx, createTestMessage(t, ws.ActionMessageQueueAdd, map[string]interface{}{
+		"session_id":      "guarded-session",
+		"task_id":         "guarded-task",
+		"content":         "browser submission",
+		"client_queue_id": messagequeue.ExternalQueueAdmissionIDPrefix + "forged",
+	}))
+	require.NoError(t, err)
+	require.Equal(t, ws.MessageTypeError, response.Type)
+	assert.Equal(t, "queue_id_conflict", parseError(t, response).Code)
+	assert.Zero(t, svc.GetStatus(ctx, "guarded-session").Count)
 }
 
 func TestFirstInvalidDeliveryMode(t *testing.T) {
@@ -773,6 +792,10 @@ func TestWsUpdateMessage(t *testing.T) {
 		assert.Equal(t, ws.MessageTypeResponse, response.Type)
 		assert.Equal(t, []string{"new-attachment"}, claimer.claims)
 		assert.Equal(t, []string{"old-attachment"}, claimer.releases)
+		updated, err := svc.GetEntry(ctx, "s", queued.ID)
+		require.NoError(t, err)
+		assert.Equal(t, true, updated.Metadata[messagequeue.MetadataDirectUserInput],
+			"a person editing queued text must mark it as direct input")
 	})
 	t.Run("preserves an attachment still referenced by another queue entry", func(t *testing.T) {
 		handlers, svc := setupQueueHandlers(t)
@@ -1219,7 +1242,10 @@ func TestWsAppendToQueue(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, ws.MessageTypeResponse, response.Type)
 		assert.Equal(t, 1, svc.GetStatus(ctx, "s").Count)
-		assert.Contains(t, svc.GetStatus(ctx, "s").Entries[0].Content, "first\n\n---\n\nsecond")
+		entry := svc.GetStatus(ctx, "s").Entries[0]
+		assert.Contains(t, entry.Content, "first\n\n---\n\nsecond")
+		assert.Equal(t, true, entry.Metadata[messagequeue.MetadataDirectUserInput],
+			"a human append must mark the merged queue entry as direct input")
 	})
 
 	t.Run("inserts when queue empty", func(t *testing.T) {

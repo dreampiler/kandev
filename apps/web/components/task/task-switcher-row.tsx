@@ -1,7 +1,9 @@
 "use client";
 
-import { memo, type ReactNode } from "react";
+import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { StepDef, TaskLinkHandler, TaskSwitcherItem } from "./task-switcher-types";
+import { TaskFlagIndicator } from "./task-flag-indicator";
+import { useOpenTaskFlag } from "./task-flag-editor-provider";
 import { TaskItem } from "./task-item";
 import { TaskItemWithContextMenu } from "./task-switcher-context-menu";
 import { dispatchSidebarRowClick } from "./task-switcher-click";
@@ -9,6 +11,7 @@ import type { TaskMoveWorkflow } from "@/components/task/task-move-context-menu"
 import type { SidebarTaskRowPresentation } from "@/lib/state/slices/ui/sidebar-task-row-presentation";
 import { useUnreadDotLinger } from "./use-unread-dot-linger";
 import { shouldShowUnreadDot } from "./task-unread-dot-visibility";
+import { resolveTaskRowPresentation } from "./task-row-presentation";
 
 export type SubtaskToggleInfo = {
   subtaskCount: number;
@@ -42,6 +45,7 @@ export type TaskRowProps = {
   onEditTask?: (task: TaskSwitcherItem) => void;
   onRenameTask?: (taskId: string, currentTitle: string) => void;
   onArchiveTask?: (taskId: string, opts?: { cascade?: boolean }) => void;
+  onUnarchiveTask?: (taskId: string) => void;
   onCreateSubtask?: (taskId: string, taskTitle: string) => void;
   onDeleteTask?: (taskId: string) => void;
   onDetachTask?: (taskId: string) => void;
@@ -58,6 +62,7 @@ export type TaskRowProps = {
   isPinned?: boolean;
   pinnedTaskIds?: string[];
   deletingTaskId?: string | null;
+  unarchivingTaskIds?: ReadonlySet<string>;
   selectedTaskIds?: Set<string>;
   onToggleSelectTask?: (taskId: string, occurrenceKey?: string) => void;
   onSelectTaskRange?: (taskId: string, occurrenceKey?: string) => void;
@@ -77,14 +82,29 @@ type SelectedTaskRowProps = Omit<TaskRowProps, "activeTaskId" | "selectedTaskId"
   isSelected: boolean;
 };
 
+/** The names behind the row's repository count, when the row shows one. */
+function countedRepositories({
+  task,
+  showRepository = true,
+  taskRowPresentation,
+}: SelectedTaskRowProps): string[] | undefined {
+  if (!task.repositories || task.repositories.length < 2) return undefined;
+  return resolveTaskRowPresentation(taskRowPresentation, { showRepository }).showRepository
+    ? task.repositories
+    : undefined;
+}
+
 function getContextMenuProps(props: SelectedTaskRowProps, isArchived: boolean) {
   return {
+    countedRepositories: countedRepositories(props),
     nestCandidateTasks: props.nestCandidateTasks,
     getNestCandidateTasks: props.getNestCandidateTasks,
     getNestHierarchyTasks: props.getNestHierarchyTasks,
     onEditTask: archiveAware(props.onEditTask, isArchived),
     onRenameTask: archiveAware(props.onRenameTask, isArchived),
     onArchiveTask: archiveAware(props.onArchiveTask, isArchived),
+    onUnarchiveTask: isArchived ? props.onUnarchiveTask : undefined,
+    isUnarchiving: props.unarchivingTaskIds?.has(props.task.id) ?? false,
     onCreateSubtask: archiveAware(props.onCreateSubtask, isArchived),
     onDeleteTask: props.onDeleteTask,
     onDetachTask: archiveAware(props.onDetachTask, isArchived),
@@ -129,9 +149,10 @@ type TaskRowItemProps = Pick<
   | "onToggleSelectTask"
   | "onSelectTaskRange"
   | "deletingTaskId"
+  | "unarchivingTaskIds"
   | "isPinned"
   | "stepsByWorkflowId"
-> & { isArchived: boolean; archiveConfirmation?: ReactNode };
+> & { isArchived: boolean; archiveConfirmation?: ReactNode; flag?: ReactNode };
 
 /** Applies the dot setting, open-task rule, and post-selection linger. */
 function useTaskRowUnreadDot(
@@ -155,6 +176,34 @@ function useTaskRowUnreadDot(
   });
 }
 
+function selectTaskFromRow(
+  event: MouseEvent | KeyboardEvent,
+  taskId: string,
+  isArchived: boolean,
+  selectedTaskIds: Set<string> | undefined,
+  handlers: Pick<SelectedTaskRowProps, "onSelectTask" | "onToggleSelectTask" | "onSelectTaskRange">,
+) {
+  dispatchSidebarRowClick(
+    event,
+    taskId,
+    !isArchived && (selectedTaskIds?.size ?? 0) > 0,
+    {
+      onSelectTask: handlers.onSelectTask,
+      onToggleSelectTask: archiveAware(handlers.onToggleSelectTask, isArchived),
+      onSelectTaskRange: archiveAware(handlers.onSelectTaskRange, isArchived),
+    },
+    isArchived,
+  );
+}
+
+function isOnLastWorkflowStep(
+  { workflowId, workflowStepId }: TaskRowItemProps["task"],
+  stepsByWorkflowId: TaskRowItemProps["stepsByWorkflowId"],
+): boolean {
+  const steps = workflowId ? stepsByWorkflowId?.[workflowId] : undefined;
+  return !!workflowStepId && steps?.at(-1)?.id === workflowStepId;
+}
+
 function TaskRowItem({
   task,
   isSubTask,
@@ -176,8 +225,8 @@ function TaskRowItem({
   stepsByWorkflowId,
   isArchived,
   archiveConfirmation,
+  flag,
 }: TaskRowItemProps) {
-  const taskSteps = task.workflowId ? stepsByWorkflowId?.[task.workflowId] : undefined;
   const hasUnreadMessages = useTaskRowUnreadDot(
     task.unreadSessionIds,
     isSelected,
@@ -185,24 +234,16 @@ function TaskRowItem({
     unreadDotHideDelayMs,
     displayedSessionId,
   );
-  const stepId = task.workflowStepId;
-  const isDeleting = deletingTaskId === task.id;
-
   return (
     <TaskItem
+      flag={flag}
       isMultiSelected={!isArchived && (selectedTaskIds?.has(task.id) ?? false)}
-      onSelect={(e) =>
-        dispatchSidebarRowClick(
-          e,
-          task.id,
-          !isArchived && (selectedTaskIds?.size ?? 0) > 0,
-          {
-            onSelectTask,
-            onToggleSelectTask: archiveAware(onToggleSelectTask, isArchived),
-            onSelectTaskRange: archiveAware(onSelectTaskRange, isArchived),
-          },
-          isArchived,
-        )
+      onSelect={(event) =>
+        selectTaskFromRow(event, task.id, isArchived, selectedTaskIds, {
+          onSelectTask,
+          onToggleSelectTask,
+          onSelectTaskRange,
+        })
       }
       title={task.title}
       autopilot={task.autopilot}
@@ -223,6 +264,7 @@ function TaskRowItem({
       remoteExecutorName={task.remoteExecutorName}
       taskId={task.id}
       workflowStepId={task.workflowStepId}
+      workflowStepTitle={task.workflowStepTitle}
       automaticColor={task.automaticColor}
       primarySessionId={task.primarySessionId ?? null}
       hasPendingClarification={task.hasPendingClarification}
@@ -231,6 +273,7 @@ function TaskRowItem({
       lastActivityAt={task.lastActivityAt}
       showActivityTime={showActivityTime}
       repositoryPath={task.repositoryPath}
+      repositories={task.repositories}
       showRepository={showRepository}
       taskRowPresentation={taskRowPresentation}
       prInfo={task.prInfo}
@@ -243,13 +286,14 @@ function TaskRowItem({
       agentErrorMessage={task.agentErrorMessage}
       hasUnreadMessages={hasUnreadMessages}
       isSubTask={isSubTask}
-      isOnLastWorkflowStep={!!stepId && taskSteps?.at(-1)?.id === stepId}
+      isOnLastWorkflowStep={isOnLastWorkflowStep(task, stepsByWorkflowId)}
       depth={depth}
       subtaskCount={subtaskToggle?.subtaskCount}
+      runningSubtaskCount={task.runningSubtaskCount}
       subtasksCollapsed={subtaskToggle?.subtasksCollapsed}
       onToggleSubtasks={subtaskToggle?.onToggleSubtasks}
       onClick={() => onSelectTask(task.id)}
-      isDeleting={isDeleting}
+      isDeleting={deletingTaskId === task.id}
       isPinned={isArchived ? false : isPinned}
       archiveConfirmation={archiveConfirmation}
     />
@@ -275,6 +319,13 @@ export const TaskRow = memo(function TaskRow({
 const SelectedTaskRow = memo(function SelectedTaskRow(props: SelectedTaskRowProps) {
   const { task, isSubTask, depth, subtaskToggle, workflows, stepsByWorkflowId } = props;
   const isArchived = task.isArchived === true;
+  const openFlag = useOpenTaskFlag();
+  const flag = task.flagNote ? (
+    <TaskFlagIndicator
+      note={task.flagNote}
+      onOpen={openFlag && ((invoker) => openFlag(task, invoker, true))}
+    />
+  ) : undefined;
   return (
     <TaskItemWithContextMenu
       task={task}
@@ -286,6 +337,7 @@ const SelectedTaskRow = memo(function SelectedTaskRow(props: SelectedTaskRowProp
       <TaskRowItem
         {...props}
         isArchived={isArchived}
+        flag={flag}
         isSubTask={isSubTask}
         depth={depth}
         subtaskToggle={subtaskToggle}

@@ -18,6 +18,13 @@ func (r *serviceAppConnectionStore) GetWorkspaceConnection(ctx context.Context, 
 	return r.service.store.GetWorkspaceConnection(ctx, workspaceID)
 }
 
+func (r *serviceAppConnectionStore) GetWorkspaceConnectionCredentialGeneration(
+	ctx context.Context,
+	workspaceID string,
+) (int64, error) {
+	return r.service.store.GetWorkspaceConnectionCredentialGeneration(ctx, workspaceID)
+}
+
 func (r *serviceAppConnectionStore) UpsertWorkspaceConnection(ctx context.Context, connection *WorkspaceConnection) error {
 	lock := r.service.workspaceConnectionMutationLock(connection.WorkspaceID)
 	lock.Lock()
@@ -26,26 +33,65 @@ func (r *serviceAppConnectionStore) UpsertWorkspaceConnection(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	connection.CredentialGeneration = nextCredentialGeneration(existing)
+	generation, err := r.service.store.GetWorkspaceConnectionCredentialGeneration(ctx, connection.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	connection.CredentialGeneration = generation + 1
 	return r.upsertWorkspaceConnectionLocked(ctx, existing, connection)
 }
 
 func (r *serviceAppConnectionStore) ReplaceWorkspaceConnection(ctx context.Context, connection *WorkspaceConnection, expected WorkspaceConnectionExpectation) error {
+	return r.replaceWorkspaceConnection(ctx, "", connection, expected)
+}
+
+func (r *serviceAppConnectionStore) ReplaceWorkspaceConnectionForActor(ctx context.Context, userID string, connection *WorkspaceConnection, expected WorkspaceConnectionExpectation) error {
+	return r.replaceWorkspaceConnection(ctx, userID, connection, expected)
+}
+
+func (r *serviceAppConnectionStore) replaceWorkspaceConnection(ctx context.Context, userID string, connection *WorkspaceConnection, expected WorkspaceConnectionExpectation) error {
 	lock := r.service.workspaceConnectionMutationLock(connection.WorkspaceID)
 	lock.Lock()
 	defer lock.Unlock()
+	if userID != "" {
+		var err error
+		ctx, err = r.InstallationActorContext(ctx, userID)
+		if err != nil {
+			return err
+		}
+	}
 	existing, err := r.service.store.GetWorkspaceConnection(ctx, connection.WorkspaceID)
 	if err != nil {
 		return err
 	}
-	if !matchesWorkspaceConnectionExpectation(existing, expected) || connection.CredentialGeneration != expected.CredentialGeneration+1 {
+	generation, err := r.service.store.GetWorkspaceConnectionCredentialGeneration(ctx, connection.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	if generation != expected.CredentialGeneration ||
+		!matchesWorkspaceConnectionExpectation(existing, expected) ||
+		connection.CredentialGeneration != expected.CredentialGeneration+1 {
 		return ErrOAuthFlowStale
+	}
+	if expected.AuthFlowStateHash != "" {
+		flow, err := r.service.store.GetAuthFlow(ctx, expected.AuthFlowStateHash)
+		if err != nil {
+			return err
+		}
+		if flow == nil {
+			return ErrOAuthFlowStale
+		}
 	}
 	return r.upsertWorkspaceConnectionLocked(ctx, existing, connection)
 }
 
 func (r *serviceAppConnectionStore) upsertWorkspaceConnectionLocked(ctx context.Context, existing, connection *WorkspaceConnection) error {
-	var err error
+	team, err := r.service.authorizeConnectionManagement(ctx, connection.WorkspaceID, existing, &connection.TeamManaged)
+	if err != nil {
+		return err
+	}
+	connection.TeamManaged = team
+	connection.CanManage = r.service.teamManagement.CanManage(ctx, connection.WorkspaceID, team)
 	if existing != nil && !existing.CreatedAt.IsZero() {
 		connection.CreatedAt = existing.CreatedAt
 	}
@@ -124,7 +170,15 @@ func restoreWorkspaceConnection(ctx context.Context, store *Store, connection *W
 	if connection == nil {
 		return store.DeleteWorkspaceConnection(ctx, workspaceID)
 	}
-	return store.UpsertWorkspaceConnection(ctx, connection)
+	restored := *connection
+	generation, err := store.GetWorkspaceConnectionCredentialGeneration(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	if generation > restored.CredentialGeneration {
+		restored.CredentialGeneration = generation
+	}
+	return store.UpsertWorkspaceConnection(ctx, &restored)
 }
 
 type installationRepositorySettingsUpdater struct{ service *Service }

@@ -144,13 +144,24 @@ func (s *Service) recreateRestartRecoveryBlock(ctx context.Context, session *mod
 
 func (s *Service) restartMissingOwnerProvenDead(ctx context.Context, session *models.TaskSession, generation *models.HarnessSessionGeneration) bool {
 	inspector, ok := s.agentManager.(deliveryRecordEvidenceClient)
-	if !ok {
+	// A prompt in progress is also a recovery candidate. Its owner is not missing.
+	if !ok || s.agentManager.IsAgentRunningForSession(ctx, session.ID) {
 		return false
 	}
 	evidence, err := inspector.InspectDeliveryRecordEvidence(ctx, agentruntime.DeliveryRecordEvidenceRequest{
 		TaskID: session.TaskID, SessionID: session.ID, IncarnationID: session.QueueIncarnationID,
 		HarnessGeneration: uint64(generation.Generation)})
-	return err == nil && evidence != nil && evidence.ProcessTerminated != nil && *evidence.ProcessTerminated
+	if err != nil || evidence == nil {
+		return false
+	}
+	if evidence.ProcessTerminated != nil {
+		return *evidence.ProcessTerminated
+	}
+	if evidence.LiveExecutionID != "" || evidence.ControlIdentity != nil {
+		return false
+	}
+	alive, err := s.nativeResumeRecordedOwnerAlive(ctx, session.ID)
+	return err == nil && !alive
 }
 
 func (s *Service) restartRecoveryPresentationRepairAllowed(ctx context.Context, session *models.TaskSession, generation *models.HarnessSessionGeneration, recovery models.AgentDeliveryRecovery, exists bool) bool {

@@ -1,4 +1,13 @@
 // Export slice creators
+export {
+  createAgentSubscriptionsSlice,
+  defaultAgentSubscriptionsState,
+} from "./agent-subscriptions/agent-subscriptions-slice";
+export type {
+  AgentSubscriptionsSlice,
+  AgentSubscriptionsSliceActions,
+  AgentSubscriptionsSliceState,
+} from "./agent-subscriptions/agent-subscriptions-slice";
 export { createKanbanSlice, defaultKanbanState } from "./kanban/kanban-slice";
 export { createWorkspaceSlice, defaultWorkspaceState } from "./workspace/workspace-slice";
 export { createSettingsSlice, defaultSettingsState } from "./settings/settings-slice";
@@ -13,7 +22,15 @@ export { createGitLabSlice, defaultGitLabState } from "./gitlab/gitlab-slice";
 export { createJiraSlice, defaultJiraState } from "./jira/jira-slice";
 export { createLinearSlice, defaultLinearState } from "./linear/linear-slice";
 export { createOfficeSlice, defaultOfficeState } from "./office/office-slice";
+export {
+  createAgentProjectsSlice,
+  defaultAgentProjectsState,
+} from "./agent-projects/agent-projects-slice";
 export { createFeaturesSlice, defaultFeaturesState } from "./features/features-slice";
+export {
+  createEnvironmentSetupSlice,
+  defaultEnvironmentSetupState,
+} from "./environment-setup/environment-setup-slice";
 export { createAuthSlice, defaultAuthState } from "./auth/auth-slice";
 export { createAutomationsSlice, defaultAutomationsState } from "./automations/automations-slice";
 export {
@@ -23,11 +40,14 @@ export {
 export { createSystemSlice, defaultSystemState } from "./system/system-slice";
 export { createPluginsSlice, defaultPluginsState } from "./plugins/plugins-slice";
 export { createReviewSlice, defaultReviewState } from "./review/review-slice";
-export {
-  createNeedsYouInboxSlice,
-  defaultNeedsYouInboxState,
-} from "./needs-you-inbox/needs-you-inbox-slice";
-export { createFailedInboxSlice, defaultFailedInboxState } from "./failed-inbox/failed-inbox-slice";
+export { createInboxSlice, defaultInboxState } from "./inbox/inbox-slice";
+export type {
+  InboxSlice,
+  InboxSliceActions,
+  InboxSliceState,
+  InboxWorkspaceState,
+  InboxReadStatus,
+} from "./inbox/types";
 export {
   createInboxHistorySlice,
   defaultInboxHistoryState,
@@ -70,6 +90,18 @@ export type {
 } from "./linear/types";
 export type { OfficeSlice, OfficeSliceState, OfficeSliceActions } from "./office/types";
 export type {
+  AgentProjectsSlice,
+  AgentProjectsSliceState,
+  AgentProjectsSliceActions,
+  AgentProjectCollection,
+} from "./agent-projects/types";
+export type {
+  EnvironmentSetupSlice,
+  EnvironmentSetupSliceState,
+  EnvironmentSetupSliceActions,
+  EnvironmentSetupProfileState,
+} from "./environment-setup/types";
+export type {
   FeaturesSlice,
   FeaturesSliceState,
   FeaturesSliceActions,
@@ -103,21 +135,6 @@ export type {
   PluginsState,
 } from "./plugins/types";
 export type { ReviewSlice, ReviewSliceActions, ReviewSliceState } from "./review/types";
-export type {
-  NeedsYouInboxSlice,
-  NeedsYouInboxSliceActions,
-  NeedsYouInboxSliceState,
-  NeedsYouInboxWorkspaceState,
-  NeedsYouInboxReadStatus,
-  NeedsYouInboxBootSeed,
-} from "./needs-you-inbox/types";
-export type {
-  FailedInboxSlice,
-  FailedInboxSliceActions,
-  FailedInboxSliceState,
-  FailedInboxWorkspaceState,
-  FailedInboxReadStatus,
-} from "./failed-inbox/types";
 export { createPreviewFeedbackSlice, defaultPreviewFeedbackState } from "./preview-feedback";
 export type {
   PreviewFeedbackSlice,
@@ -162,6 +179,8 @@ export type {
   UserSettingsState,
   AgentProfileRecentUseState,
   AgentProfileRecentUseRecord,
+  RepositoryRecentUseState,
+  RepositoryRecentUseRecord,
 } from "./settings/types";
 export type {
   MessagesState,

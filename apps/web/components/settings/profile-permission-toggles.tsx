@@ -25,16 +25,18 @@ export type PermissionToggleProps = {
   passthroughConfig: PassthroughConfig | null;
   variant: "default" | "compact";
   lockPassthrough?: boolean;
+  /** The profile page places terminal mode with its other launch options. */
+  hidePassthrough?: boolean;
 };
 
 function permissionToggleWrapperClass(isDanger: boolean, compact: boolean): string {
-  if (isDanger) {
+  if (isDanger && compact) {
     return "flex items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/5 p-3";
   }
   if (compact) {
     return "flex items-center justify-between gap-2";
   }
-  return "flex items-center justify-between rounded-md border p-3";
+  return "flex items-center justify-between gap-3 py-3";
 }
 
 function PermissionToggleRow({
@@ -52,6 +54,7 @@ function PermissionToggleRow({
   compact: boolean;
   isDirty: boolean;
 }) {
+  const { t } = useTranslation();
   const isDanger = setting.apply_method === PERMISSION_APPLY_AGENTCTL_AUTO_APPROVE;
   const switchSize = compact ? ("sm" as const) : ("default" as const);
   const labelCls = compact ? "text-xs" : undefined;
@@ -68,16 +71,86 @@ function PermissionToggleRow({
       data-testid={isDanger ? "permission-auto-approve-danger" : `permission-toggle-${settingKey}`}
     >
       <div className={`flex-1 min-w-0 ${compact && !isDanger ? "space-y-0.5" : "space-y-1"}`}>
-        <SettingsFieldLabel
-          htmlFor={switchId}
-          className={`flex items-center gap-1.5 ${labelCls ?? ""}`}
-        >
-          {isDanger && <IconAlertTriangle className="size-4 shrink-0 text-destructive" />}
-          {setting.label}
-        </SettingsFieldLabel>
-        <SettingsFieldDescription>{setting.description}</SettingsFieldDescription>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <SettingsFieldLabel
+            htmlFor={switchId}
+            className={`flex items-center gap-1.5 ${labelCls ?? ""}`}
+          >
+            {isDanger && (
+              <IconAlertTriangle
+                aria-hidden="true"
+                className={
+                  compact
+                    ? "size-4 shrink-0 text-destructive"
+                    : "size-4 shrink-0 text-amber-700 dark:text-amber-300"
+                }
+              />
+            )}
+            {setting.label}
+          </SettingsFieldLabel>
+          {isDanger && checked && !compact && (
+            <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+              {t("agents:highRisk")}
+            </span>
+          )}
+        </div>
+        <SettingsFieldDescription id={`${switchId}-description`}>
+          {setting.description}
+        </SettingsFieldDescription>
       </div>
-      <Switch id={switchId} size={switchSize} checked={checked} onCheckedChange={onCheckedChange} />
+      <Switch
+        id={switchId}
+        aria-describedby={`${switchId}-description`}
+        size={switchSize}
+        checked={checked}
+        onCheckedChange={onCheckedChange}
+      />
+    </div>
+  );
+}
+
+function usePassthroughCopy(
+  agentName: string | undefined,
+  passthroughConfig: PassthroughConfig | null,
+) {
+  const { t } = useTranslation();
+  if (agentName === "minimax-acp") {
+    return {
+      label: t("agents:minimaxPassthroughLabel"),
+      description: t("agents:minimaxPassthroughDescription"),
+    };
+  }
+  return { label: passthroughConfig?.label, description: passthroughConfig?.description };
+}
+
+export function PassthroughToggle({
+  agentName,
+  profile,
+  onChange,
+  passthroughConfig,
+  lockPassthrough,
+}: Pick<
+  PermissionToggleProps,
+  "agentName" | "profile" | "onChange" | "passthroughConfig" | "lockPassthrough"
+>) {
+  const { label, description } = usePassthroughCopy(agentName, passthroughConfig);
+  if (!passthroughConfig?.supported) return null;
+  return (
+    <div
+      className="flex items-center justify-between gap-3 py-3"
+      data-testid="cli-passthrough-toggle"
+    >
+      <div className="space-y-1">
+        <SettingsFieldLabel>{label}</SettingsFieldLabel>
+        <SettingsFieldDescription>{description}</SettingsFieldDescription>
+      </div>
+      <Switch
+        size="default"
+        aria-label={label}
+        checked={profile.cli_passthrough}
+        disabled={lockPassthrough}
+        onCheckedChange={(checked) => onChange({ cli_passthrough: checked })}
+      />
     </div>
   );
 }
@@ -91,14 +164,12 @@ export function PermissionToggles({
   variant,
   lockPassthrough,
   baselineProfile,
+  hidePassthrough,
 }: PermissionToggleProps) {
-  const { t } = useTranslation();
-  const passthroughLabel =
-    agentName === "minimax-acp" ? t("agents:minimaxPassthroughLabel") : passthroughConfig?.label;
-  const passthroughDescription =
-    agentName === "minimax-acp"
-      ? t("agents:minimaxPassthroughDescription")
-      : passthroughConfig?.description;
+  const { label: passthroughLabel, description: passthroughDescription } = usePassthroughCopy(
+    agentName,
+    passthroughConfig,
+  );
   const isCompact = variant === "compact";
   if (isCompact) {
     return (
@@ -163,22 +234,14 @@ export function PermissionToggles({
         );
       })}
 
-      {passthroughConfig?.supported && (
-        <div
-          className="flex items-center justify-between rounded-md border p-3"
-          data-testid="cli-passthrough-toggle"
-        >
-          <div className="space-y-1">
-            <SettingsFieldLabel>{passthroughLabel}</SettingsFieldLabel>
-            <SettingsFieldDescription>{passthroughDescription}</SettingsFieldDescription>
-          </div>
-          <Switch
-            size="default"
-            checked={profile.cli_passthrough}
-            disabled={lockPassthrough}
-            onCheckedChange={(checked) => onChange({ cli_passthrough: checked })}
-          />
-        </div>
+      {!hidePassthrough && (
+        <PassthroughToggle
+          agentName={agentName}
+          profile={profile}
+          onChange={onChange}
+          passthroughConfig={passthroughConfig}
+          lockPassthrough={lockPassthrough}
+        />
       )}
     </>
   );

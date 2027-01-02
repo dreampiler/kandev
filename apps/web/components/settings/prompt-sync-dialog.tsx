@@ -3,21 +3,10 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@kandev/ui/dialog";
 import { Button } from "@kandev/ui/button";
-import { Label } from "@kandev/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@kandev/ui/select";
-import {
-  MobileConfirmationHost,
-  MobileConfirmationHostBody,
-} from "@/components/confirmation/mobile-confirmation-host";
+import { SettingsDialog } from "@/components/settings/settings-dialog";
+import { SettingsField } from "@/components/settings/settings-field";
 import {
   BranchDirectoryFields,
   PollFields,
@@ -33,6 +22,9 @@ import type {
   PromptSyncController,
   PromptSyncFormState,
 } from "@/hooks/domains/settings/use-prompt-sync";
+import { useSyncProviderCatalog } from "@/hooks/domains/settings/use-sync-provider-catalog";
+import { getPromptSyncProviders } from "@/lib/api/domains/prompt-sync-api";
+import type { SyncProviderEntry } from "@/lib/types/workflow-sync";
 import {
   DEFAULT_PROMPTS_PATH,
   intervalInvalid,
@@ -46,8 +38,11 @@ function WorkspaceField({ sync }: { sync: PromptSyncController }) {
   const { t } = useTranslation();
   const workspaces = useAppStore((state) => state.workspaces.items);
   return (
-    <div className="space-y-1.5">
-      <Label htmlFor="prompt-sync-workspace">{t("settings:promptSyncWorkspaceLabel")}</Label>
+    <SettingsField
+      label={t("settings:promptSyncWorkspaceLabel")}
+      labelProps={{ htmlFor: "prompt-sync-workspace" }}
+      helper={t("settings:promptSyncWorkspaceHint")}
+    >
       <Select
         value={sync.form.workspace_id || undefined}
         onValueChange={(value) => sync.update("workspace_id", value)}
@@ -67,12 +62,17 @@ function WorkspaceField({ sync }: { sync: PromptSyncController }) {
           ))}
         </SelectContent>
       </Select>
-      <p className="text-xs text-muted-foreground">{t("settings:promptSyncWorkspaceHint")}</p>
-    </div>
+    </SettingsField>
   );
 }
 
-function PromptSyncFields({ sync }: { sync: PromptSyncController }) {
+function PromptSyncFields({
+  sync,
+  providers,
+}: {
+  sync: PromptSyncController;
+  providers: SyncProviderEntry[];
+}) {
   const { t } = useTranslation();
   // Repository fields edit only keys shared with RepoSyncFormState, whose
   // value types are identical in PromptSyncFormState.
@@ -80,7 +80,11 @@ function PromptSyncFields({ sync }: { sync: PromptSyncController }) {
     sync.update(key, value as PromptSyncFormState[K]);
   return (
     <div className="space-y-4">
-      <ProviderField provider={sync.form.provider} onChange={sync.setProvider} />
+      <ProviderField
+        providers={providers}
+        provider={sync.form.provider}
+        onChange={sync.setProvider}
+      />
       <WorkspaceField sync={sync} />
       <RepoUrlField
         idPrefix={ID_PREFIX}
@@ -143,7 +147,7 @@ function RemovalReviewFooter({ sync, onRemove }: Pick<FooterProps, "sync" | "onR
     }
   };
   return (
-    <DialogFooter>
+    <div className="flex flex-wrap items-center justify-end gap-2">
       <Button
         type="button"
         variant="outline"
@@ -165,7 +169,7 @@ function RemovalReviewFooter({ sync, onRemove }: Pick<FooterProps, "sync" | "onR
       >
         {t("workflows:remove")}
       </Button>
-    </DialogFooter>
+    </div>
   );
 }
 
@@ -184,7 +188,7 @@ function PromptSyncDialogFooter({
     if ((await sync.startRemoval()) === "confirm") setRemoveConfirming(true);
   };
   return (
-    <DialogFooter>
+    <div className="flex flex-wrap items-center justify-end gap-2">
       {sync.review.active ? (
         <Button
           type="button"
@@ -220,7 +224,7 @@ function PromptSyncDialogFooter({
       >
         {saveButtonLabel(t, sync)}
       </Button>
-    </DialogFooter>
+    </div>
   );
 }
 
@@ -254,6 +258,7 @@ type PromptSyncDialogProps = {
 // successful save or removal; failures keep it open with toast feedback.
 export function PromptSyncDialog({ open, onOpenChange, sync }: PromptSyncDialogProps) {
   const { t } = useTranslation();
+  const providers = useSyncProviderCatalog(getPromptSyncProviders, open);
   const [removeConfirming, setRemoveConfirming] = useState(false);
   const changeOpen = (next: boolean) => {
     if (!next) {
@@ -277,37 +282,25 @@ export function PromptSyncDialog({ open, onOpenChange, sync }: PromptSyncDialogP
   const step = dialogStep(sync);
 
   return (
-    <MobileConfirmationHost open={open}>
-      {({ active, contentProps }) => (
-        <Dialog open={open} onOpenChange={changeOpen}>
-          <DialogContent
-            className="sm:max-w-lg max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden"
-            data-testid="prompt-sync-dialog"
-            enterConfirms={!removeConfirming && step !== "removal"}
-            showCloseButton={!active}
-            {...contentProps}
-          >
-            <MobileConfirmationHostBody>
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
-                <DialogHeader>
-                  <DialogTitle>{t(STEP_COPY[step].title)}</DialogTitle>
-                  <DialogDescription>{t(STEP_COPY[step].description)}</DialogDescription>
-                </DialogHeader>
-                {step === "fields" && <PromptSyncFields sync={sync} />}
-                {step === "conflicts" && <PromptConflictReviewList review={sync.review} />}
-                {step === "removal" && <PromptRemovalReview removal={sync.removal} />}
-                <PromptSyncDialogFooter
-                  sync={sync}
-                  removeConfirming={removeConfirming}
-                  setRemoveConfirming={setRemoveConfirming}
-                  onSave={handleSave}
-                  onRemove={handleRemove}
-                />
-              </div>
-            </MobileConfirmationHostBody>
-          </DialogContent>
-        </Dialog>
-      )}
-    </MobileConfirmationHost>
+    <SettingsDialog
+      open={open}
+      onOpenChange={changeOpen}
+      title={t(STEP_COPY[step].title)}
+      description={t(STEP_COPY[step].description)}
+      contentTestId="prompt-sync-dialog"
+      footer={
+        <PromptSyncDialogFooter
+          sync={sync}
+          removeConfirming={removeConfirming}
+          setRemoveConfirming={setRemoveConfirming}
+          onSave={() => void handleSave()}
+          onRemove={handleRemove}
+        />
+      }
+    >
+      {step === "fields" && <PromptSyncFields sync={sync} providers={providers} />}
+      {step === "conflicts" && <PromptConflictReviewList review={sync.review} />}
+      {step === "removal" && <PromptRemovalReview removal={sync.removal} />}
+    </SettingsDialog>
   );
 }

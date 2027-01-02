@@ -21,7 +21,6 @@ func TestKeywordAccountContextSeparatesLiteralCredentialHomes(t *testing.T) {
 		EnvVars: []agentsettingsmodels.ProfileEnvVar{{Key: "HOME", Value: "/accounts/first"}},
 	}
 	r := NewProfileExecutionResolver(&dynamicResolverTestProfiles{concrete: profile}, dynamic.NewEngine(), true)
-	r.SetKeywordContextEnabled(true)
 	r.SetCredentialBindingResolver(dynamic.NewCredentialBindingResolver([]byte("test-installation")))
 	first := r.ProviderKeywordContext(context.Background(), profile.ID)
 	profile.EnvVars[0].Value = "/accounts/second"
@@ -46,7 +45,7 @@ func TestKeywordAccountBindingUsesSessionContextAndSharesKnownAccounts(t *testin
 			{ExecutionProfileID: "unknown-account", Enabled: true},
 		},
 	}
-	r := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), true)
+	r := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), false)
 	r.SetCredentialBindingResolver(dynamic.NewCredentialBindingResolver([]byte("test-installation")))
 	calls := 0
 	r.SetKeywordCredentialBindingResolver(func(_ context.Context, sessionID string, profile *agentsettingsmodels.AgentProfile, _ string) dynamic.CredentialBindingDescriptor {
@@ -63,11 +62,10 @@ func TestKeywordAccountBindingUsesSessionContextAndSharesKnownAccounts(t *testin
 	if got := r.ProviderKeywordContext(ctx, "first", "session"); got.AccountID != "" || calls != 0 {
 		t.Fatal("OFF consulted launch credential context")
 	}
-	off, err := r.LoadDynamicProfileForSession(ctx, "session", "dynamic")
-	if err != nil || calls != 0 || off.Candidates[0].KeywordAccountID != "" {
+	if _, err := r.LoadDynamicProfileForSession(ctx, "session", "dynamic"); err == nil || calls != 0 {
 		t.Fatal("OFF candidate loader consulted launch credential context")
 	}
-	r.SetKeywordContextEnabled(true)
+	r.SetEnabled(true)
 	if got := r.ProviderKeywordContext(ctx, "first"); got.AccountID != "" || calls != 0 {
 		t.Fatal("sessionless context inferred an account")
 	}
@@ -97,7 +95,6 @@ func TestKeywordAccountBindingUsesSessionContextAndSharesKnownAccounts(t *testin
 func TestKeywordAccountContextRejectsIncompleteLaunchBinding(t *testing.T) {
 	profile := &agentsettingsmodels.AgentProfile{ID: "candidate", AgentID: "family"}
 	r := NewProfileExecutionResolver(&dynamicResolverTestProfiles{concrete: profile}, dynamic.NewEngine(), true)
-	r.SetKeywordContextEnabled(true)
 	r.SetCredentialBindingResolver(dynamic.NewCredentialBindingResolver([]byte("test-installation")))
 	r.SetKeywordCredentialBindingResolver(func(context.Context, string, *agentsettingsmodels.AgentProfile, string) dynamic.CredentialBindingDescriptor {
 		return dynamic.CredentialBindingDescriptor{
@@ -190,10 +187,112 @@ func TestResolveRouteActionReclaimsRetryingRouteAfterRestart(t *testing.T) {
 	}
 }
 
+func TestResolveRouteActionRetriesFlatWaitingRouteAfterAccountHoldRelease(t *testing.T) {
+	ctx := context.Background()
+	for _, testCase := range []struct {
+		name       string
+		activation string
+		rulesJSON  string
+	}{
+		{name: "legacy flat", activation: agentsettingsmodels.TiersActivationLegacy},
+		{
+			name:       "dormant tiers",
+			activation: agentsettingsmodels.TiersActivationDormant,
+			rulesJSON:  tierActivationPolicyPrefix + `{"tier":{"mode":"order","on_failure":"same_tier_next"}}}`,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			const sessionID = "session-flat-waiting"
+			profiles := &dynamicResolverTestProfiles{
+				logical:  &agentsettingsmodels.AgentProfile{ID: "dynamic-profile", AgentID: agents.DynamicAgentID, Enabled: true},
+				concrete: &agentsettingsmodels.AgentProfile{ID: "concrete-profile", AgentID: "concrete", Enabled: true},
+				dynamic: &agentsettingsmodels.DynamicAgentProfile{
+					ProfileID: "dynamic-profile", Version: 1, TiersActivation: testCase.activation,
+				},
+				routes: []agentsettingsmodels.DynamicAgentRoute{{
+					DynamicProfileID: "dynamic-profile", ExecutionProfileID: "concrete-profile",
+					Enabled: true, RulesJSON: testCase.rulesJSON,
+				}},
+			}
+			resolver := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), true)
+			profileConfig, err := resolver.LoadDynamicProfileForSession(ctx, sessionID, "dynamic-profile")
+			if err != nil {
+				t.Fatalf("LoadDynamicProfileForSession: %v", err)
+			}
+			if !profileConfig.LegacyFlat {
+				t.Fatal("test profile did not keep flat traversal")
+			}
+			if err := resolver.engine.HoldAccountBlock("concrete-profile", routingerr.CodeAccountBlocked); err != nil {
+				t.Fatalf("HoldAccountBlock: %v", err)
+			}
+			if _, err := resolver.engine.Select(sessionID, profileConfig, 0, ""); err == nil {
+				t.Fatal("Select succeeded while the only candidate was account-blocked")
+			}
+			waiting, exists, err := resolver.engine.LoadState(ctx, sessionID)
+			if err != nil || !exists || waiting.Status != "waiting" || waiting.ExecutionProfileID != "" {
+				t.Fatalf("waiting state = %#v exists=%v err=%v", waiting, exists, err)
+			}
+			if released, err := resolver.engine.ReleaseAccountBlock("concrete-profile"); err != nil || !released {
+				t.Fatalf("ReleaseAccountBlock = %v, %v; want released", released, err)
+			}
+
+			result, err := resolver.ResolveRouteAction(
+				ctx, sessionID, "dynamic-profile", "", waiting.Generation, "retry",
+			)
+			if err != nil {
+				t.Fatalf("ResolveRouteAction retry after hold release: %v", err)
+			}
+			if result.ExecutionProfileID != "concrete-profile" ||
+				result.Generation != waiting.Generation+1 || result.Decision.Status != "starting" {
+				t.Fatalf("result = %+v, want concrete-profile generation %d starting", result, waiting.Generation+1)
+			}
+		})
+	}
+}
+
 // TestResolveExecutionFollowsOfficeBinding reproduces the Office defect where
 // a CEO row inherits agent_id=dynamic but has no dynamic profile of its own.
 // The binding names the dynamic profile that owns the route, while the Office
 // ID stays the logical profile.
+
+func TestExistingExecutionIsCandidateFollowsOfficeBindingChange(t *testing.T) {
+	ctx := context.Background()
+	profiles := &dynamicResolverTestProfiles{
+		office: &agentsettingsmodels.AgentProfile{
+			ID: "ceo-office", AgentID: agents.DynamicAgentID, Enabled: true,
+			ExecutionAgentProfileID: "dynamic-a",
+		},
+		concrete: &agentsettingsmodels.AgentProfile{ID: "old-candidate", AgentID: "concrete", Enabled: true},
+		extraProfiles: map[string]*agentsettingsmodels.AgentProfile{
+			"new-candidate": {ID: "new-candidate", AgentID: "concrete", Enabled: true},
+			"dynamic-a":     {ID: "dynamic-a", AgentID: agents.DynamicAgentID, Enabled: true},
+			"dynamic-b":     {ID: "dynamic-b", AgentID: agents.DynamicAgentID, Enabled: true},
+		},
+		dynamicProfiles: map[string]*agentsettingsmodels.DynamicAgentProfile{
+			"dynamic-a": {ProfileID: "dynamic-a", Version: 1},
+			"dynamic-b": {ProfileID: "dynamic-b", Version: 1},
+		},
+		routesByProfile: map[string][]agentsettingsmodels.DynamicAgentRoute{
+			"dynamic-a": {{DynamicProfileID: "dynamic-a", ExecutionProfileID: "old-candidate", Enabled: true}},
+			"dynamic-b": {{DynamicProfileID: "dynamic-b", ExecutionProfileID: "new-candidate", Enabled: true}},
+		},
+	}
+	resolver := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), true)
+	valid, err := resolver.ExistingExecutionIsCandidate(ctx, "session-office", "ceo-office", "old-candidate")
+	if err != nil || !valid {
+		t.Fatalf("dynamic-a old candidate = %v, %v; want true", valid, err)
+	}
+	profiles.office.ExecutionAgentProfileID = "dynamic-b"
+	valid, err = resolver.ExistingExecutionIsCandidate(ctx, "session-office", "ceo-office", "old-candidate")
+	if err != nil || valid {
+		t.Fatalf("dynamic-b old candidate = %v, %v; want false", valid, err)
+	}
+	valid, err = resolver.ExistingExecutionIsCandidate(ctx, "session-office", "ceo-office", "new-candidate")
+	if err != nil || !valid {
+		t.Fatalf("dynamic-b new candidate = %v, %v; want true", valid, err)
+	}
+}
+
 func TestResolveExecutionFollowsOfficeBinding(t *testing.T) {
 	ctx := context.Background()
 	profiles := &dynamicResolverTestProfiles{
@@ -215,6 +314,90 @@ func TestResolveExecutionFollowsOfficeBinding(t *testing.T) {
 	result, err := resolver.Resolve(ctx, "session-office", "ceo-office", 0, "")
 	if err != nil {
 		t.Fatalf("Resolve office profile: %v", err)
+	}
+	if result.LogicalProfileID != "ceo-office" || result.ExecutionProfileID != "concrete-profile" {
+		t.Fatalf("result = %+v, want logical ceo-office concrete concrete-profile", result)
+	}
+}
+
+func TestResolveOfficeDynamicBindingWhileRoutingDisabledUsesFirstEnabledCandidate(t *testing.T) {
+	ctx := context.Background()
+	profiles := &dynamicResolverTestProfiles{
+		office: &agentsettingsmodels.AgentProfile{
+			ID: "ceo-office", AgentID: agents.DynamicAgentID, Enabled: true,
+			ExecutionAgentProfileID: "dynamic-profile",
+		},
+		dynamicProfiles: map[string]*agentsettingsmodels.DynamicAgentProfile{
+			"dynamic-profile": {ProfileID: "dynamic-profile", Version: 1},
+		},
+		routesByProfile: map[string][]agentsettingsmodels.DynamicAgentRoute{
+			"dynamic-profile": {
+				{DynamicProfileID: "dynamic-profile", ExecutionProfileID: "disabled-candidate", Enabled: false},
+				{DynamicProfileID: "dynamic-profile", ExecutionProfileID: "first-enabled", Enabled: true},
+				{DynamicProfileID: "dynamic-profile", ExecutionProfileID: "second-enabled", Enabled: true},
+			},
+		},
+		extraProfiles: map[string]*agentsettingsmodels.AgentProfile{
+			"dynamic-profile":    {ID: "dynamic-profile", AgentID: agents.DynamicAgentID, Enabled: true},
+			"disabled-candidate": {ID: "disabled-candidate", AgentID: "concrete", Model: "disabled", Enabled: true},
+			"first-enabled":      {ID: "first-enabled", AgentID: "concrete", Model: "first", Enabled: true},
+			"second-enabled":     {ID: "second-enabled", AgentID: "concrete", Model: "second", Enabled: true},
+		},
+	}
+	resolver := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), false)
+	if err := resolver.ValidateProfile(ctx, "ceo-office"); err != nil {
+		t.Fatalf("ValidateProfile Office binding: %v", err)
+	}
+	if err := resolver.ValidateProfile(ctx, "dynamic-profile"); !errors.Is(err, ErrDynamicRoutingDisabled) {
+		t.Fatalf("ValidateProfile direct dynamic profile = %v, want ErrDynamicRoutingDisabled", err)
+	}
+	for name, resolve := range map[string]func() (ProfileExecution, error){
+		"resolve": func() (ProfileExecution, error) {
+			return resolver.Resolve(ctx, "session-office", "ceo-office", 0, "")
+		},
+		"resume": func() (ProfileExecution, error) {
+			return resolver.ResolveExisting(ctx, "session-office", "ceo-office", "second-enabled", 5, 1, "resume")
+		},
+		"failure": func() (ProfileExecution, error) {
+			return resolver.ResolveExecutionAfterFailure(ctx, "session-office", "ceo-office", "second-enabled", 5, nil)
+		},
+	} {
+		resolved, err := resolve()
+		if err != nil {
+			t.Fatalf("%s Office binding while disabled: %v", name, err)
+		}
+		if resolved.ExecutionProfileID != "first-enabled" || resolved.LogicalProfileID != "ceo-office" || resolved.Generation != 0 {
+			t.Fatalf("%s resolved = %+v, want first-enabled with no route generation", name, resolved)
+		}
+	}
+	details, err := resolver.ResolveExecutionDetails(ctx, "native:office-run-session:s1", "ceo-office")
+	if err != nil || details.ExecutionProfileID != "first-enabled" {
+		t.Fatalf("ResolveExecutionDetails = %+v, %v", details, err)
+	}
+	preview, err := resolver.PreviewExecutionProfile(ctx, "ceo-office")
+	if err != nil || preview != "first-enabled" {
+		t.Fatalf("PreviewExecutionProfile = %q, %v", preview, err)
+	}
+	if _, err := resolver.Resolve(ctx, "session-dynamic", "dynamic-profile", 0, ""); !errors.Is(err, ErrDynamicRoutingDisabled) {
+		t.Fatalf("direct dynamic resolve = %v, want ErrDynamicRoutingDisabled", err)
+	}
+}
+
+func TestResolveExecutionAfterFailureFollowsConcreteOfficeBinding(t *testing.T) {
+	ctx := context.Background()
+	profiles := &dynamicResolverTestProfiles{
+		office: &agentsettingsmodels.AgentProfile{
+			ID: "ceo-office", AgentID: "concrete", Enabled: true,
+			ExecutionAgentProfileID: "concrete-profile",
+		},
+		concrete: &agentsettingsmodels.AgentProfile{ID: "concrete-profile", AgentID: "concrete", Enabled: true},
+		dynamic:  &agentsettingsmodels.DynamicAgentProfile{ProfileID: "unused-dynamic", Version: 1},
+	}
+	resolver := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), false)
+
+	result, err := resolver.ResolveExecutionAfterFailure(ctx, "session-office", "ceo-office", "concrete-profile", 0, nil)
+	if err != nil {
+		t.Fatalf("ResolveExecutionAfterFailure office profile: %v", err)
 	}
 	if result.LogicalProfileID != "ceo-office" || result.ExecutionProfileID != "concrete-profile" {
 		t.Fatalf("result = %+v, want logical ceo-office concrete concrete-profile", result)
@@ -413,12 +596,15 @@ func newRetryingRouteActionResolver(t *testing.T) (*ProfileExecutionResolver, *d
 type dynamicResolverTestProfiles struct {
 	store.Repository
 	store.DynamicProfileRepository
-	logical  *agentsettingsmodels.AgentProfile
-	office   *agentsettingsmodels.AgentProfile
-	bound    *agentsettingsmodels.AgentProfile
-	concrete *agentsettingsmodels.AgentProfile
-	dynamic  *agentsettingsmodels.DynamicAgentProfile
-	routes   []agentsettingsmodels.DynamicAgentRoute
+	logical         *agentsettingsmodels.AgentProfile
+	office          *agentsettingsmodels.AgentProfile
+	bound           *agentsettingsmodels.AgentProfile
+	concrete        *agentsettingsmodels.AgentProfile
+	dynamic         *agentsettingsmodels.DynamicAgentProfile
+	routes          []agentsettingsmodels.DynamicAgentRoute
+	extraProfiles   map[string]*agentsettingsmodels.AgentProfile
+	dynamicProfiles map[string]*agentsettingsmodels.DynamicAgentProfile
+	routesByProfile map[string][]agentsettingsmodels.DynamicAgentRoute
 }
 
 func (p *dynamicResolverTestProfiles) GetAgentProfile(_ context.Context, id string) (*agentsettingsmodels.AgentProfile, error) {
@@ -431,6 +617,8 @@ func (p *dynamicResolverTestProfiles) GetAgentProfile(_ context.Context, id stri
 		return p.office, nil
 	case p.concrete != nil && id == p.concrete.ID:
 		return p.concrete, nil
+	case p.extraProfiles != nil && p.extraProfiles[id] != nil:
+		return p.extraProfiles[id], nil
 	default:
 		return nil, errors.New("profile not found")
 	}
@@ -446,8 +634,35 @@ func (p *dynamicResolverTestProfiles) GetAgent(_ context.Context, id string) (*a
 func (p *dynamicResolverTestProfiles) GetDynamicAgentProfile(
 	_ context.Context, profileID string,
 ) (*agentsettingsmodels.DynamicAgentProfile, []agentsettingsmodels.DynamicAgentRoute, error) {
+	if p.dynamicProfiles != nil {
+		profile := p.dynamicProfiles[profileID]
+		if profile == nil {
+			return nil, nil, errors.New("dynamic profile not found")
+		}
+		return profile, p.routesByProfile[profileID], nil
+	}
 	if profileID != p.dynamic.ProfileID {
 		return nil, nil, errors.New("dynamic profile not found")
 	}
 	return p.dynamic, p.routes, nil
+}
+
+func TestProfileAgentIDReturnsConcreteProfileAgent(t *testing.T) {
+	ctx := context.Background()
+	profiles := &dynamicResolverTestProfiles{
+		concrete: &agentsettingsmodels.AgentProfile{ID: "codex-profile", AgentID: "codex-acp", Enabled: true},
+		bound:    &agentsettingsmodels.AgentProfile{ID: "agentless-profile", Enabled: true},
+	}
+	r := NewProfileExecutionResolver(profiles, dynamic.NewEngine(), true)
+
+	agent, err := r.ProfileAgentID(ctx, "codex-profile")
+	if err != nil || agent != "codex-acp" {
+		t.Fatalf("ProfileAgentID = (%q, %v), want (%q, nil)", agent, err, "codex-acp")
+	}
+	if _, err := r.ProfileAgentID(ctx, "agentless-profile"); err == nil {
+		t.Fatal("profile without an agent returned no error")
+	}
+	if _, err := r.ProfileAgentID(ctx, "missing-profile"); err == nil {
+		t.Fatal("missing profile returned no error")
+	}
 }

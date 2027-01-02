@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { test, expect } from "../../fixtures/test-base";
 import { SessionPage } from "../../pages/session-page";
 import { visitOtherBrowserTab } from "../../helpers/external-focus";
@@ -17,12 +18,12 @@ test("phone Rename retains the draft and caret across a browser tab switch", asy
   });
   await testPage.goto(`/t/${task.id}`);
   await new SessionPage(testPage).waitForLoad();
-  await testPage.getByTestId("mobile-task-picker-trigger").tap();
+  await openPhoneTaskSwitcher(testPage);
   const row = testPage
     .getByRole("dialog", { name: "Tasks" })
     .locator(`[data-task-row-id="${task.id}"]`);
   await row.getByRole("button", { name: "Task actions" }).tap();
-  await testPage.getByRole("menuitem", { name: "Rename", exact: true }).tap();
+  await testPage.getByRole("button", { name: "Rename", exact: true }).tap();
   const dialog = testPage.getByRole("dialog", { name: "Rename task" });
   const input = dialog.getByRole("textbox");
   await input.fill("Release notes");

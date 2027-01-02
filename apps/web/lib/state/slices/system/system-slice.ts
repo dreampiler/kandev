@@ -1,6 +1,10 @@
 import type { SliceCreator } from "@/lib/state/slice-creator";
+import type { SystemJobState } from "@/lib/types/system";
+import { parseStrictRfc3339Timestamp } from "@/lib/utils/strict-timestamp";
 
 import type { SystemSlice, SystemSliceState } from "./types";
+
+const TERMINAL_JOB_STATES = new Set<SystemJobState>(["succeeded", "failed", "cancelled"]);
 
 export const defaultSystemState: SystemSliceState = {
   system: {
@@ -8,6 +12,7 @@ export const defaultSystemState: SystemSliceState = {
     updates: null,
     jobs: {},
     metrics: null,
+    resources: {},
     storage: {
       policy: null,
       overview: null,
@@ -34,6 +39,14 @@ export const createSystemSlice: SliceCreator<SystemSlice> = (set: ImmerSet) => (
     }),
   upsertSystemJob: (job) =>
     set((draft) => {
+      const current = draft.system.jobs[job.id];
+      if (
+        current &&
+        TERMINAL_JOB_STATES.has(current.state) &&
+        !TERMINAL_JOB_STATES.has(job.state)
+      ) {
+        return;
+      }
       draft.system.jobs[job.id] = job;
     }),
   clearSystemJob: (jobId) =>
@@ -42,7 +55,31 @@ export const createSystemSlice: SliceCreator<SystemSlice> = (set: ImmerSet) => (
     }),
   setSystemMetricsSnapshot: (snapshot) =>
     set((draft) => {
+      const current = draft.system.metrics;
+      if (current) {
+        const currentTimestamp = parseStrictRfc3339Timestamp(current.timestamp);
+        const nextTimestamp = parseStrictRfc3339Timestamp(snapshot.timestamp);
+        if (
+          currentTimestamp !== null &&
+          (nextTimestamp === null || nextTimestamp < currentTimestamp)
+        ) {
+          return;
+        }
+      }
       draft.system.metrics = snapshot;
+    }),
+  clearSystemMetricsSnapshot: () =>
+    set((draft) => {
+      draft.system.metrics = null;
+    }),
+  setSessionResourceFrame: (frame, receivedAt) =>
+    set((draft) => {
+      draft.system.resources[frame.session_id] = { frame, receivedAt };
+    }),
+  clearSessionResources: (sessionId) =>
+    set((draft) => {
+      if (sessionId === undefined) draft.system.resources = {};
+      else delete draft.system.resources[sessionId];
     }),
   setSystemStoragePolicy: (policy) =>
     set((draft) => {

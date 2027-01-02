@@ -5,8 +5,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   BACKUP_LIST_QUERY_KEY_PREFIX,
   DISK_USAGE_QUERY_KEY_PREFIX,
+  MAINTENANCE_PROGRESS_QUERY_KEY_PREFIX,
   createSystemInfoQueryKey,
   DATABASE_STATS_QUERY_KEY_PREFIX,
+  SESSION_CAPACITY_QUERY_KEY_PREFIX,
   SYSTEM_INFO_QUERY_KEY_PREFIX,
   useSystemInfoQueryIdentity,
 } from "@/hooks/domains/system/system-info-query";
@@ -60,9 +62,19 @@ function ScopedQueryClient({
         const isDiskUsage = hasQueryKeyPrefix(queryKey, DISK_USAGE_QUERY_KEY_PREFIX);
         const isDatabaseStats = hasQueryKeyPrefix(queryKey, DATABASE_STATS_QUERY_KEY_PREFIX);
         const isBackupList = hasQueryKeyPrefix(queryKey, BACKUP_LIST_QUERY_KEY_PREFIX);
+        const isSessionCapacity = hasQueryKeyPrefix(queryKey, SESSION_CAPACITY_QUERY_KEY_PREFIX);
+        const isMaintenanceProgress = hasQueryKeyPrefix(
+          queryKey,
+          MAINTENANCE_PROGRESS_QUERY_KEY_PREFIX,
+        );
 
         return (
-          (isSystemInfo || isDiskUsage || isDatabaseStats || isBackupList) &&
+          (isSystemInfo ||
+            isDiskUsage ||
+            isDatabaseStats ||
+            isBackupList ||
+            isSessionCapacity ||
+            isMaintenanceProgress) &&
           JSON.stringify(queryKey.slice(2)) !== identityKey
         );
       },

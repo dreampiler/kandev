@@ -211,8 +211,10 @@ func (s *Service) prepareAgentDeliverySubmission(
 		return nil, nil
 	}
 
-	if err := s.checkUnknownPromptAdmission(ctx, session.ID); err != nil {
-		return nil, err
+	if options.recoveryAction != sessionRecoveryActionContinueFromHistory {
+		if err := s.checkUnknownPromptAdmission(ctx, session.ID); err != nil {
+			return nil, err
+		}
 	}
 
 	protocol, err := s.resolveDeliveryProtocol(
@@ -438,7 +440,11 @@ func (s *Service) PromptTaskWithDeliverySubmissionID(
 	submissionID string,
 	accepted ...DirectPromptStartOptions,
 ) (*PromptResult, error) {
-	options := promptTaskOptions{deliverySubmissionID: submissionID}
+	options := promptTaskOptions{
+		deliverySubmissionID: submissionID,
+		deliveryMessageID:    submissionID,
+		userInitiatedPrompt:  true,
+	}
 	if len(accepted) > 0 {
 		options.promptAlreadyComposed = true
 		options.fallbackUsesEffectivePrompt = true
@@ -446,6 +452,7 @@ func (s *Service) PromptTaskWithDeliverySubmissionID(
 		options.promptReferencesPrepared = accepted[0].PromptReferencesPrepared
 		options.entityReferences = append([]v1.EntityReference(nil), accepted[0].References...)
 		options.initialTaskBriefDispatchOwner = accepted[0].InitialTaskBriefDispatchOwner
+		options.resumeStopID = accepted[0].ResumeStopID
 	}
 	return s.promptTask(
 		ctx, taskID, sessionID, prompt, model, planMode, attachments, dispatchOnly,

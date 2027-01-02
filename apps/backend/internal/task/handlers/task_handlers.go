@@ -8,6 +8,9 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/kandev/kandev/internal/common/logger"
+	externalmcp "github.com/kandev/kandev/internal/externalagent/mcp"
+	externalprofiles "github.com/kandev/kandev/internal/externalagent/profiles"
+	externalsessions "github.com/kandev/kandev/internal/externalagent/sessions"
 	"github.com/kandev/kandev/internal/orchestrator"
 	storageworkspaces "github.com/kandev/kandev/internal/system/storage/workspaces"
 	"github.com/kandev/kandev/internal/task/dto"
@@ -43,6 +46,7 @@ type TaskHandlers struct {
 	foregroundActivity            dto.ForegroundActivityProvider
 	cancellationPending           dto.CancellationPendingProvider
 	runtimeStorageHealth          dto.RuntimeStorageHealthProvider
+	recoverySummary               dto.RecoverySummaryProvider
 	parkedProjection              dto.ParkedProvider
 	taskParkedProjection          dto.TaskParkedProvider
 	repo                          handlerRepo
@@ -51,10 +55,20 @@ type TaskHandlers struct {
 	workspaceRestorer             WorkspaceQuarantineRestorer
 	unarchiveRecoveryTimeout      time.Duration
 	taskCreateLastUsedRecorder    taskCreateLastUsedRecorder
+	quickChatLastUsedRecorder     quickChatLastUsedRecorder
 	agentProfileRecentUseRecorder agentProfileRecentUseRecorder
+	repositoryRecentUseRecorder   repositoryRecentUseRecorder
 	sidebarSettingsReader         sidebarTaskSettingsReader
+	taskPRAutomationSummaryReader TaskPRAutomationSummaryReader
 	onTaskCreatedWithPR           func(ctx context.Context, taskID, sessionID, prURL, branch string)
-	backgroundWorkEnabled         bool
+	officeTaskPolicy              OfficeTaskPolicy
+	externalAgents                ExternalAgentAgentLister
+	externalProjects              ExternalAgentProjectLister
+	externalSessions              *externalsessions.Service
+	externalManagement            *ExternalManagementResources
+	externalProfiles              *externalprofiles.Service
+	externalMCP                   *externalmcp.Service
+	agentReadiness                AgentReadinessEvaluator
 	logger                        *logger.Logger
 }
 
@@ -88,12 +102,16 @@ func (h *TaskHandlers) lockQuickChatCreation(identity string) func() {
 	}
 }
 
-func (h *TaskHandlers) SetBackgroundWorkEnabled(enabled bool) {
-	h.backgroundWorkEnabled = enabled
+// OfficeTaskPolicy supplies workspace defaults owned by the Office feature
+// without making the task package import Office.
+type OfficeTaskPolicy interface {
+	GetRequireApprovalForTaskCompletion(ctx context.Context, workspaceID string) (bool, error)
 }
 
-func (h *TaskHandlers) isBackgroundWorkEnabled() bool {
-	return h.backgroundWorkEnabled
+// SetOfficeTaskPolicy wires the Office governance reader used to snapshot
+// task-completion approval requirements at create time.
+func (h *TaskHandlers) SetOfficeTaskPolicy(policy OfficeTaskPolicy) {
+	h.officeTaskPolicy = policy
 }
 
 const defaultUnarchiveRecoveryTimeout = 30 * time.Second
@@ -118,12 +136,24 @@ type taskCreateLastUsedRecorder interface {
 	RecordTaskCreateLastUsed(ctx context.Context, patch usermodels.TaskCreateLastUsed) error
 }
 
+type quickChatLastUsedRecorder interface {
+	RecordQuickChatLastUsed(ctx context.Context, workspaceID string, value usermodels.QuickChatLastUsed) error
+}
+
 type agentProfileRecentUseRecorder interface {
 	RecordAgentProfileRecentUse(
 		ctx context.Context,
 		contextValue usermodels.AgentProfileRecentUseContext,
 		profileID string,
 	) (*usermodels.AgentProfileRecentUse, error)
+}
+
+type repositoryRecentUseRecorder interface {
+	RecordRepositoryRecentUse(
+		ctx context.Context,
+		workspaceID string,
+		repositoryIDs []string,
+	) (*usermodels.RepositoryRecentUse, error)
 }
 
 type sidebarTaskSettingsReader interface {
@@ -162,12 +192,49 @@ func (h *TaskHandlers) SetTaskCreateLastUsedRecorder(recorder taskCreateLastUsed
 	h.taskCreateLastUsedRecorder = recorder
 }
 
+func (h *TaskHandlers) SetQuickChatLastUsedRecorder(recorder quickChatLastUsedRecorder) {
+	h.quickChatLastUsedRecorder = recorder
+}
+
 func (h *TaskHandlers) SetAgentProfileRecentUseRecorder(recorder agentProfileRecentUseRecorder) {
 	h.agentProfileRecentUseRecorder = recorder
 }
 
+func (h *TaskHandlers) SetRepositoryRecentUseRecorder(recorder repositoryRecentUseRecorder) {
+	h.repositoryRecentUseRecorder = recorder
+}
+
+func (h *TaskHandlers) recordTaskRepositoryRecentUseAsync(ctx context.Context, workspaceID string, repositoryIDs []string) {
+	if h.repositoryRecentUseRecorder == nil || workspaceID == "" || len(repositoryIDs) == 0 {
+		return
+	}
+	ids := append([]string(nil), repositoryIDs...)
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentProfileRecentUseTimeout)
+	go func() {
+		defer cancel()
+		if _, err := h.repositoryRecentUseRecorder.RecordRepositoryRecentUse(recordCtx, workspaceID, ids); err != nil {
+			h.logger.Warn("failed to record repository recent use after successful task mutation",
+				zap.String("workspace_id", workspaceID), zap.Error(err))
+		}
+	}()
+}
+
+func taskRepositoryIDs(repositories []dto.TaskRepositoryDTO) []string {
+	ids := make([]string, 0, len(repositories))
+	for _, repository := range repositories {
+		if repository.RepositoryID != "" {
+			ids = append(ids, repository.RepositoryID)
+		}
+	}
+	return ids
+}
+
 func (h *TaskHandlers) SetSidebarTaskSettingsReader(reader sidebarTaskSettingsReader) {
 	h.sidebarSettingsReader = reader
+}
+
+func (h *TaskHandlers) SetTaskPRAutomationSummaryReader(reader TaskPRAutomationSummaryReader) {
+	h.taskPRAutomationSummaryReader = reader
 }
 
 func (h *TaskHandlers) recordSuccessfulTaskCreateProfileAsync(ctx context.Context, profileID string) {
@@ -231,6 +298,9 @@ func NewTaskHandlers(svc *service.Service, orchestrator OrchestratorStarter, rep
 	if runtimeStorage, ok := orchestrator.(dto.RuntimeStorageHealthProvider); ok {
 		h.runtimeStorageHealth = runtimeStorage
 	}
+	if recoverySummary, ok := orchestrator.(dto.RecoverySummaryProvider); ok {
+		h.recoverySummary = recoverySummary
+	}
 	if parked, ok := orchestrator.(dto.ParkedProvider); ok {
 		h.parkedProjection = parked
 	}
@@ -260,9 +330,14 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.GET("/workspaces/:id/tasks/by-external-id", h.httpGetTaskByExternalID)
 	api.DELETE("/workspaces/:id/tasks/by-external-id", h.httpReleaseTaskExternalID)
 	api.GET("/tasks/:id", h.httpGetTask)
+	api.GET("/tasks/:id/subscriptions", h.httpGetAgentSubscriptions)
+	api.DELETE("/agent-subscriptions/:id", h.httpDeleteAgentSubscription)
 	api.GET("/tasks/:id/management-claim", h.httpGetTaskManagementClaim)
 	api.POST("/tasks/:id/management-claim", h.httpChangeTaskManagementClaim)
 	api.GET("/tasks/:id/completion-gate", h.httpGetTaskCompletionGate)
+	api.GET("/tasks/:id/workflow-completion", h.httpGetWorkflowCompletionRecovery)
+	api.POST("/tasks/:id/workflow-completion/retry", h.httpRetryWorkflowCompletion)
+	api.POST("/tasks/:id/workflow-completion/selection", h.httpSelectWorkflowCompletionLink)
 	api.GET("/tasks/:id/completion-gate/history", h.httpListTaskCompletionGateHistory)
 	api.PUT("/tasks/:id/completion-gate/criteria", h.httpSetTaskCompletionCriteria)
 	api.PUT("/tasks/:id/completion-gate/criteria/:criterion_id/evidence", h.httpVerifyTaskCompletionCriterion)
@@ -271,6 +346,7 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.GET("/task-sessions/:id", h.httpGetTaskSession)
 	api.POST("/task-sessions/:id/last-agent-error/dismiss", h.httpDismissLastAgentError)
 	api.POST("/tasks/:id/turn-error/dismiss", h.httpDismissTaskTurnError)
+	api.POST("/tasks/:id/interruption/dismiss", h.httpDismissTaskInterruption)
 	api.POST("/task-sessions/:id/mark-read", h.httpMarkSessionRead)
 	api.GET("/tasks/:id/sessions", h.httpListTaskSessions)
 	api.POST("/tasks/:id/sessions/ensure", h.httpEnsureTaskSession)
@@ -278,6 +354,7 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.GET("/tasks/:id/environment/live", h.httpGetTaskEnvironmentLive)
 	api.POST("/tasks/:id/environment/reset", h.httpResetTaskEnvironment)
 	api.GET("/task-sessions/:id/turns", h.httpListSessionTurns)
+	api.GET("/task-sessions/:id/route-events", h.httpListSessionRouteEvents)
 	api.GET("/task-sessions/:id/turn-changes", h.httpListTurnChangeHistory)
 	api.GET("/task-sessions/:id/turn-changes/:changeSetID", h.httpGetTurnChangeHistory)
 	api.GET("/task-sessions/:id/turn-changes/:changeSetID/repositories/:repositoryChangeID/files", h.httpListTurnChangeFiles)
@@ -298,15 +375,19 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.DELETE("/tasks/:id/repositories/:repo_id", h.httpDetachTaskRepository)
 	api.POST("/tasks/:id/move", h.httpMoveTask)
 	api.POST("/tasks/:id/move-preview", h.httpMoveTaskPreview)
+	api.POST("/tasks/:id/transfer", h.httpTransferTask)
+	api.GET("/tasks/:id/transfer-compatibility", h.httpTaskTransferCompatibility)
 	api.DELETE("/tasks/:id", h.httpDeleteTask)
 	api.POST("/tasks/:id/archive", h.httpArchiveTask)
 	api.POST("/tasks/:id/unarchive", h.httpUnarchiveTask)
+	api.GET("/tasks/:id/archive-preflight", h.httpTaskArchivePreflight)
 	api.GET("/tasks/:id/subtask-count", h.httpTaskSubtaskCount)
 	api.GET("/tasks/:id/step-transitions", h.httpListTaskStepTransitions)
 
 	// Task-cost-ledger read surface (docs/specs/task-cost-ledger/spec.md
 	// AC-18): per-task and per-session usage/cost totals.
 	api.GET("/tasks/:id/usage", h.httpGetTaskUsageTotals)
+	api.GET("/tasks/:id/usage/workflow", h.httpGetTaskWorkflowUsage)
 	api.GET("/tasks/:id/sessions/:sessionId/usage", h.httpGetTaskSessionUsageTotals)
 	api.GET("/tasks/:id/sessions/:sessionId/usage/turns", h.httpGetTaskSessionUsageTurns)
 	api.GET("/tasks/:id/sessions/:sessionId/usage/turns/:turnId", h.httpGetTaskSessionUsageTurn)
@@ -336,6 +417,11 @@ func (h *TaskHandlers) registerHTTP(router *gin.Engine) {
 	api.GET("/task-sessions/:id/background-work/:workId", h.httpGetBackgroundWorkload)
 	api.POST("/task-sessions/:id/background-work/:workId/action", h.httpExecuteBackgroundAction)
 	api.GET("/task-sessions/:id/background-work/:workId/usage", h.httpGetBackgroundWorkloadUsage)
+
+	// Subagent roster and launch-message reads. Gin requires sibling routes
+	// under one prefix to share the wildcard name owned by the children route.
+	api.GET("/task-sessions/:id/subagents", h.httpListSubagents)
+	api.GET("/task-sessions/:id/subagents/:message_id/messages", h.httpListSubagentMessages)
 
 	// Quick chat endpoints - create ephemeral task with prepared session, and
 	// resync the tab strip so clients that missed WS events converge.
@@ -412,6 +498,8 @@ func convertToServiceRepos(repos []dto.TaskRepositoryInput) []service.TaskReposi
 			ProviderRepoID:     r.ProviderRepoID,
 			ProviderOwner:      r.ProviderOwner,
 			ProviderName:       r.ProviderName,
+			CheckoutSource:     r.CheckoutSource,
+			ExpectedOrigin:     r.ExpectedOrigin,
 			PreserveBaseBranch: r.PreserveBaseBranch,
 		}
 	}

@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"sort"
 	"sync"
 
 	"go.uber.org/zap"
@@ -32,6 +33,10 @@ type turnActivity struct {
 	tools         map[string]toolOwnershipRecord
 	yielded       bool   // foreground handed off to background work
 	backgroundSeq uint64 // next sequence number for a new background registration
+	// completedBackground records launch identities whose terminal observation
+	// arrived, scoped to the owning execution. It prevents a delayed launch
+	// registration from reviving finished work.
+	completedBackground map[backgroundWorkCompletionKey]struct{}
 
 	// executionClaims records every execution that has positively claimed this
 	// record through prompt dispatch, tool ownership, or background registration.
@@ -95,6 +100,11 @@ type backgroundWork struct {
 	// registration deterministically instead of guessing via Go's
 	// intentionally-random map iteration order.
 	seq uint64
+}
+
+type backgroundWorkCompletionKey struct {
+	executionID string
+	identity    string
 }
 
 type toolOwnership uint8
@@ -295,6 +305,65 @@ func (s *Service) clearToolOwnership(sessionID, toolCallID, executionID string) 
 	}
 }
 
+// completeSettledToolActivity retires a historical terminal frame's matching
+// background workload and ownership in one activity-lock critical section.
+// Without a positively matched registration both are left untouched; a
+// mismatched workload identity also preserves both, while a match clears
+// ownership for the exact execution and retires the workload when requested.
+func (s *Service) completeSettledToolActivity(
+	sessionID, toolCallID, executionID, workID string,
+	kind streams.BackgroundWorkKind,
+	removeWorkload bool,
+) bool {
+	if sessionID == "" || toolCallID == "" {
+		return false
+	}
+	ta := s.lockTurnActivity(sessionID, false)
+	if ta == nil {
+		return false
+	}
+	defer ta.mu.Unlock()
+	work, hasWork := ta.background[toolCallID]
+	if !hasWork || !settledToolWorkloadMatches(work, toolCallID, executionID, workID, kind) {
+		return false
+	}
+	notify := false
+	if removeWorkload {
+		delete(ta.background, toolCallID)
+		ta.revision++
+		visibleChanged := false
+		if len(ta.background) == 0 && ta.yielded {
+			ta.yielded = false
+			visibleChanged = true
+		}
+		notify = visibleChanged || work.kind == streams.BackgroundWorkKindSubagent
+	}
+	if record, ok := ta.tools[toolCallID]; ok && record.executionID == executionID {
+		delete(ta.tools, toolCallID)
+	}
+	return notify
+}
+
+func settledToolWorkloadMatches(
+	work backgroundWork,
+	toolCallID, executionID, workID string,
+	kind streams.BackgroundWorkKind,
+) bool {
+	if executionID != "" && work.executionID != "" && work.executionID != executionID {
+		return false
+	}
+	if workID == "" {
+		return false
+	}
+	if kind != "" && work.kind != "" && work.kind != kind {
+		return false
+	}
+	if work.workID != "" {
+		return work.workID == workID
+	}
+	return workID == toolCallID
+}
+
 func (ta *turnActivity) claimExecutionLocked(executionID string) {
 	if executionID == "" {
 		return
@@ -458,6 +527,10 @@ func (s *Service) registerBackgroundWorkKind(
 	}
 	ta := s.lockTurnActivity(sessionID, true)
 	defer ta.mu.Unlock()
+	if ta.backgroundWorkCompletedLocked(executionID, toolCallID) ||
+		ta.backgroundWorkCompletedLocked(executionID, workID) {
+		return false
+	}
 	ta.claimExecutionLocked(executionID)
 	current, exists := ta.background[toolCallID]
 	updated := current
@@ -498,6 +571,39 @@ func (s *Service) ActiveSubagentCount(sessionID string) int {
 	return ta.activeSubagentCountLocked()
 }
 
+// executionIDsWithActivity returns distinct, non-empty owner execution IDs from background registrations, tool ownership, and claims.
+// Callers may retire them only after confirming runtime absence under lifecycle and admission guards.
+func (s *Service) executionIDsWithActivity(sessionID string) []string {
+	ta := s.lockTurnActivity(sessionID, false)
+	if ta == nil {
+		return nil
+	}
+	defer ta.mu.Unlock()
+
+	seen := make(map[string]struct{}, len(ta.background)+len(ta.tools)+len(ta.executionClaims))
+	add := func(executionID string) {
+		if executionID != "" {
+			seen[executionID] = struct{}{}
+		}
+	}
+	for _, work := range ta.background {
+		add(work.executionID)
+	}
+	for _, record := range ta.tools {
+		add(record.executionID)
+	}
+	for executionID := range ta.executionClaims {
+		add(executionID)
+	}
+
+	executionIDs := make([]string, 0, len(seen))
+	for executionID := range seen {
+		executionIDs = append(executionIDs, executionID)
+	}
+	sort.Strings(executionIDs)
+	return executionIDs
+}
+
 func (ta *turnActivity) activeSubagentCountLocked() int {
 	count := 0
 	for _, work := range ta.background {
@@ -524,6 +630,22 @@ func (s *Service) hasBackgroundTask(sessionID, toolCallID string, executionIDs .
 		return ok
 	}
 	return work.executionID == executionIDs[0]
+}
+
+// hasRunningBackgroundShell reports whether executionID owns a tracked shell
+// that has not settled.
+func (s *Service) hasRunningBackgroundShell(sessionID, executionID string) bool {
+	ta := s.lockTurnActivity(sessionID, false)
+	if ta == nil {
+		return false
+	}
+	defer ta.mu.Unlock()
+	for _, work := range ta.background {
+		if work.kind == streams.BackgroundWorkKindShell && work.executionID == executionID {
+			return true
+		}
+	}
+	return false
 }
 
 // completeBackgroundTaskForExecution clears a previously-registered background
@@ -603,8 +725,126 @@ func (s *Service) completeBackgroundWorkSnapshot(
 	if matchedToolCallID == "" {
 		return activityPublication{}, false
 	}
-	removed := ta.background[matchedToolCallID]
-	delete(ta.background, matchedToolCallID)
+	return ta.removeBackgroundWorkLocked(matchedToolCallID, value)
+}
+
+// completeBackgroundWorkObservation retires the single registration named by
+// a terminal provider observation. Identity matches the registered work ID or,
+// when the provider aliases a shell entity to its launch call, the source call
+// ID that owns the registration key. An observation without a matching
+// identity never falls back to FIFO retirement. The completion identity is
+// retained for the owning execution so a reordered launch completion cannot
+// register the finished work again.
+func (s *Service) completeBackgroundWorkObservation(
+	sessionID, executionID, workID, sourceCallID string,
+	value interface{},
+) (activityPublication, bool) {
+	if sessionID == "" {
+		return activityPublication{}, false
+	}
+	ta := s.lockTurnActivity(sessionID, true)
+	if ta == nil {
+		return activityPublication{}, false
+	}
+	defer ta.mu.Unlock()
+
+	matchedToolCallID, matched := ta.matchBackgroundWorkLocked(executionID, workID, sourceCallID)
+	if matched {
+		ta.recordBackgroundWorkCompletionLocked(executionID, matchedToolCallID, sourceCallID, workID)
+		if publication, changed := ta.removeBackgroundWorkLocked(matchedToolCallID, value); changed {
+			return publication, true
+		}
+		return activityPublication{}, false
+	}
+	ta.recordBackgroundWorkCompletionLocked(executionID, "", sourceCallID, workID)
+	return activityPublication{}, false
+}
+
+func (ta *turnActivity) matchBackgroundWorkLocked(executionID, workID, sourceCallID string) (string, bool) {
+	inScope := func(work backgroundWork) bool {
+		return executionID != "" && work.executionID != "" && work.executionID == executionID
+	}
+	if workID != "" {
+		if toolCallID, ok := ta.oldestBackgroundWorkLocked(func(toolCallID string, work backgroundWork) bool {
+			return inScope(work) && (work.workID == workID || toolCallID == workID)
+		}); ok {
+			return toolCallID, true
+		}
+	}
+	if sourceCallID != "" {
+		return ta.oldestBackgroundWorkLocked(func(toolCallID string, work backgroundWork) bool {
+			return inScope(work) &&
+				(toolCallID == sourceCallID || (work.workID != "" && work.workID == sourceCallID))
+		})
+	}
+	return "", false
+}
+
+func (ta *turnActivity) oldestBackgroundWorkLocked(
+	matches func(toolCallID string, work backgroundWork) bool,
+) (string, bool) {
+	var (
+		matched     string
+		matchedSeq  uint64
+		matchedWork bool
+	)
+	for toolCallID, work := range ta.background {
+		if !matches(toolCallID, work) {
+			continue
+		}
+		if !matchedWork || work.seq < matchedSeq {
+			matched, matchedSeq, matchedWork = toolCallID, work.seq, true
+		}
+	}
+	return matched, matchedWork
+}
+
+func (ta *turnActivity) backgroundWorkCompletedLocked(executionID, toolCallID string) bool {
+	if executionID == "" || toolCallID == "" || len(ta.completedBackground) == 0 {
+		return false
+	}
+	_, completed := ta.completedBackground[backgroundWorkCompletionKey{
+		executionID: executionID,
+		identity:    toolCallID,
+	}]
+	return completed
+}
+
+func (ta *turnActivity) recordBackgroundWorkCompletionLocked(
+	executionID, toolCallID, sourceCallID, workID string,
+) {
+	if executionID == "" {
+		return
+	}
+	record := func(identity string) {
+		if identity == "" {
+			return
+		}
+		if ta.completedBackground == nil {
+			ta.completedBackground = make(map[backgroundWorkCompletionKey]struct{})
+		}
+		ta.completedBackground[backgroundWorkCompletionKey{
+			executionID: executionID,
+			identity:    identity,
+		}] = struct{}{}
+	}
+	record(toolCallID)
+	record(sourceCallID)
+	// A work ID is a completion identity only for a report that names no launch
+	// call. Any other report leaves the work ID reusable by a new launch.
+	if toolCallID == "" && sourceCallID == "" {
+		record(workID)
+	}
+}
+
+func (ta *turnActivity) removeBackgroundWorkLocked(
+	toolCallID string, value interface{},
+) (activityPublication, bool) {
+	removed, ok := ta.background[toolCallID]
+	if !ok {
+		return activityPublication{}, false
+	}
+	delete(ta.background, toolCallID)
 	ta.revision++
 	visibleChanged := ta.clearYieldWhenEmptyLocked()
 	if !visibleChanged && removed.kind != streams.BackgroundWorkKindSubagent {
@@ -710,6 +950,11 @@ func (ta *turnActivity) retireExecutionActivityLocked(
 			result.removed = true
 		}
 	}
+	for key := range ta.completedBackground {
+		if key.executionID == executionID {
+			delete(ta.completedBackground, key)
+		}
+	}
 	result.removed = ta.retireExecutionClaimLocked(executionID) || result.removed
 
 	result.finalTransition = ta.clearYieldWhenEmptyLocked()
@@ -774,7 +1019,8 @@ func (s *Service) pruneTurnActivityIfUnused(sessionID string, ta *turnActivity) 
 		!ta.promptInFlight &&
 		ta.dispatchInFlightGeneration == 0 &&
 		len(ta.background) == 0 &&
-		len(ta.tools) == 0 {
+		len(ta.tools) == 0 &&
+		len(ta.completedBackground) == 0 {
 		ta.revision++
 		delete(s.foregroundActivity, sessionID)
 	}
@@ -1187,39 +1433,16 @@ func (s *Service) recordSessionPromptQueueing(sessionID string, queueing bool) {
 	ta.mu.Unlock()
 }
 
-// claudeBackgroundPromptHandoffEnabled reports whether sessionID is allowed to
-// use the high-risk fine-grained policy: the experiment must be enabled and the
-// connected agent must have advertised prompt queueing.
-func (s *Service) claudeBackgroundPromptHandoffEnabled(sessionID string) bool {
-	if !s.config.ClaudeBackgroundPromptHandoff {
-		return false
-	}
-	return s.sessionAdvertisesPromptQueueing(sessionID)
-}
-
-func (s *Service) claudeBackgroundPromptHandoffEnabledForSession(
-	session *models.TaskSession,
-) bool {
-	if !s.config.ClaudeBackgroundPromptHandoff || session == nil {
-		return false
-	}
-	return s.sessionAdvertisesPromptQueueing(session.ID)
-}
-
-// ForegroundActivity exposes the conservative operator-facing busy signal by
-// default. A deployment that explicitly enables the experiment may expose the
-// private tracker value only for a persisted Claude Code session (or the mock
-// provider used to exercise Claude lifecycle frames in E2E).
-func (s *Service) ForegroundActivity(sessionID string) v1.ForegroundActivity {
-	if s.claudeBackgroundPromptHandoffEnabled(sessionID) {
-		return s.foregroundActivityValue(sessionID)
-	}
+// ForegroundActivity exposes the conservative operator-facing busy signal.
+// Concurrent background handoff was withdrawn, so every RUNNING turn reports
+// generating until it settles.
+func (s *Service) ForegroundActivity(_ string) v1.ForegroundActivity {
 	return v1.ForegroundActivityGenerating
 }
 
-// publishForegroundActivityChanged emits a provider-aware refresh when the
-// internal tracker changes. publishForegroundActivityNow applies the coarse
-// default or the explicitly enabled Claude experiment before broadcasting.
+// publishForegroundActivityChanged emits a coarse refresh when the internal
+// tracker changes. Detached background work remains in accounting and job
+// inspection, never as a prompt-admission exemption.
 func (s *Service) publishForegroundActivityChanged(ctx context.Context, taskID, sessionID string) {
 	publicationLock, releasePublication := s.acquireActivityPublicationGuard(sessionID)
 	defer releasePublication()
@@ -1232,13 +1455,11 @@ func (s *Service) publishForegroundActivityChanged(ctx context.Context, taskID, 
 		)
 		return
 	}
-	value := v1.ForegroundActivityGenerating
-	if !ta.generatingLocked() {
-		value = v1.ForegroundActivityBackground
-	}
 	activeSubagentCount := ta.activeSubagentCountLocked()
 	ta.mu.Unlock()
-	s.publishForegroundActivityNow(ctx, taskID, sessionID, string(value), activeSubagentCount)
+	s.publishForegroundActivityNow(
+		ctx, taskID, sessionID, string(v1.ForegroundActivityGenerating), activeSubagentCount,
+	)
 }
 
 func (s *Service) publishForegroundActivitySnapshot(
@@ -1294,7 +1515,6 @@ func (s *Service) publishForegroundActivityNow(
 		metaKeySessionID:        sessionID,
 		"foreground_activity":   s.publicForegroundActivityValue(ctx, sessionID, value),
 		"active_subagent_count": activeSubagentCount,
-		"supports_steering":     s.steerEligibleForSession(ctx, sessionID),
 	}
 	if err := s.eventBus.Publish(ctx, events.TaskSessionActivityChanged,
 		bus.NewEvent(events.TaskSessionActivityChanged, "task-session", eventData)); err != nil {
@@ -1324,10 +1544,6 @@ func (s *Service) publicForegroundActivityValue(
 	session, err := s.repo.GetTaskSession(ctx, sessionID)
 	if err != nil || session == nil {
 		return publicValue
-	}
-	if s.claudeBackgroundPromptHandoffEnabledForSession(session) &&
-		value == string(v1.ForegroundActivityBackground) {
-		return value
 	}
 	if session.State != models.TaskSessionStateRunning {
 		return nil

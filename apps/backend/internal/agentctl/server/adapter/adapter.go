@@ -180,6 +180,12 @@ type SessionModelStateProvider interface {
 	GetSessionModelState() *streams.SessionModelState
 }
 
+// SessionTitleSetter is an optional interface implemented by adapters whose
+// agent advertises session/set_title support.
+type SessionTitleSetter interface {
+	SetSessionTitle(ctx context.Context, sessionID, title string) (string, error)
+}
+
 // AuthenticatableAdapter is an optional interface implemented by adapters that
 // support ACP authentication (session/authenticate).
 type AuthenticatableAdapter interface {
@@ -220,6 +226,14 @@ type ConfigOptionResultAdapter interface {
 // restarting the agent subprocess. Only ACP adapters support this.
 type SessionResettableAdapter interface {
 	ResetSession(ctx context.Context, mcpServers []types.McpServer) (string, error)
+}
+
+// ProjectWorkspaceAdapter is implemented by ACP adapters that accept the
+// server-granted project context and repository roots on session transitions.
+type ProjectWorkspaceAdapter interface {
+	NewSessionWithAdditionalDirectories(ctx context.Context, mcpServers []types.McpServer, directories []string) (string, error)
+	LoadSessionWithAdditionalDirectories(ctx context.Context, sessionID string, mcpServers []types.McpServer, directories []string) error
+	ResetSessionWithAdditionalDirectories(ctx context.Context, mcpServers []types.McpServer, directories []string) (string, error)
 }
 
 // ForkableSession is an optional capability for providers that can fork a
@@ -330,6 +344,24 @@ type AgentAdapter interface {
 	RequiresProcessKill() bool
 }
 
+// NativeInterruptConfirmer reports when Cancel directly confirmed an
+// interruption through a provider-native control surface.
+type NativeInterruptConfirmer interface {
+	CancelWithEvidence(ctx context.Context) (nativeInterruptionConfirmed bool, err error)
+}
+
+// BackgroundRequestBlocker refuses later requests from the background subagents
+// that are running now, until the next prompt.
+type BackgroundRequestBlocker interface {
+	BlockBackgroundRequests()
+}
+
+// ProviderTurnEndEvidenceReporter reports whether this adapter can emit
+// explicit, normalized terminal evidence for an agent-started turn.
+type ProviderTurnEndEvidenceReporter interface {
+	SupportsProviderTurnEndEvidence() bool
+}
+
 // MCPAttachmentEventPublisher routes best-effort attachment diagnostics through
 // the adapter's ordered event queue when one is available.
 type MCPAttachmentEventPublisher interface {
@@ -340,6 +372,12 @@ type MCPAttachmentEventPublisher interface {
 // events through the same ordered journal path used for observations.
 type MCPAttachmentEventPersisterSetter interface {
 	SetMCPAttachmentEventPersister(func(AgentEvent) (AgentEvent, error))
+}
+
+// OpenCodePluginContextObserverSetter lets the process manager publish a
+// foreground context binding as soon as the adapter binds or revokes it.
+type OpenCodePluginContextObserverSetter interface {
+	SetOpenCodePluginContextObserver(func())
 }
 
 // McpServerConfig holds configuration for an MCP server.
@@ -381,6 +419,10 @@ type Config struct {
 
 	// AutoApprove automatically approves permission requests
 	AutoApprove bool
+
+	// PermissionTimeout bounds provider permission callbacks. Zero uses the
+	// transport default.
+	PermissionTimeout time.Duration
 
 	// McpServers is a list of MCP servers to configure for the agent
 	McpServers []McpServerConfig
@@ -451,6 +493,14 @@ type Config struct {
 	// CopilotNativeSessionEvents enables Copilot's opt-in native compaction and
 	// attributed usage notifications for this launch.
 	CopilotNativeSessionEvents bool
+
+	// UsageAccountID and UsageCounterEpoch carry verified provider connection
+	// identity into durable cumulative counters. Empty withholds cumulative
+	// counters as an explicit gap instead of sharing a default namespace.
+	UsageAccountID    string
+	UsageCounterEpoch string
+
+	SessionNotices bool
 }
 
 // ToSharedConfig converts this Config to the shared.Config used by transport adapters.
@@ -473,9 +523,12 @@ func (c *Config) ToSharedConfig() *shared.Config {
 		WorkDir:                    c.WorkDir,
 		ClaudeConfigDir:            c.ClaudeConfigDir,
 		AutoApprove:                c.AutoApprove,
+		PermissionTimeout:          c.PermissionTimeout,
 		McpServers:                 mcpServers,
 		ProjectMCPDelivery:         c.ProjectMCPDelivery.Clone(),
 		AgentID:                    c.AgentID,
+		UsageAccountID:             c.UsageAccountID,
+		UsageCounterEpoch:          c.UsageCounterEpoch,
 		AgentName:                  c.AgentName,
 		BaseURL:                    c.BaseURL,
 		AuthHeader:                 c.AuthHeader,
@@ -492,27 +545,20 @@ func (c *Config) ToSharedConfig() *shared.Config {
 		AuthPolicy:                 c.AuthPolicy,
 		PromptSuggestions:          c.PromptSuggestions,
 		CopilotNativeSessionEvents: c.CopilotNativeSessionEvents,
+		SessionNotices:             c.SessionNotices,
 	}
 }
 
-// SteerablePrompter is implemented by an adapter that can deliver a prompt into
-// a turn that is still generating, instead of holding it until the turn ends.
-//
-// It is an optional interface rather than a method on AgentAdapter so transports
-// that cannot steer need no change — the same shape the process manager uses for
-// RequiresProcessKill. Callers must type-assert and must also check
-// SupportsSteering(), which reflects the connected agent's negotiated
-// advertisement and is therefore only known after initialize.
-//
-// Delivery is opportunistic: whether the agent folds the prompt into the running
-// turn or runs it as the next turn is the agent's decision and is not advertised
-// over the protocol. See docs/specs/platform/requirements/mid-turn-steering.md.
-type SteerablePrompter interface {
-	SupportsSteering() bool
-	PromptSteer(
+// PromptAdmitter lets an adapter complete prompt admission before agentctl
+// acknowledges the prompt request, so an admission deferral can be returned as
+// a distinct refusal instead of an asynchronous prompt failure. On success the
+// caller must either run the returned callback or call abort; run owns the
+// admitted turn's cleanup.
+type PromptAdmitter interface {
+	AdmitPrompt(
 		ctx context.Context,
 		message string,
 		attachments []v1.MessageAttachment,
 		promptGeneration uint64,
-	) error
+	) (run func(context.Context) error, abort func(), err error)
 }

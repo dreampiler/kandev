@@ -23,13 +23,19 @@ import (
 	"time"
 
 	"github.com/kandev/kandev/internal/agentctl/acpcompat"
+	llmproxyserver "github.com/kandev/kandev/internal/agentctl/llmproxy"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
 	"github.com/kandev/kandev/internal/agentctl/server/api"
 	"github.com/kandev/kandev/internal/agentctl/server/config"
 	"github.com/kandev/kandev/internal/agentctl/server/instance"
 	"github.com/kandev/kandev/internal/agentctl/server/process"
 	"github.com/kandev/kandev/internal/agentctl/tracing"
+	"github.com/kandev/kandev/internal/common/agentlaunch"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/common/processidentity"
+	"github.com/kandev/kandev/internal/common/subproc"
+	"github.com/kandev/kandev/internal/common/taskmemory"
+	"github.com/kandev/kandev/internal/common/tcpstdio"
 	"github.com/kandev/kandev/internal/githubauth"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 	mcpserver "github.com/kandev/kandev/internal/mcp/server"
@@ -51,6 +57,14 @@ func main() {
 }
 
 func runMain() int {
+	// Take the launcher's job name before anything can start a process, so no
+	// descendant inherits it and records the outer job as its own. Startup fails
+	// closed when the variable cannot be removed.
+	if err := processidentity.TakeWindowsJobNameFromEnv(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
 	if acpcompat.IsAntigravityNoopBrowserInvocation(os.Args) {
 		// The Antigravity vendor server may invoke BROWSER while a background
 		// operation needs consent. This helper intentionally opens nothing.
@@ -66,6 +80,17 @@ func runMain() int {
 		return runSSHReconcile(context.Background(), os.Stdin, os.Stdout)
 	}
 
+	// The Kubernetes exec transport runs one stdio bridge per forwarded
+	// connection; it dials only Pod loopback and never starts the server.
+	if len(os.Args) > 1 && os.Args[1] == tcpstdio.Subcommand {
+		return tcpstdio.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+	}
+
+	// The agent launcher replaces itself with the agent and never starts the server.
+	if len(os.Args) > 1 && os.Args[1] == agentlaunch.Subcommand {
+		return runAgentLaunch(os.Args[2:], os.Stderr, execProcess)
+	}
+
 	// Dispatch kandev CLI subcommands before flag parsing or server startup.
 	// When invoked as "agentctl kandev <cmd>", this runs the CLI and exits
 	// without starting the HTTP server.
@@ -73,6 +98,10 @@ func runMain() int {
 		return runKandevCLI(os.Args[2:])
 	}
 
+	if err := subproc.PreventSessionBusAutolaunch(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to configure session bus address: %v\n", err)
+		return 1
+	}
 	cleanupGitHubCLIShim, err := prepareGitHubCLIShim()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -140,6 +169,27 @@ func runMain() int {
 		zap.Bool("configured", cfg.BootstrapNonceConfigured()),
 		zap.String("nonce_fingerprint", cfg.BootstrapNonceFingerprint()))
 
+	taskmemory.SetKillPreference(startup.TaskMemory.Enabled())
+	if startup.TaskMemory.Enabled() {
+		outcome := taskmemory.Join(context.Background(), &startup.TaskMemory)
+		fields := []zap.Field{
+			zap.String("mode", string(outcome.Mode)),
+			zap.Uint64("limit_bytes", outcome.LimitBytes),
+			zap.String("reason", string(outcome.Reason)),
+		}
+		switch {
+		case outcome.Reason != "":
+			if outcome.Err != nil {
+				fields = append(fields, zap.Error(outcome.Err))
+			}
+			log.Warn("task memory pool unavailable", fields...)
+		case outcome.Inherited:
+			log.Info("task memory pool inherited", fields...)
+		case outcome.Joined:
+			log.Info("task memory pool joined", fields...)
+		}
+	}
+
 	run(cfg, log)
 	return 0
 }
@@ -206,6 +256,24 @@ func githubUtilityExitCode(err error) int {
 	return 1
 }
 
+// llmProxySocketRoot returns a short private runtime root for the optional
+// per-instance Unix socket. The full socket path must stay below sun_path's
+// 100-byte budget even when the task workspace path is deep.
+func llmProxySocketRoot() string {
+	for _, root := range []string{"/run/kandev", os.TempDir()} {
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			continue
+		}
+		probe, err := os.MkdirTemp(root, "kllm-probe-")
+		if err != nil {
+			continue
+		}
+		_ = os.Remove(probe)
+		return root
+	}
+	return os.TempDir()
+}
+
 // run starts the agentctl server.
 // All instances are managed through the instance management API.
 func run(cfg *config.Config, log *logger.Logger) {
@@ -246,18 +314,28 @@ func run(cfg *config.Config, log *logger.Logger) {
 		mcpNamePresentationOption := mcpserver.WithMCPToolNamespacingByServer(instCfg.NamespacesMCPToolsByServer)
 		mcpNativeRouteOption := mcpserver.WithNativeRoutePrefix(instCfg.NativeMCPRoutePrefix)
 		mcpSSEBaseURLOption := mcpserver.WithSSEBaseURL(config.MCPServerBaseURL(instCfg.MCPHost, instCfg.Port))
+		mcpPostedMessageOption := mcpserver.WithPostedMessagePublisher(procMgr)
 		if instCfg.McpProfile != nil {
-			mcpSrv = mcpserver.NewWithProfile(mcpBackendClient, instCfg.SessionID, instCfg.TaskID, instCfg.Port, instLog, cfg.McpLogFile, instCfg.DisableAskQuestion, *instCfg.McpProfile, mcpNamePresentationOption, mcpSSEBaseURLOption, mcpNativeRouteOption)
+			mcpSrv = mcpserver.NewWithProfile(mcpBackendClient, instCfg.SessionID, instCfg.TaskID, instCfg.Port, instLog, cfg.McpLogFile, instCfg.DisableAskQuestion, *instCfg.McpProfile, mcpNamePresentationOption, mcpSSEBaseURLOption, mcpNativeRouteOption, mcpPostedMessageOption)
 		} else {
 			legacyProfile := mcpprofile.Legacy(instCfg.McpMode, instCfg.DisableAskQuestion, instCfg.McpProviders)
-			mcpSrv = mcpserver.NewWithProfile(mcpBackendClient, instCfg.SessionID, instCfg.TaskID, instCfg.Port, instLog, cfg.McpLogFile, instCfg.DisableAskQuestion, legacyProfile, mcpNamePresentationOption, mcpSSEBaseURLOption, mcpNativeRouteOption)
+			mcpSrv = mcpserver.NewWithProfile(mcpBackendClient, instCfg.SessionID, instCfg.TaskID, instCfg.Port, instLog, cfg.McpLogFile, instCfg.DisableAskQuestion, legacyProfile, mcpNamePresentationOption, mcpSSEBaseURLOption, mcpNativeRouteOption, mcpPostedMessageOption)
 		}
 		mcpSrv.SetAttachmentReporter(procMgr.PublishMCPAttachment)
 		instLog.Info("MCP server enabled (channel-based)",
 			zap.String("session_id", instCfg.SessionID))
 
+		llmProxy := llmproxyserver.New(llmproxyserver.Config{
+			Logger:         instLog,
+			UnixSocketRoot: llmProxySocketRoot(),
+		})
+		procMgr.SetLLMProxy(llmProxy)
+
 		srv := api.NewServer(instCfg, procMgr, mcpSrv, mcpBackendClient, instLog)
-		if cfg.AuthToken != "" {
+		srv.SetLLMProxy(llmProxy)
+		if instCfg.ScopedInstanceAuth {
+			srv.SetCredentialSource(controlServer.ScopedInstanceCredentialSource(instCfg.InstanceID))
+		} else if cfg.AuthToken != "" {
 			srv.SetCredentialSource(controlServer.CredentialSource())
 		}
 		return srv.Router()

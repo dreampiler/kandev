@@ -1,4 +1,6 @@
-import { expect, test } from "../../fixtures/test-base";
+import { waitForFiniteAnimations } from "../../helpers/animations";
+import { test, checkRepositorySetting } from "../../helpers/repository-order";
+import { expect } from "../../fixtures/test-base";
 
 const PATH = "/settings/preferences/task-behavior";
 
@@ -14,42 +16,49 @@ test("bounds task behavior content", async ({ testPage }) => {
 });
 
 for (const width of [1920, 767, 768]) {
-  test(`places profile choices below their label at ${width}px`, async ({ testPage }) => {
+  test(`places profile choice in the control column at ${width}px`, async ({ testPage }) => {
     await testPage.setViewportSize({ width, height: 1080 });
     await testPage.goto(PATH);
+    const order = testPage.locator("#repository-order");
+    await expect(order).toBeVisible();
+    const orderBox = (await order.boundingBox())!;
+    expect(orderBox.x + orderBox.width).toBeLessThanOrEqual(width);
+    expect(orderBox.height).toBeGreaterThanOrEqual(width < 768 ? 44 : 28);
     const description = await testPage.locator("#mcp-task-profile-description").boundingBox();
-    const choices = testPage.locator('label[for^="mcp-task-profile-"]');
-    await expect(choices).toHaveCount(2);
-    const first = (await choices.nth(0).boundingBox())!;
-    const second = (await choices.nth(1).boundingBox())!;
-    expect(first.y).toBeGreaterThanOrEqual(description!.y + description!.height);
-    expect(Math.abs(first.x - description!.x)).toBeLessThanOrEqual(1);
-    expect(Math.abs(first.width - second.width)).toBeLessThanOrEqual(1);
+    const trigger = testPage.locator("#mcp-task-profile-default");
+    await expect(trigger).toBeVisible();
+    const triggerBox = (await trigger.boundingBox())!;
+    expect(description).not.toBeNull();
     if (width >= 768) {
-      expect(Math.abs(first.y - second.y)).toBeLessThanOrEqual(1);
-      expect(second.x - first.x - first.width).toBeCloseTo(8, 0);
+      expect(Math.abs(triggerBox.height - 28)).toBeLessThanOrEqual(1);
+      expect(triggerBox.x).toBeGreaterThanOrEqual(description!.x + description!.width);
     } else {
-      expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
-      expect(first.height).toBeGreaterThanOrEqual(44);
+      expect(triggerBox.y).toBeGreaterThanOrEqual(description!.y + description!.height);
+      expect(Math.abs(triggerBox.x - description!.x)).toBeLessThanOrEqual(1);
+      expect(triggerBox.height).toBeGreaterThanOrEqual(44);
     }
-    const current = testPage.getByRole("radio", { name: "Creating session profile", exact: true });
-    await current.focus();
-    const workspaceDefault = testPage.getByRole("radio", {
+    await trigger.focus();
+    await testPage.keyboard.press("ArrowDown");
+    const listbox = testPage.getByRole("listbox");
+    await expect(listbox).toBeVisible();
+    await waitForFiniteAnimations(listbox);
+    const workspaceOption = testPage.getByRole("option", {
       name: "Workspace default profile",
       exact: true,
     });
-    await testPage.keyboard.down("ArrowRight");
-    try {
-      await expect(workspaceDefault).toBeFocused();
-      await expect(workspaceDefault).toBeChecked();
-    } finally {
-      await testPage.keyboard.up("ArrowRight");
-    }
+    await expect(
+      testPage.getByRole("option", { name: "Creating session profile", exact: true }),
+    ).toBeFocused();
+    await testPage.keyboard.press("ArrowDown");
+    await expect(workspaceOption).toBeFocused();
+    await testPage.keyboard.press("Enter");
+    await expect(trigger).toContainText("Workspace default profile");
+    await expect(trigger).toBeFocused();
     await testPage
       .getByTestId("settings-floating-save")
       .getByRole("button", { name: "Reset", exact: true })
       .click();
-    await expect(current).toBeChecked();
+    await expect(trigger).toContainText("Creating session profile");
   });
 }
 
@@ -179,4 +188,10 @@ test("Save changes persists drafts from all three tabs", async ({ testPage, apiC
       max_per_session: queueBaseline.settings.max_per_session,
     });
   }
+});
+
+// @covers AC-TASKS-REPO-ORDER-002.1, AC-TASKS-REPO-ORDER-002.4, AC-TASKS-REPO-ORDER-002.5
+test("repository order in settings", async ({ testPage, orderApi: apiClient }) => {
+  test.setTimeout(90000);
+  await checkRepositorySetting(testPage, apiClient, false);
 });

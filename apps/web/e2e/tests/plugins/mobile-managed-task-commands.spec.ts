@@ -11,7 +11,7 @@ import {
 
 async function openMobileTaskDeleteDialog(page: Page, title: string) {
   const session = new SessionPage(page);
-  await session.mobileSessionMenu.tap();
+  await session.openPhoneTaskSwitcher();
   const drawer = page
     .getByTestId("mobile-task-switcher-list")
     .locator("xpath=ancestor::*[@data-slot='drawer-content'][1]");
@@ -19,9 +19,9 @@ async function openMobileTaskDeleteDialog(page: Page, title: string) {
   const row = drawer.getByTestId("sidebar-task-item").filter({ hasText: title });
   await expect(row).toBeVisible();
   await row.locator("button.mobile-task-actions-button").tap();
-  const menu = page.locator('[data-slot="context-menu-content"]:visible');
+  const menu = page.getByTestId("sidebar-task-action-sheet");
   await expect(menu).toHaveCount(1);
-  await menu.getByRole("menuitem", { name: "Delete", exact: true }).tap();
+  await menu.getByRole("button", { name: "Delete", exact: true }).tap();
   const dialog = page.getByRole("alertdialog");
   await expect(dialog).toBeVisible();
   return dialog;

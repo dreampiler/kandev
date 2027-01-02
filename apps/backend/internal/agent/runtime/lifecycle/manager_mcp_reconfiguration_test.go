@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
+
 	"github.com/kandev/kandev/internal/agent/mcpconfig"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 	ws "github.com/kandev/kandev/pkg/websocket"
 )
@@ -52,12 +55,68 @@ func (r *sessionMCPResolverFake) Resolve(context.Context, mcpconfig.ResolutionCo
 	return &mcpconfig.EffectiveMCPResolution{Servers: []mcpconfig.ResolvedServer{}}, nil
 }
 
+// blockingSessionMCPResolver blocks the first resolution (the background MCP
+// operation) until release closes. Later resolutions return a distinct setup so
+// a reset replacement's own acceptance is distinguishable from stale work.
+type blockingSessionMCPResolver struct {
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+	mu          sync.Mutex
+	calls       int
+}
+
+func (r *blockingSessionMCPResolver) Resolve(ctx context.Context, _ mcpconfig.ResolutionContext, _ mcpconfig.Policy) (*mcpconfig.EffectiveMCPResolution, error) {
+	r.mu.Lock()
+	call := r.calls
+	r.calls++
+	r.mu.Unlock()
+	if call == 0 {
+		r.enteredOnce.Do(func() { close(r.entered) })
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	definitionID := "fresh"
+	if call == 0 {
+		definitionID = "stale"
+	}
+	return &mcpconfig.EffectiveMCPResolution{
+		DesiredRevision: 2,
+		Setup: &mcpconfig.MCPSetupSnapshot{Version: 1, Servers: []mcpconfig.MCPSetupServer{{
+			DefinitionID: definitionID, Revision: 1, Enabled: true, DisplayName: definitionID, RuntimeName: definitionID,
+		}}},
+		Servers: []mcpconfig.ResolvedServer{{
+			Name: definitionID, DefinitionID: definitionID, DefinitionRevision: 1,
+		}},
+	}, nil
+}
+
 func newSessionMCPExecution(client *agentctl.Client) *AgentExecution {
-	return &AgentExecution{
+	execution := &AgentExecution{
 		ID: "execution-1", TaskID: "task-1", SessionID: "session-1",
 		WorkspaceID: "workspace-1", AgentProfileID: "profile-1",
-		ACPSessionID: "acp-session-1", WorkspacePath: "/workspace",
-		Status: v1.AgentStatusReady, agentctl: client,
+		WorkspacePath: "/workspace",
+		Status:        v1.AgentStatusReady, agentctl: client,
+	}
+	execution.setACPSessionID("acp-session-1")
+	return execution
+}
+
+func TestFailedSessionMCPCredentialStoresOnlySafeInputContext(t *testing.T) {
+	mgr := newTestManager(t)
+	repo := newSessionMCPStateFake()
+	repo.state["session-1"] = mcpconfig.SessionMCPSelectionState{DesiredRevision: 2, AppliedRevision: 1}
+	mgr.SetMCPSelectionStateRepository(repo)
+	err := mgr.saveFailedSessionMCP(context.Background(), "session-1", 2, &mcpconfig.MCPSecretResolutionError{RuntimeName: "portal", InputName: "Authorization"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, _ := repo.GetMCPSelectionState(context.Background(), "session-1")
+	if state.FailureCode != "secret_resolution_failed" || state.FailureSummary != `{"runtime_name":"portal","input_name":"Authorization"}` || state.AppliedRevision != 1 {
+		t.Fatalf("unexpected credential failure state: %#v", state)
 	}
 }
 
@@ -224,7 +283,7 @@ func TestApplyPendingSessionMCPRestoresRuntimeConfigAfterLoad(t *testing.T) {
 	if err := mgr.executionStore.Add(execution); err != nil {
 		t.Fatalf("add execution: %v", err)
 	}
-	runtimeConfig := mgr.captureSessionRuntimeConfigForReset(context.Background(), execution)
+	runtimeConfig := mgr.captureSessionRuntimeConfigForReset(context.Background(), execution, nil)
 	if got := runtimeConfig.ConfigOptions["effort"]; got != "max" {
 		t.Fatalf("captured runtime config options = %#v, want effort=max", runtimeConfig.ConfigOptions)
 	}
@@ -255,6 +314,39 @@ func TestApplyPendingSessionMCPRestoresRuntimeConfigAfterLoad(t *testing.T) {
 	}
 }
 
+// @covers AC-TASKS-WORKFLOW-SESSION-SETTINGS-001.4
+func TestApplyPendingSessionMCPUsesReattachedModelCatalog(t *testing.T) {
+	mock := newRestartMockAgentctlServer(t, false, false)
+	mock.supportsSessionResume = true
+	mock.resumeModelState = workflowModelState("acp-session-1", "default", 3)
+	client := createTestClient(t, mock.server.URL)
+	t.Cleanup(client.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, nil))
+	_, err := client.Initialize(ctx, "kandev", "1")
+	require.NoError(t, err)
+
+	mgr := newTestManager(t)
+	mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+		ProfileID: "profile-1", AgentName: "auggie", Model: "opus",
+	}}
+	mgr.mcpResolver = &sessionMCPResolverFake{}
+	stateRepo := newSessionMCPStateFake()
+	stateRepo.state["session-1"] = mcpconfig.SessionMCPSelectionState{
+		DesiredRevision: 1, ApplyState: mcpconfig.SessionMCPApplyStatePendingIdle,
+	}
+	mgr.SetMCPSelectionStateRepository(stateRepo)
+	execution := newSessionMCPExecution(client)
+	execution.setSessionInitialized(true)
+	require.NoError(t, mgr.executionStore.Add(execution))
+
+	eventBus := trackSessionWarnings(mgr)
+	require.NoError(t, mgr.applyPendingSessionMCP(ctx, execution.SessionID))
+	require.Equal(t, []string{"opus"}, mock.getSetModelIDs())
+	requireNoModelSelectionWarning(t, eventBus)
+}
+
 func TestApplyPendingSessionMCPFailurePreservesAppliedRevision(t *testing.T) {
 	client, actions, cleanup := newSessionMCPClient(t, true, true, false)
 	defer cleanup()
@@ -280,6 +372,191 @@ func TestApplyPendingSessionMCPFailurePreservesAppliedRevision(t *testing.T) {
 	}
 	if state.FailureSummary == "provider rejected update" {
 		t.Fatal("raw provider error leaked into durable failure summary")
+	}
+}
+
+type observedSessionMCPAction struct {
+	action, sessionID string
+}
+
+type sessionMCPActionRecorder struct {
+	mu      sync.Mutex
+	actions []observedSessionMCPAction
+}
+
+func (r *sessionMCPActionRecorder) observe(msg ws.Message) {
+	switch msg.Action {
+	case "agent.session.reset":
+		r.append(observedSessionMCPAction{action: msg.Action})
+	case "agent.session.resume", "agent.session.load":
+		var request struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal(msg.Payload, &request) != nil {
+			return
+		}
+		r.append(observedSessionMCPAction{action: msg.Action, sessionID: request.SessionID})
+	}
+}
+
+func (r *sessionMCPActionRecorder) append(action observedSessionMCPAction) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.actions = append(r.actions, action)
+}
+
+func (r *sessionMCPActionRecorder) snapshot() []observedSessionMCPAction {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]observedSessionMCPAction(nil), r.actions...)
+}
+
+func newBlockedSessionMCPResetFixture(t *testing.T, client *agentctl.Client) (*Manager, *blockingSessionMCPResolver, *sessionMCPStateFake, *AgentExecution) {
+	t.Helper()
+	mgr := newTestManager(t)
+	resolver := &blockingSessionMCPResolver{entered: make(chan struct{}), release: make(chan struct{})}
+	mgr.mcpResolver = resolver
+	// Keep the reset runtime configuration empty so the test stays focused on
+	// the MCP session identity and acceptance path.
+	mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{ProfileID: "profile-1", AgentName: "auggie"}}
+	stateRepo := newSessionMCPStateFake()
+	stateRepo.state["session-1"] = mcpconfig.SessionMCPSelectionState{
+		DesiredRevision: 2, AppliedRevision: 1, ApplyState: mcpconfig.SessionMCPApplyStatePendingIdle,
+	}
+	mgr.SetMCPSelectionStateRepository(stateRepo)
+	execution := newSessionMCPExecution(client)
+	execution.promptDoneCh = make(chan PromptCompletionSignal, 1)
+	if err := mgr.executionStore.Add(execution); err != nil {
+		t.Fatal(err)
+	}
+	return mgr, resolver, stateRepo, execution
+}
+
+func TestApplyPendingSessionMCPDoesNotPublishStaleIdentityAcrossReset(t *testing.T) {
+	recorder := &sessionMCPActionRecorder{}
+	client, _, cleanup := newSessionMCPClientWithHooks(t, true, true, true, nil, recorder.observe)
+	defer cleanup()
+	mgr, resolver, stateRepo, execution := newBlockedSessionMCPResetFixture(t, client)
+
+	backgroundDone := make(chan error, 1)
+	go func() { backgroundDone <- mgr.applyPendingSessionMCP(context.Background(), execution.SessionID) }()
+	select {
+	case <-resolver.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background MCP reconfiguration did not reach resolution")
+	}
+	resetCtx, cancelReset := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelReset()
+	resetDone := make(chan error, 1)
+	go func() { resetDone <- mgr.ResetAgentContext(resetCtx, execution.ID) }()
+
+	reset := awaitBlockedSessionMCPReset(t, execution, resetDone)
+	close(resolver.release)
+	backgroundErr := awaitSessionMCPOperation(t, backgroundDone, "background MCP reconfiguration")
+	if !reset.finished {
+		reset.err = awaitSessionMCPOperation(t, resetDone, "queued in-place reset")
+	}
+	if backgroundErr != nil {
+		t.Fatalf("applyPendingSessionMCP: %v", backgroundErr)
+	}
+	if reset.err != nil {
+		t.Fatalf("ResetAgentContext: %v", reset.err)
+	}
+	assertNoStaleSessionMCPAfterReset(
+		t, recorder.snapshot(), execution, stateRepo, reset.replacementPublishedWhileBlocked,
+	)
+}
+
+type blockedSessionMCPResetResult struct {
+	err                              error
+	finished                         bool
+	replacementPublishedWhileBlocked bool
+}
+
+func awaitBlockedSessionMCPReset(
+	t *testing.T,
+	execution *AgentExecution,
+	resetDone <-chan error,
+) blockedSessionMCPResetResult {
+	t.Helper()
+	var result blockedSessionMCPResetResult
+	deadline := time.NewTimer(time.Second)
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer deadline.Stop()
+	defer poll.Stop()
+	for waiting := true; waiting; {
+		select {
+		case result.err = <-resetDone:
+			result.finished = true
+			waiting = false
+		case <-poll.C:
+			if execution.ACPSessionID() == "acp-session-2" {
+				result.replacementPublishedWhileBlocked = true
+				waiting = false
+			}
+		case <-deadline.C:
+			waiting = false
+		}
+	}
+	return result
+}
+
+func awaitSessionMCPOperation(t *testing.T, done <-chan error, label string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not complete", label)
+		return nil
+	}
+}
+
+func assertNoStaleSessionMCPAfterReset(
+	t *testing.T,
+	actions []observedSessionMCPAction,
+	execution *AgentExecution,
+	stateRepo *sessionMCPStateFake,
+	replacementPublishedWhileBlocked bool,
+) {
+	t.Helper()
+	resetSeen := false
+	staleUseSeen := false
+	for _, action := range actions {
+		if action.action == "agent.session.reset" {
+			resetSeen = true
+			continue
+		}
+		if action.action != "agent.session.resume" && action.action != "agent.session.load" {
+			continue
+		}
+		if action.sessionID != "acp-session-1" {
+			continue
+		}
+		staleUseSeen = true
+		if resetSeen {
+			t.Errorf("stale ACP session %q used by %s after reset", action.sessionID, action.action)
+		}
+	}
+	if !staleUseSeen {
+		t.Error("background MCP reconfiguration did not use the original session")
+	}
+	if !resetSeen {
+		t.Error("test did not observe an in-place reset")
+	}
+	if replacementPublishedWhileBlocked {
+		t.Error("in-place reset published a replacement while background MCP reconfiguration held the old identity")
+	}
+	if got := execution.ACPSessionID(); got != "acp-session-2" {
+		t.Errorf("live ACP session = %q, want acp-session-2", got)
+	}
+	state, err := stateRepo.GetMCPSelectionState(context.Background(), execution.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.AcceptedSetup == nil || len(state.AcceptedSetup.Servers) != 1 ||
+		state.AcceptedSetup.Servers[0].DefinitionID != "fresh" || state.AttachmentAttemptID != "attempt-reset" {
+		t.Errorf("stale setup was accepted after reset: %#v", state)
 	}
 }
 
@@ -343,6 +620,10 @@ func newSessionMCPClientWithHooks(t *testing.T, failResume, supportsResume, supp
 				response, _ = ws.NewResponse(msg.ID, msg.Action, map[string]any{
 					"success": true, "attachment_attempt_id": "attempt-load",
 				})
+			case "agent.session.reset":
+				response, _ = ws.NewResponse(msg.ID, msg.Action, map[string]any{
+					"success": true, "session_id": "acp-session-2", "attachment_attempt_id": "attempt-reset",
+				})
 			case "agent.session.set_mode":
 				var request struct {
 					ModeID string `json:"mode_id"`
@@ -382,4 +663,285 @@ func newSessionMCPClientWithHooks(t *testing.T, failResume, supportsResume, supp
 		server.Close()
 	}
 	return client, actions, cleanup
+}
+
+func TestSetWorkflowInvocationIDKeepsUnsupportedConversationUsable(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		agentName         string
+		passthrough, load bool
+	}{
+		{name: "no reattachment capability"},
+		{name: "load without native restore", agentName: "droid-acp", load: true},
+		{name: "passthrough", passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newTestManager(t)
+			agentName := tc.agentName
+			if agentName == "" {
+				agentName = "auggie"
+			}
+			mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+				ProfileID: "profile-1", AgentName: agentName,
+			}}
+			client, _, cleanup := newSessionMCPClient(t, false, false, tc.load)
+			t.Cleanup(cleanup)
+			execution := newSessionMCPExecution(client)
+			execution.IsPassthrough = tc.passthrough
+			execution.setSessionInitialized(true)
+			execution.setWorkflowInvocationID("previous")
+			execution.markWorkflowInvocationAttached("previous")
+			require.NoError(t, mgr.executionStore.Add(execution))
+
+			err := mgr.SetWorkflowInvocationID(t.Context(), execution.ID, "next")
+			var unattached *WorkflowEndpointUnattachedError
+			require.ErrorAs(t, err, &unattached)
+			require.Equal(t, models.WorkflowEndpointReasonUnsupported, unattached.Reason)
+			require.Equal(t, "previous", execution.workflowInvocationAttachedID())
+			require.Empty(t, execution.workflowInvocationIDValue())
+			require.Equal(t, "acp-session-1", execution.ACPSessionID())
+		})
+	}
+}
+
+// @covers AC-TASKS-STEP-AUTHORITY-001.2
+func TestWorkflowInvocationBindingModeForLoadOnlyAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name, agentName string
+		freshTransport  bool
+	}{
+		{name: "cached MCP endpoint needs a new process", agentName: "auggie", freshTransport: true},
+		{name: "live load keeps the process", agentName: "opencode-acp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newTestManager(t)
+			mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+				ProfileID: "profile-1", AgentName: tc.agentName,
+			}}
+			client, _, cleanup := newSessionMCPClient(t, false, false, true)
+			t.Cleanup(cleanup)
+			agentConfig, err := mgr.getAgentConfigForExecution(newSessionMCPExecution(client))
+			require.NoError(t, err)
+
+			freshTransport, liveLoad, err := workflowInvocationBindingMode(client, agentConfig)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.freshTransport, freshTransport)
+			require.Equal(t, !tc.freshTransport, liveLoad)
+		})
+	}
+}
+
+// @covers AC-TASKS-STEP-AUTHORITY-001.2
+func TestSetWorkflowInvocationIDRestoresLoadOnlyAgent(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+		ProfileID: "profile-1", AgentName: "auggie",
+	}}
+	mgr.SetMCPSelectionStateRepository(newSessionMCPStateFake())
+	mock := newRestartMockAgentctlServer(t, false, false)
+	mock.supportsSessionLoad = true
+	mock.workflowEndpointConnected = true
+	client := createTestClient(t, mock.server.URL)
+	t.Cleanup(client.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, nil))
+	_, err := client.Initialize(ctx, "kandev", "1")
+	require.NoError(t, err)
+	require.False(t, client.SupportsSessionResume())
+	require.True(t, client.SupportsSessionLoad())
+
+	execution := newSessionMCPExecution(client)
+	execution.AgentCommand = "auggie"
+	execution.AgentArgs = []string{"--model", "test"}
+	execution.setSessionInitialized(true)
+	require.NoError(t, mgr.executionStore.Add(execution))
+
+	require.NoError(t, mgr.SetWorkflowInvocationID(ctx, execution.ID, "turn-load-only"))
+	require.Equal(t, "acp-session-1", execution.ACPSessionID())
+	require.Equal(t, "turn-load-only", execution.workflowInvocationAttachedID())
+	require.Equal(t, []string{"agent-stop", "configure", "start"}, mock.getHTTPActions())
+	loads := mock.getSessionLoadRequests()
+	require.Len(t, loads, 1)
+	require.Equal(t, "acp-session-1", loads[0].SessionID)
+	require.Equal(t, "turn-load-only", loads[0].WorkflowInvocationID)
+	require.True(t, loads[0].RequireWorkflowEndpointConnected)
+	wsActions := mock.getWSActions()
+	probeIndex := slices.Index(wsActions, "agent.replacement.probe")
+	loadIndex := slices.Index(wsActions, "agent.session.load")
+	require.NotEqual(t, -1, probeIndex, "load-only replacement must check earlier-turn work")
+	require.NotEqual(t, -1, loadIndex)
+	require.Less(t, probeIndex, loadIndex)
+	require.Zero(t, countWSSessionNew(wsActions))
+}
+
+func TestSetWorkflowInvocationIDKeepsBackgroundWork(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		liveLoad   bool
+		result     string
+		probeError string
+		wantReason string
+	}{
+		{name: "live", result: "live", wantReason: models.WorkflowEndpointReasonBackgroundWork},
+		{name: "live child on in-place load", liveLoad: true, result: "live", wantReason: models.WorkflowEndpointReasonBackgroundWork},
+		{name: "unknown", result: "unknown", wantReason: models.WorkflowEndpointReasonUnverified},
+		{name: "probe error", probeError: "probe failed", wantReason: models.WorkflowEndpointReasonUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, execution, mock, client := newLoadOnlyWorkflowBindingFixture(t, true, false)
+			defer client.Close()
+			if tc.liveLoad {
+				mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+					ProfileID: "profile-1", AgentName: "opencode-acp",
+				}}
+			}
+			mock.replacementProbeResult = tc.result
+			mock.replacementProbeError = tc.probeError
+			execution.setWorkflowInvocationID("previous")
+			execution.markWorkflowInvocationAttached("previous")
+
+			err := mgr.SetWorkflowInvocationID(t.Context(), execution.ID, "next")
+			var unattached *WorkflowEndpointUnattachedError
+			require.ErrorAs(t, err, &unattached)
+			require.Equal(t, tc.wantReason, unattached.Reason)
+			require.Empty(t, mock.getHTTPActions(), "probe refusal must happen before stopping or configuring the process")
+			require.Equal(t, []string{"agent.initialize", "agent.replacement.probe"}, mock.getWSActions())
+			require.Equal(t, "previous", execution.workflowInvocationAttachedID())
+			require.Empty(t, execution.workflowInvocationIDValue())
+			require.Equal(t, "acp-session-1", execution.ACPSessionID())
+		})
+	}
+}
+
+func TestSetWorkflowInvocationIDKeepsProviderRestoredSettings(t *testing.T) {
+	mgr, execution, mock, client := newLoadOnlyWorkflowBindingFixture(t, true, false)
+	defer client.Close()
+	execution.SessionSettingsProjectionPolicy = SessionSettingsPolicyProviderRestored
+	execution.markWorkflowInvocationAttached("previous")
+	err := mgr.SetWorkflowInvocationID(t.Context(), execution.ID, "next")
+	var unattached *WorkflowEndpointUnattachedError
+	require.ErrorAs(t, err, &unattached)
+	require.Equal(t, models.WorkflowEndpointReasonUnsupported, unattached.Reason)
+	require.Empty(t, mock.getHTTPActions())
+	require.Equal(t, []string{"agent.initialize"}, mock.getWSActions())
+	require.Equal(t, "previous", execution.workflowInvocationAttachedID())
+	require.Empty(t, execution.workflowInvocationIDValue())
+}
+
+func TestSetWorkflowInvocationIDFailedRestore(t *testing.T) {
+	mgr, execution, mock, client := newLoadOnlyWorkflowBindingFixture(t, false, true)
+	defer client.Close()
+	execution.setWorkflowInvocationID("previous")
+	execution.markWorkflowInvocationAttached("previous")
+
+	err := mgr.SetWorkflowInvocationID(t.Context(), execution.ID, "turn-load-fails")
+	require.Error(t, err)
+	require.ErrorContains(t, err, "session restore blocked")
+	require.Equal(t, "previous", execution.workflowInvocationAttachedID())
+	require.Equal(t, "previous", execution.workflowInvocationIDValue())
+	require.Equal(t, "acp-session-1", execution.ACPSessionID())
+	require.Equal(t, []string{"agent-stop", "configure", "start"}, mock.getHTTPActions())
+	require.Len(t, mock.getSessionLoadRequests(), 1)
+	require.Zero(t, countWSSessionNew(mock.getWSActions()))
+}
+
+func newLoadOnlyWorkflowBindingFixture(t *testing.T, endpointConnected, failLoad bool) (*Manager, *AgentExecution, *restartMockAgentctlServer, *agentctl.Client) {
+	t.Helper()
+	mgr := newTestManager(t)
+	mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+		ProfileID: "profile-1", AgentName: "auggie",
+	}}
+	mgr.SetMCPSelectionStateRepository(newSessionMCPStateFake())
+	mock := newRestartMockAgentctlServer(t, false, false)
+	mock.supportsSessionLoad = true
+	mock.workflowEndpointConnected = endpointConnected
+	if failLoad {
+		mock.sessionLoadError = "native session unavailable"
+	}
+	client := createTestClient(t, mock.server.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, nil))
+	_, err := client.Initialize(ctx, "kandev", "1")
+	require.NoError(t, err)
+	require.False(t, client.SupportsSessionResume())
+	require.True(t, client.SupportsSessionLoad())
+	execution := newSessionMCPExecution(client)
+	execution.AgentCommand = "auggie"
+	execution.AgentArgs = []string{"--model", "test"}
+	execution.setSessionInitialized(true)
+	require.NoError(t, mgr.executionStore.Add(execution))
+	return mgr, execution, mock, client
+}
+
+func TestSetWorkflowInvocationIDResumesCodexOnFreshTransport(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.profileResolver = &restartProfileResolver{profile: &AgentProfileInfo{
+		ProfileID: "profile-1", AgentName: "codex-acp",
+	}}
+	stateRepo := newSessionMCPStateFake()
+	mgr.SetMCPSelectionStateRepository(stateRepo)
+	mock := newRestartMockAgentctlServer(t, false, false)
+	mock.supportsSessionResume = true
+	mock.supportsSessionLoad = true
+	client := createTestClient(t, mock.server.URL)
+	t.Cleanup(client.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, nil))
+	_, err := client.Initialize(ctx, "kandev", "1")
+	require.NoError(t, err)
+	require.True(t, client.SupportsSessionResume())
+
+	execution := newSessionMCPExecution(client)
+	execution.AgentCommand = "codex-acp"
+	execution.AgentArgs = []string{"acp"}
+	execution.Status = v1.AgentStatusReady
+	execution.setSessionInitialized(true)
+	require.NoError(t, mgr.executionStore.Add(execution))
+
+	require.NoError(t, mgr.SetWorkflowInvocationID(ctx, execution.ID, "turn-resumed"))
+	require.Equal(t, "acp-session-1", execution.ACPSessionID(), "fresh transport resume must preserve the native conversation ID")
+	require.Equal(t, "turn-resumed", execution.workflowInvocationIDValue())
+	require.Equal(t, "turn-resumed", execution.workflowInvocationAttachedID())
+	require.Equal(t, v1.AgentStatusReady, execution.Status)
+
+	require.Equal(t, []string{"agent-stop", "configure", "start"}, mock.getHTTPActions())
+	loads := mock.getSessionLoadRequests()
+	require.Len(t, loads, 1)
+	require.Equal(t, "acp-session-1", loads[0].SessionID)
+	require.Equal(t, "turn-resumed", loads[0].WorkflowInvocationID)
+
+	timeline := mock.getTimeline()
+	stopIndex := slices.Index(timeline, "http:agent-stop")
+	startIndex := slices.Index(timeline, "http:start")
+	loadIndex := slices.Index(timeline, "ws:agent.session.load")
+	resumeInitializeIndex := -1
+	for i := startIndex + 1; i < len(timeline); i++ {
+		if timeline[i] == "ws:agent.initialize" {
+			resumeInitializeIndex = i
+			break
+		}
+	}
+	require.NotEqual(t, -1, stopIndex, "timeline=%v", timeline)
+	require.NotEqual(t, -1, startIndex, "timeline=%v", timeline)
+	require.NotEqual(t, -1, loadIndex, "timeline=%v", timeline)
+	require.Less(t, stopIndex, startIndex, "timeline=%v", timeline)
+	require.NotEqual(t, -1, resumeInitializeIndex, "fresh transport did not initialize after start: %v", timeline)
+	require.Less(t, startIndex, resumeInitializeIndex, "timeline=%v", timeline)
+	require.Less(t, resumeInitializeIndex, loadIndex, "timeline=%v", timeline)
+	require.Zero(t, countWSSessionNew(mock.getWSActions()), "fresh transport must resume rather than create a new conversation")
+}
+
+func countWSSessionNew(actions []string) int {
+	count := 0
+	for _, action := range actions {
+		if action == "agent.session.new" {
+			count++
+		}
+	}
+	return count
 }

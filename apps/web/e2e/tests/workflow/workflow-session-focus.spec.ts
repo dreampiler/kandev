@@ -3,12 +3,68 @@ import { SessionPage } from "../../pages/session-page";
 import { KanbanPage } from "../../pages/kanban-page";
 import { waitForHttp } from "../../helpers/causal-waits";
 import { waitForFiniteAnimations } from "../../helpers/animations";
+import { rememberSessionForEntry } from "../../helpers/session-entry";
 import {
   createWorkflowSessionFocusScenario,
   waitForNewWorkflowSession,
 } from "./workflow-session-focus-helpers";
+import {
+  runWorkflowSessionFailureScenario,
+  runWorkflowSessionPreSubmissionFailureScenario,
+  runWorkflowSessionSwitchScenario,
+} from "./workflow-session-focus-renderers";
 
 test.describe("Workflow session focus", () => {
+  test("keeps a fresh workflow destination scoped to its own prompt", async ({
+    testPage,
+    apiClient,
+    seedData,
+    backend,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    await runWorkflowSessionSwitchScenario({
+      page: testPage,
+      apiClient,
+      seedData,
+      gateDirectory: backend.tmpDir,
+      testInfo,
+      mobile: false,
+      surface: "desktop",
+    });
+  });
+
+  test("keeps a failed workflow destination free of the task description while its prompt is withheld", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    await runWorkflowSessionFailureScenario({
+      page: testPage,
+      apiClient,
+      seedData,
+      testInfo,
+      mobile: false,
+      surface: "desktop",
+    });
+  });
+
+  test("keeps a true pre-submission failed workflow destination free of the task description", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    await runWorkflowSessionPreSubmissionFailureScenario({
+      page: testPage,
+      apiClient,
+      seedData,
+      testInfo,
+      mobile: false,
+      surface: "desktop",
+    });
+  });
+
   test("focuses a new committed recipient on the task detail page", async ({
     testPage,
     apiClient,
@@ -16,6 +72,7 @@ test.describe("Workflow session focus", () => {
   }) => {
     test.setTimeout(120_000);
     const scenario = await createWorkflowSessionFocusScenario(apiClient, seedData, "new");
+    await rememberSessionForEntry(testPage, scenario.task.id, scenario.sourceSessionId);
     await testPage.goto(`/t/${scenario.task.id}`);
     const session = new SessionPage(testPage);
     await session.waitForLoad();
@@ -116,6 +173,7 @@ test.describe("Workflow session focus", () => {
   }) => {
     test.setTimeout(120_000);
     const scenario = await createWorkflowSessionFocusScenario(apiClient, seedData, "new");
+    await rememberSessionForEntry(testPage, scenario.task.id, scenario.sourceSessionId);
     await testPage.goto(`/t/${scenario.task.id}`);
     const session = new SessionPage(testPage);
     await session.waitForLoad();

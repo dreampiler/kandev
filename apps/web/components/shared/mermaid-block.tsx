@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, useCallback, type ReactNode } from "react";
+import {
+  useMemo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useCallback,
+  type ReactNode,
+} from "react";
 import { useTheme } from "@/components/theme/app-theme";
 import { IconZoomIn, IconZoomOut, IconCode } from "@tabler/icons-react";
 import {
@@ -11,12 +19,41 @@ import {
   selectMermaidSource,
   type MermaidSourceSelection,
 } from "./mermaid-utils";
-import { useMermaidScale, useMermaidViewportWidth } from "./mermaid-block-hooks";
+import { bindMermaidFrameResize } from "./mermaid-frame-resize";
+import { bindMermaidPinch } from "./mermaid-pinch";
+import {
+  useMermaidFrameAllowance,
+  useMermaidScale,
+  useMermaidViewportWidth,
+} from "./mermaid-block-hooks";
 import { useToast } from "@/components/toast-provider";
 import { showMermaidErrorToast } from "./mermaid-error-toast";
 import { useTranslation } from "react-i18next";
 
 type MermaidAPI = typeof import("mermaid").default;
+
+function mermaidConfig(darkMode: boolean): import("mermaid").MermaidConfig {
+  return {
+    startOnLoad: false,
+    securityLevel: "loose",
+    theme: "base",
+    themeVariables: {
+      darkMode,
+      fontFamily: "system-ui, sans-serif",
+      fontSize: "16px",
+      background: darkMode ? "#1c1c1e" : "#ffffff",
+      primaryColor: darkMode ? "#18343e" : "#ecf9fc",
+      primaryBorderColor: darkMode ? "#4595a9" : "#4793a5",
+      primaryTextColor: darkMode ? "#e1f6fc" : "#163a46",
+      lineColor: darkMode ? "#9baec0" : "#526579",
+      edgeLabelBackground: darkMode ? "#1c1c1e" : "#ffffff",
+      secondaryColor: darkMode ? "#273646" : "#eaf1fa",
+      tertiaryColor: darkMode ? "#222830" : "#f5f8fc",
+      doneTaskBkgColor: darkMode ? "#273646" : "#eaf1fa",
+    },
+    themeCSS: ".node rect.basic { rx: 8px; ry: 8px; }",
+  };
+}
 
 let mermaidPromise: Promise<MermaidAPI> | null = null;
 let mermaidIdCounter = 0;
@@ -92,7 +129,6 @@ function useMermaidRender(
     }
 
     let cancelled = false;
-    const theme = resolvedTheme === "dark" ? "dark" : "default";
     let sanitizedCode = sanitizeMermaidCode(code);
 
     const timer = setTimeout(() => {
@@ -105,7 +141,7 @@ function useMermaidRender(
               })
             : { diagramSource: code };
           if (cancelled) return null;
-          mermaid.initialize({ startOnLoad: false, theme, securityLevel: "loose" });
+          mermaid.initialize(mermaidConfig(resolvedTheme === "dark"));
           sanitizedCode = sanitizeMermaidCode(selection.diagramSource);
           const rendered = await mermaid.render(id, sanitizedCode);
           return { rendered, selection };
@@ -152,6 +188,45 @@ function useMermaidRender(
   };
 }
 
+function diagramStyles(svgSize: { w: number; h: number } | null, scale: number) {
+  // Wrapper clips to scaled dimensions; container keeps intrinsic size so transform works
+  const wrapperStyle: React.CSSProperties = svgSize
+    ? { width: svgSize.w * scale, height: svgSize.h * scale, overflow: "hidden" }
+    : {};
+  const containerStyle: React.CSSProperties = {
+    transformOrigin: "top left",
+    transform: `scale(${scale})`,
+    ...(svgSize ? { width: svgSize.w, height: svgSize.h } : {}),
+  };
+
+  return { wrapperStyle, containerStyle };
+}
+
+function MermaidFrameGrip({ viewport }: { viewport: HTMLElement }) {
+  const { t } = useTranslation();
+  const ref = useRef<HTMLDivElement>(null);
+  const resetRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (ref.current && resetRef.current)
+      return bindMermaidFrameResize(ref.current, viewport, resetRef.current);
+  }, [viewport]);
+  return (
+    <>
+      <div
+        ref={ref}
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label={t("editors:diagramHeight")}
+        tabIndex={0}
+        className="mermaid-frame-grip"
+      />
+      <button ref={resetRef} type="button" className="mermaid-frame-reset" hidden>
+        {t("common:reset")}
+      </button>
+    </>
+  );
+}
+
 export function MermaidBlock({ code, taskId, renderFollowingMarkdown }: MermaidBlockProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -171,11 +246,19 @@ export function MermaidBlock({ code, taskId, renderFollowingMarkdown }: MermaidB
       allowRecovery: renderFollowingMarkdown !== undefined,
     },
   );
+  // A fresh innerHTML object would replace the SVG on every streamed text update.
+  const svgMarkup = useMemo(() => ({ __html: svg ?? "" }), [svg]);
   const viewportWidth = useMermaidViewportWidth(scrollRegionElement);
-  const { scale, zoomIn, zoomOut, zoomReset, resetAutoScale } = useMermaidScale(
+  const { scale, fitScale, zoomBy, zoomIn, zoomOut, zoomReset, resetAutoScale } = useMermaidScale(
     svgSize,
     viewportWidth,
   );
+  const frameAllowance = useMermaidFrameAllowance(svgSize, fitScale, viewportWidth);
+
+  useLayoutEffect(() => {
+    if (scrollRegionElement && svg && !showCode)
+      return bindMermaidPinch(scrollRegionElement, zoomBy);
+  }, [scrollRegionElement, svg, showCode, zoomBy]);
 
   // Read intrinsic SVG dimensions once the rendered markup is in the DOM so
   // the zoom transform scales the correct box. Runs after every successful
@@ -214,32 +297,28 @@ export function MermaidBlock({ code, taskId, renderFollowingMarkdown }: MermaidB
     );
   }
 
-  // Wrapper clips to scaled dimensions; container keeps intrinsic size so transform works
-  const wrapperStyle: React.CSSProperties = svgSize
-    ? { width: svgSize.w * scale, height: svgSize.h * scale, overflow: "hidden" }
-    : {};
-  const containerStyle: React.CSSProperties = {
-    transformOrigin: "top left",
-    transform: `scale(${scale})`,
-    ...(svgSize ? { width: svgSize.w, height: svgSize.h } : {}),
-  };
+  const { wrapperStyle, containerStyle } = diagramStyles(svgSize, scale);
 
   return (
     <>
       <div className="mermaid-block group/mermaid relative my-3 block w-full max-w-full min-w-0 rounded-md border border-border/50 bg-muted/20">
         <div
           ref={setScrollRegionElement}
-          className="mermaid-scroll-region w-full overflow-x-auto overflow-y-hidden p-3"
-          style={{ display: showCode ? "none" : undefined }}
+          className="mermaid-scroll-region w-full overflow-auto p-3"
+          style={{
+            display: showCode ? "none" : undefined,
+            height: svgSize
+              ? `var(--mermaid-frame-height, calc(${svgSize.h * fitScale + frameAllowance}px + 1.5rem))`
+              : undefined,
+          }}
         >
-          <div style={wrapperStyle}>
-            <div
-              ref={containerRef}
-              style={containerStyle}
-              dangerouslySetInnerHTML={{ __html: svg ?? "" }}
-            />
+          <div className="mx-auto" style={wrapperStyle}>
+            <div ref={containerRef} style={containerStyle} dangerouslySetInnerHTML={svgMarkup} />
           </div>
         </div>
+        {svg && !showCode && scrollRegionElement && (
+          <MermaidFrameGrip viewport={scrollRegionElement} />
+        )}
         {showCode && (
           <pre className="m-0 p-3 text-xs leading-relaxed whitespace-pre-wrap font-mono text-muted-foreground bg-transparent">
             <code>{diagramSource}</code>
@@ -293,7 +372,7 @@ function MermaidToolbar({
           <button
             type="button"
             onClick={onReset}
-            className="text-[10px] text-muted-foreground hover:text-foreground tabular-nums min-w-[3ch] text-center cursor-pointer"
+            className="text-[10px] text-muted-foreground hover:text-foreground tabular-nums w-[4.5ch] text-center cursor-pointer"
           >
             {Math.round(scale * 100)}%
           </button>

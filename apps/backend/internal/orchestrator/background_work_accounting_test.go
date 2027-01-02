@@ -199,8 +199,8 @@ func TestBackgroundCompletion_EnabledClaudeSettledSessionPublishesBackground(t *
 		t.Fatalf("published events = %d, want 1", len(recorded.events))
 	}
 	data, _ := recorded.events[0].event.Data.(map[string]interface{})
-	if got := data["foreground_activity"]; got != string(v1.ForegroundActivityBackground) {
-		t.Fatalf("enabled Claude settled activity = %#v, want background", got)
+	if got := data["foreground_activity"]; got != nil {
+		t.Fatalf("withdrawn Claude settled activity = %#v, want omitted", got)
 	}
 	if got := data["active_subagent_count"]; got != 1 {
 		t.Fatalf("enabled Claude settled active subagent count = %#v, want 1", got)
@@ -1180,6 +1180,8 @@ func TestExecutionTerminalEvents_ReconcileMissingBackgroundCompletion(t *testing
 				TaskID: taskID, SessionID: sessionID, AgentExecutionID: executionID,
 				ErrorMessage: "terminal failure",
 			})
+			// Failure recovery can still publish to the recorder after the handler returns.
+			svc.dynamicSuccessorWorkers.Wait()
 
 			if svc.hasBackgroundTask(sessionID, "tool-terminal") {
 				t.Fatal("terminal execution event left missing-completion registration behind")
@@ -1351,7 +1353,7 @@ func TestDeleteSession_StopsLiveExecutionAndDropsLateFrames(t *testing.T) {
 	manager.mu.Unlock()
 	if len(stopCalls) != 1 || stopCalls[0] != (stopAgentCall{
 		ExecutionID: executionID,
-		Reason:      "session deleted",
+		Reason:      lifecycle.StopReasonSessionRemoved,
 		Force:       true,
 	}) {
 		t.Fatalf("session deletion stop calls = %#v", stopCalls)

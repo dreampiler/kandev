@@ -18,12 +18,20 @@ import (
 	agentctlutil "github.com/kandev/kandev/internal/agentctl/server/utility"
 	"github.com/kandev/kandev/internal/common/acpprovider"
 	"github.com/kandev/kandev/internal/common/launchwrapper"
+	"github.com/kandev/kandev/internal/executors/policy"
 )
+
+var errCapabilityRefreshSuperseded = errors.New("host capability refresh superseded")
 
 // ExecuteProfilePrompt resolves a complete profile snapshot at call start
 // and executes it through the host utility instance. A missing or ineligible
 // profile fails before dispatch; no agent/model fallback is used.
 func (m *Manager) ExecuteProfilePrompt(ctx context.Context, profileID, prompt string) (*PromptResult, error) {
+	ctx, admit, err := m.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer admit()
 	if m.profileResolver == nil {
 		return nil, errors.New("utility profile resolver is not configured")
 	}
@@ -96,7 +104,7 @@ func (m *Manager) ExecuteProfilePrompt(ctx context.Context, profileID, prompt st
 		InferenceConfig: &agentctlutil.InferenceConfigDTO{
 			Protocol: cfg.Protocol,
 			Command:  command.Args(), ModelFlag: cfg.ModelFlag.Args(), WorkDir: inst.workDir,
-			Env: env, StripEnv: agents.StripEnvFor(ia), CLIFlags: cliFlags, LaunchWrapper: launchwrapper.Profile(prefix),
+			Env: env, StripEnv: agents.StripEnvFor(ia), CLIFlags: agents.ChatCLIFlagsFor(ia, cliFlags), LaunchWrapper: launchwrapper.Profile(prefix),
 			ProviderGatewayAuth: gatewayAuth, AuthPolicy: hostUtilityAuthPolicy(ia, command), OperatorDefined: cfg.OperatorDefined,
 		},
 	}
@@ -157,6 +165,11 @@ func (m *Manager) ResolveModelConfig(
 	agentType string,
 	req ModelConfigResolutionRequest,
 ) (ModelConfigResolution, error) {
+	if m != nil {
+		if err := m.executionPolicy.Check("local"); err != nil {
+			return ModelConfigResolution{}, err
+		}
+	}
 	if req.ProfileContext != nil {
 		return m.resolveProfileModelConfig(ctx, agentType, req)
 	}
@@ -206,6 +219,11 @@ func (m *Manager) resolveModelConfigFlight(
 	// the bounded timeout remains the lifetime limit for the shared work.
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), modelConfigResolveTimeout)
 	defer cancel()
+	probeCtx, finish, err := m.executionPolicy.AdmitLocalJob(probeCtx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	inst, ia, err := m.getInstance(probeCtx, agentType)
 	if err != nil {
 		return nil, err
@@ -254,14 +272,11 @@ func (m *Manager) resolveModelConfigFlight(
 // crashed), it is lazily recreated.
 func (m *Manager) Refresh(ctx context.Context, agentType string) (AgentCapabilities, error) {
 	m.invalidateModelConfigCache(agentType)
-	// Publish "probing" so callers polling the cache see in-flight state.
-	m.cache.set(AgentCapabilities{
-		AgentType:     agentType,
-		Status:        StatusProbing,
-		LastCheckedAt: time.Now(),
-	})
+	generation := m.beginCapabilityGeneration(agentType, true)
+	started := time.Now()
 	inst, ia, err := m.getInstance(ctx, agentType)
 	if err != nil {
+		epoch := m.currentRuntimeEpoch()
 		status := StatusFailed
 		if errors.Is(err, errAgentNotInstalled) {
 			status = StatusNotInstalled
@@ -274,12 +289,16 @@ func (m *Manager) Refresh(ctx context.Context, agentType string) (AgentCapabilit
 		}
 		if ia, ok := m.registry.GetInferenceAgent(agentType); ok {
 			m.stampConfiguredRuntime(ctx, &caps, ia)
+			caps.HostSetup = m.hostSetupReadiness(ctx, ia, caps, nil, started)
 		}
-		m.cache.set(caps)
+		m.publishCapabilitiesForEpoch(epoch, nil, caps, generation)
 		return AgentCapabilities{}, err
 	}
+	epoch := m.currentRuntimeEpoch()
 	caps := m.probe(ctx, inst, ia, true)
-	m.cache.set(caps)
+	if !m.publishCapabilitiesForEpoch(epoch, inst, caps, generation) {
+		return AgentCapabilities{}, errCapabilityRefreshSuperseded
+	}
 	return caps, nil
 }
 
@@ -292,12 +311,14 @@ func (m *Manager) RefreshWithCommand(
 	agentType string,
 	command agents.Command,
 ) (AgentCapabilities, error) {
+	epoch := m.currentRuntimeEpoch()
+	generation := m.currentCapabilityGeneration(agentType)
 	caps, err := m.ProbeWithCommand(ctx, agentType, command)
 	if err != nil {
 		return AgentCapabilities{}, err
 	}
 	if caps.Status == StatusOK {
-		m.PublishCapabilities(agentType, caps)
+		m.publishCapabilitiesIfCurrent(agentType, epoch, generation, caps)
 	}
 	return caps, nil
 }
@@ -315,7 +336,7 @@ func (m *Manager) probeWithLocalRuntime(
 	if err != nil {
 		return AgentCapabilities{}, err
 	}
-	return m.probeWithOverrides(ctx, inst, ia, true, selection.Command, "", selection.Env, nil), nil
+	return m.probeWithOverrides(ctx, inst, ia, true, selection.Command, "", selection.Env, nil, false), nil
 }
 
 // ProbeWithCommand runs a trusted command override without changing the live
@@ -381,6 +402,7 @@ func (m *Manager) ProbeIsolatedWithCommand(
 			"OPENCODE_CONFIG_DIR", "OPENCODE_DATA_DIR", "OPENCODE_CACHE_DIR",
 			"OPENCODE_STATE_DIR", "OPENCODE_CONFIG_CONTENT",
 		},
+		false,
 	)
 	return caps, nil
 }
@@ -401,6 +423,9 @@ func hostNPMConfig(ctx context.Context, key string) (string, error) {
 // AcquireRuntimeMaintenance waits for any in-flight utility process for this
 // agent and prevents another one until release.
 func (m *Manager) AcquireRuntimeMaintenance(ctx context.Context, agentType string) (func(), error) {
+	if err := m.executionPolicy.Check("local"); err != nil {
+		return nil, err
+	}
 	inst, _, err := m.getInstance(ctx, agentType)
 	if err != nil {
 		return nil, err
@@ -416,13 +441,19 @@ func (m *Manager) PublishCapabilities(agentType string, caps AgentCapabilities) 
 	}
 	m.invalidateModelConfigCache(agentType)
 	m.invalidateProfileCapabilities(agentType)
+	m.mu.Lock()
+	m.nextCapabilityGenerationLocked(agentType)
 	m.cache.set(caps)
+	m.mu.Unlock()
 }
 
 // InvalidateCapabilities removes a stale runtime catalogue after activation
 // when discovery of the newly selected runtime fails.
 func (m *Manager) InvalidateCapabilities(agentType string) {
+	m.mu.Lock()
+	m.nextCapabilityGenerationLocked(agentType)
 	m.cache.delete(agentType)
+	m.mu.Unlock()
 	m.invalidateModelConfigCache(agentType)
 }
 
@@ -446,6 +477,11 @@ func (m *Manager) ExecutePromptWithMCP(
 	agentType, model, mode, prompt string,
 	mcpServers []agentctlutil.MCPServerDTO,
 ) (*PromptResult, error) {
+	ctx, admit, err := m.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer admit()
 	if prompt == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
@@ -542,4 +578,8 @@ func configOptionsFromProbe(options []agentctlutil.ProbeConfigOption) []ConfigOp
 		})
 	}
 	return out
+}
+
+func (m *Manager) SetExecutionPolicy(p *policy.Policy) {
+	m.executionPolicy = p
 }

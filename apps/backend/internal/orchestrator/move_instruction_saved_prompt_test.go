@@ -55,7 +55,7 @@ func TestMoveInstructionSavedPromptFreshLaunch(t *testing.T) {
 			}
 			stepGetter := newMockStepGetter()
 			if tc.hasStep {
-				stepGetter.steps[stepID] = &wfmodels.WorkflowStep{ID: stepID, Prompt: durablePrompt}
+				stepGetter.steps[stepID] = &wfmodels.WorkflowStep{ID: stepID, WorkflowID: "wf1", Prompt: durablePrompt}
 			}
 			var dispatched string
 			agentMgr := &mockAgentManager{
@@ -121,7 +121,7 @@ func testMoveInstructionSavedPromptQueuedHandoff(t *testing.T, persistedPassthro
 	require.NoError(t, repo.UpdateTaskSession(ctx, session))
 
 	agentMgr := &mockAgentManager{isAgentRunning: true, promptDone: make(chan struct{})}
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), agentMgr)
+	svc := createTestServiceWithAgent(repo, newQueueTestStepGetter("step1"), newMockTaskRepo(), agentMgr)
 	svc.messageQueue = newSQLiteQueueForTaskRepo(t, repo)
 	svc.executor = withTestCapabilities(executor.NewExecutor(agentMgr, repo, testLogger(), executor.ExecutorConfig{}))
 	svc.promptExpander = prompts

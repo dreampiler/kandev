@@ -54,10 +54,11 @@ func TestSessionPromptMaterializesClaimedAttachments(t *testing.T) {
 	}
 	execution := &AgentExecution{
 		ID: "execution-attachments", TaskID: "task-attachments", SessionID: "session-attachments",
-		ACPSessionID: "test-session-123", Status: v1.AgentStatusReady,
+		Status:       v1.AgentStatusReady,
 		agentctl:     client,
 		promptDoneCh: make(chan PromptCompletionSignal, 1),
 	}
+	execution.setACPSessionID("test-session-123")
 	attachments := []v1.MessageAttachment{
 		{AttachmentID: "attachment-image", Type: "image", Name: "screenshot.png", DeliveryMode: "prompt"},
 		{AttachmentID: "attachment-resource", Type: "resource", Name: "logs.zip", DeliveryMode: "path"},
@@ -65,7 +66,7 @@ func TestSessionPromptMaterializesClaimedAttachments(t *testing.T) {
 
 	if _, err := sm.sendPrompt(
 		context.Background(), execution, "deliver creation files", false, attachments, true,
-		sendPromptCallbacks{}, false,
+		sendPromptCallbacks{},
 	); err != nil {
 		t.Fatalf("send prompt with attachments: %v", err)
 	}
@@ -96,7 +97,7 @@ func TestSessionPromptMaterializesClaimedAttachments(t *testing.T) {
 	if _, err := sm.sendPrompt(
 		context.Background(), execution, "must not dispatch", false,
 		[]v1.MessageAttachment{{AttachmentID: "missing-attachment", Type: "resource", Name: "missing.bin"}},
-		true, sendPromptCallbacks{}, false,
+		true, sendPromptCallbacks{},
 	); err == nil {
 		t.Fatal("missing attachment bytes did not fail the prompt")
 	}

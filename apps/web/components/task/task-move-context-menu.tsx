@@ -1,13 +1,8 @@
 "use client";
 
 import { useRef, useState, type ReactNode } from "react";
-import { IconAdjustments, IconArrowRight, IconLogicBuffer } from "@tabler/icons-react";
-import {
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuSub,
-  ContextMenuSubTrigger,
-} from "@kandev/ui/context-menu";
+import { IconAdjustments, IconArrowRight } from "@tabler/icons-react";
+import { ContextMenuItem, ContextMenuSub, ContextMenuSubTrigger } from "./task-action-sheet-items";
 import { TaskContextMenuSubContent as ContextMenuSubContent } from "./task-context-menu-sub-content";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
@@ -23,7 +18,11 @@ import { useTouchDrawer } from "@/hooks/use-compact-task-chrome";
 import type { WorkflowMoveEntryOptions, WorkflowMoveResponse } from "@/lib/api/domains/kanban-api";
 import type { WorkflowStepProgress } from "@/hooks/domains/kanban/use-workflow-step-progress";
 import { StepProgressDetails } from "./workflow-step-progress-details";
+import { getTaskMoveErrorMessage } from "./task-move-error-message";
 import { keepMoveOpenForPromptSuggestions } from "./workflow-move-surface";
+
+/** Move destination lists prefer 20rem and stay inside the viewport. */
+export const TASK_MOVE_MENU_WIDTH = "w-[min(20rem,calc(100vw-1rem))]";
 
 export type TaskMoveStep = {
   id: string;
@@ -73,6 +72,7 @@ export function useTaskMoveOptions({
     targetStepId: string,
     entryOptions: WorkflowMoveEntryOptions | undefined,
     targetWorkflowId = workflowId,
+    stepAgentProfileId?: string,
   ) => {
     if (!targetWorkflowId) return false;
     const result = await move(taskId, {
@@ -80,27 +80,32 @@ export function useTaskMoveOptions({
       workflow_step_id: targetStepId,
       position: 0,
       entry_options: entryOptions,
+      ...(stepAgentProfileId !== undefined ? { step_agent_profile_id: stepAgentProfileId } : {}),
     });
     if (result.disposition === "failed") {
       const error = result.error;
       toast({
         title: t("task:failedToMoveTask"),
-        description: error instanceof Error ? error.message : t("task:failedToMoveTask"),
+        description: getTaskMoveErrorMessage(error, t("task:taskMoveErrorGeneric"), t),
         variant: "error",
       });
-      return false;
+      throw error;
     }
     onMoveCommitted?.(result.response);
     closeMenu?.();
     return true;
   };
 
-  const submitMoveOptions = async (entryOptions: WorkflowMoveEntryOptions | undefined) => {
+  const submitMoveOptions = async (
+    entryOptions: WorkflowMoveEntryOptions | undefined,
+    stepAgentProfileId?: string,
+  ) => {
     if (!moveOptionsStep) return false;
     const ok = await runMove(
       moveOptionsStep.id,
       entryOptions,
       moveOptionsStep.workflow_id ?? workflowId,
+      stepAgentProfileId,
     );
     if (ok) setMoveOptionsStep(null);
     return ok;
@@ -111,7 +116,8 @@ export function useTaskMoveOptions({
   const submitMoveOptionsForStep = (
     targetStepId: string,
     entryOptions: WorkflowMoveEntryOptions | undefined,
-  ) => runMove(targetStepId, entryOptions);
+    stepAgentProfileId?: string,
+  ) => runMove(targetStepId, entryOptions, workflowId, stepAgentProfileId);
 
   return {
     moveOptionsStep,
@@ -121,7 +127,8 @@ export function useTaskMoveOptions({
     submitMoveOptions,
     submitMoveOptionsForStep,
     moveImmediately: (step: TaskMoveStep) =>
-      runMove(step.id, undefined, step.workflow_id ?? workflowId),
+      // runMove already showed the reason; there is no form to keep open.
+      runMove(step.id, undefined, step.workflow_id ?? workflowId).catch(() => false),
     closeMoveOptions: () => {
       setMoveOptionsStep(null);
     },
@@ -129,12 +136,14 @@ export function useTaskMoveOptions({
 }
 
 export function TaskMoveOptionsSurface({
+  focusReturnRef,
   step,
   isMoving,
   onClose,
   onSubmit,
   autoFocusInstructions,
 }: {
+  focusReturnRef?: React.RefObject<HTMLElement | null>;
   autoFocusInstructions?: boolean;
   step: TaskMoveStep | null;
   isMoving: boolean;
@@ -144,6 +153,11 @@ export function TaskMoveOptionsSurface({
   const usesTouchDrawer = useTouchDrawer();
   if (!step) return null;
   const optionsProps = {
+    focusReturnRef,
+    previewTarget:
+      step.task_id && step.workflow_id
+        ? { taskId: step.task_id, workflowId: step.workflow_id, workflowStepId: step.id }
+        : undefined,
     open: true,
     onOpenChange: (open: boolean) => {
       if (!open) onClose();
@@ -156,27 +170,6 @@ export function TaskMoveOptionsSurface({
   const Options = usesTouchDrawer ? WorkflowMoveOptions : WorkflowMoveDialog;
   return <Options {...optionsProps} />;
 }
-
-type TaskMoveContextMenuItemsProps = {
-  currentWorkflowId?: string | null;
-  currentStepId?: string | null;
-  workflows: TaskMoveWorkflow[];
-  stepsByWorkflowId: Record<string, TaskMoveStep[]>;
-  disabled?: boolean;
-  showSeparator?: boolean;
-  onMoveToStep?: (stepId: string) => void;
-  onMoveToStepWithOptions?: (stepId: string) => void;
-  onSubmitWithOptions?: (
-    stepId: string,
-    entryOptions: WorkflowMoveEntryOptions | undefined,
-  ) => Promise<boolean>;
-  isMoving?: boolean;
-  isBulkSelection?: boolean;
-  progressByStepId?: Readonly<Record<string, WorkflowStepProgress>>;
-  agentLabelsByProfileId?: Readonly<Record<string, string>>;
-  onChangeWorkflow?: () => void;
-  onSendToWorkflow?: (workflowId: string, stepId: string) => void;
-};
 
 export function stepHasAutoStart(step: TaskMoveStep) {
   return step.events?.on_enter?.some((action) => action.type === "auto_start_agent") ?? false;
@@ -208,7 +201,7 @@ function StepMenuLabel({
   return (
     <>
       <span className={cn("block h-2 w-2 rounded-full shrink-0", step.color ?? "")} />
-      <span className="flex-1 truncate">{step.title}</span>
+      <span className="min-w-0 flex-1 whitespace-normal break-words">{step.title}</span>
       {(isCurrent || hasAutoStart) && (
         <span className="ml-auto flex items-center gap-1 text-[10px] text-muted-foreground">
           {isCurrent && (
@@ -223,7 +216,7 @@ function StepMenuLabel({
   );
 }
 
-function StepMenuItem({
+export function StepMenuItem({
   step,
   currentStepId,
   onSelect,
@@ -241,6 +234,7 @@ function StepMenuItem({
   onSubmitWithOptions?: (
     stepId: string,
     entryOptions: WorkflowMoveEntryOptions | undefined,
+    stepAgentProfileId?: string,
   ) => Promise<boolean>;
   isMoving?: boolean;
   progress?: WorkflowStepProgress;
@@ -288,6 +282,44 @@ function StepMenuItem({
   );
 }
 
+function StepSubmenuMoveForm({
+  step,
+  isMoving,
+  onSubmitWithOptions,
+}: {
+  step: TaskMoveStep;
+  isMoving?: boolean;
+  onSubmitWithOptions: (
+    stepId: string,
+    entryOptions: WorkflowMoveEntryOptions | undefined,
+    stepAgentProfileId?: string,
+  ) => Promise<boolean>;
+}) {
+  const previewTarget =
+    step.task_id && step.workflow_id
+      ? { taskId: step.task_id, workflowId: step.workflow_id, workflowStepId: step.id }
+      : undefined;
+  return (
+    // Interactive fields live inside a Radix menu popup. Stop key events at
+    // this wrapper (bubble phase, after the field handled them) so the
+    // menu's typeahead never yanks focus off the instructions field or the
+    // agent-profile combobox search while the user is typing.
+    <div className="p-2" onKeyDown={(event) => event.stopPropagation()}>
+      <WorkflowMoveOptionsForm
+        previewTarget={previewTarget}
+        isMoving={isMoving ?? false}
+        isTouchSurface={false}
+        instructionsRows={3}
+        onSubmit={(entryOptions, stepAgentProfileId) =>
+          stepAgentProfileId !== undefined
+            ? onSubmitWithOptions(step.id, entryOptions, stepAgentProfileId)
+            : onSubmitWithOptions(step.id, entryOptions)
+        }
+      />
+    </div>
+  );
+}
+
 function StepMenuSubItem({
   step,
   isCurrent,
@@ -305,6 +337,7 @@ function StepMenuSubItem({
   onSubmitWithOptions?: (
     stepId: string,
     entryOptions: WorkflowMoveEntryOptions | undefined,
+    stepAgentProfileId?: string,
   ) => Promise<boolean>;
   isMoving?: boolean;
   content: ReactNode;
@@ -318,6 +351,8 @@ function StepMenuSubItem({
         className="[@media(pointer:coarse)]:min-h-11"
         data-testid={`${testIdPrefix}-${step.id}`}
         disabled={isCurrent}
+        phonePrimaryAction={() => onSelect(step.id)}
+        phoneOptionsLabel={t("task:moveWithOptions")}
         onPointerDown={(event) => {
           pointerTypeRef.current = event.pointerType;
         }}
@@ -347,22 +382,15 @@ function StepMenuSubItem({
         {content}
       </ContextMenuSubTrigger>
       <ContextMenuSubContent
-        className={onSubmitWithOptions ? "w-72" : "w-48"}
+        className={onSubmitWithOptions ? "w-72" : TASK_MOVE_MENU_WIDTH}
         onEscapeKeyDown={keepMoveOpenForPromptSuggestions}
       >
         {onSubmitWithOptions ? (
-          // Interactive fields live inside a Radix menu popup. Stop key events at
-          // this wrapper (bubble phase, after the field handled them) so the
-          // menu's typeahead never yanks focus off the instructions field or the
-          // agent-profile combobox search while the user is typing.
-          <div className="p-2" onKeyDown={(event) => event.stopPropagation()}>
-            <WorkflowMoveOptionsForm
-              isMoving={isMoving ?? false}
-              isTouchSurface={false}
-              instructionsRows={3}
-              onSubmit={(entryOptions) => onSubmitWithOptions(step.id, entryOptions)}
-            />
-          </div>
+          <StepSubmenuMoveForm
+            step={step}
+            isMoving={isMoving}
+            onSubmitWithOptions={onSubmitWithOptions}
+          />
         ) : (
           <ContextMenuItem
             className="[@media(pointer:coarse)]:min-h-11"
@@ -411,7 +439,7 @@ function StepMenuContent({
   );
 }
 
-function MoveToCurrentWorkflowSubmenu({
+export function MoveToCurrentWorkflowSubmenu({
   steps,
   currentStepId,
   disabled,
@@ -421,6 +449,7 @@ function MoveToCurrentWorkflowSubmenu({
   isMoving,
   progressByStepId,
   agentLabelsByProfileId,
+  nested = false,
 }: {
   steps: TaskMoveStep[];
   currentStepId?: string | null;
@@ -430,10 +459,13 @@ function MoveToCurrentWorkflowSubmenu({
   onSubmitWithOptions?: (
     stepId: string,
     entryOptions: WorkflowMoveEntryOptions | undefined,
+    stepAgentProfileId?: string,
   ) => Promise<boolean>;
   isMoving?: boolean;
   progressByStepId?: Readonly<Record<string, WorkflowStepProgress>>;
   agentLabelsByProfileId?: Readonly<Record<string, string>>;
+  /** Rendered as the `Workflow step` child of the single-task `Move to` group. */
+  nested?: boolean;
 }) {
   const { t } = useTranslation();
   if (!onMoveToStep || steps.length <= 1) return null;
@@ -441,13 +473,13 @@ function MoveToCurrentWorkflowSubmenu({
     <ContextMenuSub>
       <ContextMenuSubTrigger
         className="[@media(pointer:coarse)]:min-h-11"
-        data-testid="task-context-move-to"
+        data-testid={nested ? "task-context-move-step" : "task-context-move-to"}
         disabled={disabled}
       >
         <IconArrowRight className="mr-2 h-4 w-4" />
-        {t("task:moveTo")}
+        {nested ? t("task:moveToWorkflowStep") : t("task:moveTo")}
       </ContextMenuSubTrigger>
-      <ContextMenuSubContent className="w-48">
+      <ContextMenuSubContent className={TASK_MOVE_MENU_WIDTH}>
         {steps.map((step) => (
           <StepMenuItem
             key={step.id}
@@ -463,161 +495,5 @@ function MoveToCurrentWorkflowSubmenu({
         ))}
       </ContextMenuSubContent>
     </ContextMenuSub>
-  );
-}
-
-function WorkflowTargetItem({
-  workflow,
-  steps,
-  disabled,
-  onSendToWorkflow,
-}: {
-  workflow: TaskMoveWorkflow;
-  steps: TaskMoveStep[];
-  disabled?: boolean;
-  onSendToWorkflow?: (workflowId: string, stepId: string) => void;
-}) {
-  const { t } = useTranslation();
-  if (steps.length === 0 || !onSendToWorkflow) {
-    return (
-      <ContextMenuItem
-        data-testid={`task-context-workflow-${workflow.id}`}
-        disabled
-        aria-disabled="true"
-      >
-        <span className="flex-1 truncate">{workflow.name}</span>
-        <span data-testid="task-context-disabled-reason" className="ml-2 text-[10px]">
-          {t("task:noSteps")}
-        </span>
-      </ContextMenuItem>
-    );
-  }
-
-  return (
-    <ContextMenuSub>
-      <ContextMenuSubTrigger
-        className="[@media(pointer:coarse)]:min-h-11"
-        data-testid={`task-context-workflow-${workflow.id}`}
-        disabled={disabled}
-      >
-        <span className="truncate">{workflow.name}</span>
-      </ContextMenuSubTrigger>
-      <ContextMenuSubContent className="w-48">
-        {steps.map((step) => (
-          <StepMenuItem
-            key={step.id}
-            step={step}
-            onSelect={(stepId) => onSendToWorkflow(workflow.id, stepId)}
-          />
-        ))}
-      </ContextMenuSubContent>
-    </ContextMenuSub>
-  );
-}
-
-function SendToWorkflowSubmenu({
-  workflows,
-  stepsByWorkflowId,
-  disabled,
-  onSendToWorkflow,
-}: {
-  workflows: TaskMoveWorkflow[];
-  stepsByWorkflowId: Record<string, TaskMoveStep[]>;
-  disabled?: boolean;
-  onSendToWorkflow?: (workflowId: string, stepId: string) => void;
-}) {
-  const { t } = useTranslation();
-  if (!onSendToWorkflow || workflows.length === 0) return null;
-  return (
-    <ContextMenuSub>
-      <ContextMenuSubTrigger
-        className="[@media(pointer:coarse)]:min-h-11"
-        data-testid="task-context-change-workflow-selection"
-        disabled={disabled}
-      >
-        <IconLogicBuffer className="mr-2 h-4 w-4" />
-        {t("task:changeWorkflowForSelectedTasks")}
-      </ContextMenuSubTrigger>
-      <ContextMenuSubContent className="w-56">
-        {workflows.map((workflow) => (
-          <WorkflowTargetItem
-            key={workflow.id}
-            workflow={workflow}
-            steps={stepsByWorkflowId[workflow.id] ?? []}
-            disabled={disabled}
-            onSendToWorkflow={onSendToWorkflow}
-          />
-        ))}
-      </ContextMenuSubContent>
-    </ContextMenuSub>
-  );
-}
-
-export function TaskMoveContextMenuItems({
-  currentWorkflowId,
-  currentStepId,
-  workflows,
-  stepsByWorkflowId,
-  disabled,
-  showSeparator = true,
-  onMoveToStep,
-  onMoveToStepWithOptions,
-  onSubmitWithOptions,
-  isMoving,
-  isBulkSelection = false,
-  progressByStepId,
-  agentLabelsByProfileId,
-  onChangeWorkflow,
-  onSendToWorkflow,
-}: TaskMoveContextMenuItemsProps) {
-  const { t } = useTranslation();
-  const { currentSteps, targets, canMove, canSend } = taskMoveOptions(
-    currentWorkflowId,
-    workflows,
-    stepsByWorkflowId,
-  );
-  const hasSameWorkflowMove = Boolean(
-    (onMoveToStep || onMoveToStepWithOptions || onSubmitWithOptions) && canMove,
-  );
-  const hasCrossWorkflowMove = Boolean(
-    canSend && (isBulkSelection ? onSendToWorkflow : onChangeWorkflow),
-  );
-
-  if (!hasSameWorkflowMove && !hasCrossWorkflowMove) return null;
-
-  return (
-    <>
-      {showSeparator && <ContextMenuSeparator />}
-      <MoveToCurrentWorkflowSubmenu
-        steps={currentSteps}
-        currentStepId={currentStepId}
-        disabled={disabled}
-        onMoveToStep={onMoveToStep}
-        onMoveToStepWithOptions={onMoveToStepWithOptions}
-        onSubmitWithOptions={onSubmitWithOptions}
-        isMoving={isMoving}
-        progressByStepId={progressByStepId}
-        agentLabelsByProfileId={agentLabelsByProfileId}
-      />
-      {hasCrossWorkflowMove &&
-        (isBulkSelection ? (
-          <SendToWorkflowSubmenu
-            workflows={targets}
-            stepsByWorkflowId={stepsByWorkflowId}
-            disabled={disabled}
-            onSendToWorkflow={onSendToWorkflow}
-          />
-        ) : (
-          <ContextMenuItem
-            data-testid="task-context-change-workflow"
-            className="[@media(pointer:coarse)]:min-h-11"
-            disabled={disabled}
-            onSelect={onChangeWorkflow}
-          >
-            <IconLogicBuffer className="mr-2 h-4 w-4" />
-            {t("task:changeWorkflow")}
-          </ContextMenuItem>
-        ))}
-    </>
   );
 }

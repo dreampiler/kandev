@@ -128,7 +128,7 @@ vi.mock("@/components/task-create-dialog-create-mode-selectors", () => ({
 }));
 
 vi.mock("@/components/task-create-dialog-repo-chips", () => ({
-  RepoChipsRow: () => null,
+  RepoChipsRow: () => <div data-testid="repo-chips-row" />,
 }));
 
 vi.mock("./task-edit-dialog-dependencies", () => ({
@@ -330,6 +330,19 @@ vi.mock("@/components/task-create-dialog-state", () => ({
       noCompatibleAgent: false,
       compatibleAgentProfiles: [],
       authLoaded: true,
+      executorSourcePolicy: {
+        capabilities: {
+          canAddFolders: true,
+          canChooseCheckoutBranch: false,
+          requiresCloneableLocalRepository: false,
+          executorCapabilitiesKnown: true,
+        },
+        mode: "repository",
+        folderAvailable: true,
+        folderDisabledReason: undefined,
+        incompatible: false,
+        incompatibleReason: undefined,
+      },
     },
   }),
   computeIsTaskStarted: () => false,
@@ -529,6 +542,18 @@ describe("TaskCreateDialog focus return (AC-TASKS-TASK-ACTIONS-MENU-001.12)", ()
     dialogCloseAutoFocusHandler?.(event);
 
     expect(event.preventDefault).not.toHaveBeenCalled();
+  });
+});
+
+describe("TaskCreateDialog desktop create layout", () => {
+  it("places the repository row above the prompt", () => {
+    renderDialog("create");
+
+    const repositoryRow = screen.getByTestId("repo-chips-row");
+    const prompt = screen.getByTestId("task-description-input");
+    expect(
+      repositoryRow.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 });
 

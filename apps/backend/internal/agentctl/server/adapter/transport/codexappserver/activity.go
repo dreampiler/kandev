@@ -414,6 +414,7 @@ func (a *Adapter) emitBackgroundStart(threadID string, terminal protocol.Backgro
 		RunID:        terminal.ProcessID,
 		Kind:         streams.WorkloadKindShell,
 		Title:        terminal.Command,
+		Command:      terminal.Command,
 		State:        streams.RunStateRunning,
 		SourceCallID: terminal.ItemID,
 		Capabilities: codexBackgroundTerminalCapabilities(),
@@ -500,4 +501,22 @@ func stringSliceField(values map[string]any, key string) []string {
 		}
 	}
 	return items
+}
+
+func applyNativeMCP(event *streams.AgentEvent, item map[string]any) {
+	server, tool := stringField(item, "server"), stringField(item, "tool")
+	args, ok := item["arguments"].(map[string]any)
+	if server == "" || tool == "" || !ok || strings.ContainsAny(server+tool, "/") {
+		return
+	}
+	event.ToolName = server + "/" + tool
+	event.NormalizedPayload = streams.NewMCPTool(event.ToolName, args)
+	event.NormalizedPayload.SetToolName(event.ToolName)
+	event.NormalizedPayload.Generic().Output = item["result"]
+	if item["error"] != nil || item["status"] == "failed" {
+		event.ToolStatus = "failed"
+		if item["error"] != nil {
+			event.NormalizedPayload.Generic().Output = item["error"]
+		}
+	}
 }

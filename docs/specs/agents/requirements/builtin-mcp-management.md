@@ -24,6 +24,11 @@ selection and delivery. Platform retains ownership of session observations.
 The completed built-in management plan records the original implementation.
 The switch controls follow-up preserves package boundaries and defaults.
 
+## Task application lifecycle
+
+[Task MCP application](task-mcp-application.md) defines safe provider replacement after human task saves.
+It owns the exception to next-start-only timing for supported retained sessions. Workspace policy and automation saves retain next-start timing.
+
 ## Automation extension
 
 [Automation MCP selection](../../office/requirements/automation-mcp-selection.md) owns the extension to the Automation surface.
@@ -109,11 +114,14 @@ Other restricted surfaces retain this document's existing boundaries. The extens
 - **AC-AGENTS-BUILTIN-MCP-003.1:** Saving policy or preferences shall not start,
   stop, reset, reconnect, or alter a running agent. Changes shall apply at the
   next normal agent process start. Idle, a new turn, and backend adoption shall
-  not count as a new process start. The UI shall state this timing.
+  not count as a new process start. The UI shall state this timing. Human task saves can use the safe replacement exception in [task application](task-mcp-application.md).
 - **AC-AGENTS-BUILTIN-MCP-003.2:** Each start shall bind one validated package
   manifest to injection, registration, dispatch authorization, and generated
   guidance. Existing executions shall retain it through title/capability changes,
   context reset, same-process resume, reconnect, and backend adoption.
+  Recreating a helper for an active execution shall preserve that execution's
+  admitted authority. Shared task resources shall not transfer a binding
+  between sessions. A normal new process start shall resolve current policy.
 - **AC-AGENTS-BUILTIN-MCP-003.3:** Session detail shall distinguish desired
   selection, bound packages, and observed tools for each server. A save during
   launch shall not relabel an older launch as current. Failed starts and delayed
@@ -122,7 +130,7 @@ Other restricted surfaces retain this document's existing boundaries. The extens
   preserve the stated default tool capabilities. Invalid or unreadable explicit
   state shall fail a new start closed. Retained legacy executions shall keep
   their existing monolithic catalog and show unavailable historical selection
-  evidence as Unknown. No automatic restart or fabricated snapshot is permitted.
+  evidence as Unknown. No upgrade-triggered restart or fabricated snapshot is permitted. Explicit human task saves follow [task application](task-mcp-application.md).
 - **AC-AGENTS-BUILTIN-MCP-003.5:** A helper or adapter that cannot enforce the
   package contract shall report an explicit unsupported state before a new
   package-mode start. A collision with a user-defined server identity shall
@@ -170,7 +178,7 @@ The user approved this extension on 2026-11-11. Implementation is recorded in
 
 - **AC-AGENTS-BUILTIN-MCP-005.1:** New Task and task Customize shall show binary switches directly in the package list. Toggling shall not open package details. Package names shall open details separately. Each switch shall show the effective desired value, not current execution evidence.
 - **AC-AGENTS-BUILTIN-MCP-005.2:** An inherited choice shall show its source and value. Changing its switch shall create an explicit task override. An override shall show the workspace default and a visible Use inherited value action in its list row. Restoring inheritance shall remove the override even when the effective value stays unchanged. Later workspace changes shall affect inherited choices only.
-- **AC-AGENTS-BUILTIN-MCP-005.3:** Workspace list controls shall distinguish permission from default inclusion without dropdowns or required detail navigation. Blocking shall disable default inclusion. Allowing a blocked package shall leave it off by default. Configuration shall remain explicit-only for regular tasks.
+- **AC-AGENTS-BUILTIN-MCP-005.3:** Workspace settings shall use one selector per optional package with three named states: Off, When a task selects it, and On by default. Choosing a state shall not require detail navigation. Configuration shall offer only Off and When a task selects it. Task and automation surfaces shall keep switches. The user approved this selector on 2027-01-01 in place of the two workspace switches.
 - **AC-AGENTS-BUILTIN-MCP-005.4:** Required packages shall show a reason instead of an editable switch. Blocked or ineligible packages shall not allow enabling. A retained task override shall remain identifiable and removable when workspace policy blocks it.
 - **AC-AGENTS-BUILTIN-MCP-005.5:** Switches and inheritance actions shall preserve save, discard, dirty, conflict, permission, and next-process timing behavior. Loading or failed reads shall not appear as confirmed Off. Existing phone navigation, keyboard access, localized copy, and touch-target requirements apply.
 

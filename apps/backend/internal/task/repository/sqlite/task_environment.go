@@ -78,14 +78,14 @@ func (r *Repository) CreateTaskEnvironment(ctx context.Context, env *models.Task
 			id, task_id, ownership_generation, executor_type, executor_id, executor_profile_id,
 			control_port, status, materialization_session_id,
 			workspace_path, workspace_layout,
-			container_id, container_bootstrap_nonce_secret_id, container_control_auth_token_secret_id, sandbox_id, task_dir_name,
+			container_id, container_bootstrap_nonce_secret_id, container_control_auth_token_secret_id, sprites_token_secret_id, sandbox_id, task_dir_name,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`),
 		env.ID, env.TaskID, env.OwnershipGeneration, env.ExecutorType, env.ExecutorID, env.ExecutorProfileID,
 		env.ControlPort, string(env.Status), env.MaterializationSessionID,
 		env.WorkspacePath, env.WorkspaceLayout,
-		env.ContainerID, env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SandboxID, env.TaskDirName,
+		env.ContainerID, env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SpritesTokenSecretID, env.SandboxID, env.TaskDirName,
 		env.CreatedAt, env.UpdatedAt,
 	); err != nil {
 		return err
@@ -115,15 +115,15 @@ func (r *Repository) GetTaskEnvironment(ctx context.Context, id string) (*models
 		SELECT id, task_id, ownership_generation, executor_type, executor_id, executor_profile_id,
 			control_port, status, materialization_session_id,
 			workspace_path, workspace_layout,
-			container_id, COALESCE(container_bootstrap_nonce_secret_id, ''), COALESCE(container_control_auth_token_secret_id, ''), sandbox_id, COALESCE(task_dir_name, ''),
-			retired_at, created_at, updated_at
+			container_id, COALESCE(container_bootstrap_nonce_secret_id, ''), COALESCE(container_control_auth_token_secret_id, ''), COALESCE(sprites_token_secret_id, ''), sandbox_id, COALESCE(task_dir_name, ''),
+			retired_at, created_at, updated_at, COALESCE(worktree_preparation_root, '')
 		FROM task_environments WHERE id = ?
 	`), id).Scan(
 		&env.ID, &env.TaskID, &env.OwnershipGeneration, &env.ExecutorType, &env.ExecutorID, &env.ExecutorProfileID,
 		&env.ControlPort, &status, &env.MaterializationSessionID,
 		&env.WorkspacePath, &env.WorkspaceLayout,
-		&env.ContainerID, &env.ContainerBootstrapNonceSecretID, &env.ContainerControlAuthTokenSecretID, &env.SandboxID, &env.TaskDirName,
-		&retiredAt, &env.CreatedAt, &env.UpdatedAt,
+		&env.ContainerID, &env.ContainerBootstrapNonceSecretID, &env.ContainerControlAuthTokenSecretID, &env.SpritesTokenSecretID, &env.SandboxID, &env.TaskDirName,
+		&retiredAt, &env.CreatedAt, &env.UpdatedAt, &env.WorktreePreparationRoot,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %s", ErrTaskEnvironmentNotFound, id)
@@ -155,15 +155,15 @@ func (r *Repository) GetTaskEnvironmentByTaskID(ctx context.Context, taskID stri
 		SELECT id, task_id, ownership_generation, executor_type, executor_id, executor_profile_id,
 			control_port, status, materialization_session_id,
 			workspace_path, workspace_layout,
-			container_id, COALESCE(container_bootstrap_nonce_secret_id, ''), COALESCE(container_control_auth_token_secret_id, ''), sandbox_id, COALESCE(task_dir_name, ''),
-			retired_at, created_at, updated_at
+			container_id, COALESCE(container_bootstrap_nonce_secret_id, ''), COALESCE(container_control_auth_token_secret_id, ''), COALESCE(sprites_token_secret_id, ''), sandbox_id, COALESCE(task_dir_name, ''),
+			retired_at, created_at, updated_at, COALESCE(worktree_preparation_root, '')
 		FROM task_environments WHERE task_id = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1
 	`), taskID).Scan(
 		&env.ID, &env.TaskID, &env.OwnershipGeneration, &env.ExecutorType, &env.ExecutorID, &env.ExecutorProfileID,
 		&env.ControlPort, &status, &env.MaterializationSessionID,
 		&env.WorkspacePath, &env.WorkspaceLayout,
-		&env.ContainerID, &env.ContainerBootstrapNonceSecretID, &env.ContainerControlAuthTokenSecretID, &env.SandboxID, &env.TaskDirName,
-		&retiredAt, &env.CreatedAt, &env.UpdatedAt,
+		&env.ContainerID, &env.ContainerBootstrapNonceSecretID, &env.ContainerControlAuthTokenSecretID, &env.SpritesTokenSecretID, &env.SandboxID, &env.TaskDirName,
+		&retiredAt, &env.CreatedAt, &env.UpdatedAt, &env.WorktreePreparationRoot,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil // No environment yet — not an error
@@ -190,6 +190,29 @@ func (r *Repository) GetTaskEnvironmentByTaskID(ctx context.Context, taskID stri
 // query for a projection covering many.
 func (r *Repository) GetTaskEnvironmentExistenceByTaskIDs(ctx context.Context, taskIDs []string) (map[string]bool, error) {
 	return r.batchedTaskIDExistence(ctx, "task_environments", taskIDs)
+}
+
+// SpriteNamesInUse reports the non-retired task environments that record each requested sandbox name.
+func (r *Repository) SpriteNamesInUse(ctx context.Context, names []string) (map[string]bool, error) {
+	result := make(map[string]bool, len(names))
+	if len(names) == 0 {
+		return result, nil
+	}
+	query, args, err := sqlx.In(`
+		SELECT DISTINCT sandbox_id
+		FROM task_environments
+		WHERE retired_at IS NULL AND sandbox_id != '' AND sandbox_id IN (?)`, names)
+	if err != nil {
+		return nil, err
+	}
+	var inUse []string
+	if err := r.ro.SelectContext(ctx, &inUse, r.ro.Rebind(query), args...); err != nil {
+		return nil, err
+	}
+	for _, name := range inUse {
+		result[name] = true
+	}
+	return result, nil
 }
 
 // UpdateTaskEnvironment updates an existing task environment.
@@ -221,7 +244,7 @@ func (r *Repository) UpdateTaskEnvironment(ctx context.Context, env *models.Task
 			executor_type = ?, executor_id = ?, executor_profile_id = ?,
 			control_port = ?, status = ?, materialization_session_id = ?,
 			workspace_path = ?, workspace_layout = COALESCE(NULLIF(?, ''), workspace_layout),
-			container_id = ?, container_bootstrap_nonce_secret_id = ?, container_control_auth_token_secret_id = ?, sandbox_id = ?,
+			container_id = ?, container_bootstrap_nonce_secret_id = ?, container_control_auth_token_secret_id = ?, sprites_token_secret_id = ?, sandbox_id = ?,
 			task_dir_name = COALESCE(NULLIF(task_dir_name, ''), NULLIF(?, ''), task_dir_name),
 			updated_at = ?
 		WHERE id = ? AND retired_at IS NULL
@@ -229,7 +252,7 @@ func (r *Repository) UpdateTaskEnvironment(ctx context.Context, env *models.Task
 		env.ExecutorType, env.ExecutorID, env.ExecutorProfileID,
 		env.ControlPort, string(env.Status), env.MaterializationSessionID,
 		env.WorkspacePath, env.WorkspaceLayout,
-		env.ContainerID, env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SandboxID, env.TaskDirName,
+		env.ContainerID, env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SpritesTokenSecretID, env.SandboxID, env.TaskDirName,
 		env.UpdatedAt,
 		env.ID,
 	)
@@ -341,15 +364,17 @@ func (r *Repository) FinalizeTaskEnvironmentMaterialization(
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := r.lockTaskEnvironmentMaterializationTx(ctx, tx, env.ID); err != nil {
-		return err
-	}
-
 	var taskID string
 	if err := tx.QueryRowContext(ctx, r.db.Rebind(`SELECT task_id FROM task_environments WHERE id = ?`), env.ID).Scan(&taskID); err != nil {
 		return fmt.Errorf("finalize task environment: resolve owner: %w", err)
 	}
 	if err := r.taskCleanupBarrierLocked(ctx, tx, taskID); err != nil {
+		return err
+	}
+	if err := r.lockTaskEnvironmentMaterializationTx(ctx, tx, env.ID); err != nil {
+		return err
+	}
+	if err := r.validateWorktreePreparationPublication(ctx, tx, env, repos, materializationSessionID); err != nil {
 		return err
 	}
 	if err := recoveryclaim.EnsureAvailableTx(ctx, r.db, tx, env.ID); err != nil {
@@ -389,16 +414,16 @@ func (r *Repository) FinalizeTaskEnvironmentMaterialization(
 	result, err := tx.ExecContext(ctx, r.db.Rebind(`
 		UPDATE task_environments SET
 			executor_type = ?, executor_id = ?, executor_profile_id = ?,
-			control_port = ?, status = ?, materialization_session_id = '',
+			control_port = ?, status = ?, materialization_session_id = '', worktree_preparation_root = NULL,
 			workspace_path = ?, workspace_layout = COALESCE(NULLIF(?, ''), workspace_layout), container_id = ?,
-			container_bootstrap_nonce_secret_id = ?, container_control_auth_token_secret_id = ?,
+			container_bootstrap_nonce_secret_id = ?, container_control_auth_token_secret_id = ?, sprites_token_secret_id = ?,
 			sandbox_id = ?, task_dir_name = COALESCE(NULLIF(task_dir_name, ''), NULLIF(?, ''), task_dir_name), updated_at = ?
 		WHERE id = ? AND status = ? AND materialization_session_id = ?
 	`),
 		env.ExecutorType, env.ExecutorID, env.ExecutorProfileID,
 		env.ControlPort, string(models.TaskEnvironmentStatusReady),
 		env.WorkspacePath, env.WorkspaceLayout, env.ContainerID,
-		env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID,
+		env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SpritesTokenSecretID,
 		env.SandboxID, env.TaskDirName, env.UpdatedAt,
 		env.ID, string(models.TaskEnvironmentStatusCreating), materializationSessionID,
 	)
@@ -424,10 +449,11 @@ const reelectTaskEnvironmentMaterializationSQL = `
 	UPDATE task_environments
 	SET status = ?, materialization_session_id = ?,
 		container_id = '', container_bootstrap_nonce_secret_id = '',
-		container_control_auth_token_secret_id = '', sandbox_id = '',
+		container_control_auth_token_secret_id = '', sprites_token_secret_id = '', sandbox_id = '',
 		updated_at = ?
 	WHERE id = ? AND retired_at IS NULL AND status = ? AND COALESCE(materialization_session_id, '') = ?
 	  AND COALESCE(workspace_path, '') = ''
+	  AND COALESCE(worktree_preparation_root, '') = ''
 	  AND COALESCE(container_id, '') = ''
 	  AND COALESCE(sandbox_id, '') = ''
 	  AND NOT EXISTS (
@@ -515,9 +541,6 @@ func (r *Repository) ReelectFailedTaskEnvironmentMaterialization(
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := r.lockTaskEnvironmentMaterializationTx(ctx, tx, environmentID); err != nil {
-		return false, err
-	}
 
 	var taskID string
 	err = tx.QueryRowContext(ctx, r.db.Rebind(`SELECT task_id FROM task_environments WHERE id = ?`), environmentID).Scan(&taskID)
@@ -528,6 +551,9 @@ func (r *Repository) ReelectFailedTaskEnvironmentMaterialization(
 		return false, fmt.Errorf("load failed task environment owner: %w", err)
 	}
 	if err := r.taskCleanupBarrierLocked(ctx, tx, taskID); err != nil {
+		return false, err
+	}
+	if err := r.lockTaskEnvironmentMaterializationTx(ctx, tx, environmentID); err != nil {
 		return false, err
 	}
 	if err := recoveryclaim.EnsureAvailableTx(ctx, r.db, tx, environmentID); err != nil {
@@ -689,7 +715,7 @@ func (r *Repository) updateTaskEnvironmentTransitionTx(
 			executor_type = ?, executor_id = ?, executor_profile_id = ?,
 			control_port = ?, status = ?, materialization_session_id = ?,
 			workspace_path = ?, workspace_layout = COALESCE(NULLIF(?, ''), workspace_layout),
-			container_id = ?, container_bootstrap_nonce_secret_id = ?, container_control_auth_token_secret_id = ?, sandbox_id = ?,
+			container_id = ?, container_bootstrap_nonce_secret_id = ?, container_control_auth_token_secret_id = ?, sprites_token_secret_id = ?, sandbox_id = ?,
 			task_dir_name = COALESCE(NULLIF(task_dir_name, ''), NULLIF(?, ''), task_dir_name),
 			updated_at = ?
 		WHERE id = ?
@@ -697,7 +723,7 @@ func (r *Repository) updateTaskEnvironmentTransitionTx(
 		env.ExecutorType, env.ExecutorID, env.ExecutorProfileID,
 		env.ControlPort, string(env.Status), env.MaterializationSessionID,
 		env.WorkspacePath, env.WorkspaceLayout,
-		env.ContainerID, env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SandboxID, env.TaskDirName,
+		env.ContainerID, env.ContainerBootstrapNonceSecretID, env.ContainerControlAuthTokenSecretID, env.SpritesTokenSecretID, env.SandboxID, env.TaskDirName,
 		env.UpdatedAt,
 		env.ID,
 	)
@@ -743,12 +769,27 @@ func (r *Repository) reconcileTaskEnvironmentReposTx(
 		return err
 	}
 
-	byKey, legacyFlatByRepo, soleByRepo := indexTaskEnvironmentReposTx(existing)
+	byKey, legacyFlatByRepo, soleByPlacement := indexTaskEnvironmentReposTx(existing)
 	matched := make(map[string]struct{}, len(repos))
 	for position, incoming := range repos {
-		row := findTaskEnvironmentRepoTransition(byKey, legacyFlatByRepo, incoming)
-		if row == nil && !replacePhysical {
-			row = takeSoleUntrackedTaskEnvironmentRepo(byKey, soleByRepo, incoming)
+		// An untracked incoming slot selects its eligible repository and
+		// placement before branch-key matching, so a prior untracked slot in
+		// this transition cannot claim it through the shared empty-branch key.
+		var row *models.TaskEnvironmentRepo
+		if !replacePhysical {
+			row = takeSoleUntrackedTaskEnvironmentRepo(byKey, soleByPlacement, incoming)
+		}
+		if row == nil {
+			row = findTaskEnvironmentRepoTransition(byKey, legacyFlatByRepo, incoming)
+			// A row already claimed by an earlier incoming slot in this
+			// transition cannot satisfy another slot. In particular, the
+			// empty-branch key that takeSoleUntrackedTaskEnvironmentRepo adds
+			// must not make a consumed row reachable again.
+			if row != nil {
+				if _, consumed := matched[row.ID]; consumed {
+					row = nil
+				}
+			}
 		}
 		if row == nil {
 			if incoming == nil || incoming.RepositoryID == "" {
@@ -772,15 +813,20 @@ func (r *Repository) reconcileTaskEnvironmentReposTx(
 	return r.tombstoneOmittedTaskEnvironmentReposTx(ctx, tx, existing, matched)
 }
 
+type taskEnvironmentRepoPlacementKey struct {
+	repositoryID          string
+	workspaceRelativePath string
+}
+
 func indexTaskEnvironmentReposTx(rows []*models.TaskEnvironmentRepo) (
 	map[string]*models.TaskEnvironmentRepo,
 	map[string]*models.TaskEnvironmentRepo,
-	map[string]*models.TaskEnvironmentRepo,
+	map[taskEnvironmentRepoPlacementKey]*models.TaskEnvironmentRepo,
 ) {
 	byKey := make(map[string]*models.TaskEnvironmentRepo, len(rows))
 	legacyFlatByRepo := make(map[string]*models.TaskEnvironmentRepo)
-	soleByRepo := make(map[string]*models.TaskEnvironmentRepo)
-	ambiguousRepo := make(map[string]struct{})
+	soleByPlacement := make(map[taskEnvironmentRepoPlacementKey]*models.TaskEnvironmentRepo)
+	ambiguousPlacement := make(map[taskEnvironmentRepoPlacementKey]struct{})
 	for _, row := range rows {
 		if row == nil {
 			continue
@@ -792,20 +838,26 @@ func indexTaskEnvironmentReposTx(rows []*models.TaskEnvironmentRepo) (
 		if row.BranchSlug == "" {
 			legacyFlatByRepo[row.RepositoryID] = row
 		}
-		if row.DeletedAt != nil || row.Status == "failed" || row.Status == worktreeRepoStatusDeleted {
+		if row.DeletedAt != nil || row.Status == "failed" ||
+			row.Status == models.TaskEnvironmentRepoStatusDetached ||
+			row.Status == worktreeRepoStatusDeleted {
 			continue
 		}
-		if _, ambiguous := ambiguousRepo[row.RepositoryID]; ambiguous {
+		key := taskEnvironmentRepoPlacementKey{
+			repositoryID:          row.RepositoryID,
+			workspaceRelativePath: row.WorkspaceRelativePath,
+		}
+		if _, ambiguous := ambiguousPlacement[key]; ambiguous {
 			continue
 		}
-		if _, seen := soleByRepo[row.RepositoryID]; seen {
-			delete(soleByRepo, row.RepositoryID)
-			ambiguousRepo[row.RepositoryID] = struct{}{}
+		if _, seen := soleByPlacement[key]; seen {
+			delete(soleByPlacement, key)
+			ambiguousPlacement[key] = struct{}{}
 			continue
 		}
-		soleByRepo[row.RepositoryID] = row
+		soleByPlacement[key] = row
 	}
-	return byKey, legacyFlatByRepo, soleByRepo
+	return byKey, legacyFlatByRepo, soleByPlacement
 }
 
 func findTaskEnvironmentRepoTransition(
@@ -828,20 +880,27 @@ func findTaskEnvironmentRepoTransition(
 	return row
 }
 
-// takeSoleUntrackedTaskEnvironmentRepo reuses the only active inventory row
-// for a repository when a non-replacement transition has no branch identity.
-// Local resumes intentionally do not select or switch branches, so the
-// existing canonical row is the only safe branch identity to retain.
+// takeSoleUntrackedTaskEnvironmentRepo reuses the only eligible inventory row
+// for a repository and placement when a non-replacement transition has no
+// branch identity. Local resumes intentionally do not select or switch
+// branches, so the existing canonical row is the only safe branch identity to
+// retain. Detached siblings are historical like failed and deleted rows and
+// must not make the eligible slot ambiguous.
 func takeSoleUntrackedTaskEnvironmentRepo(
-	byKey, soleByRepo map[string]*models.TaskEnvironmentRepo,
+	byKey map[string]*models.TaskEnvironmentRepo,
+	soleByPlacement map[taskEnvironmentRepoPlacementKey]*models.TaskEnvironmentRepo,
 	incoming *models.TaskEnvironmentRepo,
 ) *models.TaskEnvironmentRepo {
 	if incoming == nil || incoming.RepositoryID == "" || incoming.BranchSlug != "" {
 		return nil
 	}
-	row := soleByRepo[incoming.RepositoryID]
+	key := taskEnvironmentRepoPlacementKey{
+		repositoryID:          incoming.RepositoryID,
+		workspaceRelativePath: incoming.WorkspaceRelativePath,
+	}
+	row := soleByPlacement[key]
 	if row != nil {
-		delete(soleByRepo, incoming.RepositoryID)
+		delete(soleByPlacement, key)
 		delete(byKey, row.RepositoryID+"\x00"+row.BranchSlug)
 		byKey[incoming.RepositoryID+"\x00"] = row
 	}
@@ -1403,6 +1462,49 @@ func (r *Repository) UpdateTaskEnvironmentRepo(ctx context.Context, repo *models
 		return fmt.Errorf("task environment repo not found: %s", repo.ID)
 	}
 	return tx.Commit()
+}
+
+// CompareAndSwapTaskEnvironmentRepoBranch records a branch rename only while
+// the observed branch snapshot still owns the repository row.
+func (r *Repository) CompareAndSwapTaskEnvironmentRepoBranch(
+	ctx context.Context,
+	id string,
+	expectedBranch string,
+	expectedUpdatedAt time.Time,
+	branch string,
+) (bool, error) {
+	if id == "" || expectedUpdatedAt.IsZero() || branch == "" {
+		return false, nil
+	}
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var environmentID string
+	if err := tx.QueryRowContext(ctx, r.db.Rebind(`SELECT task_environment_id FROM task_environment_repos WHERE id = ?`), id).Scan(&environmentID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := recoveryclaim.EnsureAvailableTx(ctx, r.db, tx, environmentID); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, r.db.Rebind(`
+		UPDATE task_environment_repos
+		SET worktree_branch = ?, updated_at = ?
+		WHERE id = ? AND task_environment_id = ? AND COALESCE(worktree_branch, '') = ?
+		  AND updated_at = ? AND status = 'active' AND deleted_at IS NULL
+	`), branch, time.Now().UTC(), id, environmentID, expectedBranch, expectedUpdatedAt)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows != 1 {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // DeleteTaskEnvironmentRepo removes a single per-repo row.

@@ -26,6 +26,7 @@ export type RecoveryChoice = {
   kind: RecoveryActionKind;
   label: string;
   onClick: () => void;
+  icon?: "retry";
   testId?: string;
   disabled?: boolean;
   tooltip?: string;
@@ -192,7 +193,7 @@ function RecoveryChoiceButtons({
               "h-auto min-h-7 w-full cursor-pointer gap-1.5 whitespace-normal py-0.5 md:w-auto",
             )}
           >
-            <RecoveryActionIcon kind={action.kind} />
+            <RecoveryActionIcon kind={action.kind} icon={action.icon} />
             {action.label}
           </Button>
         ))}
@@ -210,7 +211,7 @@ function RecoveryWarnings({ id, warnings }: { id: string; warnings: string[] }) 
   );
 }
 
-function RecoveryBusyStatus({
+export function RecoveryBusyStatus({
   busy,
   busyAction,
 }: {
@@ -234,7 +235,9 @@ function RecoveryBusyStatus({
             <GridSpinner className="text-primary" />
           </span>
           <span>
-            {busyAction ? pendingLabel(busyAction, t) : t("task:workflowMovePreviewChecking")}
+            {busyAction
+              ? pendingRecoveryLabel(busyAction, t)
+              : t("task:workflowMovePreviewChecking")}
           </span>
         </>
       )}
@@ -242,7 +245,16 @@ function RecoveryBusyStatus({
   );
 }
 
-function RecoveryActionIcon({ kind }: { kind: RecoveryActionKind }) {
+function RecoveryActionIcon({
+  kind,
+  icon,
+}: {
+  kind: RecoveryActionKind;
+  icon?: RecoveryChoice["icon"];
+}) {
+  if (icon === "retry") {
+    return <IconRefresh aria-hidden="true" className="size-3.5 shrink-0" />;
+  }
   const icons = {
     fresh_start: IconPlus,
     restore: IconFolder,
@@ -257,7 +269,10 @@ function RecoveryActionIcon({ kind }: { kind: RecoveryActionKind }) {
   return <Icon aria-hidden="true" className="size-3.5 shrink-0" />;
 }
 
-function pendingLabel(action: RecoveryActionKind, t: ReturnType<typeof useTranslation>["t"]) {
+export function pendingRecoveryLabel(
+  action: RecoveryActionKind,
+  t: ReturnType<typeof useTranslation>["t"],
+) {
   if (action === "resume") return t("task:resumingSession");
   if (action === "restore") return t("task:restoring");
   if (action === "fresh_start") return t("task:starting");

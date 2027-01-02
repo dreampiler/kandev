@@ -1,5 +1,6 @@
+import { openPhoneTaskContext } from "../../helpers/phone-task-navigation";
 import { test, expect } from "../../fixtures/test-base";
-import { dwell } from "../../helpers/causal-waits";
+import { dwell, watchWs } from "../../helpers/causal-waits";
 import { waitForFiniteAnimations } from "../../helpers/animations";
 import {
   checkAdvancedHandoff,
@@ -30,10 +31,11 @@ test.describe("New session Advanced settings", () => {
     apiClient,
     seedData,
   }, testInfo) => {
+    const gateway = watchWs(testPage);
     const { task, session, definitions } = await seedAdvancedSession(testPage, apiClient, seedData);
     await session.openNewSessionDialog();
-    const dialog = session.sessionLaunchDialog();
     const advanced = session.newSessionDialogPage.advancedTrigger();
+    const dialog = testPage.locator('[data-slot="dialog-content"]').filter({ has: advanced });
     const trigger = session.newSessionDialogPage.mcpTrigger();
     const picker = session.newSessionDialogPage.mcpPicker();
     await expect(advanced).toHaveAttribute("aria-expanded", "false");
@@ -97,6 +99,9 @@ test.describe("New session Advanced settings", () => {
     );
     expect((await apiClient.listTaskSessions(task.id)).sessions).toHaveLength(1);
     await testPage.screenshot({ path: testInfo.outputPath("desktop-advanced.png") });
+    const launchResponse = gateway.waitForResponse("session.launch", {
+      requestWhere: (payload) => payload.task_id === task.id,
+    });
     await session.newSessionStartButton().click();
     const created = await expectCreatedSelection(
       apiClient,
@@ -105,7 +110,8 @@ test.describe("New session Advanced settings", () => {
       task.session_id!,
       definitions[1].id,
     );
-    await expect(dialog).not.toBeVisible();
+    await launchResponse;
+    await expect(dialog, "New session dialog should close after start").toBeHidden();
     const messages = (await apiClient.listSessionMessages(created.id)).messages;
     expect(
       messages.find((message) => message.author_type === "user")?.metadata?.attachments,
@@ -167,7 +173,7 @@ test.describe("New session Advanced settings", () => {
   }) => {
     const { session } = await seedAdvancedSession(testPage, apiClient, seedData);
     await testPage.setViewportSize({ width: 767, height: 900 });
-    await testPage.getByTestId("mobile-sessions-pill").click();
+    await openPhoneTaskContext(testPage, "click");
     await testPage.getByTestId("mobile-launch-session").click();
     const controls = session.newSessionDialogPage;
     await controls.advancedTrigger().click();

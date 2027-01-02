@@ -3,11 +3,8 @@ import { i18n, t } from "@/lib/i18n";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import {
   repositoryId as toRepositoryId,
-  sessionId as toSessionId,
-  taskId as toTaskId,
   workspaceId as toWorkspaceId,
   type Repository,
-  type TaskSession,
 } from "@/lib/types/http";
 import {
   buildRecentTaskDisplayItems,
@@ -33,24 +30,11 @@ function recent(taskId: string, title: string): RecentTaskEntry {
     taskId,
     title,
     visitedAt,
-    taskState: "TODO",
-    sessionState: null,
     repositoryPath: null,
     workflowId: WF_MAIN,
     workflowName: "Stored Workflow",
     workflowStepTitle: "Stored Step",
     workspaceId: WORKSPACE_ID,
-  };
-}
-
-function session(taskIdStr: string, state: TaskSession["state"]): TaskSession {
-  return {
-    id: toSessionId(`${taskIdStr}-session`),
-    task_id: toTaskId(taskIdStr),
-    state,
-    started_at: visitedAt,
-    updated_at: visitedAt,
-    is_primary: true,
   };
 }
 
@@ -119,9 +103,50 @@ function buildContext(): RecentTaskBuildContext {
       { id: WF_REVIEW, workspaceId: WORKSPACE_ID, name: "Review Flow" },
     ],
     repositoriesByWorkspace: { [WORKSPACE_ID]: [repository] },
-    sessionsByTaskId: { [CURRENT_TASK_ID]: [session(CURRENT_TASK_ID, "RUNNING")] },
-    gitStatusByEnvId: {},
-    environmentIdBySessionId: {},
+    statusByTaskId: {
+      [CURRENT_TASK_ID]: {
+        taskState: "IN_PROGRESS",
+        summary: {
+          revision: 1,
+          updated_at: visitedAt,
+          has_running_session: true,
+          primary_session: { id: "session-1", state: "WAITING_FOR_INPUT" },
+        },
+      },
+    },
+  };
+}
+
+const PRIMARY_REPOSITORY_NAME = "cloud-app";
+const SECONDARY_REPOSITORY_NAME = "cloud-api";
+const REPOSITORIES = [PRIMARY_REPOSITORY_NAME, SECONDARY_REPOSITORY_NAME];
+const STORED_TASK_TITLE = "Stored task";
+
+function contextWithTwoRepositories(): RecentTaskBuildContext {
+  const context = buildContext();
+  const [repository] = context.repositoriesByWorkspace[WORKSPACE_ID]!;
+  const named = (id: string, name: string): Repository => ({
+    ...repository!,
+    id: toRepositoryId(id),
+    name,
+    provider_owner: "",
+    provider_name: "",
+  });
+  return {
+    ...context,
+    repositoriesByWorkspace: {
+      [WORKSPACE_ID]: [
+        named(REPOSITORY_ID, PRIMARY_REPOSITORY_NAME),
+        named("repo-2", SECONDARY_REPOSITORY_NAME),
+      ],
+    },
+    kanbanTasks: context.kanbanTasks.map((task) => ({
+      ...task,
+      repositories: [
+        { id: "link-2", repository_id: "repo-2", base_branch: "main", position: 1 },
+        { id: "link-1", repository_id: REPOSITORY_ID, base_branch: "main", position: 0 },
+      ],
+    })),
   };
 }
 
@@ -129,7 +154,7 @@ afterEach(async () => {
   await i18n.changeLanguage("en");
 });
 
-describe("recent task switcher model", () => {
+describe("recent task selection", () => {
   it("starts selection on the first non-current task when possible", () => {
     const items = [
       { taskId: CURRENT_TASK_ID },
@@ -175,7 +200,9 @@ describe("recent task switcher model", () => {
     expect(getPreviousSelectionIndex(-1, 3)).toBe(2);
     expect(getPreviousSelectionIndex(0, 0)).toBe(-1);
   });
+});
 
+describe("recent task rows", () => {
   it("maps task and session states to compact status badges", () => {
     expect(getTaskStatusBadge("IN_PROGRESS", "RUNNING")).toMatchObject({
       labelKey: "task:sessionStatusRunning",
@@ -204,7 +231,7 @@ describe("recent task switcher model", () => {
       workflowName: "Main Flow",
       workflowStepTitle: "Working",
     });
-    expect(display[0]?.statusBadge.labelKey).toBe("task:sessionStatusRunning");
+    expect(display[0]?.statusBadge?.labelKey).toBe("task:sessionStatusRunning");
 
     expect(display[1]).toMatchObject({
       taskId: PREVIOUS_TASK_ID,
@@ -216,6 +243,57 @@ describe("recent task switcher model", () => {
     });
   });
 
+  it("uses a finished compact summary when history says Running", () => {
+    const entry = {
+      ...recent(CURRENT_TASK_ID, "Previous visit"),
+      sessionState: "RUNNING",
+    } as const;
+    const context: RecentTaskBuildContext = {
+      ...buildContext(),
+      statusByTaskId: {
+        [CURRENT_TASK_ID]: {
+          taskState: "IN_PROGRESS",
+          summary: {
+            revision: 3,
+            updated_at: visitedAt,
+            has_running_session: false,
+            primary_session: { id: "session-1", state: "WAITING_FOR_INPUT" },
+          },
+        },
+      },
+    };
+
+    expect(buildRecentTaskDisplayItems([entry], context)[0]?.statusBadge).toMatchObject({
+      labelKey: "task:sessionStatusTurnFinished",
+    });
+  });
+
+  it("shows task status when the summary confirms that no session remains", () => {
+    const entry = {
+      ...recent(CURRENT_TASK_ID, "Previous visit"),
+      sessionState: "RUNNING",
+    } as const;
+    const context: RecentTaskBuildContext = {
+      ...buildContext(),
+      statusByTaskId: {
+        [CURRENT_TASK_ID]: {
+          taskState: "COMPLETED",
+          summary: { revision: 3, updated_at: visitedAt, has_running_session: false },
+          primarySessionState: "RUNNING",
+        },
+      },
+    };
+
+    expect(buildRecentTaskDisplayItems([entry], context)[0]?.statusBadge).toMatchObject({
+      labelKey: "task:statusDone",
+    });
+  });
+
+  it("omits a badge for a task with only stored status", () => {
+    const entry = { ...recent("uncovered", "Previous visit"), sessionState: "RUNNING" } as const;
+    expect(buildRecentTaskDisplayItems([entry], buildContext())[0]?.statusBadge).toBeUndefined();
+  });
+
   it("builds a recent entry for the active task while preserving prior visit time", () => {
     const previous = recent(CURRENT_TASK_ID, "Old title");
 
@@ -225,12 +303,132 @@ describe("recent task switcher model", () => {
       taskId: CURRENT_TASK_ID,
       title: "Current live title",
       visitedAt,
-      taskState: "IN_PROGRESS",
-      sessionState: "RUNNING",
       repositoryPath: "kdlbs/kandev",
       workflowName: "Main Flow",
       workflowStepTitle: "Working",
       workspaceId: WORKSPACE_ID,
+    });
+    expect(entry).not.toHaveProperty("taskState");
+    expect(entry).not.toHaveProperty("sessionState");
+  });
+});
+
+// @covers AC-UI-SIDEBAR-TASK-ROW-PRESENTATION-001.21
+describe("recent tasks with several repositories", () => {
+  it("keeps every name in attachment order, for display and for the next visit", () => {
+    const context = contextWithTwoRepositories();
+    const visit = recent(CURRENT_TASK_ID, "Stored current");
+
+    expect(buildRecentTaskDisplayItems([visit], context)[0]?.repositories).toEqual(REPOSITORIES);
+    expect(buildRecentTaskEntry(CURRENT_TASK_ID, context, visit).repositories).toEqual(
+      REPOSITORIES,
+    );
+  });
+
+  it("drops the stored names after every repository was removed from the task", () => {
+    const context = contextWithTwoRepositories();
+    context.kanbanTasks = context.kanbanTasks.map((task) => ({
+      ...task,
+      repositoryId: undefined,
+      repositories: [],
+    }));
+    const visit = {
+      ...recent(CURRENT_TASK_ID, "Stored current"),
+      repositoryPath: PRIMARY_REPOSITORY_NAME,
+      repositories: REPOSITORIES,
+    };
+
+    const next = buildRecentTaskEntry(CURRENT_TASK_ID, context, visit);
+    expect(next.repositories).toEqual([]);
+    for (const items of [
+      buildRecentTaskDisplayItems([visit], context),
+      buildRecentTaskDisplayItems([{ ...next, taskId: "elsewhere" }], buildContext()),
+    ]) {
+      expect(items[0]?.repositories).toEqual([]);
+      expect(items[0]?.repositoryPath).toBeUndefined();
+    }
+  });
+
+  it("uses the stored names while the task is not loaded", () => {
+    const visit = { ...recent("elsewhere", STORED_TASK_TITLE), repositories: REPOSITORIES };
+
+    expect(buildRecentTaskDisplayItems([visit], buildContext())[0]?.repositories).toEqual(
+      REPOSITORIES,
+    );
+  });
+});
+
+// @covers AC-UI-SIDEBAR-TASK-ROW-PRESENTATION-001.21
+describe("canonical recent task repositories", () => {
+  it("uses overview repositories for a task outside the board and snapshots", () => {
+    const context = contextWithTwoRepositories();
+    const boardTask = context.kanbanTasks[0]!;
+    const taskId = "task-sidebar-only";
+    const canonicalTask = { ...boardTask, id: taskId, title: "Sidebar only task" };
+    const sidebarOnlyContext: RecentTaskBuildContext = {
+      ...context,
+      kanbanTasks: [],
+      snapshots: {},
+      taskOverviewById: { [taskId]: canonicalTask },
+    };
+    const visit = { ...recent(taskId, STORED_TASK_TITLE), repositories: ["stale/repository"] };
+
+    expect(buildRecentTaskDisplayItems([visit], sidebarOnlyContext)[0]).toMatchObject({
+      title: STORED_TASK_TITLE,
+      repositories: REPOSITORIES,
+      repositoryPath: PRIMARY_REPOSITORY_NAME,
+    });
+    expect(buildRecentTaskEntry(taskId, sidebarOnlyContext, visit).repositories).toEqual(
+      REPOSITORIES,
+    );
+  });
+
+  it("uses an explicit empty overview list instead of saved names", () => {
+    const context = contextWithTwoRepositories();
+    const boardTask = context.kanbanTasks[0]!;
+    const emptyTask: RecentTaskBuildContext = {
+      ...context,
+      kanbanTasks: [],
+      snapshots: {},
+      taskOverviewById: { [boardTask.id]: { ...boardTask, repositories: [] } },
+    };
+    const visit = {
+      ...recent(boardTask.id, STORED_TASK_TITLE),
+      repositoryPath: PRIMARY_REPOSITORY_NAME,
+      repositories: REPOSITORIES,
+    };
+
+    expect(buildRecentTaskDisplayItems([visit], emptyTask)[0]).toMatchObject({
+      repositories: [],
+      repositoryPath: undefined,
+    });
+    expect(buildRecentTaskEntry(boardTask.id, emptyTask, visit).repositories).toEqual([]);
+  });
+
+  it("uses the canonical slug for a local repository without a name", () => {
+    const context = buildContext();
+    const repository = context.repositoriesByWorkspace[WORKSPACE_ID]![0]!;
+    context.repositoriesByWorkspace[WORKSPACE_ID] = [
+      {
+        ...repository,
+        name: "",
+        provider_owner: "",
+        provider_name: "",
+        local_path: "/home/alice/workspaces/local-api",
+      },
+    ];
+    context.kanbanTasks = context.kanbanTasks.map((task) => ({
+      ...task,
+      repositories: [
+        { id: "link-1", repository_id: REPOSITORY_ID, base_branch: "main", position: 0 },
+      ],
+    }));
+
+    expect(
+      buildRecentTaskDisplayItems([recent(CURRENT_TASK_ID, STORED_TASK_TITLE)], context)[0],
+    ).toMatchObject({
+      repositoryPath: "local-api",
+      repositories: ["local-api"],
     });
   });
 });

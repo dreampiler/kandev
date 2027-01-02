@@ -52,6 +52,15 @@ func (s *Service) PublishTaskUpdated(ctx context.Context, task *models.Task, old
 	s.publishTaskEvent(ctx, events.TaskUpdated, task, nil, oldWorkflowIDs...)
 }
 
+// PublishTaskUpdatedWithExtra publishes task.updated with explicit lifecycle fields.
+func (s *Service) PublishTaskUpdatedWithExtra(
+	ctx context.Context,
+	task *models.Task,
+	extra map[string]interface{},
+) {
+	s.publishTaskEventWithExtra(ctx, events.TaskUpdated, task, nil, extra)
+}
+
 // PublishTaskUpdatedByID reloads and publishes the canonical task.updated
 // event inside the task's FIFO publication queue. Callers use this after a
 // direct task-row mutation when the database row is the source of truth.
@@ -497,8 +506,11 @@ func (s *Service) publishTaskEventNowWithOptions(
 		"workspace_id":       task.WorkspaceID,
 		"workflow_id":        task.WorkflowID,
 		"workflow_step_id":   task.WorkflowStepID,
+		"agent_project_id":   task.AgentProjectID,
+		"agent_project_tier": task.AgentProjectTier,
 		"title":              task.Title,
 		"description":        task.Description,
+		"flag_note":          task.FlagNote,
 		"state":              string(task.State),
 		"priority":           task.Priority,
 		"execution_grade":    task.ExecutionGrade,
@@ -525,6 +537,10 @@ func (s *Service) publishTaskEventNowWithOptions(
 		// client receives the warning immediately after reconciliation writes
 		// the marker; task-merge preserves omitted fields for partial updates.
 		"interrupted": task.Metadata[models.MetaKeyInterruptedAt] != nil,
+		// The stamp changes when the set of interruption owners changes, even
+		// when the task-level warning remains true. Always publish it alongside
+		// the boolean, including an empty value after dismissal.
+		"interruption_stamp": models.TaskInterruptionStamp(task.ID, task.Metadata),
 		// The human assignee, always sent, never omitted when empty, for the
 		// same reason as auto_start_failed above: the frontend pins the
 		// previous value when the key is absent, so omitting it would make
@@ -1040,22 +1056,34 @@ func (s *Service) publishWorkspaceAccessChanged(ctx context.Context, workspace *
 }
 
 func (s *Service) publishWorkflowEvent(ctx context.Context, eventType string, workflow *models.Workflow) {
+	s.publishWorkflowEventWithPreviousPolicy(ctx, eventType, workflow, nil)
+}
+
+func (s *Service) publishWorkflowEventWithPreviousPolicy(
+	ctx context.Context, eventType string, workflow *models.Workflow, previousAutoApprove *bool,
+) {
 	if s.eventBus == nil || workflow == nil {
 		return
 	}
 
 	data := map[string]interface{}{
-		"id":               workflow.ID,
-		"workspace_id":     workflow.WorkspaceID,
-		"name":             workflow.Name,
-		"description":      workflow.Description,
-		"prompt":           workflow.Prompt,
-		"agent_profile_id": workflow.AgentProfileID,
-		"hidden":           workflow.Hidden,
-		"source":           workflow.Source,
-		"source_path":      workflow.SourcePath,
-		"created_at":       workflow.CreatedAt.Format(time.RFC3339),
-		"updated_at":       workflow.UpdatedAt.Format(time.RFC3339),
+		"id":                   workflow.ID,
+		"workspace_id":         workflow.WorkspaceID,
+		"name":                 workflow.Name,
+		"description":          workflow.Description,
+		"prompt":               workflow.Prompt,
+		"agent_profile_id":     workflow.AgentProfileID,
+		"hidden":               workflow.Hidden,
+		"source":               workflow.Source,
+		"source_path":          workflow.SourcePath,
+		"auto_approve_fork_ci": workflow.AutoApproveForkCI,
+		"created_at":           workflow.CreatedAt.Format(time.RFC3339),
+		"updated_at":           workflow.UpdatedAt.Format(time.RFC3339),
+	}
+	if previousAutoApprove != nil {
+		changed := *previousAutoApprove != workflow.AutoApproveForkCI
+		data["auto_approve_fork_ci_changed"] = changed
+		data["auto_approve_fork_ci_enabled"] = changed && workflow.AutoApproveForkCI
 	}
 
 	s.publishEventToBus(ctx, eventType, "workflow", workflow.ID, data)
@@ -1153,6 +1181,9 @@ func (s *Service) PublishMessageEvent(
 // after their durable write succeeds. Synchronization-sensitive callers, such
 // as clarification bundle convergence, check and propagate the returned error.
 func (s *Service) publishMessageEvent(ctx context.Context, eventType string, message *models.Message, receipts ...*models.ConversationMutationReceipt) error {
+	if len(receipts) > 0 {
+		s.advanceTimeline(receipts[0])
+	}
 	if s.eventBus == nil {
 		s.logger.Warn("publishMessageEvent: eventBus is nil, skipping")
 		return errors.New("event bus is unavailable")
@@ -1174,6 +1205,7 @@ func (s *Service) publishMessageEvent(ctx context.Context, eventType string, mes
 	if pendingProjection != nil {
 		s.publishSessionPendingActionChanged(ctx, message, *pendingProjection)
 	}
+	s.publishSubagentRequestChange(ctx, message)
 	return nil
 }
 

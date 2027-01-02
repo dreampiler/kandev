@@ -114,6 +114,10 @@ func (a *MockAgent) SetSupportsMCP(v bool) { a.supportsMCP = v }
 // SupportsMCPEnabled reports the current MCP support setting.
 func (a *MockAgent) SupportsMCPEnabled() bool { return a.supportsMCP }
 
+// SupportsProjectWorkspaceDirectories reports that the ACP mock accepts the
+// standard server-owned additionalDirectories session field in tests/dev.
+func (a *MockAgent) SupportsProjectWorkspaceDirectories() bool { return true }
+
 func (a *MockAgent) ID() string {
 	if a.id != "" {
 		return a.id
@@ -139,6 +143,9 @@ func (a *MockAgent) Enabled() bool     { return a.enabled }
 func (a *MockAgent) DisplayOrder() int { return a.displayOrder }
 
 func (a *MockAgent) Logo(v LogoVariant) []byte {
+	if a.ID() == AntigravityACPAgentID {
+		return NewAntigravityACP().Logo(v)
+	}
 	if v == LogoDark {
 		return mockLogoDark
 	}
@@ -210,8 +217,12 @@ func (a *MockAgent) Runtime() *RuntimeConfig {
 		Protocol:        agent.ProtocolACP,
 		ProjectSkillDir: DefaultProjectSkillDir,
 		UserSkillDir:    ".mock-agent/skills",
+		// The deterministic E2E peer stands in for a provider that can enforce
+		// the managed tool policy. No production adapter advertises it yet.
+		SupportsManagedToolPolicy: true,
 		SessionConfig: SessionConfig{
 			NativeSessionResume: true,
+			LiveSessionLoad:     a.ID() == OpenCodeACPAgentID,
 			CanRecover:          &canRecover,
 			SessionDirTemplate:  "{home}/.mock-agent",
 			SessionDirTarget:    "/root/.mock-agent",
@@ -283,6 +294,9 @@ func (a *MockAgent) BillingType() usage.BillingType { return defaultBillingType(
 func (a *MockAgent) PermissionSettings() map[string]PermissionSetting {
 	if a.ID() == CopilotACPAgentID {
 		return copilotPermSettings
+	}
+	if a.ID() == AntigravityACPAgentID {
+		return antigravityACPPermSettings
 	}
 	return emptyPermSettings
 }

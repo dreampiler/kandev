@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   bulkMoveSelectedTasks: vi.fn(),
   toast: vi.fn(),
   getSubtaskCount: vi.fn(),
+  getTaskArchivePreflight: vi.fn(),
 }));
 const pointer = vi.hoisted(() => ({ isMobile: true, isFinePointer: false }));
 const ISSUE_INPUT = "task-github-issue-input";
@@ -32,6 +33,7 @@ vi.mock("@/lib/api/domains/github-api", async (original) => ({
 vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   getSubtaskCount: api.getSubtaskCount,
+  getTaskArchivePreflight: api.getTaskArchivePreflight,
   archiveTask: api.archiveTask,
   bulkMoveSelectedTasks: api.bulkMoveSelectedTasks,
 }));
@@ -41,6 +43,7 @@ beforeEach(() => {
   pointer.isMobile = true;
   pointer.isFinePointer = false;
   api.getSubtaskCount.mockResolvedValue({ count: 0 });
+  api.getTaskArchivePreflight.mockResolvedValue({ repositories: [], blocked_subtasks: 0 });
   api.bulkMoveSelectedTasks.mockResolvedValue({ moved_count: 1 });
   store = createAppStore();
   store.setState((state) => ({
@@ -195,8 +198,9 @@ it("allows moves within the current hidden workflow without offering other hidde
   }));
   render(<Harness />);
   fireEvent.click(screen.getByText("Open A"));
-  expect(screen.queryByRole("button", { name: "Change workflow..." })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Move to" }));
+  expect(screen.queryByRole("button", { name: "Different workflow..." })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Workflow step" }));
   fireEvent.click(screen.getByRole("button", { name: "next" }));
   await waitFor(() =>
     expect(api.bulkMoveSelectedTasks).toHaveBeenCalledWith({

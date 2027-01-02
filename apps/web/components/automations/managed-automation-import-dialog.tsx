@@ -1,18 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { IconUpload } from "@tabler/icons-react";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@kandev/ui/dropdown-menu";
+import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
+import { useAutomationExport } from "./automations-export-button";
+import { IconDots, IconDownload, IconUpload } from "@tabler/icons-react";
 import { Badge } from "@kandev/ui/badge";
 import { Button } from "@kandev/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@kandev/ui/dialog";
+import { SettingsDialog } from "@/components/settings/settings-dialog";
 import type {
   CreateAutomationRequest,
   ManagedConversationDestination,
@@ -152,38 +153,76 @@ export function ManagedAutomationImportDialog({
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const { isMobile } = useResponsiveBreakpoint();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const { downloading, handleExport } = useAutomationExport(workspaceId);
   const state = useManagedAutomationImport(workspaceId, create);
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen);
-        if (!nextOpen) state.reset();
-      }}
-    >
-      <DialogTrigger asChild>
+    <>
+      {isMobile ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              ref={trigger}
+              type="button"
+              className="phone-action"
+              variant="outline"
+              size="icon"
+              aria-label={t("task:moreActions")}
+              data-testid="automation-transfer-menu"
+            >
+              <IconDots />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="end"
+            onCloseAutoFocus={(event) => {
+              if (open) event.preventDefault();
+            }}
+          >
+            <DropdownMenuItem
+              disabled={downloading}
+              onSelect={() => void handleExport()}
+              data-testid="export-automations-button"
+            >
+              <IconDownload />
+              {t("automations:exportZip")}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={() => setOpen(true)}
+              data-testid="import-managed-automation-button"
+            >
+              <IconUpload />
+              {t("automations:importAutomations")}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
         <Button
+          ref={trigger}
           type="button"
           variant="outline"
           data-testid="import-managed-automation-button"
-          className="min-h-11"
+          onClick={() => setOpen(true)}
         >
           <IconUpload className="mr-2 size-4" aria-hidden />
           {t("automations:importAutomations")}
         </Button>
-      </DialogTrigger>
-      <DialogContent
-        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl"
-        data-testid="managed-automation-import-dialog"
+      )}
+      <SettingsDialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          setOpen(nextOpen);
+          if (!nextOpen) state.reset();
+        }}
+        size="form"
+        title={t("automations:importManagedSchedulesTitle")}
+        description={t("automations:importManagedSchedulesDescription")}
+        contentTestId="managed-automation-import-dialog"
+        getReturnFocus={() => trigger.current}
       >
-        <DialogHeader>
-          <DialogTitle>{t("automations:importManagedSchedulesTitle")}</DialogTitle>
-          <DialogDescription>
-            {t("automations:importManagedSchedulesDescription")}
-          </DialogDescription>
-        </DialogHeader>
         <ManagedAutomationImportBody workspaceId={workspaceId} state={state} />
-      </DialogContent>
-    </Dialog>
+      </SettingsDialog>
+    </>
   );
 }

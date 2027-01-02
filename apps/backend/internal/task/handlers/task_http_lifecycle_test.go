@@ -43,6 +43,7 @@ type httpTaskRepo struct {
 	cleanupJobs       []*models.TaskResourceCleanupJob
 	cleanupJobsByOp   map[string]*models.TaskResourceCleanupJob
 	sidebarPage       *models.SidebarTaskPageResult
+	listTasks         []*models.Task
 	sidebarWorkspace  string
 	sidebarQuery      models.SidebarTaskViewQuery
 	sidebarPrefs      models.SidebarTaskViewPreferences
@@ -130,6 +131,9 @@ func (r *httpTaskRepo) ListTasksByWorkspace(
 	r.listedPageSize = pageSize
 	r.listedSort = sort
 	r.listedArchived = includeArchived
+	if r.listTasks != nil {
+		return r.listTasks, r.listTotal, nil
+	}
 	return []*models.Task{{ID: "task-b", WorkspaceID: "ws-b", Title: "Mine"}}, r.listTotal, nil
 }
 
@@ -148,7 +152,8 @@ func newHTTPTaskHandlers(t *testing.T, repo *httpTaskRepo) *TaskHandlers {
 	log := newTestLogger(t)
 	svc := service.NewService(service.Repos{
 		Workspaces: repo, Tasks: repo, TaskRepos: repo,
-		Workflows: repo, Messages: repo, Turns: repo,
+		WorkspaceFolders: repo,
+		Workflows:        repo, Messages: repo, Turns: repo,
 		Sessions: repo, GitSnapshots: repo, RepoEntities: repo,
 		Executors: repo, Environments: repo, TaskEnvironments: repo,
 		Reviews: repo, ResourceCleanups: repo,
@@ -374,7 +379,7 @@ func TestHTTPQuerySidebarTasksUsesDefaultsAndAuthenticatedPreferences(t *testing
 	repo := &httpTaskRepo{sidebarPage: &models.SidebarTaskPageResult{
 		QueryKey: "key", Page: 1, PageSize: 100, TotalTasks: 1, TotalVisibleTasks: 1,
 		Entries: []models.SidebarTaskPageEntry{{
-			Kind: "task", TaskID: "task-b", WIPQueuePosition: 3, WIPQueueTotal: 7, SubtaskCount: 4,
+			Kind: "task", TaskID: "task-b", WIPQueuePosition: 3, WIPQueueTotal: 7, SubtaskCount: 4, RunningSubtaskCount: 2,
 		}},
 		Tasks: []*models.Task{{ID: "task-b", WorkspaceID: "ws-b", Title: "Mine"}},
 	}}
@@ -412,6 +417,7 @@ func TestHTTPQuerySidebarTasksUsesDefaultsAndAuthenticatedPreferences(t *testing
 	require.Contains(t, rec.Body.String(), `"wip_queue_position":3`)
 	require.Contains(t, rec.Body.String(), `"wip_queue_total":7`)
 	require.Contains(t, rec.Body.String(), `"subtask_count":4`)
+	require.Contains(t, rec.Body.String(), `"running_subtask_count":2`)
 }
 
 func TestHTTPQuerySidebarTasksRejectsInvalidAndOversizedBodies(t *testing.T) {

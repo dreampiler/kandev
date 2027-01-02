@@ -1,9 +1,12 @@
+/* eslint-disable max-lines -- board dialogs and responsive layout stay in one composition boundary. */
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
-import { useRouter, useSearchParams } from "@/lib/routing/client-router";
+import { useRouter } from "@/lib/routing/client-router";
+import { useRouteWorkflowOverride } from "@/hooks/use-route-workflow-override";
 import { Button } from "@kandev/ui/button";
 import { Task } from "./kanban-card";
+import { SetupTaskLinks } from "./task/environment-setup/setup-task-links";
 import { TaskCreateDialog } from "./task-create-dialog";
 import { useAppStore, useAppStoreApi } from "@/components/state-provider";
 import type { Task as BackendTask } from "@/lib/types/http";
@@ -22,6 +25,12 @@ import {
   resolveBoardWorkflowSteps,
   resolveDesiredWorkflowId,
 } from "@/lib/kanban/resolve-workflow";
+import {
+  baseSettingsPayload,
+  rewriteBoardWorkflowUrl,
+  useLatestSettings,
+} from "@/hooks/use-kanban-display-settings";
+import { focusedWorkflowId, resolveBoardSelection } from "@/lib/kanban/workflow-selection";
 import { useWorkspacePRs } from "@/hooks/domains/github/use-task-pr";
 import { useWorkspaceMRs } from "@/hooks/domains/gitlab/use-task-mr";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
@@ -57,15 +66,14 @@ function useWorkflowSelection({
   setWorkflows,
 }: {
   store: ReturnType<typeof useAppStoreApi>;
-  userSettings: { workflowId?: string | null };
+  userSettings: { workflowFilterIds: string[]; selectionWorkspaceId: string | null };
   workspaceState: { activeId: string | null };
   workflowsState: WorkflowsState;
   commitSettings: unknown;
   setActiveWorkflow: (id: string | null) => void;
   setWorkflows: (workflows: WorkflowsState["items"]) => void;
 }) {
-  const searchParams = useSearchParams();
-  const routeWorkflowId = searchParams.get("workflowId");
+  const routeWorkflowId = useRouteWorkflowOverride();
   const userSettingsRef = useRef(userSettings);
   useEffect(() => {
     userSettingsRef.current = userSettings;
@@ -85,12 +93,31 @@ function useWorkflowSelection({
       (workflow: WorkflowsState["items"][number]) => workflow.workspaceId === workspaceId,
     );
 
-    const desiredWorkflowId = resolveDesiredWorkflowId({
-      activeWorkflowId: routeWorkflowId ?? workflowsState.activeId,
-      settingsWorkflowId: settings.workflowId,
-      workspaceWorkflows,
+    const workspaceWorkflowIds = workflowsState.hiddenLoadedByWorkspaceId?.[workspaceId]
+      ? workspaceWorkflows.map((workflow) => workflow.id)
+      : undefined;
+    const resolved = resolveBoardSelection({
+      routeWorkflowId,
+      persistedIds: settings.workflowFilterIds,
+      selectionWorkspaceId: settings.selectionWorkspaceId,
+      activeWorkspaceId: workspaceId,
+      workspaceWorkflowIds,
     });
+    const desiredWorkflowId =
+      resolved.length > 0
+        ? focusedWorkflowId(resolved)
+        : resolveDesiredWorkflowId({
+            activeWorkflowId: workflowsState.activeId,
+            workspaceWorkflows,
+          });
     setActiveWorkflow(desiredWorkflowId);
+    // A change that no user handler made (prune, deleted event, another device) keeps the URL in step.
+    const overrideActive =
+      !!routeWorkflowId &&
+      (!workspaceWorkflowIds || workspaceWorkflowIds.includes(routeWorkflowId));
+    if (!overrideActive) {
+      rewriteBoardWorkflowUrl(resolved.length === 1 ? resolved[0] : null, workspaceId);
+    }
     if (!desiredWorkflowId) {
       store.getState().hydrate({
         kanban: { workflowId: null, steps: [], tasks: [] },
@@ -99,6 +126,9 @@ function useWorkflowSelection({
   }, [
     workflowsState.activeId,
     workflowsState.items,
+    workflowsState.hiddenLoadedByWorkspaceId,
+    userSettings.workflowFilterIds,
+    userSettings.selectionWorkspaceId,
     commitSettings,
     setActiveWorkflow,
     setWorkflows,
@@ -183,16 +213,18 @@ function useKanbanBoardHooks(
       onWorkflowChange: handleWorkflowChange,
       searchQuery,
     });
+  const latestSettings = useLatestSettings();
+  const store = useAppStoreApi();
   const handlePersistedWorkflowChange = useCallback(
     (workflowId: string | null) => {
       commitSettings({
-        workspaceId: userSettings.workspaceId,
-        workflowId,
-        repositoryIds: userSettings.repositoryIds,
+        ...baseSettingsPayload(latestSettings()),
+        workflowFilterIds: workflowId ? [workflowId] : [],
       });
-      handleWorkflowChange(workflowId);
+      store.getState().setActiveWorkflow(workflowId);
+      rewriteBoardWorkflowUrl(workflowId, workspaceState.activeId ?? undefined);
     },
-    [commitSettings, handleWorkflowChange, userSettings.repositoryIds, userSettings.workspaceId],
+    [commitSettings, latestSettings, store, workspaceState.activeId],
   );
   return {
     isDialogOpen,
@@ -254,11 +286,13 @@ function useEffectiveWorkflowContext({
   selectedWorkflowId,
   hydratedWorkflowId,
   activeSteps,
+  selectionKey,
 }: {
   isMobile: boolean;
   selectedWorkflowId: string | null;
   hydratedWorkflowId: string | null;
   activeSteps: ReturnType<typeof useKanbanBoardHooks>["activeSteps"];
+  selectionKey: string;
 }) {
   const snapshots = useAppStore((state) => state.kanbanMulti.snapshots);
   const board = useAppStore((state) => state.kanban);
@@ -280,7 +314,7 @@ function useEffectiveWorkflowContext({
       }),
     [activeSteps, effectiveWorkflowId, hydratedWorkflowId, snapshots],
   );
-  const multiSelect = useTaskMultiSelect(effectiveWorkflowId);
+  const multiSelect = useTaskMultiSelect(effectiveWorkflowId, selectionKey);
   const selection = useMultiSelectDerived(
     new Set(multiSelect.getEligibleSelectedIds([...multiSelect.selectedIds])),
     snapshots,
@@ -295,6 +329,32 @@ function useEffectiveWorkflowContext({
     multiSelect,
     ...selection,
   };
+}
+
+function useBoardWorkflowFilterIds(
+  userSettings: { workflowFilterIds: string[]; selectionWorkspaceId: string | null },
+  activeWorkspaceId: string | null,
+  workflows: WorkflowsState["items"],
+) {
+  const routeWorkflowId = useRouteWorkflowOverride();
+  const hiddenLoaded = useAppStore((state) =>
+    activeWorkspaceId
+      ? state.workflows.hiddenLoadedByWorkspaceId?.[activeWorkspaceId] === true
+      : false,
+  );
+  return useMemo(
+    () =>
+      resolveBoardSelection({
+        routeWorkflowId,
+        persistedIds: userSettings.workflowFilterIds,
+        selectionWorkspaceId: userSettings.selectionWorkspaceId,
+        activeWorkspaceId,
+        workspaceWorkflowIds: hiddenLoaded
+          ? workflows.filter((wf) => wf.workspaceId === activeWorkspaceId).map((wf) => wf.id)
+          : undefined,
+      }),
+    [routeWorkflowId, userSettings, activeWorkspaceId, workflows, hiddenLoaded],
+  );
 }
 
 function useKanbanBoardSetup(
@@ -321,6 +381,11 @@ function useKanbanBoardSetup(
   useWorkspaceMRs(workspaceState.activeId);
 
   const hooks = useKanbanBoardHooks(searchQuery, workspaceState, workflowsState);
+  const workflowFilterIds = useBoardWorkflowFilterIds(
+    hooks.userSettings,
+    workspaceState.activeId,
+    workflowsState.items,
+  );
   const { handleOpenTask, handleCardClick } = useKanbanNavigation({
     enablePreviewOnClick: hooks.enablePreviewOnClick,
     isMobile,
@@ -348,6 +413,7 @@ function useKanbanBoardSetup(
     selectedWorkflowId: workflowsState.activeId,
     hydratedWorkflowId: kanban.workflowId,
     activeSteps: hooks.activeSteps,
+    selectionKey: workflowFilterIds.join("\0"),
   });
   const { isMultiSelectMode, toggleSelect } = multiSelect;
 
@@ -380,6 +446,7 @@ function useKanbanBoardSetup(
     kanban,
     workspaceState,
     workflowsState,
+    workflowFilterIds,
     searchQuery,
     setSearchQuery,
     ...hooks,
@@ -432,6 +499,14 @@ export function KanbanBoard({ onPreviewTask, onOpenTask, onBeforeEdit }: KanbanB
     <div className="flex h-full min-h-0 w-full flex-col" data-testid="kanban-board">
       <HomepageCommands onCreateTask={s.handleCreate} />
       <KanbanHeader
+        mobileListingStatus={
+          s.isMobile && (
+            <MobileSelectionToggle
+              active={s.multiSelect.isMultiSelectMode}
+              onToggle={s.multiSelect.toggleMultiSelect}
+            />
+          )
+        }
         workspaceId={s.workspaceState.activeId ?? undefined}
         searchQuery={s.searchQuery}
         onSearchChange={s.setSearchQuery}
@@ -452,15 +527,9 @@ export function KanbanBoard({ onPreviewTask, onOpenTask, onBeforeEdit }: KanbanB
         setMoveError={s.setMoveError}
         handleGoToTask={s.handleGoToTask}
       />
-      {s.isMobile && (
-        <MobileSelectionToggle
-          active={s.multiSelect.isMultiSelectMode}
-          onToggle={s.multiSelect.toggleMultiSelect}
-        />
-      )}
       <KanbanSwimlanes
         viewMode={s.kanbanViewMode || ""}
-        workflowFilter={s.workflowsState.activeId}
+        workflowFilterIds={s.workflowFilterIds}
         onPreviewTask={s.handleCardClick}
         onOpenTask={s.handleOpenTask}
         onEditTask={s.handleEdit}
@@ -506,7 +575,12 @@ type KanbanSwimlanesProps = ComponentProps<typeof SwimlaneContainer> & {
 
 function KanbanSwimlanes({ isMobile, onRefresh, ...props }: KanbanSwimlanesProps) {
   const swimlanes = <SwimlaneContainer {...props} />;
-  return isMobile ? <PullToRefresh onRefresh={onRefresh}>{swimlanes}</PullToRefresh> : swimlanes;
+  return (
+    <>
+      <SetupTaskLinks className="px-4 pt-3" />
+      {isMobile ? <PullToRefresh onRefresh={onRefresh}>{swimlanes}</PullToRefresh> : swimlanes}
+    </>
+  );
 }
 
 type KanbanBoardDialogsProps = {
@@ -558,8 +632,11 @@ function KanbanBoardDialogs({
                 id: editingTask.id,
                 title: editingTask.title,
                 description: editingTask.description,
+                projection: editingTask.projection,
+                descriptionTruncated: editingTask.descriptionTruncated,
                 workflowStepId: editingTask.workflowStepId,
                 state: editingTask.state as BackendTask["state"],
+                priority: editingTask.priority,
                 repositoryId: editingTask.repositoryId,
                 repositories: editingTask.repositories,
                 primaryExecutorProfileId: editingTask.primaryExecutorProfileId ?? undefined,
@@ -575,6 +652,7 @@ function KanbanBoardDialogs({
                 title: editingTask.title,
                 description: editingTask.description,
                 state: editingTask.state as BackendTask["state"],
+                priority: editingTask.priority,
                 repositoryId: editingTask.repositoryId,
                 repositories: editingTask.repositories,
               }
@@ -625,15 +703,17 @@ function ApprovalWarningDialog({
 function MobileSelectionToggle({ active, onToggle }: { active: boolean; onToggle: () => void }) {
   const { t } = useTranslation();
   return (
-    <div className="px-2 py-1">
+    <div className="ml-auto min-w-0 pl-1">
       <Button
-        variant="outline"
-        className="cursor-pointer"
+        variant={active ? "secondary" : "ghost"}
+        className="phone-action max-w-full cursor-pointer"
         aria-pressed={active}
         onClick={onToggle}
         data-testid="mobile-select-tasks"
       >
-        {t(active ? "kanban:cancelTaskSelection" : "kanban:selectTasks")}
+        <span className="truncate">
+          {t(active ? "kanban:cancelTaskSelection" : "kanban:selectTasks")}
+        </span>
       </Button>
     </div>
   );

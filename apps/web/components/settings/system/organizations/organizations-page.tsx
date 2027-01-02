@@ -5,7 +5,6 @@ import { useTranslation } from "react-i18next";
 import { IconBuilding, IconPlayerPause, IconPlayerPlay, IconTrash } from "@tabler/icons-react";
 import { Button } from "@kandev/ui/button";
 import { Badge } from "@kandev/ui/badge";
-import { Card, CardContent } from "@kandev/ui/card";
 import { useOrganizations } from "@/hooks/domains/org/use-organizations";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import type { Org } from "@/lib/types/org";
@@ -17,6 +16,7 @@ import { OrgAdminDialog } from "./org-admin-dialog";
 type OrgRowProps = {
   org: Org;
   busy: boolean;
+  isCurrentOrg: boolean;
   onSuspend: (id: string) => void;
   onResume: (id: string) => void;
   onDelete: (org: Org) => void;
@@ -59,6 +59,7 @@ function OrgBadges({ org }: { org: Org }) {
 function OrgActions({
   org,
   busy,
+  isCurrentOrg,
   onSuspend,
   onResume,
   onDelete,
@@ -67,6 +68,7 @@ function OrgActions({
 }: OrgRowProps & { mobile?: boolean }) {
   const { t } = useTranslation();
   const suspended = org.status === "suspended";
+  const cannotSuspend = isCurrentOrg && !suspended;
   const actionClassName = mobile
     ? "min-h-11 w-full cursor-pointer justify-start"
     : "cursor-pointer";
@@ -86,7 +88,7 @@ function OrgActions({
         variant="ghost"
         size={mobile ? "default" : "sm"}
         className={actionClassName}
-        disabled={busy}
+        disabled={busy || cannotSuspend}
         onClick={() => (suspended ? onResume(org.id) : onSuspend(org.id))}
       >
         {suspended ? (
@@ -100,13 +102,21 @@ function OrgActions({
         variant="ghost"
         size={mobile ? "default" : "icon"}
         className={mobile ? `${actionClassName} text-destructive` : actionClassName}
-        disabled={busy || org.is_default}
+        disabled={busy || org.is_default || isCurrentOrg}
         aria-label={t("orgs:delete")}
         onClick={() => onDelete(org)}
       >
         <IconTrash className="size-4" aria-hidden />
         {mobile ? t("orgs:delete") : null}
       </Button>
+      {isCurrentOrg ? (
+        <p
+          className="text-muted-foreground w-full text-xs leading-5 break-words"
+          data-testid="organization-self-action-reason"
+        >
+          {t("orgs:selfActionReason")}
+        </p>
+      ) : null}
     </>
   );
 }
@@ -117,30 +127,26 @@ function OrgRow(props: OrgRowProps) {
 
   if (isMobile) {
     return (
-      <Card data-testid="organization-row">
-        <CardContent className="space-y-4 py-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <OrgIdentity org={org} mobile />
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <OrgBadges org={org} />
-          </div>
-          <div className="grid gap-2">
-            <OrgActions {...props} mobile />
-          </div>
-        </CardContent>
-      </Card>
+      <div data-testid="organization-row" className="space-y-4 py-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <OrgIdentity org={org} mobile />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <OrgBadges org={org} />
+        </div>
+        <div className="grid gap-2">
+          <OrgActions {...props} mobile />
+        </div>
+      </div>
     );
   }
 
   return (
-    <Card data-testid="organization-row">
-      <CardContent className="flex flex-wrap items-center gap-3 py-4">
-        <OrgIdentity org={org} />
-        <OrgBadges org={org} />
-        <OrgActions {...props} />
-      </CardContent>
-    </Card>
+    <div data-testid="organization-row" className="flex flex-wrap items-center gap-3 py-3">
+      <OrgIdentity org={org} />
+      <OrgBadges org={org} />
+      <OrgActions {...props} />
+    </div>
   );
 }
 
@@ -159,11 +165,9 @@ export function OrganizationsPage() {
   if (orgs.isOperator === null) return null;
   if (!orgs.isOperator) {
     return (
-      <Card>
-        <CardContent className="text-muted-foreground py-10 text-center text-sm">
-          {t("orgs:operatorOnly")}
-        </CardContent>
-      </Card>
+      <SettingsGroup title={t("orgs:boundaryTitle")} contentClassName="py-8">
+        <p className="text-center text-sm text-muted-foreground">{t("orgs:operatorOnly")}</p>
+      </SettingsGroup>
     );
   }
 
@@ -184,6 +188,7 @@ export function OrganizationsPage() {
               key={org.id}
               org={org}
               busy={orgs.busy}
+              isCurrentOrg={orgs.currentOrg?.id === org.id}
               onSuspend={orgs.suspend}
               onResume={orgs.resume}
               onDelete={setDeleting}

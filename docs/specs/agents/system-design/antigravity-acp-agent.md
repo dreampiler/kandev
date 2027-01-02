@@ -1,5 +1,5 @@
 ---
-status: draft
+status: current
 system: agents
 requirements:
   - REQ-AGENTS-ANTIGRAVITY-ACP-001
@@ -62,14 +62,14 @@ Useful primary sources:
 
 | Evidence | Observation | Confidence and limit |
 | --- | --- | --- |
-| Installed `agy` 1.4.12 | Google login works for its model catalog; `--acp` exits with unsupported flag. | Direct CLI execution. Does not authenticate standalone ACP. |
-| Official ACP 1.4.5, Linux x64 | Archive contains server plus harness. Digest verified before extraction. | Archive and packaged source inspected. Other platforms were not executed. |
-| Unmodified native launch | SIGILL before initialize on this Linux machine. | Direct execution and stack/disassembly evidence. Vendor fix not established. |
-| CPU 0 diagnostic launch | Initialize succeeds; unauthenticated session creation returns a typed auth error. | Controlled workaround only. No production affinity policy follows. |
-| Explicit `oauth-personal` | Native server prints a Google consent URL on stderr with PKCE and an ephemeral localhost callback. | Attempt cancelled without completing consent. Successful subscription inference is not yet verified. |
-| Vendor 1.4.5 code | Prompt results can contain typed token usage; `/usage` fetches allowance and renders Markdown. | Source evidence, not a captured successful authenticated turn. No provider dollar cost observed. |
-| Vendor model policy | `zed` is among clients eligible for third-party model discovery. | Source evidence. Account entitlement still determines the available catalog. |
-| T3 turn handling | Native error steps can reveal failures hidden behind chat text plus `end_turn`. | Prior-art implementation. Kandev must qualify the exact journal schema with its chosen runtime. |
+| Installed `agy` 1.4.12 | Google model login works; `--acp` is unsupported. | Direct CLI check; no standalone ACP authentication. |
+| Official ACP 1.4.5, Linux x64 | Server and harness archive; digest verified. | Archive/source inspected; other platforms untested. |
+| Unmodified native launch | SIGILL before initialize on Linux. | Direct execution; vendor fix unknown. |
+| CPU 0 diagnostic launch | Initialize works; unauthenticated session returns a typed auth error. | Controlled workaround; no production affinity policy. |
+| Explicit `oauth-personal` | Consent URL includes PKCE and an ephemeral localhost callback. | Cancelled before consent; subscription inference unverified. |
+| Vendor 1.4.5 code | Prompt results can include typed usage; `/usage` fetches allowance and Markdown. | Source only; no authenticated turn or provider dollar cost. |
+| Vendor model policy | `zed` can discover third-party models. | Source evidence; account entitlement controls the catalog. |
+| T3 turn handling | Native error steps can be hidden behind chat text and `end_turn`. | Prior art; qualify the journal schema on the selected runtime. |
 
 The Linux x64 archive was `agy-acp-server-1.4.5-linux-x86_64.zip`, with 321783181 compressed bytes.
 Its SHA-256 was `923923a0d7dc8073f66cc6f78647a3107e3a7ee2b7e1a24df8b3927b5188013b`.
@@ -85,8 +85,8 @@ The live standalone model probe reported auth_required. A separate standalone la
 | Boundary | Existing location | Planned responsibility |
 | --- | --- | --- |
 | Agent declaration | `internal/agent/agents/antigravity_acp.go` | Preserve identity, base arguments, skills, resume, and remote metadata. Declare the subscription default. |
-| Native bundle helper | `internal/agent/antigravityruntime/` | Trusted artifact records, bounded installation, filesystem validation, and local resolution. No generic native package manager. |
-| Install orchestration | `internal/agent/settings/controller/agent_install.go`, `install_job.go` | Reuse job status, output, cancellation, maintenance interlock, and operator authorization. Accept a typed Go action for this local bundle. |
+| Native bundle helper | `internal/agent/antigravityruntime/` | CLI qualification and existing bundle validation. |
+| Install orchestration | `internal/agent/settings/controller/agent_install.go`, `install_job.go` | Reuse job status, output, cancellation, maintenance interlock, and operator authorization. Accept a typed Go action for the CLI. |
 | Launch selection | `internal/agent/runtime/lifecycle/manager_launch.go`, `internal/agent/hostutility/manager.go` | Consume the same selected runtime for local task, model, and inference paths. |
 | Wire compatibility | `internal/agentctl/acpcompat/`, `server/adapter/transport/acp/dialect.go` | Pure Antigravity client-info, auth-method, URL, question, and error translation helpers. |
 | ACP/process ownership | `internal/agentctl/server/adapter/transport/acp/`, `internal/agentctl/server/process/` | Execute RPCs, observe stderr safely, maintain auth state, and manage process generations. |
@@ -100,10 +100,19 @@ Stateful process and database operations stay outside dialect functions.
 
 ## Existing identity
 
-Keep `antigravity-acp`, display order 22, logos, non-virtual ACP, and existing profiles.
-Base constructors remain pure. The local resolver supplies the entire base command before profile flags and wrappers apply.
-MCP configuration stays in ACP session creation. No project-local MCP file or assumed transport override is added.
-Native load/resume decisions remain capability-driven.
+Keep `antigravity-acp`, display order 22, and existing ACP profiles.
+Serve the provider-usage arch in both theme assets through the logo API.
+
+Use a curated `cli_flag` and the profile's `cli_flags` storage. A missing entry
+renders off. Duplicate exact entries resolve to enabled if any row is enabled;
+save collapses them into one row and keeps unrelated flags. Apply the flag only
+after runtime selection for a supported CLI launch whose session policy permits
+blanket tool approval. Reuse that eligibility check for preview, model and
+profile inference, utilities, initial spawn, resume, and context reset. Persist
+the trusted MCP surface with launch metadata and restore it for context resets
+after backend recovery. Missing or invalid surface metadata omits the flag. The
+existing CLI Flags card serves desktop and phone. Follow the
+[injected MCP approval design](injected-mcp-approval.md).
 
 ## Local runtime resolution
 
@@ -142,16 +151,15 @@ The [MCP startup repair](../../../plans/antigravity-cli-mcp-default/plan.md) rec
 ## Installation
 
 Keep `AntigravityACP.InstallScript()` empty so remote bootstrap receives no shell payload.
-Extend the current install job runner with a server-owned typed action, retaining the existing script path for other agents.
-Requests accept an agent identity, never a URL, shell command, extraction path, or arbitrary version.
-The controller selects the trusted Antigravity artifact for the host platform.
-Discovery projects `supports_local_install` for the pinned standalone installer.
-An eligible CLI satisfies installation. Use a vendor setup link for a missing or older CLI.
+Route the agent ID to AntigravityACP.LocalInstall. Use the
+[local installer safeguards](local-agent-installation.md) with Google's
+[agy installer](https://antigravity.google/docs/getting-started/).
+Expose supports_local_install only on supported hosts. Link to manual setup.
+Qualify the effective CLI before success. Report shadowing or missing ACP
+with retry. Never fetch standalone on failure or change saved runtime bindings.
 
-The compiled artifact table pins platform, version, Google URL, digest, size limits, and both entry names.
-Verify the digest in bounded staging. Extract each named regular file exactly once, with path containment.
-Publish the executable pair by atomic same-filesystem rename. Cancellation removes only staging.
-Reuse a valid destination. Report corrupt or conflicting directories for operator repair.
+For legacy bundles retain platform, version, digest and entry names to check
+the existing manifest and executable pair. Never update these files during CLI setup.
 
 Reuse install maintenance and operator-mutation guards. Office/task credentials cannot initiate global installation or authentication.
 After install, invalidate filesystem discovery and capability caches. A failed readiness probe does not become an install success claim about inference.
@@ -339,7 +347,9 @@ Reject symlinks or replacement files. Never scan other sessions or import their 
 Before submitting a prompt, record the current high-water index or prove the file is absent.
 After the result, inspect only newly appended current-turn records, capped at 16 KiB of relevant error payload.
 An old error is not a new failure. A resumed session keeps the same before/after boundary rule.
-Native `refusal` is evidence of quota only for the qualified version whose mapping has been verified.
+Read current-turn structured errors before interpreting `refusal`. A structured error decides the cause.
+Without one, a standalone `refusal` fails the turn with an unknown cause. It never implies quota or success.
+An unverifiable journal follows the outcome-verification failure below.
 Other agents retain ordinary refusal semantics.
 The validated native `/usage` command uses its RPC result without requiring a model trajectory record.
 Do not exempt arbitrary slash-prefixed prompts from outcome checks.
@@ -348,8 +358,7 @@ If the native version hides failures and the required outcome check is unavailab
 Do not emit success completion or auto-advance the workflow from an unverified outcome.
 Classify this as an unknown provider/runtime compatibility failure, not fabricated quota or auth.
 Missing journal data never triggers a replay or model switch.
-CLI ACP uses its own wire evidence. The standalone journal and refusal heuristic apply to standalone only.
-Qualify CLI failure outcomes, including any error hidden behind `end_turn`, before claiming support.
+CLI ACP reads its own store as described in [CLI end_turn errors](antigravity-cli-end-turn-errors.md).
 
 ### Recovery ownership
 
@@ -394,7 +403,7 @@ Task auth guidance links to the matching setup entry and preserves task identity
 
 Desktop composition:
 
-- The installation section links to CLI setup and labels the pinned standalone install. An installed runtime shows its name.
+- Offer Install Antigravity CLI and setup help. Identify the installed runtime.
 - The model status panel offers the matching sign-in action on authentication failure and enables model selection when ready.
 - A focused dialog shows subscription guidance, browser progress, Open Google sign-in, Copy link, Cancel, and clear retry state.
 - The dialog explains the separate ACP login and same-machine callback.

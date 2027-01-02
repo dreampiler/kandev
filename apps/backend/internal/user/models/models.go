@@ -6,6 +6,9 @@ import (
 )
 
 const (
+	MarkdownPreviewWidthCompact                = "compact"
+	MarkdownPreviewWidthWide                   = "wide"
+	MarkdownPreviewWidthFull                   = "full"
 	MCPTaskAgentProfileDefaultCurrentTask      = "current_task"
 	MCPTaskAgentProfileDefaultWorkspaceDefault = "workspace_default"
 	LspStatusLocationToolbar                   = "toolbar"
@@ -20,6 +23,16 @@ func NormalizeMCPTaskAgentProfileDefault(value string) string {
 		return value
 	}
 	return MCPTaskAgentProfileDefaultCurrentTask
+}
+
+// NormalizeMarkdownPreviewWidth preserves the original reading width for older or unknown settings.
+func NormalizeMarkdownPreviewWidth(value string) string {
+	switch value {
+	case MarkdownPreviewWidthWide, MarkdownPreviewWidthFull:
+		return value
+	default:
+		return MarkdownPreviewWidthCompact
+	}
 }
 
 // NormalizeLspStatusLocation returns the canonical LSP status location:
@@ -147,6 +160,7 @@ type UserSettings struct {
 	KanbanViewMode                    string                            `json:"kanban_view_mode"`
 	StartupPage                       string                            `json:"startup_page"`
 	WorkflowFilterID                  string                            `json:"workflow_filter_id"`
+	WorkflowFilterIDs                 []string                          `json:"workflow_filter_ids"`
 	RepositoryIDs                     []string                          `json:"repository_ids"`
 	TasksListSort                     string                            `json:"tasks_list_sort"`
 	TasksListGroup                    string                            `json:"tasks_list_group"`
@@ -158,11 +172,14 @@ type UserSettings struct {
 	EscapeCancelsAgent                bool                              `json:"escape_cancels_agent"`
 	ChatSubmitKey                     string                            `json:"chat_submit_key"` // "enter" | "cmd_enter"
 	ReviewAutoMarkOnScroll            bool                              `json:"review_auto_mark_on_scroll"`
+	ChangesPanelShowIgnored           bool                              `json:"changes_panel_show_ignored"`
+	FilesPanelShowIgnored             bool                              `json:"files_panel_show_ignored"`
 	ConfirmTaskArchive                bool                              `json:"confirm_task_archive"`
 	PreventAutoStartAgentOnOpen       bool                              `json:"prevent_auto_start_agent_on_open"`
 	UnreadDivider                     bool                              `json:"unread_divider"`
 	UnreadTaskDot                     bool                              `json:"unread_task_dot"`
 	UnreadTaskDotHideDelaySeconds     int                               `json:"unread_task_dot_hide_delay_seconds"`
+	ShowMediumPriorityIcon            bool                              `json:"show_medium_priority_icon"`
 	AgentGeneratedTaskTitles          bool                              `json:"agent_generated_task_titles"`
 	PromptSuggestions                 bool                              `json:"prompt_suggestions"`
 	AutoFocusNewTasks                 bool                              `json:"auto_focus_new_tasks"`
@@ -180,10 +197,12 @@ type UserSettings struct {
 	LspAutoInstallLanguages           []string                          `json:"lsp_auto_install_languages"`
 	LspServerConfigs                  map[string]map[string]interface{} `json:"lsp_server_configs"`
 	MarkdownPreviewByDefault          bool                              `json:"markdown_preview_by_default"`
+	MarkdownPreviewWidth              string                            `json:"markdown_preview_width"`
 	LspStatusLocation                 string                            `json:"lsp_status_location"`
 	SavedLayouts                      []SavedLayout                     `json:"saved_layouts"`
 	SidebarViewsByWorkspace           map[string]SidebarWorkspaceState  `json:"sidebar_views_by_workspace"`
 	SidebarLayoutsByWorkspace         map[string]SidebarLayout          `json:"sidebar_layouts_by_workspace"`
+	OfficeTaskFiltersByWorkspace      map[string]OfficeTaskFilters      `json:"office_task_filters_by_workspace"`
 	SidebarWorkspaceVersion           int                               `json:"sidebar_workspace_version"`
 	SidebarViews                      []SidebarView                     `json:"sidebar_views"`
 	SidebarActiveViewID               string                            `json:"sidebar_active_view_id"`
@@ -195,6 +214,7 @@ type UserSettings struct {
 	SidebarTaskColorAutomation        SidebarTaskColorAutomation        `json:"sidebar_task_color_automation"`
 	SidebarTaskColors                 map[string]*string                `json:"sidebar_task_colors"`
 	TaskCreateLastUsed                TaskCreateLastUsed                `json:"task_create_last_used"`
+	QuickChatLastUsedByWorkspace      map[string]QuickChatLastUsed      `json:"quick_chat_last_used_by_workspace"`
 	JiraSavedViews                    json.RawMessage                   `json:"jira_saved_views"`
 	JiraDefaultViewID                 string                            `json:"jira_default_view_id"`
 	JiraTaskPresets                   json.RawMessage                   `json:"jira_task_presets"`
@@ -223,6 +243,7 @@ type UserSettings struct {
 	QuickChatTabOrderByWorkspace      map[string][]string               `json:"quick_chat_tab_order_by_workspace"`
 	KanbanHiddenStepIDs               map[string][]string               `json:"kanban_hidden_step_ids"`
 	WorkflowIDsWithAutoHideEmptySteps []string                          `json:"workflow_ids_with_auto_hide_empty_steps"`
+	RepositoryPickerSort              string                            `json:"repository_picker_sort"`
 	KanbanSort                        string                            `json:"kanban_sort"`
 	KanbanPriorityFilterTokens        []string                          `json:"kanban_priority_filter_tokens"`
 	Revision                          int64                             `json:"revision"`
@@ -232,8 +253,88 @@ type UserSettings struct {
 
 type SystemMetricsDisplaySettings struct {
 	ShowInTopbar bool `json:"show_in_topbar"`
-	Simplified   bool `json:"simplified"`
+	// Simplified is the legacy display flag retained for stored preferences.
+	Simplified bool `json:"simplified"`
+	// SessionVisibility controls the composer's session meters. Empty means
+	// SessionVisibilityActive.
+	SessionVisibility string `json:"session_visibility,omitempty"`
+	// Labels is nil until the user changes them. An empty label shows only
+	// the ring.
+	Labels *SystemMetricsLabels `json:"labels,omitempty"`
+	// Indicator is labels, icons or none. Empty resolves from Simplified.
+	Indicator string `json:"indicator,omitempty"`
+	// Rings is nil until explicitly saved. Nil resolves from Simplified.
+	Rings *bool `json:"rings,omitempty"`
+	// Values is nil until explicitly saved. Nil means on.
+	Values *bool `json:"values,omitempty"`
+	// SessionDetailsTrigger is click or hover. Empty means click.
+	SessionDetailsTrigger string `json:"session_details_trigger,omitempty"`
+	// CollectAllSessions is nil until explicitly saved. Nil means on.
+	CollectAllSessions *bool `json:"collect_all_sessions,omitempty"`
 }
+
+// WantsAllSessionCollection defaults on when the preference is absent.
+func (s SystemMetricsDisplaySettings) WantsAllSessionCollection() bool {
+	return s.CollectAllSessions == nil || *s.CollectAllSessions
+}
+
+func (s SystemMetricsDisplaySettings) EffectiveIndicator() string {
+	if s.Indicator != "" {
+		return s.Indicator
+	}
+	if s.Simplified {
+		return SystemMetricsIndicatorIcons
+	}
+	return SystemMetricsIndicatorLabels
+}
+
+func (s SystemMetricsDisplaySettings) EffectiveRings() bool {
+	if s.Rings != nil {
+		return *s.Rings
+	}
+	return !s.Simplified
+}
+
+func (s SystemMetricsDisplaySettings) EffectiveValues() bool {
+	if s.Values != nil {
+		return *s.Values
+	}
+	return true
+}
+
+func (s SystemMetricsDisplaySettings) EffectiveSessionDetailsTrigger() string {
+	if s.SessionDetailsTrigger == SessionDetailsTriggerHover {
+		return SessionDetailsTriggerHover
+	}
+	return SessionDetailsTriggerClick
+}
+
+// SystemMetricsLabels are the short texts next to the compact meters.
+type SystemMetricsLabels struct {
+	CPU    string `json:"cpu"`
+	Memory string `json:"memory"`
+	Disk   string `json:"disk"`
+}
+
+// SystemMetricsLabelMaxLength is counted in characters.
+const SystemMetricsLabelMaxLength = 6
+
+const (
+	SessionVisibilityActive = "active"
+	SessionVisibilityAlways = "always"
+	SessionVisibilityOff    = "off"
+)
+
+const (
+	SystemMetricsIndicatorLabels = "labels"
+	SystemMetricsIndicatorIcons  = "icons"
+	SystemMetricsIndicatorNone   = "none"
+)
+
+const (
+	SessionDetailsTriggerClick = "click"
+	SessionDetailsTriggerHover = "hover"
+)
 
 type AppStatusBarOrder struct {
 	LeftItemIDs  []string `json:"left_item_ids"`
@@ -326,11 +427,42 @@ type SidebarTaskPrefs struct {
 }
 
 type TaskCreateLastUsed struct {
-	RepositoryID           string            `json:"repository_id"`
-	Branch                 string            `json:"branch"`
-	AgentProfileID         string            `json:"agent_profile_id"`
-	ExecutorProfileID      string            `json:"executor_profile_id"`
-	WorkflowIDsByWorkspace map[string]string `json:"workflow_ids_by_workspace"`
+	RepositoryID                string                                `json:"repository_id"`
+	Branch                      string                                `json:"branch"`
+	AgentProfileID              string                                `json:"agent_profile_id"`
+	ExecutorProfileID           string                                `json:"executor_profile_id"`
+	WorkflowIDsByWorkspace      map[string]string                     `json:"workflow_ids_by_workspace"`
+	WorkspaceSourcesByWorkspace map[string][]TaskCreateLastUsedSource `json:"workspace_sources_by_workspace,omitempty"`
+}
+
+type QuickChatLastUsed struct {
+	AgentProfileID    string                     `json:"agent_profile_id"`
+	ExecutorID        string                     `json:"executor_id"`
+	ExecutorProfileID string                     `json:"executor_profile_id"`
+	WorkspaceSources  []TaskCreateLastUsedSource `json:"workspace_sources"`
+}
+
+// TaskCreateLastUsedSource is the durable, workspace-scoped source descriptor
+// used to restore the ordered contents of a new task draft.
+type TaskCreateLastUsedSource struct {
+	Kind           string `json:"kind"`
+	RepositoryID   string `json:"repository_id,omitempty"`
+	LocalPath      string `json:"local_path,omitempty"`
+	GitHubURL      string `json:"github_url,omitempty"`
+	RemoteURL      string `json:"remote_url,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	ProviderHost   string `json:"provider_host,omitempty"`
+	ProviderScope  string `json:"provider_scope,omitempty"`
+	ProviderRepoID string `json:"provider_repo_id,omitempty"`
+	ProviderOwner  string `json:"provider_owner,omitempty"`
+	ProviderName   string `json:"provider_name,omitempty"`
+	CheckoutSource string `json:"checkout_source,omitempty"`
+	ExpectedOrigin string `json:"expected_origin,omitempty"`
+	BaseBranch     string `json:"base_branch,omitempty"`
+	CheckoutBranch string `json:"checkout_branch,omitempty"`
+	BranchPolicyID string `json:"branch_policy_id,omitempty"`
+	PRNumber       int    `json:"pr_number,omitempty"`
+	DisplayName    string `json:"display_name,omitempty"`
 }
 
 // AgentProfileRecentUseContext identifies an operational selector whose
@@ -382,4 +514,30 @@ type AgentProfileRecentUse struct {
 	ProfileIDs []string                     `json:"profile_ids"`
 	Revision   int64                        `json:"revision"`
 	UpdatedAt  time.Time                    `json:"updated_at"`
+}
+
+const (
+	RepositoryRecentUseMaxRepositories = 25
+	RepositoryRecentUseMaxIDBytes      = 255
+)
+
+// RepositoryRecentUse is the bounded move-to-front history for one user and
+// workspace.
+type RepositoryRecentUse struct {
+	UserID        string    `json:"user_id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	RepositoryIDs []string  `json:"repository_ids"`
+	Revision      int64     `json:"revision"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+const RepositoryPickerSortDefault = "recent"
+
+func NormalizeRepositoryPickerSort(value string) string {
+	switch value {
+	case "frequent", "alphabetical":
+		return value
+	default:
+		return RepositoryPickerSortDefault
+	}
 }

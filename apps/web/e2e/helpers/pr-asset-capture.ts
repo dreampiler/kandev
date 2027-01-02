@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -42,6 +42,20 @@ function ensureDir(dir: string): void {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
+}
+
+async function waitForFiniteAnimations(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const finiteAnimations = document.getAnimations().filter((animation) => {
+      const iterations = animation.effect?.getComputedTiming().iterations;
+      return (
+        animation.playState === "running" && iterations !== undefined && Number.isFinite(iterations)
+      );
+    });
+    await Promise.all(
+      finiteAnimations.map((animation) => animation.finished.catch(() => undefined)),
+    );
+  });
 }
 
 function readManifest(outputDir: string): AssetManifest {
@@ -103,6 +117,7 @@ export class PrAssetCapture {
   private readonly outputDir: string;
   private readonly enabled: boolean;
   private readonly testSlug: string;
+  private readonly testFileName: string;
   private readonly assets: AssetEntry[] = [];
   private recordingName: string | null = null;
   private recordingInterval: ReturnType<typeof setInterval> | null = null;
@@ -114,6 +129,7 @@ export class PrAssetCapture {
     this.outputDir = opts?.outputDir ?? DEFAULT_OUTPUT_DIR;
     const fileSlug = getTestSlug(testFile);
     const captureKey = sanitizeName(opts?.captureKey ?? "");
+    this.testFileName = `${fileSlug}.spec.ts`;
     this.testSlug = captureKey ? `${fileSlug}-${captureKey}` : fileSlug;
 
     if (this.enabled) {
@@ -134,31 +150,35 @@ export class PrAssetCapture {
 
   /**
    * Captures one asset. `opts.page` overrides the constructor page so a single
-   * capture instance can shoot several clients in one test (a cross-device spec
-   * drives two). Using a second instance instead would not work: flush() clears
-   * this spec's existing manifest entries, so the last flush would win.
+   * capture instance can shoot several clients (a cross-device spec drives two).
    */
   async screenshot(
     name: string,
-    opts?: { caption?: string; fullPage?: boolean; page?: Page },
+    opts?: { caption?: string; fullPage?: boolean; page?: Page; locator?: Locator },
   ): Promise<void> {
     if (!this.enabled) return;
 
     const safeName = sanitizeName(name);
     const fileName = `${this.testSlug}--${safeName}.png`;
     const filePath = path.join(this.outputDir, fileName);
+    const page = opts?.page ?? this.page;
 
-    await (opts?.page ?? this.page).screenshot({
-      path: filePath,
-      fullPage: opts?.fullPage ?? false,
-    });
+    await waitForFiniteAnimations(page);
+    if (opts?.locator) {
+      await opts.locator.screenshot({ path: filePath });
+    } else {
+      await page.screenshot({
+        path: filePath,
+        fullPage: opts?.fullPage ?? false,
+      });
+    }
 
     this.assets.push({
       name: safeName,
       type: "screenshot",
       format: "png",
       file: fileName,
-      test: `${this.testSlug}.spec.ts`,
+      test: this.testFileName,
       caption: opts?.caption,
     });
   }
@@ -215,7 +235,7 @@ export class PrAssetCapture {
       type: "recording",
       format: "gif",
       file: fileName,
-      test: `${this.testSlug}.spec.ts`,
+      test: this.testFileName,
       caption: opts?.caption,
     });
   }
@@ -232,8 +252,9 @@ export class PrAssetCapture {
 
     withManifestLock(this.outputDir, () => {
       const manifest = readManifest(this.outputDir);
-      // Remove stale entries from this test.
-      manifest.assets = manifest.assets.filter((a) => a.test !== `${this.testSlug}.spec.ts`);
+      // Replace stale entries for this capture while preserving other test captures.
+      const filePrefix = `${this.testSlug}--`;
+      manifest.assets = manifest.assets.filter((asset) => !asset.file.startsWith(filePrefix));
       manifest.assets.push(...this.assets);
       writeManifest(this.outputDir, manifest);
     });

@@ -9,9 +9,8 @@ import {
   IconChevronRight,
 } from "@tabler/icons-react";
 import { cn } from "@/lib/utils";
-import type { Message } from "@/lib/types/http";
+import type { Message, SessionNotice } from "@/lib/types/http";
 import type { StatusMetadata } from "@/components/task/chat/types";
-import { sanitizeSessionErrorDetails } from "@/lib/session-error-details";
 import { useAppStore } from "@/components/state-provider";
 import { useTranslation } from "react-i18next";
 import { t } from "@/lib/i18n";
@@ -20,10 +19,18 @@ import {
   PickerConfigurationStatus,
 } from "./configuration-feedback-status";
 import { CopilotInterruptionMessage } from "./copilot-interruption-message";
+import { SessionNoticeMessage } from "./session-notice-message";
+import { SimpleStatusMessage } from "./simple-status-message";
+import { safeProviderLabel, safeProviderModelId } from "./safe-provider-label";
+import { LaunchSettingsNotice } from "./launch-settings-notice";
+import { SendNowFailedWarning } from "./send-now-failed-warning";
+import { UnansweredQuestionLink } from "./unanswered-question-link";
+import { BranchRecreatedWarning } from "./branch-recreated-warning";
 
 const UNKNOWN_TASK_KEY = "task:unknown";
 
 interface ErrorMetadata extends StatusMetadata {
+  session_notice?: SessionNotice;
   error?: string;
   text?: string;
   error_data?: Record<string, unknown>;
@@ -44,9 +51,11 @@ interface ErrorMetadata extends StatusMetadata {
   configuration_picker_feedback?: boolean;
   feedback_status?: "applied" | "clamped" | "unconfirmed";
   dismissible?: boolean;
+  unanswered_question_message_id?: string;
   original_branch?: string;
   new_branch?: string;
   base_branch?: string;
+  options?: unknown;
 }
 
 function getStatusStyle(isError: boolean, isWarning: boolean) {
@@ -60,8 +69,8 @@ function getStatusStyle(isError: boolean, isWarning: boolean) {
   if (isWarning) {
     return {
       Icon: IconAlertTriangle,
-      iconClass: "text-amber-500",
-      textClass: "text-amber-600 dark:text-amber-400",
+      iconClass: "text-amber-700 dark:text-amber-500",
+      textClass: "text-amber-700 dark:text-amber-400",
     };
   }
   return {
@@ -176,48 +185,53 @@ function detachedEpisodeNotice(kind: string | undefined): string | null {
   return null;
 }
 
+function isWorkflowReviewNoChangesNotice(metadata: ErrorMetadata | undefined): boolean {
+  return metadata?.kind === "workflow_review_skipped" && metadata.reason === "review_no_changes";
+}
+
+function isWorkflowReplacementAttachFailedNotice(metadata: ErrorMetadata | undefined): boolean {
+  return metadata?.kind === "workflow_replacement_attach_failed";
+}
+
+function workflowEndpointHoldNotice(reason: string | undefined): string {
+  if (reason === "background_work") return t("task:workflowEndpointUnattachedBackgroundWork");
+  if (reason === "unverified") return t("task:workflowEndpointUnattachedUnverified");
+  return t("task:workflowEndpointUnattached");
+}
+
+function getStatusNoticeMessage(metadata: ErrorMetadata | undefined): string | null {
+  if (metadata?.kind === "model_selection_warning") return t("task:modelSelectionWarning");
+  if (metadata?.kind === "workflow_endpoint_unattached")
+    return workflowEndpointHoldNotice(metadata.reason);
+  return detachedEpisodeNotice(metadata?.kind);
+}
+
 function getStatusMessage(
   comment: Message,
   metadata: ErrorMetadata | undefined,
   statusLine: string | undefined,
 ): string {
+  if (isWorkflowReviewNoChangesNotice(metadata)) {
+    return t("review:noChangesToReviewYet");
+  }
+  if (isWorkflowReplacementAttachFailedNotice(metadata)) {
+    return t("task:workflowReplacementAttachFailed");
+  }
   if (metadata?.variant === "resume_settings_provider_restored") {
     const confirmedModelId =
       metadata.effective_model_known === true
         ? safeProviderModelId(metadata.effective_model_id)
         : "";
     const model = confirmedModelId
-      ? safeProviderModelLabel(metadata.effective_model_name) || confirmedModelId
+      ? safeProviderLabel(metadata.effective_model_name) || confirmedModelId
       : "";
     return model
       ? t("task:providerRestoredResumeSuccessWithModel", { model })
       : t("task:providerRestoredResumeSuccess");
   }
-  if (metadata?.kind === "model_selection_warning") return t("task:modelSelectionWarning");
-  const episodeNotice = detachedEpisodeNotice(metadata?.kind);
-  if (episodeNotice) return episodeNotice;
+  const statusNotice = getStatusNoticeMessage(metadata);
+  if (statusNotice) return statusNotice;
   return metadata?.message || comment.content || statusLine || t("task:statusUpdate");
-}
-
-function safeProviderModelLabel(value: unknown): string {
-  if (
-    typeof value !== "string" ||
-    value === "" ||
-    value.length > 256 ||
-    value.trim() !== value ||
-    /[\u0000-\u001f\u007f]/.test(value) ||
-    sanitizeSessionErrorDetails(value, 256) !== value
-  ) {
-    return "";
-  }
-  return value;
-}
-
-function safeProviderModelId(value: unknown): string {
-  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/+\-\x5b\x5d]{0,255}$/u.test(value)) {
-    return "";
-  }
-  return safeProviderModelLabel(value);
 }
 
 function isErrorStatus(comment: Message, metadata: ErrorMetadata | undefined): boolean {
@@ -306,41 +320,6 @@ function ModelSelectionWarningDetails({ metadata }: { metadata: ErrorMetadata })
   );
 }
 
-function BranchRecreatedWarning({ metadata }: { metadata: ErrorMetadata }) {
-  const { t } = useTranslation();
-  const unknown = t(UNKNOWN_TASK_KEY);
-  const originalBranch = metadata.original_branch || unknown;
-  const newBranch = metadata.new_branch || unknown;
-  const baseBranch = metadata.base_branch || unknown;
-
-  return (
-    <div
-      className="flex items-start gap-3 rounded border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs"
-      data-testid="branch-recreated-warning"
-    >
-      <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-      <div className="min-w-0 space-y-2 text-muted-foreground">
-        <p className="font-medium text-amber-600 dark:text-amber-400">
-          {t("task:branchRecreatedWarning")}
-        </p>
-        <div className="grid gap-1">
-          <p>
-            {t("task:branchRecreatedOriginal")}: <code>{originalBranch}</code>
-          </p>
-          <p>
-            {t("task:branchRecreatedNew")}: <code>{newBranch}</code>
-          </p>
-          <p>
-            {t("task:branchRecreatedBase")}: <code>{baseBranch}</code>
-          </p>
-        </div>
-        <p>{t("task:branchRecreatedConversation")}</p>
-        <p>{t("task:branchRecreatedCodeNotRecovered")}</p>
-      </div>
-    </div>
-  );
-}
-
 function computeExpandableContent(isError: boolean, metadata: ErrorMetadata | undefined) {
   if (!isError)
     return { hasExpandableContent: false, errorDetails: [] as { label: string; value: string }[] };
@@ -350,16 +329,6 @@ function computeExpandableContent(isError: boolean, metadata: ErrorMetadata | un
     return { hasExpandableContent: false, errorDetails: [] as { label: string; value: string }[] };
   const errorDetails = formatErrorDetails(metadata);
   return { hasExpandableContent: errorDetails.length > 0, errorDetails };
-}
-
-function SimpleStatusMessage({ message }: { message: string }) {
-  return (
-    <div className="flex items-center gap-3 w-full py-2" data-testid="agent-turn-complete">
-      <div className="flex-1 h-px bg-border" />
-      <span className="text-xs text-muted-foreground/60 whitespace-nowrap">{message}</span>
-      <div className="flex-1 h-px bg-border" />
-    </div>
-  );
 }
 
 function ProviderRestoredResumeStatus({ message }: { message: string }) {
@@ -464,7 +433,24 @@ type SpecialStatusArguments = {
   isWarning: boolean;
 };
 
+function renderKindStatusMessage(metadata: ErrorMetadata | undefined): ReactElement | null {
+  if (metadata?.kind === "branch_recreated") return <BranchRecreatedWarning metadata={metadata} />;
+  if (metadata?.kind === "send_now_failed") return <SendNowFailedWarning />;
+  return null;
+}
+
 function renderSpecialStatusMessage(args: SpecialStatusArguments): ReactElement | null {
+  if (args.metadata?.kind === "launch_settings_unavailable") {
+    return <LaunchSettingsNotice options={args.metadata.options} />;
+  }
+  if (args.metadata?.kind === "session_notice" && args.metadata.session_notice) {
+    return <SessionNoticeMessage {...args.metadata.session_notice} />;
+  }
+  if (args.metadata?.kind === "copilot_managed_plugins_warning") {
+    return <SessionNoticeMessage condition="managed_plugins" severity="warning" />;
+  }
+  const kindStatus = renderKindStatusMessage(args.metadata);
+  if (kindStatus) return kindStatus;
   return renderConfigurationCommandStatus(args) ?? renderBaseSpecialStatusMessage(args);
 }
 
@@ -496,7 +482,6 @@ function renderBaseSpecialStatusMessage({
       <CopilotInterruptionMessage comment={comment} kind={metadata.copilot_interruption_notice} />
     );
   }
-  if (metadata?.kind === "branch_recreated") return <BranchRecreatedWarning metadata={metadata} />;
   if (metadata?.variant === "resume_settings_provider_restored") {
     return <ProviderRestoredResumeStatus message={message} />;
   }
@@ -537,6 +522,8 @@ type StatusMessageBodyProps = {
   progress: number | null;
   statusLine: string | undefined;
   modelSelectionWarning?: ErrorMetadata;
+  unansweredQuestionId?: string;
+  onScrollToMessage?: (messageId: string) => void;
 };
 
 function StatusMessageBody({
@@ -548,21 +535,37 @@ function StatusMessageBody({
   progress,
   statusLine,
   modelSelectionWarning,
+  unansweredQuestionId,
+  onScrollToMessage,
 }: StatusMessageBodyProps) {
   const { t } = useTranslation();
   return (
     <div className="flex-1 min-w-0 pt-0.5">
-      <div className={cn("text-xs font-mono", textClass)}>
+      <div
+        className={cn("min-w-0 break-words text-xs font-mono [overflow-wrap:anywhere]", textClass)}
+      >
         {message || t("task:anErrorOccurred")}
       </div>
       {isExpanded && hasExpandableContent && <ExpandableErrorDetails errorDetails={errorDetails} />}
       {modelSelectionWarning && <ModelSelectionWarningDetails metadata={modelSelectionWarning} />}
       {progress !== null && <StatusProgressBar progress={progress} statusLine={statusLine} />}
+      {unansweredQuestionId && onScrollToMessage && (
+        <UnansweredQuestionLink
+          messageId={unansweredQuestionId}
+          onScrollToMessage={onScrollToMessage}
+        />
+      )}
     </div>
   );
 }
 
-export const StatusMessage = memo(function StatusMessage({ comment }: { comment: Message }) {
+export const StatusMessage = memo(function StatusMessage({
+  comment,
+  onScrollToMessage,
+}: {
+  comment: Message;
+  onScrollToMessage?: (messageId: string) => void;
+}) {
   const [isExpanded, setIsExpanded] = useState(false);
   const { metadata, progress, statusLine, message, isError, isWarning } =
     parseStatusMetadata(comment);
@@ -606,6 +609,8 @@ export const StatusMessage = memo(function StatusMessage({ comment }: { comment:
           modelSelectionWarning={
             metadata?.kind === "model_selection_warning" ? metadata : undefined
           }
+          unansweredQuestionId={metadata?.unanswered_question_message_id}
+          onScrollToMessage={onScrollToMessage}
         />
       </div>
     </div>

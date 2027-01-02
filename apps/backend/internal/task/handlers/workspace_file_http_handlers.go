@@ -55,6 +55,8 @@ func RegisterWorkspaceFileRoutes(router *gin.Engine, handlers *ProcessHandlers) 
 	files := router.Group("/api/v1/task-sessions/:id/workspace/files")
 	files.POST("", handlers.httpUploadWorkspaceFile)
 	files.POST("/preflight", handlers.httpPreflightWorkspaceUpload)
+	files.GET("/content", handlers.httpDownloadWorkspaceFile)
+	files.HEAD("/content", handlers.httpDownloadWorkspaceFile)
 }
 
 type workspaceUploadPreflightRequest struct {
@@ -399,7 +401,9 @@ func (h *ProcessHandlers) forwardWorkspaceUpload(c *gin.Context, sessionID strin
 }
 
 // workspaceUploadClient resolves the session's agentctl client, responding with
-// 503 when the session has no live execution to write into.
+// 503 when the session has no live execution to write into. Uploads stay on the
+// selected session's own execution path; the read-only sibling resolver is not
+// a write contract.
 func (h *ProcessHandlers) workspaceUploadClient(c *gin.Context, sessionID string) (workspaceUploadClient, func(), bool) {
 	execution, err := h.lifecycleMgr.GetOrEnsureExecution(c.Request.Context(), sessionID)
 	if err != nil || execution == nil {
@@ -408,6 +412,7 @@ func (h *ProcessHandlers) workspaceUploadClient(c *gin.Context, sessionID string
 	}
 	client, release := execution.AcquireAgentCtlClient()
 	if client == nil {
+		release()
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "workspace not ready"})
 		return nil, func() {}, false
 	}

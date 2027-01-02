@@ -7,6 +7,8 @@ import (
 	"math"
 	"strings"
 
+	"github.com/Masterminds/semver/v3"
+
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
@@ -14,6 +16,7 @@ const (
 	GrokAgentID = "grok-acp"
 
 	GrokReasoningEffortOptionID = "reasoning_effort"
+	GrokFastOptionID            = "fast"
 	GrokReasoningEffortMetaKey  = "reasoningEffort"
 
 	grokReasoningCategory  = "thought_level"
@@ -24,6 +27,22 @@ const (
 	grokTotalTokens        = "totalTokens"
 	modelOptionID          = "model"
 )
+
+// ObservedAgentVersion prefers the standard version and accepts Grok's
+// metadata version only when it is a valid semantic version.
+func ObservedAgentVersion(agentID, standard string, meta map[string]any) string {
+	if strings.TrimSpace(standard) != "" {
+		return standard
+	}
+	if agentID != GrokAgentID {
+		return ""
+	}
+	version, _ := meta["agentVersion"].(string)
+	if _, err := semver.StrictNewVersion(version); err != nil {
+		return ""
+	}
+	return version
+}
 
 // Model is the provider-neutral subset of an ACP model entry needed by
 // compatibility normalization.
@@ -37,6 +56,18 @@ type Model struct {
 type ContextWindow struct {
 	Used int64
 	Size int64
+}
+
+// HasAdvertisedModelOption reports whether the agent sent its model selector as
+// an ACP config option. Such a session owns its whole option set; model metadata
+// must not add controls to it.
+func HasAdvertisedModelOption(options []streams.ConfigOption) bool {
+	for _, option := range options {
+		if option.Advertised && (option.ID == modelOptionID || option.Category == modelOptionID) {
+			return true
+		}
+	}
+	return false
 }
 
 // NormalizeSessionConfig merges observed Grok model metadata into canonical
@@ -63,38 +94,49 @@ func NormalizeSessionConfig(
 			out = append(out, *modelOption)
 		}
 	}
-	if !hasOption(out, GrokReasoningEffortOptionID) {
-		if effort := buildReasoningOption(models, currentModelID, ""); effort != nil {
+	if !HasAdvertisedModelOption(out) && !hasOption(out, GrokReasoningEffortOptionID) {
+		if effort, _ := buildReasoningOption(models, currentModelID, ""); effort != nil {
 			out = append(out, *effort)
 		}
 	}
 	return out
 }
 
-// ConfigAfterModelChange rebuilds model-dependent Grok options after a model
-// switch. Other agents pass through unchanged.
+// ConfigAfterModelChange drops the previous model's dependent Grok options. A
+// session without an advertised model selector rebuilds reasoning effort from
+// metadata and identifies values confirmed by the switch or advertised for the
+// target model.
 func ConfigAfterModelChange(
 	agentID string,
 	config []streams.ConfigOption,
 	models []Model,
 	modelID string,
-) []streams.ConfigOption {
+) ([]streams.ConfigOption, []string) {
 	if agentID != GrokAgentID {
-		return config
+		return config, nil
 	}
 	previousEffort := ""
 	out := make([]streams.ConfigOption, 0, len(config))
 	for _, option := range config {
-		if option.ID == GrokReasoningEffortOptionID {
+		switch option.ID {
+		case GrokReasoningEffortOptionID:
 			previousEffort = option.CurrentValue
-			continue
+		case GrokFastOptionID:
+		default:
+			out = append(out, option)
 		}
-		out = append(out, option)
 	}
-	if effort := buildReasoningOption(models, modelID, previousEffort); effort != nil {
+	if HasAdvertisedModelOption(out) {
+		return out, nil
+	}
+	effort, verified := buildReasoningOption(models, modelID, previousEffort)
+	if effort != nil {
 		out = append(out, *effort)
 	}
-	return out
+	if verified {
+		return out, []string{GrokReasoningEffortOptionID}
+	}
+	return out, nil
 }
 
 // ValidateGrokReasoningEffort resolves a UI selection to Grok's canonical
@@ -176,16 +218,16 @@ func buildModelOption(models []Model, currentModelID string) *streams.ConfigOpti
 	}
 }
 
-func buildReasoningOption(models []Model, modelID, selected string) *streams.ConfigOption {
+func buildReasoningOption(models []Model, modelID, selected string) (*streams.ConfigOption, bool) {
 	model := findModel(models, modelID)
 	if model == nil || !getBool(model.Meta, grokSupportsReasoning) {
-		return nil
+		return nil, false
 	}
 	options, defaultEffort := parseReasoningEfforts(model.Meta)
 	if len(options) == 0 {
-		return nil
+		return nil, false
 	}
-	current := resolveEffort(selected, options, defaultEffort, model.Meta)
+	current, verified := resolveEffort(selected, options, defaultEffort, model.Meta)
 	return &streams.ConfigOption{
 		Type:         "select",
 		ID:           GrokReasoningEffortOptionID,
@@ -193,7 +235,7 @@ func buildReasoningOption(models []Model, modelID, selected string) *streams.Con
 		Name:         grokReasoningName,
 		CurrentValue: current,
 		Options:      options,
-	}
+	}, verified
 }
 
 func parseReasoningEfforts(meta map[string]any) ([]streams.ConfigOptionValue, string) {
@@ -231,13 +273,16 @@ func parseReasoningEfforts(meta map[string]any) ([]streams.ConfigOptionValue, st
 	return out, defaultEffort
 }
 
-func resolveEffort(selected string, options []streams.ConfigOptionValue, fallback string, meta map[string]any) string {
-	for _, candidate := range []string{selected, getString(meta, GrokReasoningEffortMetaKey), fallback, "medium"} {
+func resolveEffort(selected string, options []streams.ConfigOptionValue, defaultEffort string, meta map[string]any) (string, bool) {
+	for _, candidate := range []string{selected, getString(meta, GrokReasoningEffortMetaKey), defaultEffort} {
 		if value := matchEffort(candidate, options); value != "" {
-			return value
+			return value, true
 		}
 	}
-	return options[0].Value
+	if value := matchEffort("medium", options); value != "" {
+		return value, false
+	}
+	return options[0].Value, false
 }
 
 func matchEffort(token string, options []streams.ConfigOptionValue) string {

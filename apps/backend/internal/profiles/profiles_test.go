@@ -13,6 +13,14 @@ import (
 func TestApplyProfile_DefaultsToProd(t *testing.T) {
 	clearProfileSelectors(t)
 	clearProfilesYAMLVars(t)
+	for _, retired := range []string{
+		"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF",
+		"KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING",
+		"KANDEV_FEATURES_PROVIDER_KEYWORD_CONTEXT",
+		"KANDEV_FEATURES_INTEGRATED_CONTROL",
+	} {
+		t.Setenv(retired, "")
+	}
 	defaults, err := FeatureFlagDefaults()
 	if err != nil {
 		t.Fatalf("FeatureFlagDefaults: %v", err)
@@ -42,22 +50,32 @@ func TestApplyProfile_DefaultsToProd(t *testing.T) {
 	if v := os.Getenv("KANDEV_FEATURES_AUTH"); v != "false" {
 		t.Errorf("KANDEV_FEATURES_AUTH = %q after prod ApplyProfile; want %q", v, "false")
 	}
-	if v := os.Getenv("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING"); v != "false" {
-		t.Errorf("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING = %q after prod ApplyProfile; want %q", v, "false")
+	if v := os.Getenv("KANDEV_FEATURES_NEEDS_YOU_INBOX"); v != "false" {
+		t.Errorf("KANDEV_FEATURES_NEEDS_YOU_INBOX = %q after prod ApplyProfile; want %q", v, "false")
 	}
-	if v := os.Getenv("KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF"); v != "false" {
-		t.Errorf(
-			"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF = %q after prod ApplyProfile; want %q",
-			v,
-			"false",
-		)
+	if v := os.Getenv("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING = %q after prod ApplyProfile; want %q", v, "true")
+	}
+	if v := os.Getenv("KANDEV_FEATURES_USAGE_HISTORY"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_USAGE_HISTORY = %q after prod ApplyProfile; want %q", v, "true")
+	}
+	for _, retired := range []string{
+		"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF",
+		"KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING",
+		"KANDEV_FEATURES_PROVIDER_KEYWORD_CONTEXT",
+		"KANDEV_FEATURES_INTEGRATED_CONTROL",
+	} {
+		if v := os.Getenv(retired); v != "" {
+			t.Errorf("%s = %q after prod ApplyProfile; want untouched empty", retired, v)
+		}
 	}
 	if _, ok := os.LookupEnv("KANDEV_WEB_TITLE_PREFIX"); ok {
 		t.Errorf("KANDEV_WEB_TITLE_PREFIX is set in prod; want it unset")
 	}
 }
 
-func TestCanvasFeatureFlagIsDisabledInEveryProfile(t *testing.T) {
+// @covers AC-CANVASES-DEFAULT-AVAILABILITY-001.1
+func TestCanvasFeatureFlagIsEnabledInEveryProfile(t *testing.T) {
 	for _, profile := range []struct {
 		name     string
 		selector map[string]string
@@ -85,8 +103,8 @@ func TestCanvasFeatureFlagIsDisabledInEveryProfile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EnvironmentDefaults: %v", err)
 			}
-			if got := defaults["KANDEV_FEATURES_CANVASES"]; got != "false" {
-				t.Fatalf("KANDEV_FEATURES_CANVASES = %q in %s, want false", got, profile.name)
+			if got := defaults["KANDEV_FEATURES_CANVASES"]; got != "true" {
+				t.Fatalf("KANDEV_FEATURES_CANVASES = %q in %s, want true", got, profile.name)
 			}
 		})
 	}
@@ -127,7 +145,7 @@ func TestOfficeSessionIdentityIsAbsentFromEveryProfile(t *testing.T) {
 	}
 }
 
-func TestLSPBrowserContinuityIsEnabledInEveryProfile(t *testing.T) {
+func TestLSPBrowserContinuityIsAbsentFromEveryProfile(t *testing.T) {
 	for _, profile := range []struct {
 		name     string
 		selector map[string]string
@@ -155,8 +173,8 @@ func TestLSPBrowserContinuityIsEnabledInEveryProfile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EnvironmentDefaults: %v", err)
 			}
-			if got := defaults["KANDEV_FEATURES_LSP_BROWSER_CONTINUITY"]; got != "true" {
-				t.Fatalf("KANDEV_FEATURES_LSP_BROWSER_CONTINUITY = %q in %s, want true", got, profile.name)
+			if _, exists := defaults["KANDEV_FEATURES_LSP_BROWSER_CONTINUITY"]; exists {
+				t.Fatalf("retired KANDEV_FEATURES_LSP_BROWSER_CONTINUITY remains in %s profile", profile.name)
 			}
 		})
 	}
@@ -214,12 +232,14 @@ func TestApplyProfile_DevUsesDevelopmentDefaults(t *testing.T) {
 	if v := os.Getenv("KANDEV_FEATURES_AUTH"); v != "false" {
 		t.Errorf("KANDEV_FEATURES_AUTH = %q in dev; want %q", v, "false")
 	}
-	if v := os.Getenv("KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF"); v != "false" {
-		t.Errorf(
-			"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF = %q in dev; want %q",
-			v,
-			"false",
-		)
+	if v := os.Getenv("KANDEV_FEATURES_NEEDS_YOU_INBOX"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_NEEDS_YOU_INBOX = %q in dev; want %q", v, "true")
+	}
+	if v := os.Getenv("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING = %q in dev; want %q", v, "true")
+	}
+	if v := os.Getenv("KANDEV_FEATURES_USAGE_HISTORY"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_USAGE_HISTORY = %q in dev; want %q", v, "true")
 	}
 	if v := os.Getenv("KANDEV_WEB_TITLE_PREFIX"); v != "Dev" {
 		t.Errorf("KANDEV_WEB_TITLE_PREFIX = %q in dev; want %q", v, "Dev")
@@ -283,12 +303,14 @@ func TestApplyProfile_E2EWinsOverDev(t *testing.T) {
 	if v := os.Getenv("AGENTCTL_AUTO_APPROVE_PERMISSIONS"); v != "true" {
 		t.Errorf("AGENTCTL_AUTO_APPROVE_PERMISSIONS = %q in e2e; want %q", v, "true")
 	}
-	if v := os.Getenv("KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF"); v != "false" {
-		t.Errorf(
-			"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF = %q in e2e; want %q",
-			v,
-			"false",
-		)
+	if v := os.Getenv("KANDEV_FEATURES_NEEDS_YOU_INBOX"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_NEEDS_YOU_INBOX = %q in e2e; want %q", v, "true")
+	}
+	if v := os.Getenv("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_DYNAMIC_AGENT_ROUTING = %q in e2e; want %q", v, "true")
+	}
+	if v := os.Getenv("KANDEV_FEATURES_USAGE_HISTORY"); v != "true" {
+		t.Errorf("KANDEV_FEATURES_USAGE_HISTORY = %q in e2e; want %q", v, "true")
 	}
 	if _, ok := os.LookupEnv("KANDEV_WEB_TITLE_PREFIX"); ok {
 		t.Errorf("KANDEV_WEB_TITLE_PREFIX is set in e2e; want it unset")
@@ -352,19 +374,19 @@ func TestFeatureFlagDefaults_LowercasesShortName(t *testing.T) {
 	if _, ok := defaults["app_status_bar"]; ok {
 		t.Errorf("FeatureFlagDefaults includes retired %q key", "app_status_bar")
 	}
-	if _, ok := defaults["claude_background_prompt_handoff"]; !ok {
-		t.Errorf(
-			"FeatureFlagDefaults missing %q key; got %#v",
-			"claude_background_prompt_handoff",
-			defaults,
-		)
+	for _, retired := range []string{
+		"claude_background_prompt_handoff",
+		"claude_mid_turn_steering",
+		"provider_keyword_context",
+		"integrated_control",
+	} {
+		if _, ok := defaults[retired]; ok {
+			t.Errorf("FeatureFlagDefaults includes retired %q key", retired)
+		}
 	}
 }
 
-// TestShippedProfilesEnableBackgroundWork pins AC-AGENTS-BACKGROUND-WORK-001.5:
-// shipped profiles default shared background-work inspection to enabled, and an
-// explicit operator value still wins over the profile default.
-func TestShippedProfilesEnableBackgroundWork(t *testing.T) {
+func TestShippedProfilesOmitBackgroundWorkFlag(t *testing.T) {
 	clearProfileSelectors(t)
 	clearProfilesYAMLVars(t)
 
@@ -385,22 +407,10 @@ func TestShippedProfilesEnableBackgroundWork(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EnvironmentDefaults: %v", err)
 			}
-			if got := defaults["KANDEV_FEATURES_AGENT_BACKGROUND_WORK"]; got != "true" {
-				t.Fatalf("KANDEV_FEATURES_AGENT_BACKGROUND_WORK = %q, want \"true\"", got)
+			if _, ok := defaults["KANDEV_FEATURES_AGENT_BACKGROUND_WORK"]; ok {
+				t.Fatal("retired background work flag in profile")
 			}
 		})
-	}
-}
-
-// TestExplicitBackgroundWorkOffWinsOverProfileDefault pins that an operator's
-// explicit false is never overwritten by the profile default.
-func TestExplicitBackgroundWorkOffWinsOverProfileDefault(t *testing.T) {
-	t.Setenv("KANDEV_FEATURES_AGENT_BACKGROUND_WORK", "false")
-	if _, _, err := ApplyProfile(); err != nil {
-		t.Fatalf("ApplyProfile: %v", err)
-	}
-	if got := os.Getenv("KANDEV_FEATURES_AGENT_BACKGROUND_WORK"); got != "false" {
-		t.Fatalf("KANDEV_FEATURES_AGENT_BACKGROUND_WORK = %q, want explicit \"false\"", got)
 	}
 }
 
@@ -446,15 +456,23 @@ func TestProfilesYAML_ContainsRequiredSections(t *testing.T) {
 		"mocks:",
 		"debug:",
 		"KANDEV_FEATURES_OFFICE:",
-		"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF:",
+		"KANDEV_FEATURES_NEEDS_YOU_INBOX:",
 		"KANDEV_WEB_TITLE_PREFIX:",
 	} {
 		if !strings.Contains(yaml, section) {
 			t.Errorf("embedded profiles.yaml missing section/key %q; embed broken or file truncated", section)
 		}
 	}
-	if strings.Contains(yaml, "KANDEV_FEATURES_APP_STATUS_BAR:") {
-		t.Error("embedded profiles.yaml still declares retired KANDEV_FEATURES_APP_STATUS_BAR")
+	for _, retired := range []string{
+		"KANDEV_FEATURES_APP_STATUS_BAR:",
+		"KANDEV_FEATURES_CLAUDE_BACKGROUND_PROMPT_HANDOFF:",
+		"KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING:",
+		"KANDEV_FEATURES_PROVIDER_KEYWORD_CONTEXT:",
+		"KANDEV_FEATURES_INTEGRATED_CONTROL:",
+	} {
+		if strings.Contains(yaml, retired) {
+			t.Errorf("embedded profiles.yaml still declares retired %s", retired)
+		}
 	}
 }
 

@@ -10,8 +10,45 @@ import (
 	"github.com/kandev/kandev/internal/auth/authn"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
+	"github.com/kandev/kandev/internal/task/dto"
+	"github.com/kandev/kandev/internal/task/service"
 	ws "github.com/kandev/kandev/pkg/websocket"
+	"github.com/stretchr/testify/require"
 )
+
+func TestSessionNoticeSubscription(t *testing.T) {
+	hub := newAccessTestHub(t)
+	eventBus := bus.NewMemoryEventBus(testLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	RegisterSessionStreamNotifications(ctx, eventBus, hub, testLogger())
+	client := registerAccessClient(t, hub, "notice-client", authn.Identity{UserID: "user-1", Role: authn.RoleMember})
+	const sessionID = "notice-session"
+	client.handleSessionSubscribe(&ws.Message{
+		ID: "subscribe", Type: ws.MessageTypeRequest, Action: ws.ActionSessionSubscribe,
+		Payload: []byte(`{"session_id":"notice-session"}`),
+	})
+	require.NoError(t, eventBus.Publish(ctx, events.BuildSessionNoticeSubject(sessionID),
+		bus.NewEvent(events.SessionNoticeChanged, "test", map[string]any{
+			"session_id": sessionID, "task_id": "notice-task",
+			"notice": map[string]any{"key": "receipt:stream-1:1", "title": "Model fallback"},
+		})))
+	for {
+		var raw outboundNotification
+		select {
+		case raw = <-client.send:
+		case raw = <-client.controlSend:
+		case <-ctx.Done():
+			t.Fatal("session subscriber did not receive the notice")
+		}
+		var message ws.Message
+		require.NoError(t, json.Unmarshal(raw.data, &message))
+		if message.Action == ws.ActionSessionNoticeChanged && message.Type == ws.MessageTypeNotification {
+			require.Contains(t, string(message.Payload), "Model fallback")
+			return
+		}
+	}
+}
 
 func TestSessionStreamBroadcaster_FileChangeBatching(t *testing.T) {
 	// Test that multiple file changes are batched correctly
@@ -242,12 +279,12 @@ func TestSessionStreamBroadcaster_BroadcastsFallbackNotification(t *testing.T) {
 		select {
 		case raw := <-client.send:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == ws.ActionSessionModelFallback {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == ws.ActionSessionModelFallback {
 				return
 			}
 		case raw := <-client.controlSend:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == ws.ActionSessionModelFallback {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == ws.ActionSessionModelFallback {
 				return
 			}
 		case <-timeout:
@@ -317,12 +354,12 @@ func TestSessionStreamBroadcaster_BroadcastsLaunchWarningNotification(t *testing
 		select {
 		case raw := <-client.send:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == ws.ActionSessionLaunchWarning {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == ws.ActionSessionLaunchWarning {
 				return
 			}
 		case raw := <-client.controlSend:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == ws.ActionSessionLaunchWarning {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == ws.ActionSessionLaunchWarning {
 				return
 			}
 		case <-timeout:
@@ -409,12 +446,12 @@ func assertClientReceivesAction(t *testing.T, client *Client, action string) {
 		select {
 		case raw := <-client.send:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == action {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == action {
 				return
 			}
 		case raw := <-client.controlSend:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == action {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == action {
 				return
 			}
 		case <-timeout:
@@ -471,16 +508,160 @@ func TestSessionStreamBroadcaster_BroadcastsRuntimeStorageNotification(t *testin
 		select {
 		case raw := <-client.send:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == ws.ActionSessionRuntimeStorageChanged {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == ws.ActionSessionRuntimeStorageChanged {
 				return
 			}
 		case raw := <-client.controlSend:
 			var msg ws.Message
-			if err := json.Unmarshal(raw, &msg); err == nil && msg.Action == ws.ActionSessionRuntimeStorageChanged {
+			if err := json.Unmarshal(raw.data, &msg); err == nil && msg.Action == ws.ActionSessionRuntimeStorageChanged {
 				return
 			}
 		case <-timeout:
 			t.Fatalf("client did not receive %s", ws.ActionSessionRuntimeStorageChanged)
+		}
+	}
+}
+
+func TestRemoteContinuityRevision(t *testing.T) {
+	hub := newAccessTestHub(t)
+	eventBus := bus.NewMemoryEventBus(testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = RegisterSessionStreamNotifications(ctx, eventBus, hub, testLogger())
+
+	sessionID := "session-recovery-revision"
+	taskID := "task-recovery-revision"
+	client := registerAccessClient(t, hub, "client-recovery", authn.Identity{UserID: "user-1", Role: authn.RoleMember})
+	other := registerAccessClient(t, hub, "client-other", authn.Identity{UserID: "user-1", Role: authn.RoleMember})
+	subscribePayload, err := json.Marshal(map[string]interface{}{"session_id": sessionID})
+	require.NoError(t, err)
+	client.handleSessionSubscribe(&ws.Message{
+		ID: "1", Type: ws.MessageTypeRequest, Action: ws.ActionSessionSubscribe, Payload: subscribePayload,
+	})
+	otherPayload, err := json.Marshal(map[string]interface{}{"session_id": "session-other"})
+	require.NoError(t, err)
+	other.handleSessionSubscribe(&ws.Message{
+		ID: "2", Type: ws.MessageTypeRequest, Action: ws.ActionSessionSubscribe, Payload: otherPayload,
+	})
+
+	require.NoError(t, eventBus.Publish(ctx, events.BuildSessionRecoverySummarySubject(sessionID), bus.NewEvent(
+		events.TaskSessionRecoverySummaryChanged, "test", dto.RecoverySummaryDTO{
+			TaskID: taskID, SessionID: sessionID, Generation: 2, Revision: 5,
+			WorkspaceLifetime: "resource", OutputRecovery: "journaled",
+			OfflineCancellation: "supported", Connection: "connected",
+			HistoryIntegrity: "verified", TurnDisposition: "completed", SafeAction: "none",
+		},
+	)))
+
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-client.send:
+			var msg ws.Message
+			if err := json.Unmarshal(raw.data, &msg); err != nil || msg.Action != ws.ActionSessionRecoverySummaryChanged {
+				continue
+			}
+			var payload map[string]interface{}
+			require.NoError(t, json.Unmarshal(msg.Payload, &payload))
+			require.Equal(t, sessionID, payload["session_id"])
+			require.Equal(t, taskID, payload["task_id"])
+			require.Equal(t, float64(2), payload["generation"])
+			require.Equal(t, float64(5), payload["revision"])
+			require.Equal(t, "verified", payload["history_integrity"])
+			select {
+			case unexpected := <-other.send:
+				t.Fatalf("foreign session subscriber received recovery notification: %s", string(unexpected.data))
+			default:
+			}
+			return
+		case raw := <-client.controlSend:
+			var msg ws.Message
+			if err := json.Unmarshal(raw.data, &msg); err != nil || msg.Action != ws.ActionSessionRecoverySummaryChanged {
+				continue
+			}
+			return
+		case <-timeout:
+			t.Fatalf("client did not receive %s", ws.ActionSessionRecoverySummaryChanged)
+		}
+	}
+}
+
+func TestSubagentRunsNotificationRoutesOnlyToSessionSubscribers(t *testing.T) {
+	hub := newAccessTestHub(t)
+	eventBus := bus.NewMemoryEventBus(testLogger())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = RegisterSessionStreamNotifications(ctx, eventBus, hub, testLogger())
+
+	const (
+		sessionID = "session-subagent-a"
+		otherID   = "session-subagent-b"
+	)
+	subscriber := registerAccessClient(t, hub, "subagent-subscriber", authn.Identity{UserID: "user-1", Role: authn.RoleMember})
+	other := registerAccessClient(t, hub, "subagent-other", authn.Identity{UserID: "user-1", Role: authn.RoleMember})
+	subscribeClient := func(client *Client, id, sid string) {
+		raw, err := json.Marshal(map[string]any{"session_id": sid})
+		require.NoError(t, err)
+		client.handleSessionSubscribe(&ws.Message{
+			ID: id, Type: ws.MessageTypeRequest, Action: ws.ActionSessionSubscribe, Payload: raw,
+		})
+	}
+	subscribeClient(subscriber, "1", sessionID)
+	subscribeClient(other, "2", otherID)
+
+	now := time.Now().UTC()
+	update := service.SubagentRunUpdate{
+		SessionID: sessionID,
+		SubagentRunDTO: service.SubagentRunDTO{
+			ToolCallID: "call-subagent-1",
+			Title:      "Review auth changes",
+			Model:      "claude-opus",
+			ObservedAt: now,
+			UpdatedAt:  now,
+			HasDetails: true,
+		},
+	}
+	require.NoError(t, eventBus.Publish(
+		ctx,
+		events.BuildSessionSubagentUpdatedSubject(sessionID),
+		bus.NewEvent(events.SessionSubagentUpdated, "test", update),
+	))
+
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-subscriber.send:
+			var message ws.Message
+			require.NoError(t, json.Unmarshal(raw.data, &message))
+			if message.Action != ws.ActionSessionSubagentUpdated {
+				continue
+			}
+			require.Equal(t, ws.MessageTypeNotification, message.Type)
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(message.Payload, &payload))
+			require.Equal(t, sessionID, payload["session_id"])
+			require.Equal(t, "call-subagent-1", payload["tool_call_id"])
+			require.Equal(t, "Review auth changes", payload["title"])
+			require.Equal(t, "claude-opus", payload["model"])
+			require.Equal(t, true, payload["has_details"])
+			select {
+			case raw := <-other.send:
+				t.Fatalf("subscriber of another session received %s", string(raw.data))
+			case raw := <-other.controlSend:
+				var otherMessage ws.Message
+				if err := json.Unmarshal(raw.data, &otherMessage); err == nil && otherMessage.Action == ws.ActionSessionSubagentUpdated {
+					t.Fatalf("subscriber of another session received %s", string(raw.data))
+				}
+			default:
+			}
+			return
+		case raw := <-subscriber.controlSend:
+			var message ws.Message
+			if err := json.Unmarshal(raw.data, &message); err == nil && message.Action == ws.ActionSessionSubagentUpdated {
+				t.Fatal("expected notification, not a control response")
+			}
+		case <-timeout:
+			t.Fatal("session subscriber did not receive session.subagent.updated")
 		}
 	}
 }

@@ -2,17 +2,23 @@
 
 import type { TaskSessionMCPSelection } from "@/hooks/domains/session/use-task-session-mcp-selection";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@kandev/ui/tooltip";
 import { CompositorPulse } from "@kandev/ui/compositor-pulse";
 import { cn } from "@/lib/utils";
+import { getChatInputBodyClasses, getChatInputEditorShellStyle } from "./chat-input-body-classes";
+import { useComposerCaretVisibility } from "./use-composer-caret-visibility";
 import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { TipTapInput } from "./tiptap-input";
 import { ChatInputFocusHint } from "./chat-input-focus-hint";
 import { ComposerPromptSuggestionHint } from "./composer-prompt-suggestion-hint";
 import { ResizeHandle } from "./resize-handle";
+import { composerSubmitHandlers } from "./composer-submit-handlers";
+import type { ComposerSendNowProps, ComposerSubmitKeys } from "./composer-submit-handlers";
 import { ChatInputToolbar } from "./chat-input-toolbar";
+import type { ChatInputToolbarVariant } from "./chat-input-toolbar";
+import { usePhoneContext } from "./phone-composer-context";
 import { ContextZone } from "./context-items/context-zone";
 import { Button } from "@kandev/ui/button";
 import type { ContextItem } from "@/lib/types/context";
@@ -28,9 +34,12 @@ import type { PluginComposerCapability } from "@/lib/plugins/types";
 import { useComposerActivity, useComposerFocus } from "./composer-disclosure";
 import { shouldCancelAgentWithEscape } from "./chat-escape-cancel";
 import { wasEscapeClaimedByDialog } from "@/hooks/use-clarification-escape-guard";
+import { useOptionalAppStoreApi } from "@/components/state-provider";
+import { interruptComposerTurn } from "@/lib/plugins/composer-interrupt";
 
-export type ChatInputEditorAreaProps = {
+export type ChatInputEditorAreaProps = ComposerSendNowProps & {
   inputRef: React.RefObject<import("./tiptap-input").TipTapInputHandle | null>;
+  onComposerMounted?: () => void;
   promptSuggestion?: string | null;
   onPromptSuggestionDismiss?: () => void;
   value: string;
@@ -40,9 +49,12 @@ export type ChatInputEditorAreaProps = {
   isDisabled: boolean;
   submitDisabled: boolean;
   submitDisabledReason?: string;
+  onRefusedSubmit?: () => void;
   hasPendingAttachmentUploads: boolean;
+  hasSubmitComments?: boolean;
   planModeEnabled: boolean;
   planModeAvailable: boolean;
+  keyboardDocked?: boolean;
   mcpServers: string[];
   mcpAttachmentHistory?: MCPAttachmentHistory;
   mcpSelection?: TaskSessionMCPSelection | null;
@@ -60,9 +72,10 @@ export type ChatInputEditorAreaProps = {
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   showRequestChangesTooltip: boolean;
   hideSessionsDropdown?: boolean;
-  minimalToolbar?: boolean;
+  toolbarVariant?: ChatInputToolbarVariant;
   hideAgentControls?: boolean;
   hidePlanMode?: boolean;
+  isStarting?: boolean;
   isAgentBusy: boolean;
   onEscape?: (event: React.KeyboardEvent<HTMLElement>) => void;
   canCancelAgent?: boolean;
@@ -87,21 +100,27 @@ export type ChatInputEditorAreaProps = {
 function EditorWithTooltip({
   showTooltip,
   isEnhancingPrompt,
+  keyboardDocked,
   className,
   children,
 }: {
   showTooltip: boolean;
   isEnhancingPrompt?: boolean;
+  keyboardDocked?: boolean;
   className?: string;
   children: React.ReactNode;
 }) {
   const { t } = useTranslation();
+  const fieldRef = useRef<HTMLDivElement>(null);
+  useComposerCaretVisibility(fieldRef, keyboardDocked ?? false);
   return (
     <Tooltip open={showTooltip}>
       <TooltipTrigger asChild>
         <div
+          ref={fieldRef}
           className={cn(
-            "flex-1 min-h-0 transition-opacity",
+            "flex-1 min-h-0 transition-opacity composer-editor-field",
+            keyboardDocked && "overflow-hidden",
             isEnhancingPrompt && "opacity-50 pointer-events-none",
             className,
           )}
@@ -153,9 +172,12 @@ function useChatPluginComposer(p: {
   isEnhancingPrompt: boolean;
   hasContent: boolean;
   identity: string;
+  sessionId: string | null;
   onSubmit: () => void;
 }): PluginComposerCapability {
   const focus = useComposerFocus(p.inputRef);
+  const store = useOptionalAppStoreApi();
+  const { sessionId } = p;
   return useStablePluginComposerCapability(
     {
       insertText: (text) => {
@@ -188,6 +210,24 @@ function useChatPluginComposer(p: {
         p.onSubmit();
         return true;
       },
+      draft: {
+        insertLineBreak: () => {
+          if (!p.inputRef.current) return false;
+          focus();
+          return p.inputRef.current.draft.insertLineBreak();
+        },
+        clear: () => p.inputRef.current?.draft.clear() ?? false,
+        capture: () => p.inputRef.current?.draft.capture() ?? null,
+      },
+      ...(store &&
+        sessionId && {
+          interrupt: (signal: AbortSignal) =>
+            interruptComposerTurn(
+              sessionId,
+              store.getState().turns.activeBySession[sessionId],
+              signal,
+            ),
+        }),
     },
     p.identity,
   );
@@ -203,6 +243,7 @@ function composerPluginOptions(
     isEnhancingPrompt: Boolean(p.isEnhancingPrompt),
     hasContent,
     identity: composerIdentity(p.taskId ? "task-chat" : "quick-chat", p.taskId, p.sessionId),
+    sessionId: p.sessionId,
     onSubmit: p.handleSubmitWithReset,
   };
 }
@@ -211,24 +252,26 @@ function composerPluginOptions(
 function ChatInputEditorField({
   p,
   shouldHandleEscape,
-  onSubmit,
+  submitKeys,
 }: {
   p: ChatInputEditorAreaProps;
   shouldHandleEscape: (event: KeyboardEvent) => boolean;
-  onSubmit: () => void;
+  submitKeys: ComposerSubmitKeys;
 }) {
   const { inputRef, value, isDisabled, setIsInputFocused, promptSuggestion } = p;
   return (
     <EditorWithTooltip
       showTooltip={p.showRequestChangesTooltip}
       isEnhancingPrompt={p.isEnhancingPrompt}
+      keyboardDocked={p.keyboardDocked}
       className={p.editorClassName}
     >
       <TipTapInput
         ref={inputRef}
+        onComposerMounted={p.onComposerMounted}
         value={value}
         onChange={p.handleChange}
-        onSubmit={onSubmit}
+        {...submitKeys}
         placeholder={p.inputPlaceholder}
         disabled={isDisabled}
         planModeEnabled={p.planModeEnabled}
@@ -264,7 +307,7 @@ function ChatInputEditorField({
 export function ChatInputEditorArea(p: ChatInputEditorAreaProps) {
   useComposerActivity({ busy: Boolean(p.isEnhancingPrompt) });
   const { t } = useTranslation("chat");
-  const { inputRef, value, handleSubmitWithReset, planModeEnabled, planModeAvailable } = p;
+  const { value, planModeEnabled, planModeAvailable } = p;
   const { mcpServers, submitKey, sessionId, taskId, planContextEnabled } = p;
   const { onToggleContextFile, addFiles, fileInputRef } = p;
   const { isAgentBusy, onPlanModeChange, taskTitle, taskDescription } = p;
@@ -276,15 +319,7 @@ export function ChatInputEditorArea(p: ChatInputEditorAreaProps) {
   const hasContent = value.trim().length > 0 || userContextCount > 0;
   // Block submit while enhancing prompt, but keep editor editable for programmatic updates
   const canSubmit = !isEnhancingPrompt && !p.submitDisabled;
-  const wrappedSubmit = canSubmit ? handleSubmitWithReset : () => {};
-  // The send button, like the submit shortcut, sends a visible suggestion from an empty draft.
-  const toolbarSubmit = canSubmit
-    ? () => {
-        const handle = inputRef.current;
-        if (handle) handle.submitWithPromptSuggestion(handleSubmitWithReset);
-        else handleSubmitWithReset();
-      }
-    : wrappedSubmit;
+  const { submitKeys, toolbarSubmit } = composerSubmitHandlers(p, canSubmit, hasContent);
   const shouldHandleEscape = useCallback(
     (event: KeyboardEvent) =>
       shouldCancelAgentWithEscape(event, {
@@ -319,7 +354,7 @@ export function ChatInputEditorArea(p: ChatInputEditorAreaProps) {
       <ChatInputEditorField
         p={{ ...p, onEscape: handleEscape }}
         shouldHandleEscape={shouldHandleEscape}
-        onSubmit={wrappedSubmit}
+        submitKeys={submitKeys}
       />
       <FileInput fileInputRef={fileInputRef} addFiles={addFiles} />
       <ChatInputToolbar
@@ -334,15 +369,17 @@ export function ChatInputEditorArea(p: ChatInputEditorAreaProps) {
         taskId={taskId}
         taskTitle={taskTitle}
         taskDescription={taskDescription}
+        isStarting={p.isStarting}
         isAgentBusy={isAgentBusy}
         canCancelAgent={p.canCancelAgent}
         hasContent={hasContent}
+        canSubmitEmpty={Boolean(p.promptSuggestion || p.hasSubmitComments)}
         planActionDisabledReason={pendingPlanReason}
         isDisabled={p.submitDisabled}
         submitDisabledReason={submitDisabledReason}
         isSending={isSending}
         onCancel={onCancel}
-        onSubmit={toolbarSubmit}
+        {...toolbarSubmit}
         composerCapability={composerCapability}
         composerSurface={taskId ? "task-chat" : "quick-chat"}
         submitKey={submitKey}
@@ -358,15 +395,18 @@ export function ChatInputEditorArea(p: ChatInputEditorAreaProps) {
         isUtilityConfigured={p.isUtilityConfigured}
         onAttachFiles={handleAttachFiles}
         hideSessionsDropdown={p.hideSessionsDropdown}
-        minimalToolbar={p.minimalToolbar}
+        toolbarVariant={p.toolbarVariant}
         hideAgentControls={p.hideAgentControls}
         hidePlanMode={p.hidePlanMode}
+        keyboardDocked={p.keyboardDocked}
       />
     </div>
   );
 }
 
 export type ChatInputContextAreaProps = {
+  compact?: boolean;
+  leadingContent?: React.ReactNode;
   hasContextZone: boolean;
   allItems: ContextItem[];
   sessionId: string | null;
@@ -375,6 +415,8 @@ export type ChatInputContextAreaProps = {
 };
 
 export function ChatInputContextArea({
+  compact,
+  leadingContent,
   hasContextZone,
   allItems,
   sessionId,
@@ -386,7 +428,14 @@ export function ChatInputContextArea({
   if (!hasContextZone && !scopeError) return null;
   return (
     <>
-      {hasContextZone && <ContextZone items={allItems} sessionId={sessionId} />}
+      {hasContextZone && (
+        <ContextZone
+          items={allItems}
+          sessionId={sessionId}
+          leadingContent={leadingContent}
+          rowClassName={compact ? "phone-context gap-y-0 py-0 px-1" : undefined}
+        />
+      )}
       {scopeError && (
         <div
           role="alert"
@@ -413,6 +462,7 @@ export function ChatInputContextArea({
 }
 
 export type ChatInputBodyProps = {
+  keyboardDocked?: boolean;
   containerRef: React.RefObject<HTMLDivElement | null>;
   height: React.CSSProperties["height"];
   resizeHandleProps: { onMouseDown: (e: React.MouseEvent) => void; onDoubleClick: () => void };
@@ -428,6 +478,7 @@ export type ChatInputBodyProps = {
   contextAreaProps: ChatInputContextAreaProps;
   editorAreaProps: ChatInputEditorAreaProps;
   promptResultRecovery?: React.ReactNode;
+  startupRecovery?: React.ReactNode;
 };
 
 function PromptResultRecoveryArea({ children }: { children?: React.ReactNode }) {
@@ -449,8 +500,8 @@ function ChatInputGlow({ className }: { className: string }) {
       aria-hidden
       data-testid="chat-input-glow"
       className={className}
-      minimumOpacity={0.4}
-      minimumAtEndpoints
+      minimumOpacity={0.35}
+      fadeSteps={8}
     />
   );
 }
@@ -516,14 +567,36 @@ export function ChatInputBody({
   contextAreaProps,
   editorAreaProps,
   promptResultRecovery,
+  startupRecovery,
+  keyboardDocked = false,
 }: ChatInputBodyProps) {
-  const focusHintVisible = useChatFocusHintVisibility(showFocusHint);
-  const glowClass = chatInputGlowClass(isAgentBusy, isStarting);
-  const hasGlow = Boolean(glowClass);
+  // The startup recovery row occupies the hint's corner.
+  const focusHintVisible = useChatFocusHintVisibility(showFocusHint && !startupRecovery);
   const drop = useChatInputDrop(addFiles);
+  const phone = usePhoneContext(contextAreaProps.allItems, editorAreaProps);
+  const compact = phone.context.compact ?? false;
+  const glowClass = compact ? "" : chatInputGlowClass(isAgentBusy, isStarting);
+  const classes = getChatInputBodyClasses({
+    compact,
+    hasGlow: Boolean(glowClass),
+    keyboardDocked,
+    needsRecovery,
+    isStarting,
+    isAgentBusy,
+    planModeEnabled,
+    hasClarification,
+    showRequestChangesTooltip,
+    hasPendingComments,
+    isDragging: drop.isDragging,
+  });
+  const editorShellStyle = getChatInputEditorShellStyle({
+    height,
+    compact,
+    keyboardDocked,
+  });
 
   return (
-    <div className={cn("relative", { isolate: hasGlow })}>
+    <div className={classes.root}>
       <ChatInputGlow className={glowClass} />
       <ResizeHandle
         planModeEnabled={planModeEnabled}
@@ -532,35 +605,26 @@ export function ChatInputBody({
         {...resizeHandleProps}
       />
       <div
-        className={cn(
-          "flex flex-col overflow-hidden border rounded ",
-          "bg-background border-border",
-          needsRecovery && "opacity-40 pointer-events-none border-red-500/30",
-          isStarting && !isAgentBusy && "chat-input-starting",
-          isAgentBusy && !planModeEnabled && "chat-input-running",
-          isAgentBusy && planModeEnabled && "chat-input-running-plan",
-          planModeEnabled && !isAgentBusy && "border-violet-400/50",
-          hasClarification && "border-sky-400/50",
-          showRequestChangesTooltip && "animate-pulse border-orange-500",
-          hasPendingComments && "border-amber-500/50",
-          drop.isDragging && "border-primary ring-1 ring-primary/30",
-        )}
+        className={classes.surface}
         onDragOver={drop.handleDragOver}
         onDragEnter={drop.handleDragEnter}
         onDragLeave={drop.handleDragLeave}
         onDrop={drop.handleDrop}
       >
+        {startupRecovery}
         <ChatInputFocusHint visible={focusHintVisible} />
-        <ChatInputContextArea {...contextAreaProps} />
+        <ChatInputContextArea {...contextAreaProps} {...phone.context} />
         <div
           ref={containerRef}
-          style={{ height }}
+          style={editorShellStyle}
           data-testid="chat-input-editor-shell"
           className="flex flex-col min-h-0 overflow-hidden"
         >
           <ChatInputEditorArea
             {...editorAreaProps}
-            editorClassName={cn(editorAreaProps.editorClassName, focusHintVisible && "pr-28")}
+            keyboardDocked={keyboardDocked}
+            onImplementPlan={phone.toolbarImplement}
+            editorClassName={cn(editorAreaProps.editorClassName, { "pr-28": focusHintVisible })}
           />
         </div>
       </div>

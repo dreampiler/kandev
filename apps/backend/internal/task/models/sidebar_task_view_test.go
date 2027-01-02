@@ -17,10 +17,12 @@ func TestSidebarTaskViewQueryValidation(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid query rejected: %v", err)
 	}
-	korean := valid
-	korean.Locale = "ko"
-	if err := korean.Validate(); err != nil {
-		t.Fatalf("korean query rejected: %v", err)
+	for _, locale := range []string{"ko", "fr", "ru"} {
+		localized := valid
+		localized.Locale = locale
+		if err := localized.Validate(); err != nil {
+			t.Errorf("query for %q rejected: %v", locale, err)
+		}
 	}
 	for _, direction := range []string{"asc", "desc"} {
 		runningFirst := valid
@@ -82,6 +84,22 @@ func TestSidebarTaskViewQueryValidation(t *testing.T) {
 	}
 }
 
+func TestSidebarTaskViewSearchValidation(t *testing.T) {
+	query := SidebarTaskViewQuery{
+		SearchQuery: strings.Repeat("x", MaxSidebarTaskSearchBytes),
+		Sort:        SidebarTaskViewSort{Key: "updatedAt", Direction: "desc"},
+		Group:       "none", Page: 1, PageSize: MaxSidebarTaskPageSize, Locale: "en",
+	}
+	if err := query.Validate(); err != nil {
+		t.Fatalf("search at the byte limit was rejected: %v", err)
+	}
+	query.SearchQuery += "x"
+	var validation *SidebarQueryValidationError
+	if err := query.Validate(); !errors.As(err, &validation) || validation.Reason != "search_length" || validation.Limit != MaxSidebarTaskSearchBytes {
+		t.Fatalf("expected bounded search validation, got %#v (%v)", validation, err)
+	}
+}
+
 func TestSidebarTaskViewSortChainValidation(t *testing.T) {
 	base := SidebarTaskViewQuery{
 		Sort: SidebarTaskViewSort{
@@ -95,6 +113,14 @@ func TestSidebarTaskViewSortChainValidation(t *testing.T) {
 	}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("valid chain rejected: %v", err)
+	}
+
+	for _, direction := range []string{"asc", "desc"} {
+		priority := base
+		priority.Sort = SidebarTaskViewSort{Key: "priority", Direction: direction}
+		if err := priority.Validate(); err != nil {
+			t.Fatalf("priority rule with %s direction rejected: %v", direction, err)
+		}
 	}
 
 	invalid := base

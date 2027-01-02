@@ -2,18 +2,27 @@ package acp
 
 import "github.com/kandev/kandev/internal/agentctl/types/streams"
 
-func (a *Adapter) beginContinuationPermission(sessionID, toolCallID string, options []PermissionOption) func(*PermissionResponse, error) {
+func (a *Adapter) beginContinuationPermission(turn *promptTurnState, sessionID, toolCallID string, options []PermissionOption) func(*PermissionResponse, error) {
 	a.mu.RLock()
 	eligible := sessionID == a.sessionID && !a.isLoadingSession
 	support := a.dialect.continuationSupport
 	a.mu.RUnlock()
-	turn := a.currentPromptTurn()
 	if !eligible || turn == nil || turn.promptGeneration == 0 {
 		return nil
 	}
 	turn.evidenceMu.Lock()
-	if (support != streams.ContinuationNativeSavedHistoryV2 && support != streams.ContinuationAgentManagedToolsV3) || toolCallID == "" ||
-		turn.continuationPermissions >= continuationToolLimit || len(turn.continuationPermissionTools) >= continuationToolLimit {
+	opencodeSettled := support == streams.ContinuationOpenCodeLiveSessionSettledTools
+	supported := support == streams.ContinuationNativeSavedHistoryV2 ||
+		support == streams.ContinuationAgentManagedToolsV3 || opencodeSettled
+	limitExceeded := turn.continuationPermissions >= continuationToolLimit ||
+		(!opencodeSettled && len(turn.continuationPermissionTools) >= continuationToolLimit)
+	if !supported || toolCallID == "" || limitExceeded {
+		turn.continuationUnsafe = true
+		turn.continuationPermissionUnsafe = true
+		turn.evidenceMu.Unlock()
+		return nil
+	}
+	if _, exists := turn.continuationPermissionTools[toolCallID]; exists {
 		turn.continuationUnsafe = true
 		turn.continuationPermissionUnsafe = true
 		turn.evidenceMu.Unlock()
@@ -22,12 +31,6 @@ func (a *Adapter) beginContinuationPermission(sessionID, toolCallID string, opti
 	turn.continuationPermissions++
 	if turn.continuationPermissionTools == nil {
 		turn.continuationPermissionTools = make(map[string]struct{})
-	}
-	if _, exists := turn.continuationPermissionTools[toolCallID]; exists {
-		turn.continuationUnsafe = true
-		turn.continuationPermissionUnsafe = true
-		turn.evidenceMu.Unlock()
-		return nil
 	}
 	turn.continuationPermissionTools[toolCallID] = struct{}{}
 	turn.evidenceMu.Unlock()

@@ -84,6 +84,48 @@ func TestConcurrentDynamicPolicyRecoveryLaunchesExactlyOnce(t *testing.T) {
 	}
 }
 
+// @covers AC-AGENTS-DYNAMIC-PROFILE-RECOVERY-001.8
+func TestDynamicPolicyRecoveryDoesNotContinueCompletedTask(t *testing.T) {
+	ctx := context.Background()
+	const (
+		taskID            = "task-policy-completed"
+		sessionID         = "session-policy-completed"
+		dynamicProfileID  = "profile-policy-completed"
+		concreteProfileID = "concrete-policy-completed"
+	)
+	repo := setupTestRepo(t)
+	resolver := newDynamicPolicyRaceResolver(t, repo, dynamicProfileID, concreteProfileID)
+	seedDynamicPolicyRecoveryState(t, repo, taskID, sessionID, "execution-policy-completed", dynamicProfileID, concreteProfileID)
+	warmDynamicPolicyRecoveryState(t, resolver, sessionID, "warm completed-task policy route")
+	require.NoError(t, repo.UpdateTaskState(ctx, taskID, v1.TaskStateCompleted))
+
+	var launches int32
+	agentManager := &mockAgentManager{
+		launchAgentFunc: func(_ context.Context, _ *executor.LaunchAgentRequest) (*executor.LaunchAgentResponse, error) {
+			atomic.AddInt32(&launches, 1)
+			return &executor.LaunchAgentResponse{AgentExecutionID: "unexpected-policy-successor"}, nil
+		},
+	}
+	taskRepo := newMockTaskRepo()
+	seedMockTaskState(taskRepo, taskID, v1.TaskStateCompleted)
+	stepGetter := newMockStepGetter()
+	stepGetter.steps["step-race"] = &wfmodels.WorkflowStep{ID: "step-race", WorkflowID: "wf1", Name: "Work"}
+	svc := createTestServiceWithScheduler(repo, stepGetter, taskRepo, agentManager)
+	svc.SetProfileExecutionResolver(resolver.ProfileExecutionResolver)
+	svc.lastTurnPrompt.Store(sessionID, capturedPrompt{text: "retry the task"})
+
+	svc.runDynamicPolicyRecovery(ctx, sessionID, 4)
+
+	require.Zero(t, atomic.LoadInt32(&launches), "a due policy retry cannot continue a completed task")
+	session, err := repo.GetTaskSession(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, models.TaskSessionStateWaitingForInput, session.State)
+	require.Equal(t, dynamicRouteStatusActionRequired, session.RouteState)
+	task, err := repo.GetTask(ctx, taskID)
+	require.NoError(t, err)
+	require.Equal(t, v1.TaskStateCompleted, task.State)
+}
+
 // dynamicPolicyRaceResolver exposes the underlying engine so the test can
 // warm its in-memory cache exactly as production restart-recovery does via
 // LoadState, before firing the two racing claims.
@@ -181,7 +223,7 @@ func seedDynamicPolicyRecoveryState(
 	if err := repo.SaveRouteState(ctx, dynamicruntime.RouteState{
 		SessionID: sessionID, LogicalProfileID: dynamicProfileID,
 		ExecutionProfileID: concreteProfileID, Generation: 4, ProfileVersion: 1,
-		Status:          "retry_wait",
+		Status:          routeStatusRetryWait,
 		PolicyStateJSON: `{"deadline":"` + elapsedDeadline.Format(time.RFC3339Nano) + `"}`,
 		UpdatedAt:       time.Now().UTC(),
 	}); err != nil {
@@ -204,11 +246,11 @@ func warmDynamicPolicyRecoveryState(t *testing.T, resolver *dynamicPolicyRaceRes
 // buggy claim can let both callers proceed to a downstream recovery path
 // (e.g. markDynamicRouteActionRequired) that reaches this same method again,
 // and those later calls pass straight through rather than waiting for a
-// third party that will never arrive. It forwards every other
-// Persistence/StateLoader method straight to the embedded repository.
+// third party that will never arrive. repoDouble sends every other
+// Persistence/StateLoader method straight to the repository.
 type claimRendezvousBarrier struct {
-	*sqliterepo.Repository
-	t *testing.T
+	Repository *sqliterepo.Repository
+	t          *testing.T
 
 	mu      sync.Mutex
 	seen    int
@@ -285,8 +327,8 @@ func TestConcurrentDynamicPolicyRecoveryClaimContendsOnSQLCAS(t *testing.T) {
 
 	repo := setupTestRepo(t)
 	barrier := newClaimRendezvousBarrier(t, repo)
-	resolverA := newDynamicPolicyRaceResolverWithPersistence(t, repo, dynamicProfileID, concreteProfileID, barrier)
-	resolverB := newDynamicPolicyRaceResolverWithPersistence(t, repo, dynamicProfileID, concreteProfileID, barrier)
+	resolverA := newDynamicPolicyRaceResolverWithPersistence(t, repo, dynamicProfileID, concreteProfileID, newRepoDouble(barrier))
+	resolverB := newDynamicPolicyRaceResolverWithPersistence(t, repo, dynamicProfileID, concreteProfileID, newRepoDouble(barrier))
 	seedDynamicPolicyRecoveryState(t, repo, taskID, sessionID, executionID, dynamicProfileID, concreteProfileID)
 	warmDynamicPolicyRecoveryState(t, resolverA, sessionID, "warm engine A cache")
 	warmDynamicPolicyRecoveryState(t, resolverB, sessionID, "warm engine B cache")
@@ -335,10 +377,10 @@ func TestConcurrentDynamicPolicyRecoveryClaimContendsOnSQLCAS(t *testing.T) {
 }
 
 type dynamicPolicySessionWriteBarrier struct {
-	*sqliterepo.Repository
-	prepared chan struct{}
-	release  <-chan struct{}
-	once     sync.Once
+	Repository *sqliterepo.Repository
+	prepared   chan struct{}
+	release    <-chan struct{}
+	once       sync.Once
 }
 
 func (r *dynamicPolicySessionWriteBarrier) UpdateTaskSession(ctx context.Context, session *models.TaskSession) error {
@@ -379,7 +421,7 @@ func TestDynamicPolicyRecoveryWaitsForExplicitRouteOperation(t *testing.T) {
 	waitForRouteOperationLockRefs(t, svc, sessionID, 2)
 	state, err := repo.LoadRouteState(ctx, sessionID)
 	require.NoError(t, err)
-	require.Equal(t, "retry_wait", state.Status, "the timer must not claim or reset the route while explicit recovery owns the session")
+	require.Equal(t, routeStatusRetryWait, state.Status, "the timer must not claim or reset the route while explicit recovery owns the session")
 	releaseExplicit()
 	<-policyDone
 
@@ -406,7 +448,7 @@ func TestExplicitRecoveryWaitsForPolicyRouteOperation(t *testing.T) {
 	var releaseOnce sync.Once
 	releasePolicyAndWait := func() { releaseOnce.Do(func() { close(releasePolicy) }) }
 	prepared := make(chan struct{})
-	svc.repo = &dynamicPolicySessionWriteBarrier{Repository: repo, prepared: prepared, release: releasePolicy}
+	svc.repo = newRepoDouble(&dynamicPolicySessionWriteBarrier{Repository: repo, prepared: prepared, release: releasePolicy})
 	policyDone := make(chan struct{})
 	go func() {
 		defer close(policyDone)

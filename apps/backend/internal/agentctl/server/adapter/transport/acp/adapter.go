@@ -14,14 +14,17 @@ import (
 	"time"
 
 	"github.com/coder/acp-go-sdk"
+	"github.com/kandev/kandev/internal/agentctl/acpcompat"
 	acpclient "github.com/kandev/kandev/internal/agentctl/server/acp"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
 	"github.com/kandev/kandev/internal/agentctl/server/opencodeplugin"
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/agentctl/types/deliverylimits"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 )
 
 // Re-export types needed by external packages
@@ -68,6 +71,17 @@ const notifQueueCapacity = 4096
 // ceiling instead of requiring operators to know about KANDEV_ACP_NOTIF_QUEUE.
 // The SDK still bounds memory to (capacity * avg notification size).
 const acpNotifQueueDefault = 131072
+
+// acpNotifQueueBytes is the encoded-byte budget for notifications held before
+// tool-report preparation, applied per agent connection at two points: the
+// SDK's inbound queue and the adapter's hand-off queue. Count limits alone let
+// one cumulative tool_output tree reach many GiB; at this bound the SDK
+// receive loop stops reading so the provider's pipe applies backpressure.
+const acpNotifQueueBytes int64 = deliverylimits.ACPNotificationQueueBytes
+
+// notificationPauseWarnInterval rate-limits the operator warning emitted while
+// the hand-off queue waits for its byte budget.
+const notificationPauseWarnInterval = time.Minute
 
 // acpNotifQueueMin / acpNotifQueueMax clamp KANDEV_ACP_NOTIF_QUEUE so a
 // misconfigured value can't either re-introduce the overflow (too low) or
@@ -116,6 +130,7 @@ type AgentInfo struct {
 // The subprocess is managed externally (by process.Manager) and stdin/stdout
 // are connected via the Connect method after the process starts.
 type Adapter struct {
+	shared.AutomaticControl
 	cfg    *shared.Config
 	logger *logger.Logger
 
@@ -130,6 +145,10 @@ type Adapter struct {
 	// and reports native collection unavailable. It is written during
 	// Initialize while SDK notifications may already arrive, so it is atomic.
 	copilotNativeActive atomic.Bool
+
+	// pendingCopilotWarningEcho is the one paired assistant chunk expected
+	// after an eligible native Copilot warning. Guarded by mu.
+	pendingCopilotWarningEcho *copilotSkillBudgetWarningEcho
 
 	// pendingCopilotNative buffers bounded vendor events that arrive while the
 	// native conversation is being created, loaded, or replaced. It is drained
@@ -146,6 +165,11 @@ type Adapter struct {
 	// bindingCopilotNative holds vendor events while a session/new response is
 	// establishing the native conversation identity.
 	bindingCopilotNative bool
+	// bindingStartupNoticeOrigin is the host attachment attempt that owns
+	// recognized startup model notices staged during the current native
+	// session start, load, or resume. It is never derived from provider
+	// fields and is cleared when the binding barrier settles.
+	bindingStartupNoticeOrigin string
 	// onNativeBindingInstalled is a test hook that runs on the update worker
 	// after the binding is published and before buffered events drain.
 	onNativeBindingInstalled func()
@@ -163,17 +187,29 @@ type Adapter struct {
 	normalizer *Normalizer
 
 	// Subprocess stdin/stdout (set via Connect)
-	stdin  io.Writer
-	stdout io.Reader
+	stdin io.Writer
+	// promptFrames wraps stdin for the current connection.
+	promptFrames *promptFrameWriter
+	stdout       io.Reader
 
 	// ACP SDK connection
 	acpClient *acpclient.Client
 	acpConn   *acp.ClientSideConnection
 	sessionID string
+	// builtinMCPServersBySession records host-injected package names supplied
+	// for each ACP session. Provider-reported wrapper fields cannot establish
+	// that provenance by themselves.
+	builtinMCPServersBySession map[string]map[string]struct{}
+	// A handed-off or abandoned RPC can still emit unowned assistant text.
+	quotaNoticeAmbiguousSessionID string
+	// An unacknowledged native cancellation fences only its ACP session and connection.
+	nativeRetryFencedConn      *acp.ClientSideConnection
+	nativeRetryFencedSessionID string
 
 	// Agent info (populated after Initialize)
-	agentInfo    *AgentInfo
-	capabilities acp.AgentCapabilities
+	agentInfo      *AgentInfo
+	titleForwarded bool
+	capabilities   acp.AgentCapabilities
 
 	// authStatus is the transient provider authentication snapshot used by the
 	// dedicated operator sign-in instance. It never contains durable state.
@@ -193,6 +229,8 @@ type Adapter struct {
 	// rather than re-read from `capabilities` because the untyped metadata map
 	// would race with concurrent readers.
 	promptSuggestionSupport bool
+	airGoals                bool
+	goalOrder               airGoalOrder
 
 	// Update channel
 	updatesCh chan AgentEvent
@@ -204,6 +242,7 @@ type Adapter struct {
 	updateEmitMu       sync.Mutex
 	shellSnapshots     shellSnapshotState
 	shellSnapshotTimer *time.Timer
+	pendingQuotaNotice *quotaNotice
 
 	// notifQueue decouples the ACP SDK's notification goroutine from the
 	// per-notification processing we do in handleACPUpdate. The SDK's inbound
@@ -223,7 +262,27 @@ type Adapter struct {
 	// after Close are dropped on the floor rather than re-delivered. Close
 	// is terminal — fine for shutdown but worth knowing when reading the loop.
 	notifQueue chan notifWork
-	workerWg   sync.WaitGroup
+	// notifAdmissionMu orders admission to notifQueue. The update worker never
+	// takes it, so it can always release bytes to a waiting sender.
+	notifAdmissionMu sync.Mutex
+	workerWg         sync.WaitGroup
+
+	// notifBytes bounds the encoded size of notifications held on notifQueue
+	// and in the worker. enqueueACPUpdate charges the SDK-reported size (capped
+	// at the budget) before channel admission; the worker releases it after
+	// handleACPUpdate. This is the second half of the pre-preparation bound:
+	// the SDK stops reading at its own budget, and this stops accepting
+	// notifications from the SDK at the same measure.
+	notifBytes *semaphore.Weighted
+	// notifBudgetBytes is the budget notifBytes was created with. Zero or a
+	// nil semaphore disables the adapter-side bound for directly built
+	// Adapters; NewAdapter always sets both.
+	notifBudgetBytes int64
+	// notifPauseWarnAt rate-limits the paused-reader warning. Guarded by mu.
+	notifPauseWarnAt time.Time
+	// onNotificationBytePause is a test hook that runs on the notification
+	// goroutine when admission must wait for the byte budget. Nil in production.
+	onNotificationBytePause func()
 
 	// Permission handler
 	permissionHandler PermissionHandler
@@ -255,11 +314,25 @@ type Adapter struct {
 	// openCodePluginClaims retains immutable launch bindings after the active
 	// tool-call map drops the foreground launch at prompt end.
 	openCodePluginClaims map[string]opencodeplugin.Claim
+	// contextWindowOwnership fences plugin context measurements to the bound
+	// native session generation and active foreground turn.
+	contextWindowOwnership *shared.ContextWindowOwnership
 
 	// Tool call tracking for result normalization
 	// Maps toolCallId -> NormalizedPayload so we can update with results
-	activeToolCalls    map[string]*streams.NormalizedPayload
-	contextCompactions map[string]*streams.NormalizedPayload
+	activeToolCalls                map[string]*streams.NormalizedPayload
+	toolCallGenerations            map[string]uint64
+	retiredPayloadKeys             []retiredToolCallKey
+	toolCallNames                  map[string]string
+	antigravityPermissionToolNames map[permissionToolNameKey]permissionToolName
+	contextCompactions             map[string]*streams.NormalizedPayload
+	// retiredToolCalls records calls removed from active tracking under the
+	// exact native session generation that retired them. Only a match here can
+	// classify a later untracked update as retired output; unrelated or reused
+	// IDs stay live unless explicitly retired again in the current binding.
+	// A call that the adapter cancelled keeps its payload for one late result.
+	retiredToolCalls       map[retiredToolCallKey]*streams.NormalizedPayload
+	retiredToolGenerations map[retiredToolCallKey]uint64
 	// cursorTaskMetaBySession stores Cursor's non-standard `cursor/task`
 	// metadata until the matching subagent tool_call appears, keyed by session
 	// then wire tool-call ID. An entry is drained either when its tool_call
@@ -267,13 +340,40 @@ type Adapter struct {
 	// on turn end / reset (clearCursorTaskMetaLocked), so it never outlives the
 	// turn that produced it.
 	cursorTaskMetaBySession map[string]map[string]cursorTaskMeta
-	cursorShellWatches      map[string]cursorShellWatch
-	// toolCallParents preserves nested tool lineage while a handed-off
-	// predecessor continues streaming beside its human successor.
+	// cursorTodosBySession holds the full todo list that Cursor's partial
+	// reports build on. It outlives a turn and is dropped on session reset.
+	cursorTodosBySession map[string][]cursorTodo
+	// cursorTodosMu keeps plan events in the order their reports were merged.
+	// Take it before mu.
+	cursorTodosMu sync.Mutex
+	// openCodeChildren tracks OpenCode child-session envelopes and launch
+	// correlations for the current native session binding.
+	openCodeChildren        *openCodeChildTracker
+	opencodeChildConversion atomic.Bool
+	// grokChildren tracks Grok child sessions, launch-card bindings, pending
+	// unbound frames and extension notification metadata for the current root.
+	// grokReplacementRoot names the successor while a native transition is
+	// publishing its session identity.
+	grokChildren        *grokChildTracker
+	grokReplacementRoot string
+	// openCodeChildDispatchMu serializes notification-worker child dispatch
+	// with native-generation transitions so an accepted terminal child outcome
+	// cannot be dropped by the post-update binding check.
+	openCodeChildDispatchMu sync.Mutex
+	// Dispatch bindings last one prompt. Retired child IDs suppress replay until
+	// the native session changes or the adapter closes.
+	retiredCursorChildren map[string]struct{}
+	cursorChildLaunches   map[cursorLaunchKey]cursorLaunch
+	cursorChildren        map[string]cursorChild
+	cursorShellWatches    map[string]cursorShellWatch
+	// OMP reports background jobs on the tool call that launched them. Calls are
+	// forgotten when the native session changes or the adapter closes.
+	ompCalls         map[string]*ompCall
+	ompGraceTimer    *time.Timer
+	ompGraceDeadline time.Time
+	// toolCallParents preserves nested tool lineage while background work
+	// continues streaming beyond its foreground prompt.
 	toolCallParents map[string]string
-	// handoffProtectedToolCalls identifies predecessor background work that a
-	// successor's prompt-end sweep must not terminate.
-	handoffProtectedToolCalls map[string]struct{}
 	// codexSubagentCorrelations deduplicates the collaboration and activity
 	// tool_call frames codex-acp emits for one logical child, keyed by session,
 	// wire tool-call ID, and child session ID. Incomplete entries are retained
@@ -289,6 +389,9 @@ type Adapter struct {
 	codexControlToolCalls map[string]map[string]streams.SubagentControl
 	// copilotSubagents correlates Copilot child tool calls with safe parent cards.
 	copilotSubagents map[string]*copilotSubagentSessionState
+
+	// copilotShells maps a native session and shell ID to its confirmed launch.
+	copilotShells map[copilotShellKey]copilotShellLaunch
 	// claudeSubagents tracks Claude background cards across prompt completion and resume.
 	claudeSubagents map[string]*claudeSubagentSessionState
 
@@ -315,8 +418,9 @@ type Adapter struct {
 	// synthetic session/prompt at fire time. pendingWakeups tracks per-tool-
 	// call info (prompt + scheduledFor) since these arrive in separate
 	// notifications.
-	wakeup         *wakeupScheduler
-	pendingWakeups map[string]*pendingWakeup
+	wakeup           *wakeupScheduler
+	pendingWakeups   map[string]*pendingWakeup
+	wakeupHoldPaused bool
 
 	// OTel tracing: active prompt span context.
 	// Notification spans become children of the prompt span for visual grouping.
@@ -346,12 +450,16 @@ type Adapter struct {
 	// (delta > 0) OR a provider-reported cost sample is present —
 	// either condition alone is enough.
 	usageBySession map[string]*usageTracker
+	// restoredUsage remembers verified restored-session intent even when a
+	// provider load replay has not created a usage tracker yet.
+	restoredUsage map[string]bool
 
 	// Available auth methods captured from the ACP initialize response.
 	// Re-emitted via EventTypeAuthRequired when session/new fails with the
 	// AuthenticationRequired error code so the frontend can surface a picker
 	// without re-running initialize.
 	availableAuthMethods []streams.AuthMethodInfo
+	credentialCheck      acp.AuthMethodId
 
 	// Available modes from the most recent session creation/load.
 	// Used by SetMode to include cached modes in the event so the
@@ -379,6 +487,7 @@ type Adapter struct {
 	// event emitted after SetModel succeeds so the frontend doesn't lose
 	// the options list when the model is changed.
 	availableConfigOptions []streams.ConfigOption
+	modelCatalog           modelCatalogEvidence
 
 	// sessionSettingsPolicy is host-selected provenance for unsolicited
 	// settings reports from the currently loaded session. Explicit setter
@@ -419,12 +528,15 @@ type Adapter struct {
 	suggestionOrigin promptSuggestionOrigin
 
 	// promptGate is a 1-slot ownership token for session/prompt calls. Calls are
-	// serialized by default so ScheduleWakeup cannot race a user prompt and
-	// misalign the bridge's prompt responses. A provider-attested human
-	// foreground handoff may transfer the existing token directly to one waiting
-	// human successor while the old RPC returns; synthetic wakeups never observe
-	// that handoff and continue waiting for the owning RPC to finish.
+	// serialized so ScheduleWakeup cannot race a user prompt and misalign the
+	// bridge's prompt responses. An admitted scheduled turn also holds this token
+	// so foreground prompt admission cannot overlap or inherit the automatic
+	// turn's terminal.
 	promptGate chan struct{}
+	// scheduledTurn is guarded by promptTurnMu and owns promptGate while an
+	// admitted OpenCode scheduled root run is active.
+	scheduledTurn           *scheduledTurnOwner
+	pendingPromptAdmissions int
 
 	// asyncTurnFinalizers synthesize a turn completion for ACP updates that
 	// arrive while no session/prompt RPC is active. Claude's Monitor tool can
@@ -442,6 +554,9 @@ type Adapter struct {
 	// Guarded by asyncTurnMu and cleared on the same lifecycle as the
 	// asyncTurn maps above (new session, adapter close).
 	turnStartedAt map[string]time.Time
+	// providerSettlementStartedAt preserves the first prompt or session
+	// attachment in this provider process for replacement safety checks.
+	providerSettlementStartedAt map[string]time.Time
 
 	// lifetimeCtx is cancelled by Close. Background work that may outlive
 	// the call site (e.g. the synthetic wakeup prompt goroutine) derives its
@@ -453,13 +568,17 @@ type Adapter struct {
 
 // promptTurnState holds synchronization for one in-flight session/prompt RPC.
 type promptTurnState struct {
+	nativeRetry                  nativeRetryState
+	nativeRetryChanged           chan struct{}
+	nativeRetryWait              time.Duration
 	endTurn                      context.CancelCauseFunc
 	rpcDone                      chan struct{}
 	abortCh                      chan struct{}
-	handoffCh                    chan struct{}
 	providerErrorCh              chan openCodeStderrDiagnostic
 	promptGeneration             uint64
 	evidenceMu                   sync.Mutex
+	quotaNoticeClosed            bool // guarded by Adapter.updateEmitMu
+	quotaNoticeCancelled         atomic.Bool
 	configurationCommand         *configurationCommandTracker
 	codexSystemError             bool
 	codexCapacity                bool
@@ -477,10 +596,11 @@ type promptTurnState struct {
 	capacityUnknown              bool
 	capacityBackground           bool
 	capacityPermissions          int
-	allowHandoff                 bool
-	handedOff                    bool
 	gateOwned                    bool
 	finishing                    bool
+	// outputCleanupQueued is owned by the prompt goroutine. It means that the
+	// update worker flushes notices and settles calls for this turn.
+	outputCleanupQueued bool
 	// suggestion is guarded by the adapter's promptTurnMu.
 	suggestion promptSuggestionTurn
 }
@@ -577,11 +697,28 @@ func (t *promptTurnState) cursorRetriableFailureDetails() (bool, string, time.Ti
 }
 
 type asyncTurnFinalizer struct {
-	messageID   string
-	activeTools map[string]struct{}
-	timer       *time.Timer
-	seq         uint64
-	promptEpoch uint64
+	messageID        string
+	childMessageIDs  map[string]string
+	activeTools      map[string]struct{}
+	launches         map[string]asyncLaunchRetirement
+	timer            *time.Timer
+	seq              uint64
+	promptEpoch      uint64
+	nativeSessionID  string
+	nativeGeneration uint64
+	nativeBound      bool
+	recheckUsed      bool
+	mainActivity     bool
+}
+
+// asyncLaunchRetirement captures the exact native ownership of an unverified
+// launch before the finalizer releases its epoch lock.
+type asyncLaunchRetirement struct {
+	SessionID        string
+	NativeSessionID  string
+	NativeGeneration uint64
+	ToolCallID       string
+	WorkID           string
 }
 
 // promptCancelJoinTimeout is the production default and preserves existing direct-test behavior.
@@ -603,19 +740,28 @@ func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 		dialect:                           newACPDialect(cfg.AgentID),
 		updatesCh:                         make(chan AgentEvent, 100),
 		notifQueue:                        make(chan notifWork, notifQueueCapacity),
+		notifBytes:                        semaphore.NewWeighted(acpNotifQueueBytes),
+		notifBudgetBytes:                  acpNotifQueueBytes,
 		activeToolCalls:                   make(map[string]*streams.NormalizedPayload),
+		builtinMCPServersBySession:        make(map[string]map[string]struct{}),
+		retiredToolCalls:                  make(map[retiredToolCallKey]*streams.NormalizedPayload),
+		toolCallNames:                     make(map[string]string),
+		antigravityPermissionToolNames:    make(map[permissionToolNameKey]permissionToolName),
 		contextCompactions:                make(map[string]*streams.NormalizedPayload),
 		openCodePluginClaims:              make(map[string]opencodeplugin.Claim),
+		contextWindowOwnership:            shared.NewContextWindowOwnership(),
 		cursorTaskMetaBySession:           make(map[string]map[string]cursorTaskMeta),
+		cursorTodosBySession:              make(map[string][]cursorTodo),
 		cursorShellWatches:                make(map[string]cursorShellWatch),
+		ompCalls:                          make(map[string]*ompCall),
 		toolCallParents:                   make(map[string]string),
-		handoffProtectedToolCalls:         make(map[string]struct{}),
 		activeMonitors:                    make(map[string]map[string]string),
 		claudeMonitorReaders:              make(map[string]*claudeMonitorReaderState),
 		pendingClaudeMonitorCompletions:   make(map[string]map[claudeMonitorCompletionKey]claudeMonitorCompletion),
 		completedClaudeMonitorCompletions: make(map[string]map[claudeMonitorCompletionKey]struct{}),
 		pendingWakeups:                    make(map[string]*pendingWakeup),
 		usageBySession:                    make(map[string]*usageTracker),
+		restoredUsage:                     make(map[string]bool),
 		contextSamples:                    make(map[string]contextWindowSample),
 		nativeGaugeMaxSize:                make(map[string]int64),
 		attachMgr:                         shared.NewAttachmentManager(cfg.WorkDir, l.Zap()),
@@ -624,6 +770,7 @@ func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 		cancelJoinTimeout:                 cfg.PromptCancelJoinTimeout,
 		asyncTurnEpochs:                   make(map[string]uint64),
 		turnStartedAt:                     make(map[string]time.Time),
+		providerSettlementStartedAt:       make(map[string]time.Time),
 		lifetimeCtx:                       ctx,
 		lifetimeCancel:                    cancel,
 		closedCh:                          make(chan struct{}),
@@ -680,6 +827,7 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 		acpclient.WithUpdateHandler(a.enqueueACPUpdate),
 		acpclient.WithPermissionHandler(a.handlePermissionRequest),
 		acpclient.WithCursorTaskHandler(a.handleCursorTask),
+		acpclient.WithCursorTodosHandler(a.handleCursorTodos),
 		acpclient.WithExtensionNotificationHandler(a.handleExtensionNotification),
 	)
 
@@ -692,20 +840,35 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	notifQueueCap := acpNotifQueueCapacity(a.cfg.NotificationQueueCapacity)
 	connectionOptions := []acp.ConnectionOption{
 		acp.WithMaxQueuedNotifications(notifQueueCap),
+		acp.WithMaxQueuedNotificationBytes(a.notificationByteBudget()),
 	}
 	if a.copilotNativeSessionEvents {
 		connectionOptions = append(connectionOptions,
 			acp.WithAllowedExtensionNotifications(copilotSessionEventMethod))
 	}
+	if a.agentID == openCodeAgentID {
+		connectionOptions = append(connectionOptions,
+			acp.WithAllowedExtensionNotifications(openCodeChildUpdateMethod))
+	}
+	if a.agentID == grokAgentID {
+		connectionOptions = append(connectionOptions,
+			acp.WithAllowedExtensionNotifications(grokSessionNotificationMethod))
+	}
+	var sessionClient acp.Client = a.acpClient
+	if a.agentID == cursorAgentID {
+		sessionClient = cursorSessionClient{Client: a.acpClient, adapter: a}
+	}
+	a.promptFrames = &promptFrameWriter{Writer: a.stdin}
 	a.acpConn = acpclient.NewClientSideConnectionWithLogger(
-		a.acpClient,
-		a.stdin,
+		sessionClient,
+		a.promptFrames,
 		a.stdout,
 		slog.Default().With("component", "acp-conn"),
 		connectionOptions...,
 	)
 	a.logger.Debug("ACP connection notification queue sized",
-		zap.Int("capacity", notifQueueCap))
+		zap.Int("capacity", notifQueueCap),
+		zap.Int64("byte_budget", a.notificationByteBudget()))
 
 	// Perform ACP handshake - this exchanges capabilities with the agent
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "initialize")
@@ -713,7 +876,7 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 
 	resp, err := a.acpConn.Initialize(ctx, acp.InitializeRequest{
 		ProtocolVersion:    acp.ProtocolVersionNumber,
-		ClientCapabilities: clientCapabilitiesForAgent(a.agentID, a.cfg.ProviderGatewayAuth != nil, a.copilotNativeSessionEvents),
+		ClientCapabilities: a.sessionClientCapabilities(),
 		ClientInfo:         clientInfoForAgent(a.agentID, a.cfg.AuthPolicy),
 	})
 	if err != nil {
@@ -730,12 +893,24 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 		a.agentInfo.Name = resp.AgentInfo.Name
 		a.agentInfo.Version = resp.AgentInfo.Version
 	}
+	if a.agentID == acpcompat.GrokAgentID {
+		var standard string
+		if resp.AgentInfo != nil {
+			standard = resp.AgentInfo.Version
+		}
+		a.agentInfo.Version = acpcompat.ObservedAgentVersion(a.agentID, standard, resp.Meta)
+	}
 	a.capabilities = resp.AgentCapabilities
+	if applyHandshakeMCPCompatibility(a.agentInfo, &a.capabilities) {
+		a.logger.Info("inferred Streamable HTTP MCP support from implementation name",
+			zap.String("agent_name", a.agentInfo.Name),
+			zap.String("agent_version", a.agentInfo.Version))
+	}
 	a.copilotNativeActive.Store(a.copilotNativeSessionEvents && a.agentInfo != nil &&
 		copilotRuntimeQualified(a.agentInfo.Version))
 	promptQueueing := agentAdvertisesPromptQueueing(resp.AgentCapabilities)
 	promptSuggestionSupport, suggestionEvidence := claudePromptSuggestionSupport(
-		a.agentInfo.Name, a.agentInfo.Version, resp.AgentCapabilities,
+		a.agentInfo.Name, resp.AgentCapabilities,
 	)
 
 	span.SetAttributes(
@@ -759,8 +934,10 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	authMethods := convertAuthMethods(resp.AuthMethods)
 	a.mu.Lock()
 	a.availableAuthMethods = authMethods
+	a.credentialCheck = acpcompat.ZCodeCredentialCheckMethod(a.agentID, resp.AuthMethods)
 	a.promptQueueing = promptQueueing
 	a.promptSuggestionSupport = promptSuggestionSupport
+	a.airGoals = a.dialect.supportsAirGoals(a.agentInfo.Name, resp.Meta)
 	a.mu.Unlock()
 
 	// Emit agent capabilities event with prompt capabilities and auth methods.
@@ -788,6 +965,25 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// mistralVibeImplementationName is the ACP implementation name Vibe reports in
+// its initialize response. Vibe accepts Streamable HTTP MCP servers while
+// advertising neither transport capability.
+const mistralVibeImplementationName = "@mistralai/mistral-vibe"
+
+// applyHandshakeMCPCompatibility supplies a transport capability that a known
+// peer omits from its initialize response. An advertised transport always wins,
+// and every other peer keeps its reported capabilities.
+func applyHandshakeMCPCompatibility(info *AgentInfo, caps *acp.AgentCapabilities) bool {
+	if info == nil || caps == nil || info.Name != mistralVibeImplementationName {
+		return false
+	}
+	if caps.McpCapabilities.Http || caps.McpCapabilities.Sse {
+		return false
+	}
+	caps.McpCapabilities.Http = true
+	return true
 }
 
 // applyProviderGatewayAuth authenticates the agent against a Kandev-configured
@@ -833,6 +1029,12 @@ func (a *Adapter) SupportsSessionLoad() bool {
 	return a.capabilities.LoadSession
 }
 
+// SupportsProviderTurnEndEvidence reports the Claude ACP usage-origin
+// boundary used to settle agent-started turns.
+func (a *Adapter) SupportsProviderTurnEndEvidence() bool {
+	return a.agentID == claudeAgentID
+}
+
 // SetPendingContext sets the context to be injected into the next prompt.
 // This is used by the fork_session pattern for ACP agents that don't support session/load.
 // The context will be prepended to the first prompt sent to this session.
@@ -860,14 +1062,24 @@ func (a *Adapter) GetSessionID() string {
 func (a *Adapter) GetSessionModelState() *streams.SessionModelState {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if len(a.availableModels) == 0 && len(a.availableConfigOptions) == 0 {
+	if len(a.availableModels) == 0 && len(a.availableConfigOptions) == 0 && a.modelCatalog.generation == 0 {
 		return nil
 	}
-	return &streams.SessionModelState{
-		CurrentModelID: currentModelFromConfig(a.availableConfigOptions),
-		Models:         cloneSessionModels(convertSessionModels(a.availableModels)),
-		ConfigOptions:  cloneConfigOptions(a.availableConfigOptions),
+	state := &streams.SessionModelState{
+		SessionID:                 a.sessionID,
+		CurrentModelID:            currentModelFromConfig(a.availableConfigOptions),
+		Models:                    cloneSessionModels(convertSessionModels(a.availableModels)),
+		ConfigOptions:             cloneConfigOptions(a.availableConfigOptions),
+		SessionSettingsGeneration: a.sessionSettingsGeneration,
+		ConfigOptionsDisplayOnly:  a.modelCatalog.displayOnly,
 	}
+	if a.modelCatalog.generation != 0 {
+		state.CurrentModelID = a.modelCatalog.modelID
+		state.SessionSettingsGeneration = a.modelCatalog.generation
+		state.ConfigOptionsComplete = a.modelCatalog.complete
+		state.VerifiedConfigOptionIDs = append([]string(nil), a.modelCatalog.verified...)
+	}
+	return state
 }
 
 // ProviderErrorContext implements adapter.ProviderErrorContextProvider.
@@ -928,12 +1140,37 @@ func (a *Adapter) SetPermissionHandler(handler PermissionHandler) {
 // context makes the wait cancelable during shutdown. Do not hold a.mu while
 // waiting; Close needs the write lock to cancel the context and unblock us.
 func (a *Adapter) sendUpdate(event AgentEvent) {
+	a.sendUpdateWithQuotaNotice(event, nil)
+}
+
+func (a *Adapter) sendUpdateWithQuotaNotice(event AgentEvent, turn *promptTurnState) {
+	a.endContextWindowTurnOnTerminal(event)
 	a.updateEmitMu.Lock()
 	defer a.updateEmitMu.Unlock()
+	if turn != nil && a.holdQuotaNoticeLocked(turn, event) {
+		return
+	}
+	if notice := a.pendingQuotaNotice; notice != nil && event.SessionID == notice.event.SessionID &&
+		quotaNoticeBoundary(event.Type) {
+		a.flushQuotaNoticeLocked(false)
+	}
+	a.emitUpdateLocked(event)
+}
+
+func (a *Adapter) emitUpdateLocked(event AgentEvent) {
+	event, images := a.splitToolImages(event)
 	a.flushShellSnapshotLocked()
 	a.shellSnapshots = shellSnapshotState{}
 	if a.sendUpdateNow(event) {
+		for _, image := range images {
+			if !a.sendUpdateNow(image) {
+				return
+			}
+		}
 		a.activateClaudeShellOutputForEvent(event)
+		if event.Type == streams.EventTypeToolUpdate && event.NormalizedPayload != nil && event.NormalizedPayload.IsActiveMonitor() {
+			a.startClaudeMonitorCompletionReader(event.SessionID, nil)
+		}
 	}
 }
 
@@ -986,9 +1223,10 @@ func (a *Adapter) sendUpdateNow(event AgentEvent) bool {
 // sendUpdateLocked enqueues an event without acquiring a.mu. Callers must
 // hold a.mu for reading or writing.
 func (a *Adapter) sendUpdateLocked(event AgentEvent) bool {
-	if a.closed {
-		return false
-	}
+	return !a.closed && a.trySendUpdate(event)
+}
+
+func (a *Adapter) trySendUpdate(event AgentEvent) bool {
 	event = streams.PrepareToolEvent(event)
 	event.NormalizedPayload = event.NormalizedPayload.Snapshot()
 	select {
@@ -1001,37 +1239,48 @@ func (a *Adapter) sendUpdateLocked(event AgentEvent) bool {
 
 // Close releases resources held by the adapter.
 func (a *Adapter) Close() error {
+	// Cancel lifetime-bound sends before closing admission and draining output.
+	if a.lifetimeCancel != nil {
+		a.lifetimeCancel()
+	}
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		a.waitForSessionCleanup()
 		return nil
 	}
+	a.closeOMPJobsLocked()
+	openCodeOutput := a.flushOpenCodeChildrenLocked()
 	a.closed = true
+	clear(a.builtinMCPServersBySession)
+	clear(a.retiredToolCalls)
+	clear(a.retiredToolGenerations)
 	clear(a.cursorShellWatches)
+	clear(a.cursorChildren)
+	clear(a.cursorChildLaunches)
+	clear(a.retiredCursorChildren)
+	a.clearOpenCodeChildrenLocked()
+	a.clearGrokChildrenLocked("")
 	a.clearCopilotInterruptionLocked()
+	a.clearCopilotSkillBudgetWarningEchoLocked()
 	if a.closedCh != nil {
 		close(a.closedCh)
 	}
 	claudeReaders := a.cancelClaudeMonitorReadersLocked("")
 	a.mu.Unlock()
+	a.invalidateScheduledTurnOwnership()
+	a.revokeContextWindowOwnership()
 	for _, reader := range claudeReaders {
 		_ = reader.Close()
 	}
 
 	a.logger.Info("closing ACP adapter")
 
-	// Stop any pending ScheduleWakeup timer so it doesn't fire after close,
-	// and cancel the lifetime context so any in-flight wakeup prompt aborts.
-	// Cancelling lifetimeCtx also unblocks enqueueACPUpdate senders and
-	// signals the update worker to exit.
+	// Stop any pending ScheduleWakeup timer so it doesn't fire after close.
 	if a.wakeup != nil {
 		a.wakeup.cancel()
 	}
 	a.cancelAllAsyncTurnCompletes()
-	if a.lifetimeCancel != nil {
-		a.lifetimeCancel()
-	}
 	if a.claudeShellOutput != nil {
 		a.claudeShellOutput.clear()
 		a.claudeShellOutput.wait()
@@ -1053,14 +1302,19 @@ func (a *Adapter) Close() error {
 	a.clearCodexSubagentCorrelationsLocked("")
 	a.clearClaudeSubagentsLocked("")
 	a.clearCursorTaskMetaLocked("")
-	a.clearPromptHandoffToolTrackingLocked()
+	clear(a.cursorTodosBySession)
+	a.clearToolCallLineageLocked()
 	clear(a.usageBySession)
+	clear(a.restoredUsage)
 	a.mu.Unlock()
 
 	// Clean up any saved attachments
 	a.attachMgr.Cleanup()
 
-	// Close update channel
+	// Offer unadmitted child output only while queue capacity is available.
+	for _, event := range openCodeOutput {
+		a.trySendUpdate(event)
+	}
 	close(a.updatesCh)
 
 	// Note: We don't close stdin or manage the subprocess here.

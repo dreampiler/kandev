@@ -1,7 +1,7 @@
 ---
 status: current
 system: executors
-updated: 2026-11-14
+updated: 2026-12-31
 requirements:
   - REQ-SSH-TASKDIR-RECLAMATION-001
   - REQ-SSH-TASKDIR-RECLAMATION-002
@@ -122,6 +122,13 @@ produces one target, and a task spanning two hosts produces two.
 Inside `executeTaskResourceCleanupJob`, after the existing stop phase and the
 existing `performTaskCleanup`, and only when `len(failedStops) == 0` and no
 context cancellation is pending:
+
+The stop phase admits each retained SSH runtime through its protected route
+reference. Task and session row purge therefore keeps that reference while the
+session's `executors_running` row exists; deleting the row in the cleanup
+transaction releases it. If purge drops the reference early, stop admission
+fails with `ssh_resource_changed`, `len(failedStops)` stays non-zero, and this
+reclamation phase never runs.
 
 1. **Gate on the setting.** Skip targets whose snapshot does not carry
    `ssh_reclaim_task_dir == "true"`.
@@ -397,7 +404,7 @@ Structured logs at the reclamation phase carry `task_id`, `host`, `remote_task_d
 and an `outcome` of `removed`, `skipped`, or `failed`, with a `reason` on the
 latter two. `skipped` reasons are enumerated (`disabled`, `shared`,
 `dirty_worktree`, `unpushed_commits`, `stash_present`, `not_a_checkout`,
-`probe_failed`) so an operator can tell a deliberate preservation from a broken
+`probe_failed`, `unsupported_platform`) so an operator can tell a deliberate preservation from a broken
 probe.
 
 The existing `task_resource_cleanup_jobs` row remains the durable record of a
@@ -434,6 +441,14 @@ removal command. This is filesystem end-to-end evidence, without a browser flow.
 
 Regression coverage must include the directory being removed on terminal archive
 and delete, and preserved on ordinary stop and on backend shutdown.
+
+## Related design
+
+[SSH workspace management](ssh-workspace-management.md) reuses `Reclaim` for manual
+removal and defines the planned Windows commands. Its
+[coordination contract](ssh-workspace-management.md#launch-and-removal-coordination)
+also applies to this automatic phase: a per-directory lock, a second ownership
+read, and a live-process check before removal.
 
 ## Related decisions
 

@@ -38,18 +38,49 @@ func (s *Service) startDynamicPolicyRecovery(ctx context.Context) {
 	s.dynamicRecoveryCtx = recoveryCtx
 	s.dynamicRecoveryCancel = cancel
 	if s.dynamicRecoveryTimers == nil {
-		s.dynamicRecoveryTimers = make(map[string]*time.Timer)
+		s.dynamicRecoveryTimers = make(map[string]*dynamicRecoveryTimer)
 	}
 	s.dynamicRecoveryMu.Unlock()
-
-	states, err := lister.ListPendingRouteStates(ctx)
+	recoveryLister, hasRecovery := s.repo.(dynamicRecoveryRouteLister)
+	var recoveryStates []dynamicruntime.RouteState
+	if hasRecovery {
+		var recoveryErr error
+		recoveryStates, recoveryErr = recoveryLister.ListRecoveryRouteStates(ctx)
+		if recoveryErr != nil {
+			s.logger.Warn("failed to restore automatic failed-route retries", zap.Error(recoveryErr))
+			recoveryStates = nil
+		}
+	}
+	pendingStates, err := lister.ListPendingRouteStates(ctx)
 	if err != nil {
 		s.logger.Warn("failed to restore dynamic policy recovery deadlines", zap.Error(err))
 		return
 	}
-	for _, state := range states {
-		s.scheduleDynamicPolicyRecovery(state.SessionID, state.Generation, state.PolicyStateJSON)
+	conductor := s.dynamicConductorRuntime()
+	if conductor == nil {
+		return
 	}
+	plan := conductor.PlanStartupRecovery(ctx, pendingStates, recoveryStates)
+	for _, state := range plan.PendingWaits {
+		s.scheduleDynamicPolicyRecovery(state.SessionID, state.Generation, state.PolicyStateJSON)
+		s.recordDynamicRestartReconciliation(state.SessionID, "pending_wait_restored", state.Generation)
+	}
+	for _, restore := range plan.FailedRetryRestores {
+		s.armFailedRouteAutoRetry(restore.SessionID, restore.Pending)
+		s.recordDynamicRestartReconciliation(restore.SessionID, "failed_route_retry_restored", restore.Pending.Generation)
+	}
+	for _, state := range plan.FailedRetryExpired {
+		s.publishFailedRouteRetryTurnFailure(ctx, state.SessionID)
+		s.recordDynamicRestartReconciliation(state.SessionID, "failed_route_retry_expired", state.Generation)
+	}
+}
+
+func (s *Service) recordDynamicRestartReconciliation(sessionID, outcome string, generation int64) {
+	var zapLogger *zap.Logger
+	if s != nil && s.logger != nil {
+		zapLogger = s.logger.Zap()
+	}
+	dynamicruntime.RecordRestartReconciliation(zapLogger, sessionID, outcome, generation)
 }
 
 // reconcileOrphanedDynamicStartingRoutes recovers routes left at "starting"
@@ -75,20 +106,46 @@ func (s *Service) reconcileOrphanedDynamicStartingRoutes(ctx context.Context) {
 		s.logger.Warn("failed to list starting dynamic route states", zap.Error(err))
 		return
 	}
+	snapshots := make(map[string]dynamicruntime.RestartSessionSnapshot, len(states))
 	for _, state := range states {
-		s.reconcileOrphanedDynamicStartingRoute(ctx, state)
+		session, err := s.repo.GetTaskSession(ctx, state.SessionID)
+		if err != nil || session == nil {
+			continue
+		}
+		snapshot := dynamicruntime.RestartSessionSnapshot{
+			SessionID: state.SessionID, State: string(session.State),
+			RouteGeneration:    session.RouteGeneration,
+			ExecutionProfileID: session.ExecutionProfileID,
+			AgentExecutionID:   session.AgentExecutionID,
+		}
+		if session.State == models.TaskSessionStateWaitingForInput {
+			_, runningErr := s.repo.GetExecutorRunningBySessionID(ctx, session.ID)
+			snapshot.HasExecutorRow = runningErr == nil
+			snapshot.ExecutorLookupFail = runningErr != nil && !errors.Is(runningErr, models.ErrExecutorRunningNotFound)
+		}
+		snapshots[state.SessionID] = snapshot
 	}
-}
-
-func (s *Service) reconcileOrphanedDynamicStartingRoute(ctx context.Context, state dynamicruntime.RouteState) {
-	session, err := s.repo.GetTaskSession(ctx, state.SessionID)
-	if err != nil || session == nil || session.RouteGeneration != state.Generation {
+	conductor := s.dynamicConductorRuntime()
+	if conductor == nil {
 		return
 	}
-	if !isOrphanableDynamicSessionState(session.State) && !s.dynamicStartingRouteIsStranded(ctx, session) {
-		return
+	orphans, err := conductor.ReconcileOrphanedStartingRoutes(ctx, states, snapshots)
+	if err != nil {
+		s.logger.Warn("failed to reconcile orphaned dynamic starting routes", zap.Error(err))
 	}
-	s.markDynamicRouteActionRequired(ctx, state.SessionID, state.Generation, dynamicRouteOrphanedStartingReason)
+	for _, orphan := range orphans {
+		session, changed := s.projectDynamicRouteActionRequired(
+			ctx, orphan.SessionID, orphan.Generation, dynamicruntime.ReasonOrphanedStartingRoute,
+		)
+		if session != nil && changed {
+			updatedAt := session.UpdatedAt
+			s.publishTaskSessionStateChanged(
+				ctx, session.TaskID, session.ID, session.State, session.State,
+				session.ErrorMessage, &updatedAt, session,
+			)
+		}
+		s.recordDynamicRestartReconciliation(orphan.SessionID, "orphaned_starting", orphan.Generation)
+	}
 }
 
 // dynamicStartingRouteIsStranded reports true only for a WAITING_FOR_INPUT
@@ -126,8 +183,8 @@ func (s *Service) stopDynamicPolicyRecovery() {
 	if s.dynamicRecoveryCancel != nil {
 		s.dynamicRecoveryCancel()
 	}
-	for sessionID, timer := range s.dynamicRecoveryTimers {
-		timer.Stop()
+	for sessionID, entry := range s.dynamicRecoveryTimers {
+		entry.timer.Stop()
 		delete(s.dynamicRecoveryTimers, sessionID)
 	}
 	s.dynamicRecoveryCtx = nil
@@ -142,28 +199,46 @@ func (s *Service) scheduleDynamicPolicyRecovery(sessionID string, generation int
 	if err := json.Unmarshal([]byte(rawPolicyState), &policyState); err != nil || policyState.Deadline == nil {
 		return
 	}
-	deadline := policyState.Deadline.UTC()
+	s.armDynamicRecoveryTimer(sessionID, generation, policyState.Deadline.UTC(), func(ctx context.Context) {
+		s.runDynamicPolicyRecovery(ctx, sessionID, generation)
+	})
+}
+
+// armDynamicRecoveryTimer is the single per-session timer of durable dynamic
+// route recovery: a policy wait's deadline or an opted-in automatic
+// failed-route retry. A session holds at most one; arming replaces it, except
+// that a timer armed for an older route generation never replaces a newer
+// one. Every run re-reads the durable route before acting, so a replaced or
+// stale timer never acts on a later route state. Nothing is armed before
+// startDynamicPolicyRecovery or after stopDynamicPolicyRecovery.
+func (s *Service) armDynamicRecoveryTimer(
+	sessionID string,
+	generation int64,
+	due time.Time,
+	run func(context.Context),
+) {
 	s.dynamicRecoveryMu.Lock()
+	defer s.dynamicRecoveryMu.Unlock()
 	ctx := s.dynamicRecoveryCtx
 	if ctx == nil {
-		s.dynamicRecoveryMu.Unlock()
 		return
 	}
 	if previous := s.dynamicRecoveryTimers[sessionID]; previous != nil {
-		previous.Stop()
+		if previous.generation > generation {
+			return
+		}
+		previous.timer.Stop()
 	}
-	delay := time.Until(deadline)
+	delay := time.Until(due)
 	if delay < 0 {
 		delay = 0
 	}
-	s.dynamicRecoveryTimers[sessionID] = time.AfterFunc(delay, func() {
-		s.runDynamicPolicyRecovery(ctx, sessionID, generation)
-	})
-	s.dynamicRecoveryMu.Unlock()
+	timer := time.AfterFunc(delay, func() { run(ctx) })
+	s.dynamicRecoveryTimers[sessionID] = &dynamicRecoveryTimer{timer: timer, generation: generation}
 }
 
 func (s *Service) runDynamicPolicyRecovery(ctx context.Context, sessionID string, generation int64) {
-	s.removeDynamicPolicyRecoveryTimer(sessionID)
+	s.removeDynamicPolicyRecoveryTimer(sessionID, generation)
 	if !s.dynamicPolicyRecoveryActive(ctx) {
 		return
 	}
@@ -209,9 +284,25 @@ func (s *Service) runDynamicPolicyRecovery(ctx context.Context, sessionID string
 	}
 }
 
-func (s *Service) removeDynamicPolicyRecoveryTimer(sessionID string) {
+// removeDynamicPolicyRecoveryTimer forgets the timer that is now running. A
+// stale timer for an older route generation leaves a newer generation's armed
+// timer in place, so stopDynamicPolicyRecovery can still cancel it.
+func (s *Service) removeDynamicPolicyRecoveryTimer(sessionID string, generation int64) {
 	s.dynamicRecoveryMu.Lock()
-	delete(s.dynamicRecoveryTimers, sessionID)
+	if current := s.dynamicRecoveryTimers[sessionID]; current != nil && current.generation == generation {
+		delete(s.dynamicRecoveryTimers, sessionID)
+	}
+	s.dynamicRecoveryMu.Unlock()
+}
+
+// cancelDynamicRecoveryTimer stops only the generation the caller owns, so an
+// operator's Stop/Cancel never disarms a newer route's timer.
+func (s *Service) cancelDynamicRecoveryTimer(sessionID string, generation int64) {
+	s.dynamicRecoveryMu.Lock()
+	if current := s.dynamicRecoveryTimers[sessionID]; current != nil && current.generation == generation {
+		current.timer.Stop()
+		delete(s.dynamicRecoveryTimers, sessionID)
+	}
 	s.dynamicRecoveryMu.Unlock()
 }
 

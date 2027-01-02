@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { useSyncExternalStore, type ComponentProps } from "react";
 import { SelectionActionSlotProvider } from "@/components/shared/selection-action-slot";
+import { PhoneChatSession } from "../mobile/phone-chat-session";
 import { ChatStatusBar, shouldRenderChatStatusBar } from "./chat-status-bar";
 
 const USAGE_TRIGGER_TEST_ID = "conversation-usage-trigger";
@@ -12,7 +13,6 @@ const PROCEED_TEST_ID = "proceed-next-step";
 
 const statusStore = vi.hoisted(() => {
   const state = {
-    features: { agentBackgroundWork: false },
     connection: { status: "disconnected" as const },
     userSettings: { showTranscriptAutoScrollControl: false },
     taskSessions: {
@@ -63,6 +63,8 @@ const viewport = vi.hoisted(() => ({ isMobile: false }));
 const shareable = vi.hoisted(() => ({ value: false }));
 const graphAvailable = vi.hoisted(() => ({ value: false }));
 
+vi.mock("../subscriptions/subscription-watch-chip", () => ({ SubscriptionWatchChip: () => null }));
+
 vi.mock("@/hooks/use-responsive-breakpoint", () => ({
   useResponsiveBreakpoint: () => ({
     breakpoint: viewport.isMobile ? "mobile" : "desktop",
@@ -95,6 +97,10 @@ vi.mock("@/components/task/workflow-move-proceed-button", () => ({
 vi.mock("@/components/github/pr-status-chip", () => ({ PRStatusChip: () => null }));
 vi.mock("@/components/gitlab/mr-status-chip", () => ({ MRStatusChip: () => null }));
 vi.mock("@/components/task/task-dependency-chip", () => ({ TaskDependencyChip: () => null }));
+vi.mock("./background-work/background-work-chip", () => ({ BackgroundWorkChip: () => null }));
+vi.mock("@/components/system-metrics/session-resources", () => ({
+  SessionResources: () => null,
+}));
 vi.mock("@/components/task-graph/task-graph-button", () => ({
   TaskGraphButton: ({ taskId }: { taskId: string | null }) =>
     graphAvailable.value && taskId ? (
@@ -222,7 +228,7 @@ describe("chat status bar goal visibility", () => {
 
 describe("conversation usage status control", () => {
   // @covers AC-UI-COMPOSER-ACTION-WRAP-001.2, .4, .5, .6, .7
-  it("preserves status, action, and utility instances when responsive order changes", () => {
+  it("preserves status and utility instances before the workflow action on resize", () => {
     const props: ComponentProps<typeof ChatStatusBar> = {
       todoItems: [],
       taskId: "task-1",
@@ -244,11 +250,11 @@ describe("conversation usage status control", () => {
       expect(screen.getByTestId(PROCEED_TEST_ID)).toBe(proceed);
       expect(screen.getByTestId(USAGE_TRIGGER_TEST_ID)).toBe(usage);
       expect(screen.getByTestId("registered-review-status")).toBe(review);
-      const order = proceed.compareDocumentPosition(usage);
-      expect(Boolean(order & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(isMobile);
+      const order = usage.compareDocumentPosition(proceed);
+      expect(Boolean(order & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
       expect(
-        Boolean(proceed.compareDocumentPosition(review) & Node.DOCUMENT_POSITION_FOLLOWING),
-      ).toBe(isMobile);
+        Boolean(review.compareDocumentPosition(proceed) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
     }
   });
 
@@ -390,4 +396,28 @@ describe("task graph composer action", () => {
       expect(screen.getByTestId(RIGHT_CONTROLS_TEST_ID).contains(graph)).toBe(true);
     }
   });
+});
+
+it("moves actions only for the session owned by the phone header", () => {
+  viewport.isMobile = true;
+  shareable.value = true;
+  const bar = (
+    <ChatStatusBar
+      todoItems={[]}
+      taskId="task-1"
+      sessionId="session-1"
+      sessionState="IDLE"
+      nextStepName={null}
+      onProceed={vi.fn()}
+      isAgentBusy={false}
+      hasPendingClarification={false}
+      isMoving={false}
+    />
+  );
+  const view = render(<PhoneChatSession value="session-1">{bar}</PhoneChatSession>);
+  expect(screen.queryByTestId(USAGE_TRIGGER_TEST_ID)).toBeNull();
+  expect(screen.queryByTestId(SHARE_BUTTON_TEST_ID)).toBeNull();
+  view.rerender(<PhoneChatSession value="other">{bar}</PhoneChatSession>);
+  expect(screen.getByTestId(USAGE_TRIGGER_TEST_ID)).toBeTruthy();
+  expect(screen.getByTestId(SHARE_BUTTON_TEST_ID)).toBeTruthy();
 });

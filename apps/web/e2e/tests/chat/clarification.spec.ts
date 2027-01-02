@@ -116,6 +116,10 @@ test.describe("Clarification flow", () => {
     await expect(session.clarificationOverlay()).toBeVisible({ timeout: 30_000 });
     await expect(session.clarificationOverlay()).toContainText("Which database");
     await expect(session.clarificationContext()).toHaveCount(0);
+    const header = session.clarificationOverlay().getByTestId("clarification-overlay-header");
+    await expect(header).toBeVisible();
+    const status = session.clarificationSubmittingStatus();
+    await expect(status).toHaveCount(0);
 
     await test.step("options render label and description on separate rows", async () => {
       const labels = session.clarificationOptionLabels();
@@ -130,46 +134,22 @@ test.describe("Clarification flow", () => {
       expect(descriptionBox.y).toBeGreaterThanOrEqual(labelBox.y + labelBox.height - 1);
     });
 
-    // A single-question option is a draft; explicit Send resolves it.
-    await session.clarificationOption("PostgreSQL").click();
-    await session.submitClarification();
-
-    await expect(session.idleInput()).toBeVisible({ timeout: 30_000 });
-    await expect(session.chat).toContainText(/You answered|selected_option/);
-  });
-
-  test("shows the header submitting status for a single-question answer", async ({
-    testPage,
-    apiClient,
-    seedData,
-  }) => {
-    const session = await seedClarificationTask(
-      testPage,
-      apiClient,
-      seedData,
-      "Clarification Single Submit Feedback",
-      "clarification",
-    );
-
-    await expect(session.clarificationOverlay()).toBeVisible({ timeout: 30_000 });
-    const header = session.clarificationOverlay().getByTestId("clarification-overlay-header");
-    const status = session.clarificationSubmittingStatus();
-    await expect(status).toHaveCount(0);
-
-    let releaseResponse = () => undefined;
-    const heldResponse = new Promise<void>((resolve) => {
-      releaseResponse = resolve;
-    });
-    await testPage.route("**/api/v1/clarification/*/respond", async (route) => {
-      await heldResponse;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ success: true }),
-      });
-    });
-
+    let respondRequests = 0;
+    const releaseResponse = Promise.withResolvers<void>();
+    const respondRoute = async (route: import("@playwright/test").Route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      respondRequests += 1;
+      if (respondRequests === 1) {
+        await releaseResponse.promise;
+      }
+      await route.continue();
+    };
+    await testPage.route("**/api/v1/clarification/*/respond", respondRoute);
     try {
+      // A single-question option is a draft; explicit Send resolves it.
       await session.clarificationOption("PostgreSQL").click();
       await session.submitClarification();
       await expect(status).toBeVisible();
@@ -187,11 +167,16 @@ test.describe("Clarification flow", () => {
         );
       });
       expect(statusPrecedesSkip).toBe(true);
-    } finally {
-      releaseResponse();
-    }
 
-    await expect(session.clarificationOverlay()).not.toBeVisible({ timeout: 30_000 });
+      releaseResponse.resolve();
+      await expect(session.clarificationOverlay()).not.toBeVisible({ timeout: 30_000 });
+      await expect(session.idleInput()).toBeVisible({ timeout: 30_000 });
+      await expect(session.chat).toContainText(/You answered|selected_option/);
+      expect(respondRequests).toBe(1);
+    } finally {
+      releaseResponse.resolve();
+      await testPage.unroute("**/api/v1/clarification/*/respond", respondRoute);
+    }
   });
 
   // R2/R11 + W3: a duplicate submit is a 200 with claimed: false, not a 409 —
@@ -321,8 +306,8 @@ test.describe("Clarification flow", () => {
 
     await expect(session.clarificationOverlay()).toBeVisible({ timeout: 30_000 });
 
-    // The custom answer is a textarea: Shift+Enter inserts a newline, plain
-    // Enter submits the whole multi-line draft.
+    // The custom answer is a textarea: Shift+Enter inserts a newline, the
+    // submit key sends the whole multi-line draft.
     const input = session.clarificationInput();
     await input.click();
     await input.pressSequentially("first line");
@@ -330,7 +315,7 @@ test.describe("Clarification flow", () => {
     await input.pressSequentially("second line");
     await expect(input).toHaveValue("first line\nsecond line");
 
-    await input.press("Enter");
+    await input.press("ControlOrMeta+Enter");
 
     await expect(session.idleInput()).toBeVisible({ timeout: 30_000 });
     await expect(session.chat).toContainText("first line");
@@ -571,7 +556,7 @@ test.describe("Clarification flow", () => {
     const rowCenter = filledInputRowBox.y + filledInputRowBox.height / 2;
     expect(Math.abs(inputCenter - rowCenter)).toBeLessThanOrEqual(1);
 
-    await input.press("Enter");
+    await input.press("ControlOrMeta+Enter");
     await expect(session.idleInput()).toBeVisible({ timeout: 30_000 });
     await expect(session.chat).toContainText("Use the embedded database for this task");
   });
@@ -648,7 +633,7 @@ test.describe("Clarification flow", () => {
     await inputRow.click({ position: { x: 4, y: 4 } });
     await expect(input).toBeFocused();
     await input.pressSequentially("Use the embedded database for this task");
-    await input.press("Enter");
+    await input.press("ControlOrMeta+Enter");
 
     await expect(session.idleInput()).toBeVisible({ timeout: 30_000 });
     await expect(session.chat).toContainText("Use the embedded database for this task");
@@ -910,11 +895,11 @@ test.describe("Multi-question clarification carousel", () => {
     // Q1: option click → advances.
     await session.clarificationOption("SQLite").click();
 
-    // Q2: custom text via Enter → advances.
+    // Q2: custom text via the submit key → advances.
     const langInput = session.clarificationInputForQuestion("language");
     await langInput.click();
     await langInput.fill("Elixir");
-    await langInput.press("Enter");
+    await langInput.press("ControlOrMeta+Enter");
     await expect(session.clarificationGroupProgress()).toContainText("2 of 3 answered");
 
     // Q3: option click; submit batch.

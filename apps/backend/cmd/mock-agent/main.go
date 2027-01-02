@@ -54,7 +54,10 @@ type mockAgent struct {
 	rawOut                             *serializedACPWriter
 	model                              string
 	copilotNativeSubscribed            bool
+	copilotSkillBudgetSubscribed       bool
 	clientSupportsCompaction           bool
+	clientSupportsSessionNotices       bool
+	clientSupportsOpenCodeChildUpdates bool
 	sessions                           map[acp.SessionId]bool
 	promptCancels                      map[acp.SessionId]context.CancelFunc
 	promptCancelHolds                  map[acp.SessionId]chan struct{}
@@ -66,6 +69,8 @@ type mockAgent struct {
 	copilotInterruptionRecoveryPending map[acp.SessionId]bool
 	dynamicFallbackCounterSessions     map[acp.SessionId]acp.SessionId
 	promptSuggestionSessions           map[acp.SessionId]bool
+	startupModelWarningEmitted         map[acp.SessionId]bool
+	startupModelWarningResumed         map[acp.SessionId]bool
 	nextSessionID                      uint64
 	mu                                 sync.Mutex
 }
@@ -73,6 +78,10 @@ type mockAgent struct {
 var _ acp.Agent = (*mockAgent)(nil)
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--provider-workload-worker" {
+		waitForProviderWorkloadRelease(os.Args[2])
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--delivery-journal-fixture" {
 		if err := runDeliveryJournalFixture(os.Args[2], os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -112,7 +121,7 @@ func main() {
 
 	version, input := inspectMockACPVersion(os.Stdin)
 	if version == 2 {
-		runACPPreviewFixture(input, os.Stdout)
+		runACPPreviewFixture(input, os.Stdout, model)
 		return
 	}
 	ag := &mockAgent{
@@ -143,34 +152,62 @@ func main() {
 // suggestions are gated on the explicit suggestion declaration, so the mock must
 // earn each independently the same way a real bridge does or E2E would prove
 // nothing about either gate.
-func (a *mockAgent) Initialize(_ context.Context, req acp.InitializeRequest) (acp.InitializeResponse, error) {
+func (a *mockAgent) Initialize(ctx context.Context, req acp.InitializeRequest) (acp.InitializeResponse, error) {
 	a.mu.Lock()
 	a.clientSupportsCompaction = req.ClientCapabilities.Session != nil &&
 		req.ClientCapabilities.Session.Compaction != nil
+	a.clientSupportsSessionNotices = req.ClientCapabilities.Session != nil &&
+		req.ClientCapabilities.Session.Notices != nil
 	a.copilotNativeSubscribed = copilotNativeSubscriptionRequested(req.ClientCapabilities)
+	a.copilotSkillBudgetSubscribed = copilotSkillBudgetSubscriptionRequested(req.ClientCapabilities)
+	a.clientSupportsOpenCodeChildUpdates = req.ClientCapabilities.Meta["opencode/child-session-updates"] == true
 	a.mu.Unlock()
 	traceACP("initialize", "", nil)
+	if err := stallInitializeOnce(ctx); err != nil {
+		return acp.InitializeResponse{}, err
+	}
+	if marker := os.Getenv("E2E_MOCK_AGENT_INITIALIZE_RELEASE_FILE"); marker != "" {
+		if err := waitForScriptFile(ctx, marker); err != nil {
+			return acp.InitializeResponse{}, err
+		}
+	} else if delay := parseInitializeDelay(); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return acp.InitializeResponse{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("E2E_MOCK_AGENT_FAIL_INITIALIZE")), "true") {
 		return acp.InitializeResponse{}, errors.New("mock ACP initialization failed by E2E fixture")
 	}
 	agentInfo := mockClaudeBridgeAgentInfo()
 	var meta map[string]any
-	if copilotNativeFixtureEnabled() {
-		agentInfo = &acp.Implementation{Name: "GitHub Copilot CLI", Version: "1.0.103"}
+	if copilotNativeFixtureEnabled() || copilotSkillBudgetFixtureEnabled() {
+		agentInfo = &acp.Implementation{Name: "GitHub Copilot CLI", Version: "1.0.123"}
 	} else {
 		meta = mockClaudeCodeMeta()
 	}
+	var goalMeta map[string]any
+	if agentInfo == nil && requestsAirGoals(req.ClientCapabilities.Meta) {
+		agentInfo = &acp.Implementation{Name: "mock-agent", Version: "1.0.0"}
+		goalMeta = airGoalMeta(map[string]any{"version": 1, "controlMethod": "_session/goal", "actions": []string{"set", "clear"}})
+	}
 	return acp.InitializeResponse{
+		Meta:            goalMeta,
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentInfo:       agentInfo,
 		AgentCapabilities: acp.AgentCapabilities{
-			LoadSession: true,
+			LoadSession: mockAgentLoadSessionEnabled(),
 			PromptCapabilities: acp.PromptCapabilities{
 				Image: true,
 			},
 			McpCapabilities: acp.McpCapabilities{Sse: true},
 			SessionCapabilities: acp.SessionCapabilities{
-				Close: &acp.SessionCloseCapabilities{},
+				Resume:                mockResumeCapability(),
+				AdditionalDirectories: &acp.SessionAdditionalDirectoriesCapabilities{},
+				Close:                 &acp.SessionCloseCapabilities{},
 			},
 			Meta: meta,
 		},
@@ -235,7 +272,14 @@ func (a *mockAgent) NewSession(ctx context.Context, req acp.NewSessionRequest) (
 	// flushes. Real ACP agents (OpenCode, Claude) emit available_commands_update
 	// here, which lets clients populate slash menus before the first prompt.
 	if a.conn != nil {
+		if err := a.emitCopilotSkillBudgetStartupPair(sid); err != nil {
+			return acp.NewSessionResponse{}, err
+		}
+		if err := a.emitSessionNoticeFixture(ctx, sid); err != nil {
+			return acp.NewSessionResponse{}, err
+		}
 		go a.emitAvailableCommandsAfterDelay(sid)
+		go a.emitCopilotManagedPluginsWarningsAfterDelay(sid)
 	}
 
 	return acp.NewSessionResponse{
@@ -421,6 +465,9 @@ func (a *mockAgent) LoadSession(ctx context.Context, req acp.LoadSessionRequest)
 	if err := mockContinuationRestoreFailure(req.SessionId); err != nil {
 		return acp.LoadSessionResponse{}, err
 	}
+	if err := unsavedSessionLoadError(req.SessionId); err != nil {
+		return acp.LoadSessionResponse{}, err
+	}
 	if mockMCPStartupReportEnabled() {
 		if err := a.emitMCPStartupReport(ctx, req.SessionId); err != nil {
 			return acp.LoadSessionResponse{}, err
@@ -456,6 +503,10 @@ func (a *mockAgent) LoadSession(ctx context.Context, req acp.LoadSessionRequest)
 		a.sessionMCPServers = make(map[acp.SessionId]map[string]mcpServerDef)
 	}
 	a.sessions[req.SessionId] = true
+	if a.startupModelWarningResumed == nil {
+		a.startupModelWarningResumed = make(map[acp.SessionId]bool)
+	}
+	a.startupModelWarningResumed[req.SessionId] = true
 	a.sessionMCPServers[req.SessionId] = cloneMCPServerDefs(sessionMCPServers)
 	configOptions, ok := a.sessionConfig[req.SessionId]
 	if !ok {
@@ -474,7 +525,9 @@ func (a *mockAgent) LoadSession(ctx context.Context, req acp.LoadSessionRequest)
 	_, _ = fmt.Fprintf(logOutput, "mock-agent[%d]: resumed session %s\n", os.Getpid(), req.SessionId)
 
 	// Re-emit available commands after the session/load response flushes.
-	primeKandevMCPToolCatalog(ctx)
+	if mockAgentConnectDuringLoad() {
+		primeKandevMCPToolCatalog(ctx)
+	}
 	go a.emitAvailableCommandsAfterDelay(req.SessionId)
 	if err := a.emitCopilotInterruptionReplay(ctx, req.SessionId); err != nil {
 		return acp.LoadSessionResponse{}, err
@@ -488,6 +541,15 @@ func (a *mockAgent) LoadSession(ctx context.Context, req acp.LoadSessionRequest)
 
 func mockMCPStartupReportEnabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("E2E_MOCK_AGENT_MCP_STARTUP_REPORT")), "true")
+}
+
+func mockAgentConnectDuringLoad() bool {
+	value := strings.TrimSpace(os.Getenv("E2E_MOCK_AGENT_CONNECT_DURING_LOAD"))
+	return value == "" || (!strings.EqualFold(value, "false") && value != "0")
+}
+
+func mockAgentLoadSessionEnabled() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("E2E_MOCK_AGENT_DISABLE_SESSION_LOAD")), "true")
 }
 
 func (a *mockAgent) emitMCPStartupReport(ctx context.Context, sessionID acp.SessionId) error {
@@ -519,6 +581,7 @@ func (a *mockAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.Prom
 		"prompt":        prompt,
 		"prompt_blocks": string(promptBlocks),
 	})
+	recordPromptedSession(req.SessionId)
 	acceptanceMarker, cancelHoldPrompt := cancelHoldAcceptanceMarker(prompt)
 	var cancelHold chan struct{}
 	if cancelHoldPrompt {
@@ -547,7 +610,16 @@ func (a *mockAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.Prom
 	if resp, err, handled := a.handleCopilotNativeFixture(promptCtx, req.SessionId, prompt); handled {
 		return resp, err
 	}
+	if resp, err, handled := a.handleCopilotManagedPluginsFixture(promptCtx, req.SessionId, prompt); handled {
+		return resp, err
+	}
+	if resp, err, handled := a.handleCopilotSkillBudgetFixture(promptCtx, req.SessionId, prompt); handled {
+		return resp, err
+	}
 	if resp, err, handled := a.handleCopilotInterruptionFixture(promptCtx, req.SessionId, prompt); handled {
+		return resp, err
+	}
+	if resp, err, handled := a.handleCopilotBackgroundShellFixture(promptCtx, req.SessionId, prompt); handled {
 		return resp, err
 	}
 	a.emitAvailableCommandsOnce(promptCtx, req.SessionId)
@@ -568,6 +640,14 @@ func (a *mockAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.Prom
 			time.Sleep(mockCancelHoldDuration())
 		}
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+	}
+	if resp, err, handled := a.handleConfiguredOnceFailure(); handled {
+		return resp, err
+	}
+	if resp, err, handled := a.handleDynamicFallbackDelivery(
+		promptCtx, req.SessionId, prompt, a.sessionModel(req.SessionId),
+	); handled {
+		return resp, err
 	}
 	// Dynamic unclassified fallback scenarios must return a terminal ACP
 	// RequestError directly from Prompt, just like real provider failures.
@@ -611,17 +691,26 @@ func (a *mockAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.Prom
 	a.mu.Lock()
 	sessionMCPServers := cloneMCPServerDefs(a.sessionMCPServers[req.SessionId])
 	supportsCompaction := a.clientSupportsCompaction
+	supportsOpenCodeChildUpdates := a.clientSupportsOpenCodeChildUpdates
 	a.mu.Unlock()
 	e := &emitter{
 		ctx: promptCtx, conn: a.conn, sid: req.SessionId, mcpServers: sessionMCPServers,
 		registerDetachedWork: a.registerDetachedWork, supportsCompaction: supportsCompaction,
+		rawOut: a.rawOut, openCodeChildUpdates: supportsOpenCodeChildUpdates,
 	}
 	handlePrompt(e, prompt, a.sessionModel(req.SessionId))
 	if promptCtx.Err() != nil {
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 	}
 	go a.emitPromptSuggestionAfterResponse(req.SessionId, prompt)
-	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: mockPromptUsage(prompt)}, nil
+	response := acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: mockPromptUsage(prompt)}
+	if isContentFilterFixturePrompt(stripKandevSystem(prompt)) {
+		// Mock-only structured evidence: no production ACP wire field is
+		// established, so the shared classifier consumes only this explicit
+		// fixture marker.
+		response.Meta = map[string]any{"kandevMock": map[string]any{"content_filtered": true}}
+	}
+	return response, nil
 }
 
 func (a *mockAgent) sessionModel(sessionID acp.SessionId) string {
@@ -748,15 +837,23 @@ func (a *mockAgent) emitCurrentModeAfterDelay(sid acp.SessionId, mode acp.Sessio
 	})
 }
 
-func (a *mockAgent) SetSessionConfigOption(_ context.Context, req acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
-	fields := map[string]string{}
-	if req.ValueId != nil {
-		fields["config_id"] = string(req.ValueId.ConfigId)
-		fields["value"] = string(req.ValueId.Value)
-		traceACP("set_config_option", string(req.ValueId.SessionId), fields)
+func traceSetSessionConfigOption(value *acp.SetSessionConfigOptionValueId) {
+	if value == nil {
+		return
 	}
+	traceACP("set_config_option", string(value.SessionId), map[string]string{
+		"config_id": string(value.ConfigId),
+		"value":     string(value.Value),
+	})
+}
+
+func (a *mockAgent) SetSessionConfigOption(ctx context.Context, req acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
+	traceSetSessionConfigOption(req.ValueId)
 	if req.ValueId == nil {
 		return acp.SetSessionConfigOptionResponse{}, fmt.Errorf("mock agent supports select config options only")
+	}
+	if err := a.maybeEmitStartupModelWarning(ctx, req.ValueId); err != nil {
+		return acp.SetSessionConfigOptionResponse{}, err
 	}
 
 	a.mu.Lock()
@@ -847,6 +944,8 @@ func (a *mockAgent) CloseSession(_ context.Context, req acp.CloseSessionRequest)
 	clearRetainedCapacityCounters(req.SessionId)
 	_ = os.Remove(transportLostCounterPath(req.SessionId))
 	_ = os.Remove(promptErrorCounterPath(req.SessionId))
+	_ = os.Remove(openCodeStorageCounterPath(req.SessionId))
+	_ = os.Remove(openCodeStorageStatePath(req.SessionId))
 	_ = os.Remove(mockContinuationPath(req.SessionId))
 	if dynamicFallbackCounterID == "" {
 		_ = os.Remove(dynamicUnclassifiedFallbackCounterPath(req.SessionId))
@@ -867,10 +966,31 @@ func (a *mockAgent) ListSessions(_ context.Context, _ acp.ListSessionsRequest) (
 	return acp.ListSessionsResponse{}, nil
 }
 
-// ResumeSession is not supported by the mock; LoadSession is used instead.
+func mockResumeCapability() *acp.SessionResumeCapabilities {
+	if !mockAgentLoadSessionEnabled() || os.Getenv("E2E_MOCK_AGENT_LOAD_ONLY") == "true" {
+		return nil
+	}
+	return &acp.SessionResumeCapabilities{}
+}
+
+// ResumeSession refreshes the endpoints of a live conversation without replay.
+// A new process has no live conversation and needs the adapter's session/load fallback.
 func (a *mockAgent) ResumeSession(_ context.Context, req acp.ResumeSessionRequest) (acp.ResumeSessionResponse, error) {
 	a.recordPromptSuggestionRequest(req.SessionId, req.Meta)
-	return acp.ResumeSessionResponse{}, nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.sessions[req.SessionId] {
+		return acp.ResumeSessionResponse{}, acp.NewMethodNotFound(acp.AgentMethodSessionResume)
+	}
+	a.sessionMCPServers[req.SessionId] = registerACPMcpServers(req.McpServers)
+	mode := a.sessionModes[req.SessionId]
+	if mode == "" {
+		mode = mockDefaultMode
+	}
+	return acp.ResumeSessionResponse{
+		ConfigOptions: cloneSessionConfigOptions(a.sessionConfig[req.SessionId]),
+		Modes:         mockSessionModes(mode),
+	}, nil
 }
 
 // emitAvailableCommandsOnce sends the available commands list once per session.
@@ -925,6 +1045,7 @@ func mockAvailableCommands() []acp.AvailableCommand {
 		{Name: "async-followup", Description: "Agent-started follow-up with a status-less tool update"},
 		{Name: toolKeyError, Description: "Simulate an error"},
 		{Name: "overloaded", Description: "Simulate a transient 529 Overloaded error (fails once, then recovers)"},
+		{Name: "e2e:dynamic-fallback-delivery", Description: "E2E: fail mock-fast and succeed mock-smart for fallback delivery"},
 		{Name: "transport-lost", Description: "Simulate an ACP transport disconnect (fails once, then recovers)"},
 		{Name: "prompt-error", Description: "Simulate a generic prompt error on a usable connection (fails once, then recovers)"},
 		{Name: "thinking", Description: "Emit thinking/reasoning blocks"},
@@ -1021,6 +1142,12 @@ func parseResumeDelayFlag() time.Duration {
 		return delay
 	}
 	return parseResumeDelayFromValue(os.Getenv("E2E_MOCK_AGENT_RESUME_DELAY"))
+}
+
+// parseInitializeDelay is an E2E-only gate for observing a new session while
+// its ACP handshake is still in progress.
+func parseInitializeDelay() time.Duration {
+	return parseResumeDelayFromValue(os.Getenv("E2E_MOCK_AGENT_INITIALIZE_DELAY"))
 }
 
 func parseResumeDelayFromArgs(args []string) time.Duration {

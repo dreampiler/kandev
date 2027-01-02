@@ -1,5 +1,9 @@
 "use client";
 
+import { useDisclosureSummary } from "@/components/settings/settings-disclosure-row";
+import { useTranslation } from "react-i18next";
+import { SecretOptionsStatus } from "../secret-options-status";
+
 import { useCallback, useState } from "react";
 import { useSecrets } from "@/hooks/domains/settings/use-secrets";
 import type { AgentProfile, ProfileEnvVar } from "@/lib/types/http";
@@ -8,8 +12,17 @@ import {
   EnvVarsCard,
   envVarsToRows,
   rowsToEnvVars,
+  reconcileEnvRowSources,
   type EnvVarRow,
 } from "@/components/settings/profile-edit/env-vars-card";
+
+function sameWorkspaceSource(left: ProfileEnvVar, right?: ProfileEnvVar): boolean {
+  return (
+    (left.workspace_secret_slot_id ?? "") === (right?.workspace_secret_slot_id ?? "") &&
+    Boolean(left.workspace_provided ?? left.workspace_secret_slot_id) ===
+      Boolean(right?.workspace_provided ?? right?.workspace_secret_slot_id)
+  );
+}
 
 export function areEnvVarsEqual(a?: ProfileEnvVar[], b?: ProfileEnvVar[]): boolean {
   const left = a ?? [];
@@ -19,7 +32,8 @@ export function areEnvVarsEqual(a?: ProfileEnvVar[], b?: ProfileEnvVar[]): boole
     (ev, i) =>
       ev.key === right[i]?.key &&
       (ev.value ?? "") === (right[i]?.value ?? "") &&
-      (ev.secret_id ?? "") === (right[i]?.secret_id ?? ""),
+      (ev.secret_id ?? "") === (right[i]?.secret_id ?? "") &&
+      sameWorkspaceSource(ev, right[i]),
   );
 }
 
@@ -43,7 +57,8 @@ export function ProfileEnvVarsEditor({
   // local row state; that's how external prop resets propagate without
   // wiping in-progress draft rows on every echo.
   const [synced, setSynced] = useState<ProfileEnvVar[]>(envVars ?? []);
-  const [rows, setRows] = useState<EnvVarRow[]>(() => envVarsToRows(envVars));
+  const [draftRows, setRows] = useState<EnvVarRow[]>(() => envVarsToRows(envVars));
+  const rows = reconcileEnvRowSources(draftRows, baselineEnvVars);
 
   const incoming = envVars ?? [];
   if (!areEnvVarsEqual(incoming, synced)) {
@@ -109,7 +124,10 @@ export function ProfileEnvVarsSection({
   onChange,
   discoveryTargetId,
 }: ProfileEnvVarsSectionProps) {
-  const { items } = useSecrets();
+  const { items, loading, failed } = useSecrets("global", undefined, undefined, true);
+  const { t } = useTranslation();
+  const count = envVars?.length ?? 0;
+  useDisclosureSummary(count > 0 ? t("agents:launchSetCount", { count }) : t("agents:launchNone"));
   const secrets = items.filter((secret) => secret.scope !== "workspace");
   const handleChange = useCallback(
     (next: ProfileEnvVar[]) => onChange({ envVars: next }),
@@ -117,12 +135,15 @@ export function ProfileEnvVarsSection({
   );
 
   return (
-    <ProfileEnvVarsEditor
-      envVars={envVars}
-      baselineEnvVars={baselineEnvVars}
-      secrets={secrets}
-      onChange={handleChange}
-      discoveryTargetId={discoveryTargetId}
-    />
+    <>
+      <SecretOptionsStatus loading={loading} failed={failed} />
+      <ProfileEnvVarsEditor
+        envVars={envVars}
+        baselineEnvVars={baselineEnvVars}
+        secrets={secrets}
+        onChange={handleChange}
+        discoveryTargetId={discoveryTargetId}
+      />
+    </>
   );
 }

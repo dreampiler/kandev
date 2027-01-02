@@ -73,6 +73,7 @@
 
 :root {
   --app-status-bar-height: 0px;
+  --app-notice-height: 0px;
   --font-geist-sans:
     "Geist", "NerdFontLocalGlyphs", "NerdFontBundledGlyphs", ui-sans-serif, system-ui,
     -apple-system, "Segoe UI", sans-serif;
@@ -120,6 +121,14 @@
   --chart-3: oklch(0.59 0.2 277);
   --chart-4: oklch(0.51 0.23 277);
   --chart-5: oklch(0.46 0.21 277);
+  --usage-entry-1: #257de0;
+  --usage-entry-2: #f47230;
+  --usage-entry-3: #00b894;
+  --usage-entry-4: #f2a600;
+  --usage-entry-5: #ee7fac;
+  --usage-entry-6: #008a17;
+  --usage-entry-7: #6a4ce2;
+  --usage-entry-8: #ec4647;
   --radius: 0.375rem;
   --sidebar: oklch(0.985 0 0);
   --sidebar-foreground: oklch(0.145 0 0);
@@ -180,6 +189,14 @@
   --chart-3: oklch(0.59 0.2 277);
   --chart-4: oklch(0.51 0.23 277);
   --chart-5: oklch(0.46 0.21 277);
+  --usage-entry-1: #338ced;
+  --usage-entry-2: #e76624;
+  --usage-entry-3: #00a888;
+  --usage-entry-4: #d28e05;
+  --usage-entry-5: #e24d8b;
+  --usage-entry-6: #0aac23;
+  --usage-entry-7: #9887ef;
+  --usage-entry-8: #eb6263;
   --sidebar: #171717;
   --sidebar-foreground: #d4d4d4;
   --sidebar-primary: oklch(0.68 0.16 277);
@@ -223,6 +240,13 @@
 
   [data-settings-dirty="true"] {
     border-color: color-mix(in oklab, var(--success) 65%, var(--border)) !important;
+  }
+
+  /* The shared control face draws its own outline. See `.control-face`. */
+  @media (width < 48rem), (any-pointer: coarse) {
+    .control-face[data-settings-dirty="true"] {
+      border-color: transparent !important;
+    }
   }
 
   [data-settings-dirty="true"]:not(:focus-visible) {
@@ -426,11 +450,11 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
 @media (max-width: 639px) {
   [data-radix-popper-content-wrapper]:has(
     > :is(
-      [data-slot="context-menu-content"],
-      [data-slot="context-menu-sub-content"],
-      [data-slot="dropdown-menu-content"],
-      [data-slot="dropdown-menu-sub-content"]
-    )
+        [data-slot="context-menu-content"],
+        [data-slot="context-menu-sub-content"],
+        [data-slot="dropdown-menu-content"],
+        [data-slot="dropdown-menu-sub-content"]
+      ):not(:where([data-anchored-menu]))
   ) {
     position: fixed !important;
     inset: auto 8px max(8px, env(safe-area-inset-bottom, 0px)) 8px !important;
@@ -453,7 +477,9 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
 
   /* The root positioner owns one backdrop outside the scrolling menu.
      Submenus keep that layer, and Radix retains outside-interaction handling. */
-  [data-radix-popper-content-wrapper]:has(> .mobile-menu-root)::before {
+  [data-radix-popper-content-wrapper]:has(
+      > .mobile-menu-root:not(:where([data-anchored-menu]))
+    )::before {
     @apply bg-black/80 supports-backdrop-filter:backdrop-blur-xs;
     content: "";
     position: fixed;
@@ -473,7 +499,7 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
     [data-slot="context-menu-sub-content"],
     [data-slot="dropdown-menu-content"],
     [data-slot="dropdown-menu-sub-content"]
-  ) {
+  ):not(:where([data-anchored-menu])) {
     width: 100% !important;
     min-width: 0 !important;
     max-width: none !important;
@@ -710,6 +736,18 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
   }
 }
 
+/* The plain terminal renderer puts a character that is wider than its cell, such as an
+   icon, into its own span. Lift it, or the background of the next cell cuts it off. */
+[data-terminal-font-delivery="true"] .xterm-rows span[style*="letter-spacing"] {
+  position: relative;
+}
+
+/* xterm.js paints this layer black, which shows as a hairline around the terminal
+   at fractional pixel ratios. The layer above it paints the background. */
+.xterm .xterm-viewport {
+  background-color: transparent !important;
+}
+
 /* xterm.js scrollbar styling */
 .xterm .xterm-scrollable-element > .scrollbar {
   width: 10px !important;
@@ -915,8 +953,10 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
 
 /* Chat-input "running" affordance.
  *
- * The colored border is a static border-color (painted once). The pulsing glow
- * lives on an absolute HTML target that animates only `opacity`. The target is
+ * The colored border is a static border-color (painted once). The halo lives
+ * on an absolute HTML target that animates only `opacity`, in discrete steps
+ * between holds so the compositor draws only a few frames per second. Keep the
+ * keyframes in sync with `fadeSteps` in CompositorPulse. The target is
  * a child of the OUTER `.relative` wrapper because the inner input box has
  * `overflow-hidden`, which would clip its outer box-shadow. */
 .chat-input-running,
@@ -929,11 +969,21 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
 }
 
 @keyframes chat-input-glow-pulse {
-  0%,
-  100% {
-    opacity: 0.4;
+  0% {
+    opacity: 1;
+  }
+  30% {
+    opacity: 1;
+    animation-timing-function: steps(8);
   }
   50% {
+    opacity: 0.35;
+  }
+  80% {
+    opacity: 0.35;
+    animation-timing-function: steps(8);
+  }
+  100% {
     opacity: 1;
   }
 }
@@ -945,19 +995,19 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
   border-radius: 0.25rem;
   pointer-events: none;
   z-index: -1;
-  animation: chat-input-glow-pulse 3s ease-in-out infinite;
+  animation: chat-input-glow-pulse 3s linear infinite;
 }
 
 .chat-input-glow-running {
   box-shadow:
-    0 0 20px 4px color-mix(in oklab, var(--primary) 20%, transparent),
-    0 0 50px 8px color-mix(in oklab, var(--primary) 10%, transparent);
+    0 0 0 3px color-mix(in oklab, var(--primary) 16%, transparent),
+    0 0 14px 2px color-mix(in oklab, var(--primary) 22%, transparent);
 }
 
 .chat-input-glow-starting {
   box-shadow:
-    0 0 12px 3px color-mix(in oklab, var(--primary) 15%, transparent),
-    0 0 30px 6px color-mix(in oklab, var(--primary) 8%, transparent);
+    0 0 0 2px color-mix(in oklab, var(--primary) 12%, transparent),
+    0 0 10px 1px color-mix(in oklab, var(--primary) 16%, transparent);
   animation-duration: 2s;
 }
 
@@ -1836,9 +1886,56 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
 }
 
 /* Mermaid diagram styles */
+.mermaid-frame-grip {
+  display: grid;
+  place-items: center;
+  height: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+}
+.mermaid-frame-grip::after {
+  content: "";
+  width: 28px;
+  height: 3px;
+  border-radius: 2px;
+  background: currentColor;
+}
+.mermaid-frame-grip:hover,
+.mermaid-frame-grip:focus-visible {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.mermaid-frame-grip:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.mermaid-frame-grip[hidden],
+.mermaid-frame-grip[hidden] + .mermaid-frame-reset {
+  display: none;
+}
+.mermaid-frame-reset {
+  position: absolute;
+  right: 4px;
+  bottom: 2px;
+  padding: 4px 8px;
+  background: var(--popover);
+}
+@media (pointer: coarse) {
+  .mermaid-frame-grip {
+    height: 44px;
+  }
+  .mermaid-frame-reset {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
 .tiptap-plan-wrapper .mermaid-container {
   position: relative;
-  width: fit-content;
+  width: 100%;
   max-width: 100%;
   margin: 0.75rem auto !important;
 }
@@ -1938,7 +2035,8 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
   color: var(--muted-foreground);
   cursor: pointer;
   font-variant-numeric: tabular-nums;
-  min-width: 3ch;
+  min-width: 5ch;
+  white-space: nowrap;
   text-align: center;
 }
 
@@ -2035,13 +2133,27 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
   border-left: 3px solid color-mix(in oklab, var(--primary) 72%, transparent) !important;
 }
 
-/* The prompt editor uses the dark editor theme in every app theme. A
-   read-only one sits on a lighter dark surface (keeping the theme's text
-   contrast) without a cursor, inside a dashed frame, so it reads as
-   read-only next to an editable one. */
+/* Keep the read-only surface distinct without changing Monaco's token colors. */
+.settings-prompt-editor[data-read-only="true"] {
+  --prompt-read-only-bg: #f2f2f2;
+}
+
+.dark .settings-prompt-editor[data-read-only="true"] {
+  --prompt-read-only-bg: #2a2a2a;
+}
+
+:root[data-code-theme]:not([data-code-theme="light"], [data-code-theme="dark"])
+  .settings-prompt-editor[data-read-only="true"] {
+  --prompt-read-only-bg: color-mix(
+    in srgb,
+    var(--theme-editor-background, var(--background)) 94%,
+    var(--theme-editor-foreground, var(--foreground))
+  );
+}
+
 .settings-prompt-editor[data-read-only="true"] .monaco-editor {
-  --vscode-editor-background: #2a2a2a !important;
-  --vscode-editorGutter-background: #2a2a2a !important;
+  --vscode-editor-background: var(--prompt-read-only-bg) !important;
+  --vscode-editorGutter-background: var(--prompt-read-only-bg) !important;
 }
 
 .settings-prompt-editor[data-read-only="true"] .monaco-editor .cursors-layer {
@@ -2128,8 +2240,9 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
     "NerdFontBundledGlyphs", sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
 }
 
-/* Shiki code block styling */
-.shiki-code-block pre.shiki {
+/* Keep line wrapping and height stable while syntax highlighting loads. */
+.shiki-code-block pre.shiki,
+pre.shiki-placeholder {
   margin: 0;
   padding: 8px 12px;
   white-space: pre-wrap;
@@ -2139,7 +2252,9 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
   background-color: var(--background) !important;
 }
 
-.shiki-code-block pre.shiki code {
+.shiki-code-block pre.shiki code,
+pre.shiki-placeholder code {
+  display: block;
   font-family: var(--font-geist-mono, ui-monospace, monospace);
 }
 
@@ -2249,6 +2364,25 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
 }
 .sidebar-fade-in {
   animation: app-sidebar-fade-in 200ms ease-out;
+}
+
+/* Tasks heading running count: only the decorative halo moves. The 6px core
+ * dot stays stationary, and the halo stays inside its 14px slot. */
+@keyframes workspace-running-task-count-halo {
+  0%,
+  100% {
+    opacity: 0.2;
+    transform: scale(1.5);
+  }
+  50% {
+    opacity: 0.6;
+    transform: scale(2.25);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-running-task-count-halo {
+    animation: workspace-running-task-count-halo 2s ease-in-out infinite;
+  }
 }
 
 /* AppSidebar section expand/collapse — a quick height animation that pushes
@@ -2413,4 +2547,142 @@ html[data-rendering-engine="webkit"] .quick-chat-dialog[data-state="closed"] {
     mask: none;
     border: 2px dashed var(--primary);
   }
+}
+
+/* Shared controls keep a 44px target on touch screens but paint a 32px face.
+   The transparent block borders belong to the control, so taps near the edge
+   still hit it. Borders cannot outline the face, so an inset shadow does, and
+   Tailwind rings are drawn inside the face. Set `--control-inset: 0px` on a
+   control whose whole target must stay painted. */
+@media (width < 48rem), (any-pointer: coarse) {
+  .control-face:where(:not(.fixed, [data-day])) {
+    --control-stroke: transparent;
+    --control-corner: var(--radius);
+    --tw-ring-inset: inset;
+    border-block: var(--control-inset, 0.375rem) solid transparent;
+    border-radius: calc(var(--control-corner) + 1px) /
+      calc(var(--control-corner) + var(--control-inset, 0.375rem));
+    background-clip: padding-box;
+    /* Keep Tailwind's shadow variables in the list, or unlayered rules would
+       replace shadow-* utilities. */
+    box-shadow:
+      inset 0 0 0 1px var(--control-stroke),
+      var(--tw-inset-shadow, 0 0 #0000),
+      var(--tw-inset-ring-shadow, 0 0 #0000),
+      var(--tw-ring-offset-shadow, 0 0 #0000),
+      var(--tw-ring-shadow, 0 0 #0000),
+      var(--tw-shadow, 0 0 #0000);
+  }
+  .control-face-icon:where(:not(.fixed, [data-day])) {
+    border-inline: var(--control-inset, 0.375rem) solid transparent;
+    border-radius: calc(var(--control-corner) + var(--control-inset, 0.375rem));
+  }
+  .control-face.rounded-full:where(:not(.fixed, [data-day])) {
+    --control-corner: 1rem;
+  }
+  .control-face.rounded-none {
+    border-radius: 0;
+  }
+  .control-face.rounded-l-none {
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
+  }
+  .control-face.rounded-r-none {
+    border-start-end-radius: 0;
+    border-end-end-radius: 0;
+  }
+  .control-face.border:where(
+      :not(
+        .fixed,
+        .border-transparent,
+        .border-0,
+        .border-none,
+        [class*="border-primary-foreground"]
+      )
+    ) {
+    --control-stroke: var(--border);
+    border-inline-color: transparent;
+  }
+  /* Drop the shared edge between the halves of a split button. */
+  .control-face.border.border-r-0:where(:not(.fixed, [data-day])) {
+    box-shadow:
+      inset 1px 0 var(--control-stroke),
+      inset 0 1px var(--control-stroke),
+      inset 0 -1px var(--control-stroke),
+      var(--tw-ring-shadow);
+  }
+  .control-face.border.border-input {
+    --control-stroke: var(--input);
+  }
+  .control-face.border:is([class~="border-primary/40"], [class~="border-primary/50"]) {
+    --control-stroke: color-mix(in oklab, var(--primary) 45%, transparent);
+  }
+  .control-face.border:is(.border-destructive, [class~="border-destructive/40"]) {
+    --control-stroke: color-mix(in oklab, var(--destructive) 60%, transparent);
+  }
+  .control-face.border[class~="border-amber-500/40"] {
+    --control-stroke: color-mix(in oklab, var(--color-amber-500) 40%, transparent);
+  }
+  .control-face.border[data-settings-dirty="true"]:not(:focus-visible) {
+    --control-stroke: color-mix(in oklab, var(--success) 65%, var(--border));
+  }
+  .control-face.border:focus-visible,
+  .control-face:has([data-slot="input-group-control"]:focus-visible) {
+    --control-stroke: var(--ring);
+  }
+  .control-face.border[aria-invalid="true"],
+  .control-face:has([data-slot][aria-invalid="true"]) {
+    --control-stroke: var(--destructive);
+  }
+}
+
+/* Transparent insets belong to the button so edge taps hit the same action. */
+@media (width < 48rem) {
+  .phone-action {
+    --control-inset: 0.25rem;
+    min-height: max(44px, 2.75rem);
+    min-width: 44px;
+    height: auto;
+    border-block: 0.25rem solid transparent;
+    background-clip: padding-box;
+    border-radius: calc(var(--radius) + 0.25rem);
+  }
+  .phone-action[data-size^="icon"] {
+    width: max(44px, 2.75rem);
+    border-inline: 0.25rem solid transparent;
+  }
+  .phone-action.rounded-full {
+    border-radius: 50%;
+  }
+  .phone-action[data-variant="outline"]:not(.control-face) {
+    border-inline-color: transparent;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .phone-action:not(.control-face):focus-visible {
+    outline: 2px solid var(--ring);
+  }
+}
+
+/* A 44px tap area around a small text or icon control, with no visual change. */
+@media (width < 48rem) {
+  .phone-hit-area {
+    position: relative;
+  }
+  .phone-hit-area::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 2.75rem, 44px);
+    height: max(100%, 2.75rem, 44px);
+    translate: -50% -50%;
+  }
+}
+
+/* A definite flex basis lets the full-height editor scroll within the
+   remaining space when the phone toolbar adds rows. */
+.composer-editor-field:has(~ .phone-composer-toolbar) {
+  flex-basis: 0px;
+  contain: size;
+  min-height: 3rem;
 }

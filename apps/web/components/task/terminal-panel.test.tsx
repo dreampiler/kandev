@@ -14,6 +14,7 @@ const OTHER_TASK_SCOPE_KEY = userShellScopeKey({ environmentId: "env-1", taskId:
 const FOREIGN_TERMINAL_ID = "shell-b";
 
 const appState = vi.hoisted(() => ({
+  taskSessions: { items: {} as Record<string, { state: string }> },
   tasks: { activeSessionId: "session-1" as string | null, activeTaskId: "task-1" as string | null },
   userShells: {
     byScope: {} as Record<string, Array<{ terminalId: string; kind: string; state?: string }>>,
@@ -33,6 +34,7 @@ const appState = vi.hoisted(() => ({
     devProcessBySessionId: {} as Record<string, string>,
     processesById: {} as Record<string, ProcessStatusEntry>,
     outputsByProcessId: {} as Record<string, string>,
+    outputStartByProcessId: {} as Record<string, number>,
   },
 }));
 
@@ -49,15 +51,26 @@ vi.mock("./task-archived-context", () => ({
   ArchivedPanelPlaceholder: () => <div data-testid="archived" />,
 }));
 
+const ownerContext = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock("./task-launch-error-context", () => ({
+  useTaskLaunchErrorContext: () => ownerContext.current,
+}));
+
 vi.mock("./shell-terminal", () => ({
   ShellTerminal: ({
     processId,
     processOutput,
+    processOutputStart,
   }: {
     processId: string | null;
     processOutput?: string;
+    processOutputStart?: number;
   }) => (
-    <div data-testid="shell-terminal" data-process-id={processId ?? ""}>
+    <div
+      data-testid="shell-terminal"
+      data-process-id={processId ?? ""}
+      data-output-start={processOutputStart ?? 0}
+    >
       {processOutput}
     </div>
   ),
@@ -70,6 +83,8 @@ vi.mock("./passthrough-terminal", () => ({
 }));
 
 beforeEach(() => {
+  appState.taskSessions.items = {};
+  ownerContext.current = null;
   appState.tasks.activeSessionId = SESSION_ID;
   appState.tasks.activeTaskId = "task-1";
   appState.userShells.byScope = {
@@ -81,6 +96,7 @@ beforeEach(() => {
   appState.processes.devProcessBySessionId = {};
   appState.processes.processesById = {};
   appState.processes.outputsByProcessId = {};
+  appState.processes.outputStartByProcessId = {};
 });
 
 afterEach(cleanup);
@@ -89,11 +105,13 @@ describe("TerminalPanel", () => {
   it("renders the live dev-process output, resolving the id from the store", () => {
     appState.processes.devProcessBySessionId = { [SESSION_ID]: DEV_PROCESS_ID };
     appState.processes.outputsByProcessId = { [DEV_PROCESS_ID]: "vite ready on :5173" };
+    appState.processes.outputStartByProcessId = { [DEV_PROCESS_ID]: 42 };
 
     render(<TerminalPanel panelId={DEV_SERVER_PANEL_ID} params={{ type: DEV_SERVER_PANEL_ID }} />);
 
     const terminal = screen.getByTestId("shell-terminal");
     expect(terminal.getAttribute("data-process-id")).toBe(DEV_PROCESS_ID);
+    expect(terminal.getAttribute("data-output-start")).toBe("42");
     expect(terminal.textContent).toContain("vite ready on :5173");
   });
 
@@ -132,6 +150,25 @@ describe("TerminalPanel", () => {
       "shell-1",
     );
     expect(screen.queryByTestId("shell-terminal")).toBeNull();
+  });
+
+  it("shows the panel sentence only while a notice owns the failed session", () => {
+    const sentence = "The terminal appears when the session resumes.";
+    const params = { terminalId: "shell-pending", type: "shell" };
+    const owner = { scope: "session", session_id: SESSION_ID, stamp: "current" };
+    ownerContext.current = { taskId: "task-1", statusSummary: { active_error: owner } };
+    const { unmount } = render(<TerminalPanel panelId="p" params={params} />);
+    expect(screen.queryByText(sentence)).toBeNull();
+    unmount();
+
+    appState.taskSessions.items = { [SESSION_ID]: { state: "FAILED" } };
+    render(<TerminalPanel panelId="p" params={params} />);
+    expect(screen.getByText(sentence)).toBeTruthy();
+    cleanup();
+
+    ownerContext.current = null;
+    render(<TerminalPanel panelId="p" params={params} />);
+    expect(screen.queryByText(sentence)).toBeNull();
   });
 
   it("never attaches a foreign ordinary terminal", () => {

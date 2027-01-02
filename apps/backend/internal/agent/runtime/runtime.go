@@ -21,6 +21,7 @@ import (
 
 	client "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
+	"github.com/kandev/kandev/internal/agentctl/types/llmproxy"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
@@ -31,8 +32,8 @@ type ExecutionOwnerKind = lifecycle.ExecutionOwnerKind
 type ExecutionOwner = lifecycle.ExecutionOwner
 type OwnerAdmission = lifecycle.OwnerAdmission
 type LaunchRequest = lifecycle.LaunchRequest
-type RouteOverride = lifecycle.RouteOverride
 type AgentStreamEventPayload = lifecycle.AgentStreamEventPayload
+type AgentStreamEventData = lifecycle.AgentStreamEventData
 
 // CapturedResourceCircuitKey reads the immutable resource of an execution;
 // it never reconstructs identity from current profile settings.
@@ -42,6 +43,8 @@ func CapturedResourceCircuitKey(metadata map[string]interface{}, executionID, pr
 
 type AgentExecution = lifecycle.AgentExecution
 type CachedModeState = lifecycle.CachedModeState
+type CachedModelState = lifecycle.CachedModelState
+type SessionConfigurationResult = lifecycle.SessionConfigurationResult
 type IdleSuspensionIdentity = lifecycle.IdleSuspensionIdentity
 type DeliveryRecordEvidenceRequest = lifecycle.DeliveryRecordEvidenceRequest
 type DeliveryRecordEvidence = lifecycle.DeliveryRecordEvidence
@@ -50,7 +53,10 @@ type DeliveryRecordSubmission = lifecycle.DeliveryRecordSubmission
 type RetainedPromptFailureError = lifecycle.RetainedPromptFailureError
 type RequestNotSentError = client.RequestNotSentError
 type RemoteRecoverySnapshot = lifecycle.RemoteRecoverySnapshot
+type RemoteRecoveryProgress = lifecycle.RemoteRecoveryProgress
+type RemoteRecoveryForegroundResult = lifecycle.RemoteRecoveryForegroundResult
 type WorkspaceRecoveryProjectionError = lifecycle.WorkspaceRecoveryProjectionError
+type WorkspaceInfo = lifecycle.WorkspaceInfo
 type BackgroundWorkloadProbeResult = client.ProbeResult
 type TurnChangeCheckout = lifecycle.TurnChangeCheckout
 type TurnChangeAdmission = lifecycle.TurnChangeAdmission
@@ -58,7 +64,50 @@ type TurnChangeTerminal = lifecycle.TurnChangeTerminal
 type TurnChangeCheckpointClient = lifecycle.TurnChangeCheckpointClient
 type TurnChangeCaptureHandler = lifecycle.TurnChangeCaptureHandler
 type TurnChangeSummaryProcessor = lifecycle.TurnChangeSummaryProcessor
+type TurnChangeSummaryPublisher = lifecycle.TurnChangeSummaryPublisher
 type RuntimeStorageObservation = lifecycle.RuntimeStorageObservation
+
+// Environment setup contracts cross the runtime boundary through these aliases.
+type AgentProfileCheckResult = lifecycle.AgentProfileCheckResult
+type PrepareStep = lifecycle.PrepareStep
+type PrepareStepStatus = lifecycle.PrepareStepStatus
+type PrepareProgressEventPayload = lifecycle.PrepareProgressEventPayload
+type PrepareCompletedEventPayload = lifecycle.PrepareCompletedEventPayload
+type EnvironmentSetupLaunch = lifecycle.EnvironmentSetupLaunch
+type EnvironmentSetupRepositoryLaunch = lifecycle.EnvironmentSetupRepositoryLaunch
+type EnvironmentSetupSecretBindingLaunch = lifecycle.EnvironmentSetupSecretBindingLaunch
+
+// AgentProfileChecker exposes the runtime check used by executor settings.
+type AgentProfileChecker interface {
+	CheckAgentProfile(ctx context.Context, sessionID, profileID string) (*AgentProfileCheckResult, error)
+}
+
+const (
+	PrepareStepPending   = lifecycle.PrepareStepPending
+	PrepareStepRunning   = lifecycle.PrepareStepRunning
+	PrepareStepCompleted = lifecycle.PrepareStepCompleted
+	PrepareStepFailed    = lifecycle.PrepareStepFailed
+	PrepareStepSkipped   = lifecycle.PrepareStepSkipped
+
+	PrepareStepKindRemoteHelperDownload = lifecycle.PrepareStepKindRemoteHelperDownload
+	PrepareStepKindWorktreeBaseRefresh  = lifecycle.PrepareStepKindWorktreeBaseRefresh
+
+	EnvironmentSetupStepKindShared          = lifecycle.EnvironmentSetupStepKindShared
+	EnvironmentSetupStepKindRepository      = lifecycle.EnvironmentSetupStepKindRepository
+	EnvironmentSetupStepKindRepositoryCheck = lifecycle.EnvironmentSetupStepKindRepositoryCheck
+
+	MetadataKeySpriteName                          = lifecycle.MetadataKeySpriteName
+	MetadataKeySpritesTokenSecret                  = lifecycle.MetadataKeySpritesTokenSecret
+	MetadataKeySpritesAPIToken                     = lifecycle.MetadataKeySpritesAPIToken
+	MetadataKeySpritesTokenProfileFallback         = lifecycle.MetadataKeySpritesTokenProfileFallback
+	MetadataKeySpritesTokenProfileFallbackSecret   = lifecycle.MetadataKeySpritesTokenProfileFallbackSecret
+	MetadataKeySpritesTokenProfileFallbackAPIToken = lifecycle.MetadataKeySpritesTokenProfileFallbackAPIToken
+)
+
+const (
+	RuntimeStorageStateNormal  = lifecycle.RuntimeStorageStateNormal
+	RuntimeStorageStateWarning = lifecycle.RuntimeStorageStateWarning
+)
 
 const (
 	BackgroundWorkloadProbeResultLive    = client.ProbeResultLive
@@ -68,6 +117,31 @@ const (
 
 // MetadataKeyTaskEnvironmentID identifies the environment bound to an executor runtime.
 const MetadataKeyTaskEnvironmentID = lifecycle.MetadataKeyTaskEnvironmentID
+
+// Durable retention metadata keys are exposed through this seam so higher
+// layers can project the saved owner without importing the lifecycle package.
+const (
+	MetadataKeyDurableJournalPath             = lifecycle.MetadataKeyDurableJournalPath
+	MetadataKeyDurableJournalOwnerID          = lifecycle.MetadataKeyDurableJournalOwnerID
+	MetadataKeyDeliveryStreamID               = lifecycle.MetadataKeyDeliveryStreamID
+	MetadataKeyDeliveryIncarnationID          = lifecycle.MetadataKeyDeliveryIncarnationID
+	MetadataKeyDeliveryHarnessGeneration      = lifecycle.MetadataKeyDeliveryHarnessGeneration
+	MetadataKeyDeliveryRetention              = lifecycle.MetadataKeyDeliveryRetention
+	MetadataKeyOfflineBudgetMinutes           = lifecycle.MetadataKeyOfflineBudgetMinutes
+	MetadataKeyKubernetesWorkspaceMode        = lifecycle.MetadataKeyKubernetesWorkspaceMode
+	MetadataKeyKubernetesRuntimeWorkspaceMode = lifecycle.MetadataKeyKubernetesRuntimeWorkspaceMode
+	MetadataKeyPluginExecutor                 = lifecycle.MetadataKeyPluginExecutor
+
+	DeliveryRetentionJournaled = lifecycle.DeliveryRetentionJournaled
+	DeliveryRetentionLimited   = lifecycle.DeliveryRetentionLimited
+	DeliveryRetentionUnknown   = lifecycle.DeliveryRetentionUnknown
+)
+
+// OfflineCancellationSupported reports whether the recorded owner has durable
+// dispatch tracking that permits automatic turn cancellation.
+func OfflineCancellationSupported(metadata map[string]interface{}) bool {
+	return lifecycle.OfflineCancellationSupported(metadata)
+}
 
 type CursorMCPAuthenticationSpec = lifecycle.CursorMCPAuthenticationSpec
 type CursorMCPRetryResult = lifecycle.CursorMCPRetryResult
@@ -190,6 +264,10 @@ type LaunchSpec struct {
 	// McpMode selects the MCP tool surface ("task", "config", or "office").
 	McpMode string
 
+	// LLMProxy is a trusted, opt-in Mechanism A intent. Nil keeps the
+	// existing credential delivery policy.
+	LLMProxy *llmproxy.Intent
+
 	// Metadata carries integration-specific fields. Phase 1 supports
 	// the key "launch_request" with value `*lifecycle.LaunchRequest` to
 	// pass through fields not yet on LaunchSpec.
@@ -286,3 +364,7 @@ type TurnChangeCaptureHandlerBinder interface {
 func InstallTurnChangeCaptureHandler(binder TurnChangeCaptureHandlerBinder, handler TurnChangeCaptureHandler) {
 	binder.SetTurnChangeCaptureHandler(handler)
 }
+
+// ErrDeliveryJournalDamaged marks a launch refused because the session's
+// delivery journal content is damaged.
+var ErrDeliveryJournalDamaged = client.ErrDeliveryJournalDamaged

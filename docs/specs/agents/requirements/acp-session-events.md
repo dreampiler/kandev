@@ -1,5 +1,5 @@
 ---
-status: draft
+status: active
 system: agents
 created: 2026-11-01
 owners:
@@ -13,8 +13,9 @@ owners:
 ACP schema 1.28 lets a client receive explicit context-compaction and notice
 events instead of inferring them from text or usage changes. Kandev users can see
 when an agent compacts its context and can tell provider warnings apart from the
-agent's reply. The agents system owns this contract because it interprets provider
-wire behavior. Task storage and chat consume the normalized result.
+agent's reply. Session notices also accept structured advisory events from native
+transports. The agents system owns provider event interpretation. Task storage
+and chat consume the normalized result.
 Copilot can also report an interrupted tool call as text when a session resumes.
 
 ## Terminology
@@ -83,22 +84,68 @@ the conversation, so that I can explain a change in the agent's retained context
 
 ### REQ-AGENTS-ACP-SESSION-EVENTS-003: Provider notices
 
-**Intent:** Users can notice provider warnings without mistaking them for the agent's
-reply or for a failed session.
+**Intent:** Users can see provider advisories in the same transcript across
+supported agents.
 
 #### Acceptance criteria
 
-- **AC-AGENTS-ACP-SESSION-EVENTS-003.1:** When an agent reports a notice, the chat shall
-  show a status row with its title, and its description when one exists.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.1:** Subject to 003.9, 003.10 and 003.14, when an agent reports a supported
+  advisory, chat shall show a status row with its title and optional description.
+  The row shall be available at startup, during a turn, and while idle.
 - **AC-AGENTS-ACP-SESSION-EVENTS-003.2:** The row shall distinguish info, warning, and
   error severity. An unknown severity shall render as info.
 - **AC-AGENTS-ACP-SESSION-EVENTS-003.3:** A notice, including one with error severity,
-  shall not change session state, end a turn, or start error recovery.
+  shall create zero turns, session-state changes, error-recovery actions, unread
+  markers, or user notifications.
 - **AC-AGENTS-ACP-SESSION-EVENTS-003.4:** Provider notice text shall render as plain
   text and shall not be interpreted as markup.
-- **AC-AGENTS-ACP-SESSION-EVENTS-003.5:** A notice delivered once by the provider shall
-  produce one row after a reconnect or restart, and notices replayed during session load
-  shall not create rows.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.5:** After a reconnect, page reload, or backend
+  restart, chat shall show each committed notice at its original position.
+  Replaying an already delivered notice shall create zero additional rows.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.6:** Each supported recurring condition
+  shall have one row. Changed details shall update that row at its first
+  position according to the condition's documented behavior. Independent
+  advisory occurrences shall have distinct rows, including equal-text occurrences.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.7:** Supported advisories shall include
+  Copilot's structured display warnings, including its skill-budget and
+  managed-plugin conditions, Codex's session-scoped runtime warnings, and
+  Claude's ACP model fallback notices. Other agents that implement the
+  standard ACP notice capability shall use the same path.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.8:** The row shall wrap within the transcript
+  with at least 4.5:1 text contrast on desktop and phone.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.9:** During task session startup or resume,
+  Kandev shall withhold a recognized warning about a temporary difference
+  between the recorded and starting models while settings settle. If the
+  provider confirms the recorded model as the final model requested for this
+  attempt, the warning shall remain absent from live chat and reloaded history
+  on desktop and phone, without briefly appearing.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.10:** If the mismatch persists, the requested
+  model differs from the recorded model, confirmation is missing or ambiguous,
+  or configuration fails or is cancelled, Kandev shall show the original
+  warning once per accepted occurrence when the attempt ends or recovers.
+  An intentional switch can still carry a provider advisory about prior context.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.11:** Unrecognized advisories, unrelated
+  warnings, errors and notices received after configuration settles, including
+  during turns, shall retain normal delivery without waiting for model checks.
+  Existing diagnostics shall retain the original provider event in all cases.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.12:** A retry, replay or concurrent session
+  shall neither duplicate a decision nor use another attempt's model as proof.
+  Recovery shall preserve committed outcomes and expose unresolved accepted
+  warnings for the surviving session without altering prompt admission.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.13:** When Copilot reports a Connected
+  Connectors load warning together with its paired text, chat shall show one
+  warning per occurrence and zero assistant messages for the pair. Text received
+  without a matching advisory shall follow ordinary message handling.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.14:** In every affected task, chat shall
+  present Copilot's known connector load warning without connector details as
+  a muted warning triangle and a short localized summary, collapsed by default.
+  Opening it in another task shall not hide or expand this row. Other warnings,
+  including reports with additional details, shall retain their usual presentation.
+- **AC-AGENTS-ACP-SESSION-EVENTS-003.15:** On desktop and phone, users shall
+  be able to show and hide the explanation inline by keyboard, click or tap.
+  It shall explain that Copilot could not load GitHub-managed connectors,
+  local and self-hosted MCP servers remain available, and Copilot did not
+  identify the affected connectors. It shall not guess connector names.
 
 ### REQ-AGENTS-ACP-SESSION-EVENTS-004: Scoped capability advertisement
 
@@ -106,8 +153,9 @@ reply or for a failed session.
 
 #### Acceptance criteria
 
-- **AC-AGENTS-ACP-SESSION-EVENTS-004.1:** Interactive agent sessions shall advertise
-  compaction and notice support to every ACP agent.
+- **AC-AGENTS-ACP-SESSION-EVENTS-004.1:** Interactive ACP sessions shall advertise
+  compaction support. They shall advertise notice support when the session can
+  preserve and restore delivered notices.
 - **AC-AGENTS-ACP-SESSION-EVENTS-004.2:** Probe and utility inference sessions shall not
   advertise either capability, because they do not present these events.
 - **AC-AGENTS-ACP-SESSION-EVENTS-004.3:** Kandev shall not advertise subagent-session
@@ -156,17 +204,97 @@ or whether a tool may have changed their workspace.
   in the same transcript after reconnect or reload. Ordinary assistant messages
   and unrecognized warning frames shall keep their regular chat presentation.
 
+### REQ-AGENTS-ACP-SESSION-EVENTS-007: Routine Copilot organization plugin notices
+
+#### Acceptance criteria
+
+- **AC-AGENTS-ACP-SESSION-EVENTS-007.1:** Chat shall omit a Copilot assistant text chunk without a message ID when its text equals
+  `Info: Plugins required by your organization admin are ready.` or starts with
+  `Info: Updating plugins required by your organization admin:`.
+- **AC-AGENTS-ACP-SESSION-EVENTS-007.2:** Other chunks shall follow their
+  applicable handling, including the warning rules in requirements 008 and 009.
+  Identical text with a message ID and other agents' output remain ordinary chunks.
+- **AC-AGENTS-ACP-SESSION-EVENTS-007.3:** A routine notice before a qualified interruption warning shall preserve the warning's classification.
+
+### REQ-AGENTS-ACP-SESSION-EVENTS-008: Copilot managed plugin refresh warnings
+
+**Intent:** Users can see that Copilot continues with its current plugin setup
+when a marketplace refresh fails.
+
+#### Acceptance criteria
+
+- **AC-AGENTS-ACP-SESSION-EVENTS-008.1:** The first recognized non-blocking
+  Copilot marketplace refresh warning in a live session shall appear as one
+  compact status row with muted text and at least 4.5:1 contrast.
+  The row shall wrap within the chat transcript on phone and desktop.
+- **AC-AGENTS-ACP-SESSION-EVENTS-008.2:** The session shall show one occurrence
+  of that warning across retries, session reconnects, page reloads, and backend
+  restarts. The row shall retain the position of the first occurrence.
+- **AC-AGENTS-ACP-SESSION-EVENTS-008.3:** The first warning and subsequent retries
+  shall bypass turn creation and completion, unread badges, the unread divider,
+  and user notifications. This applies while the session is idle or has an active turn.
+- **AC-AGENTS-ACP-SESSION-EVENTS-008.4:** Ordinary assistant replies, requests for
+  input, blocking failures, and unrecognized warning text shall follow their usual paths.
+
+### REQ-AGENTS-ACP-SESSION-EVENTS-009: Copilot skill prompt budget warnings
+
+**Intent:** Users can see when Copilot shortened or omitted skill information
+because it exceeded the skill prompt budget.
+
+#### Acceptance criteria
+
+- **AC-AGENTS-ACP-SESSION-EVENTS-009.1:** When Copilot reports a qualified
+  skill prompt budget warning, chat shall show one session status row with its
+  reported details. The text shall wrap within the transcript on desktop and
+  phone, use plain text, and meet 4.5:1 contrast.
+- **AC-AGENTS-ACP-SESSION-EVENTS-009.2:** An identical report shall keep the
+  same row. A report with different details shall update that row at the
+  first occurrence's position.
+- **AC-AGENTS-ACP-SESSION-EVENTS-009.3:** A qualified report and its paired
+  text shall create zero assistant messages, turns, unread markers, and user
+  notifications. This applies at startup, during a turn, and while idle.
+  The active prompt controls session activity and turn completion.
+- **AC-AGENTS-ACP-SESSION-EVENTS-009.4:** An unpaired assistant chunk shall
+  follow ordinary message handling. Other warning conditions shall follow
+  their applicable handling.
+- **AC-AGENTS-ACP-SESSION-EVENTS-009.5:** After a reconnect, page reload, or
+  backend restart, chat shall show the last committed details at the same
+  timeline position. History replay shall preserve that status.
+
+### REQ-AGENTS-ACP-SESSION-EVENTS-010: Keep session setup and names compatible
+
+- **AC-AGENTS-ACP-SESSION-EVENTS-010.1:** Legacy model, usage and vendor flows shall survive schema refresh. Session references shall remain display-only. Markdown plan paths shall survive decoding and older file plans shall remain readable.
+- **AC-AGENTS-ACP-SESSION-EVENTS-010.2:** Only eligible discovery shall use session/options. Mode-dependent, model-dependent, legacy and credential-sensitive probes shall retain setup checks.
+- **AC-AGENTS-ACP-SESSION-EVENTS-010.3:** Explicit initial settings shall be applied once and verified against setup results. Resumed provider settings shall survive absent user overrides. Speed choices shall remain selectable without breaking unknown categories.
+- **AC-AGENTS-ACP-SESSION-EVENTS-010.4:** A successful local rename shall survive remote normalization, refusal or disconnection. Clearing a label shall remain local. No rename shall start an agent or create a feedback loop.
+
+### REQ-AGENTS-ACP-SESSION-EVENTS-011: Route stable instructions separately
+
+#### Acceptance criteria
+
+- **AC-AGENTS-ACP-SESSION-EVENTS-011.1:** For qualified clients advertising append support, send stable session instructions once via systemPrompt on setup. Preserve the existing prompt path for unsupported, unverified and passthrough sessions.
+- **AC-AGENTS-ACP-SESSION-EVENTS-011.2:** Changing task context shall reach the intended turn exactly once. Setup, resume, v1 load, fallback and replay shall preserve instruction behavior and keep internal text out of user-visible transcripts and title candidates.
+
+### REQ-AGENTS-ACP-SESSION-EVENTS-012: Preserve legacy ACP behavior across SDK upgrades
+
+#### Acceptance criteria
+
+- **AC-AGENTS-ACP-SESSION-EVENTS-012.1:** Eligible structured ACP launches shall offer v2 without a provider allowlist. Only a recognized legacy peer may trigger a fresh v1 process. Ambiguous failures shall remain visible.
+- **AC-AGENTS-ACP-SESSION-EVENTS-012.2:** Legacy model selection, usage, plans, vendor dispatch, ordering, backpressure, error classification and cancellation shall remain compatible across SDK pins.
+- **AC-AGENTS-ACP-SESSION-EVENTS-012.3:** Every SDK adoption shall replay the sanitized baseline and fail on an unexplained difference in normalized events, requests or outcomes. Report unverified providers individually.
+
 ## Out of scope
 
-- Native child sessions, inter-session messages, client-supplied system prompts, and MCP
-  over ACP. No pinned agent supports them in a usable way.
+- Native child sessions, inter-session messages and MCP over ACP remain outside this initiative.
 - Compaction or notice presentation outside the chat timeline, such as toasts or task
   list badges.
-- Inferring compaction or notices from provider text outside the qualified
-  Copilot recovery sequence.
+- Provider text inference beyond qualified Copilot recovery and managed plugin warnings.
+- Reclassifying assistant messages and turns from earlier deliveries.
 - Starting a compaction from the Kandev UI.
 
 ## Provider-specific evidence
 
 [Copilot native compaction](copilot-native-compaction.md) defines the separate vendor subscription, counter evidence, and root usage.
 Its normalized timeline entries reuse this presentation without giving generic ACP entries counting authority.
+
+The session-label rule in AC-AGENTS-ACP-SESSION-EVENTS-010.4 preserves local tab names. It permits [pending task title adoption](../../tasks/requirements/agent-generated-titles.md) without a session/set_title echo.

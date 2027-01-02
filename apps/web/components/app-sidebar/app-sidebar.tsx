@@ -9,6 +9,7 @@ import { useOfficeModeState } from "@/hooks/use-in-office";
 import type { WorkspaceMode } from "@/components/workspace-scope-provider";
 import { useOfficeWorkspaceData } from "@/hooks/use-office-workspace-data";
 import { useSidebarHoverReveal } from "@/hooks/domains/sidebar/use-sidebar-hover-reveal";
+import { useResponsiveBreakpoint } from "@/hooks/use-responsive-breakpoint";
 import { cn } from "@/lib/utils";
 import {
   APP_SIDEBAR_COLLAPSED_WIDTH,
@@ -34,6 +35,10 @@ import { SidebarLayoutNavigation } from "./sidebar-layout-navigation";
 import { useHasSavedSidebarLayout } from "@/hooks/domains/sidebar/use-sidebar-layout-navigation";
 import { useIntegratedControl } from "@/components/integrated-control/integrated-control-provider";
 import { IntegratedControlNavigation } from "@/components/integrated-control/integrated-control-navigation";
+import type { Automation, AutomationSummary } from "@/lib/types/automation";
+
+const NO_AUTOMATIONS: Automation[] = [];
+const NO_SUMMARIES: AutomationSummary[] = [];
 
 const SECTION_ROUTE_MAP: Array<{ id: string; matches: (path: string) => boolean }> = [
   {
@@ -75,6 +80,30 @@ function AppSidebarUnresolvedNav({ collapsed }: { collapsed: boolean }) {
   );
 }
 
+function AppSidebarModeSections({
+  collapsed,
+  inOffice,
+  hasSavedSidebarLayout,
+}: {
+  collapsed: boolean;
+  inOffice: boolean;
+  hasSavedSidebarLayout: boolean;
+}) {
+  const showDefaultKanbanSections = !inOffice && !hasSavedSidebarLayout;
+  const showPostProjectAgents = inOffice || hasSavedSidebarLayout;
+
+  return (
+    <>
+      {inOffice && <OfficeNavigationSection collapsed={collapsed} section="work" />}
+      {showDefaultKanbanSections && <AgentsSection collapsed={collapsed} />}
+      {showDefaultKanbanSections && <IntegrationsSection collapsed={collapsed} />}
+      <ProjectsSection collapsed={collapsed} />
+      {showPostProjectAgents && <AgentsSection collapsed={collapsed} />}
+      {inOffice && <OfficeNavigationSection collapsed={collapsed} section="office" />}
+    </>
+  );
+}
+
 function AppSidebarModeNav({ collapsed, inOffice }: { collapsed: boolean; inOffice: boolean }) {
   const hasSavedSidebarLayout = useHasSavedSidebarLayout();
   const workspaceId = useAppStore((s) => s.workspaces.activeId);
@@ -95,16 +124,22 @@ function AppSidebarModeNav({ collapsed, inOffice }: { collapsed: boolean; inOffi
                 same weight as a project, and the list IS the nav — picking one
                 opens its history rather than a settings form. */}
           <CoordinatorsSection collapsed={collapsed} />
-          {!inOffice && <AutomationsSection collapsed={collapsed} />}
+          {!inOffice && (
+            <AutomationsSection
+              collapsed={collapsed}
+              automations={NO_AUTOMATIONS}
+              summaries={NO_SUMMARIES}
+            />
+          )}
           {!inOffice && <CanvasesSection collapsed={collapsed} />}
           <PluginNavItems collapsed={collapsed} />
         </>
       )}
-      {inOffice && <OfficeNavigationSection collapsed={collapsed} section="work" />}
-      <ProjectsSection collapsed={collapsed} />
-      <AgentsSection collapsed={collapsed} />
-      {inOffice && <OfficeNavigationSection collapsed={collapsed} section="office" />}
-      {!inOffice && !hasSavedSidebarLayout && <IntegrationsSection collapsed={collapsed} />}
+      <AppSidebarModeSections
+        collapsed={collapsed}
+        inOffice={inOffice}
+        hasSavedSidebarLayout={hasSavedSidebarLayout}
+      />
     </div>
   );
   if (!inOffice)
@@ -220,7 +255,40 @@ function useSettingsTakeover(pathname: string | null) {
   return { settingsMode, toggleSettingsMode: toggle };
 }
 
+function useSidebarResize(
+  storedWidth: number,
+  setWidth: (width: number) => void,
+  setIsResizing: (resizing: boolean) => void,
+) {
+  return useCallback(
+    (event: React.MouseEvent) => {
+      event.preventDefault();
+      setIsResizing(true);
+      const startX = event.clientX;
+      const startWidth = storedWidth;
+      const maxWidth = Math.floor(window.innerWidth * 0.3);
+
+      const onMove = (moveEvent: MouseEvent) => {
+        const next = Math.min(
+          maxWidth,
+          Math.max(APP_SIDEBAR_EXPANDED_WIDTH, startWidth + (moveEvent.clientX - startX)),
+        );
+        setWidth(next);
+      };
+      const onUp = () => {
+        setIsResizing(false);
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [storedWidth, setWidth, setIsResizing],
+  );
+}
+
 export function AppSidebar() {
+  const { isMobile } = useResponsiveBreakpoint();
   const collapsed = useAppStore((s) => s.appSidebar.collapsed);
   const sectionExpanded = useAppStore((s) => s.appSidebar.sectionExpanded);
   const storedWidth = useAppStore((s) => s.appSidebar.width);
@@ -250,31 +318,7 @@ export function AppSidebar() {
   // `/office` route family. No-ops for a kanban workspace.
   useOfficeWorkspaceData();
 
-  const handleResize = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      setIsResizing(true);
-      const startX = e.clientX;
-      const startWidth = storedWidth;
-      const maxWidth = Math.floor(window.innerWidth * 0.3);
-
-      const onMove = (moveEvent: MouseEvent) => {
-        const next = Math.min(
-          maxWidth,
-          Math.max(APP_SIDEBAR_EXPANDED_WIDTH, startWidth + (moveEvent.clientX - startX)),
-        );
-        setWidth(next);
-      };
-      const onUp = () => {
-        setIsResizing(false);
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-    },
-    [storedWidth, setWidth],
-  );
+  const handleResize = useSidebarResize(storedWidth, setWidth, setIsResizing);
 
   const expandedWidth = Math.max(APP_SIDEBAR_EXPANDED_WIDTH, storedWidth);
   const targetWidth = collapsed ? APP_SIDEBAR_COLLAPSED_WIDTH : expandedWidth;
@@ -295,7 +339,10 @@ export function AppSidebar() {
   return (
     <div
       data-testid="app-sidebar-layout"
-      className="relative z-30 hidden h-full min-h-0 shrink-0 overflow-visible md:block"
+      className={cn(
+        "relative z-30 h-full min-h-0 shrink-0 overflow-visible",
+        isMobile ? "hidden" : "hidden md:block",
+      )}
       style={{ width: targetWidth }}
     >
       <aside

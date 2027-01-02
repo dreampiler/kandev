@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,8 +20,11 @@ import (
 	kubeexecutor "github.com/kandev/kandev/internal/agent/kubernetes"
 	"github.com/kandev/kandev/internal/agent/runtime/routingerr"
 	"github.com/kandev/kandev/internal/common/constants"
+	"github.com/kandev/kandev/internal/common/gitfetchdiag"
+	"github.com/kandev/kandev/internal/common/securityutil"
 	"github.com/kandev/kandev/internal/githubauth"
 	"github.com/kandev/kandev/internal/scriptengine"
+	"github.com/kandev/kandev/internal/task/models"
 )
 
 var kubernetesEnvironmentKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -37,6 +41,7 @@ func (r *KubernetesExecutor) bootstrapPod(
 	if len(binary) == 0 {
 		return fmt.Errorf("kubernetes lifecycle: resolved agentctl binary is empty")
 	}
+	r.logKubernetesAgentState(req)
 	if err := kubernetesWriteFile(ctx, runtime.streams, pod, profile.MainContainer,
 		kubernetesAgentctlPath, binary, 0o755); err != nil {
 		return fmt.Errorf("kubernetes lifecycle: upload agentctl: %w", err)
@@ -50,13 +55,22 @@ func (r *KubernetesExecutor) bootstrapPod(
 	if err != nil {
 		return fmt.Errorf("kubernetes lifecycle: resolve prepare script: %w", err)
 	}
+	requiredScript, err := r.resolveRequiredPrepareScript(req)
+	if err != nil {
+		return fmt.Errorf("kubernetes lifecycle: resolve required steps: %w", err)
+	}
 	if err := kubernetesWriteBootstrapFiles(ctx, runtime.streams, pod, profile.MainContainer,
 		runtimeEnv, []byte(prepareScript)); err != nil {
 		return fmt.Errorf("kubernetes lifecycle: upload runtime config: %w", err)
 	}
+	if err := kubernetesWriteFile(ctx, runtime.streams, pod, profile.MainContainer,
+		kubernetesRequiredPreparePath, []byte(requiredScript), 0o700); err != nil {
+		return err
+	}
 
-	authEnv := kubernetesAuthEnvironment(req.Env, nonce)
-	if getMetadataBool(req.Metadata, metadataKubernetesTaskOwned) {
+	authEnv := kubernetesAuthEnvironment(req.Env, nonce, executorOwnsAgentAuth(req))
+	mergeKubernetesDurableControlEnv(authEnv, req)
+	if getMetadataBool(req.Metadata, metadataKubernetesTaskOwned) && !executorOwnsAgentAuth(req) {
 		authEnv["HOME"] = kubernetesSessionHome(req)
 		if err := r.writeKubernetesSessionAuth(ctx, runtime, req, pod, profile.MainContainer); err != nil {
 			return err
@@ -73,11 +87,39 @@ func (r *KubernetesExecutor) bootstrapPod(
 	if err := r.materializeKubernetesRemoteFiles(ctx, runtime, req, pod, profile.MainContainer); err != nil {
 		return err
 	}
-	if err := runKubernetesPrepareScript(ctx, runtime.streams, pod, profile.MainContainer); err != nil {
+	prepareStep := beginStep("Running prepare script")
+	prepareStep.Kind = PrepareStepKindPrepareScript
+	if req.OnProgress != nil {
+		req.OnProgress(prepareStep, 0, 1)
+	}
+	prepareResult, err := runKubernetesPrepareScript(ctx, runtime.streams, pod, profile.MainContainer, req,
+		"sh "+kubernetesPreparePath, "sh "+kubernetesRequiredPreparePath)
+	if err != nil {
+		prepareStep.Output = boundedAgentctlOutput(securityutil.SanitizeCredentialsUnbounded(prepareResult.output))
+		completeStepError(&prepareStep, err.Error())
+		if req.OnProgress != nil {
+			req.OnProgress(prepareStep, 0, 1)
+		}
 		return err
 	}
+	prepareStep.Output = boundedAgentctlOutput(securityutil.SanitizeCredentialsUnbounded(prepareResult.output))
+	prepareStep.ExitCode = prepareResult.exitCode
+	if prepareResult.failed {
+		completeStepSuccess(&prepareStep)
+		prepareStep.Warning = prepareFailureWarning(prepareResult)
+		prepareStep.WarningDetail = prepareStep.Output
+		if prepareResult.timedOut && prepareStep.WarningDetail == "" {
+			prepareStep.WarningDetail = prepareScriptTimedOutWarning
+		}
+	} else {
+		completeStepSuccess(&prepareStep)
+	}
+	if req.OnProgress != nil {
+		req.OnProgress(prepareStep, 0, 1)
+	}
 	if getMetadataBool(req.Metadata, metadataKubernetesTaskOwned) {
-		controlEnv, err := kubernetesSerializeEnvironment(kubernetesAuthEnvironment(nil, nonce))
+		controlValues := kubernetesPodAuthEnvironment(req, nonce)
+		controlEnv, err := kubernetesSerializeEnvironment(controlValues)
 		if err != nil {
 			return err
 		}
@@ -135,34 +177,122 @@ func (w *kubernetesPrepareOutput) diagnostic() string {
 	return strings.TrimSpace(diagnostic)
 }
 
+// kubernetesPrepareStderr reads only complete, bounded managed diagnostic lines.
+type kubernetesPrepareStderr struct {
+	mu             sync.Mutex
+	line           []byte
+	discard        bool
+	fetch          gitfetchdiag.Reason
+	historyWarning bool
+}
+
+const kubernetesPrepareLineLimit = 128
+
+func (w *kubernetesPrepareStderr) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	total := len(p)
+	for len(p) > 0 {
+		part, rest, complete := bytes.Cut(p, []byte("\n"))
+		if !w.discard {
+			if len(part) > kubernetesPrepareLineLimit-len(w.line) {
+				w.discard = true
+			} else {
+				w.line = append(w.line, part...)
+			}
+		}
+		if complete {
+			if !w.discard {
+				w.recordLine(strings.TrimSuffix(string(w.line), "\r"))
+			}
+			w.line = w.line[:0]
+			w.discard = false
+		}
+		p = rest
+	}
+	return total, nil
+}
+
+func (w *kubernetesPrepareStderr) result() (gitfetchdiag.Reason, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.fetch, w.historyWarning
+}
+
+func (w *kubernetesPrepareStderr) recordLine(line string) {
+	if line == incompleteHistoryWarningLine {
+		w.historyWarning = true
+		return
+	}
+	if reason := gitfetchdiag.PrepareReason(line); reason != "" {
+		if w.fetch != "" && w.fetch != reason {
+			w.fetch = gitfetchdiag.Unknown
+		} else {
+			w.fetch = reason
+		}
+	}
+}
+
 func runKubernetesPrepareScript(
 	ctx context.Context,
 	streams *kubeexecutor.StreamOperations,
 	pod *corev1.Pod,
 	container string,
-) error {
-	prepareCtx, cancel := context.WithTimeout(preparationContext(ctx), constants.SetupScriptTimeout)
-	defer cancel()
-	output := &kubernetesPrepareOutput{}
-	command := `set -eu
+	req *ExecutorCreateRequest,
+	prepareScript string,
+	requiredScript string,
+) (scriptRunResult, error) {
+	var fetchReason gitfetchdiag.Reason
+	historyWarning := false
+	run := func(runCtx context.Context, command string) (string, error) {
+		output := &kubernetesPrepareOutput{}
+		stderr := &kubernetesPrepareStderr{}
+		wrapped := `set -eu
 set -a
 . /opt/kandev/runtime.env
 . /run/kandev/auth.env
 set +a
-sh /opt/kandev/prepare.sh
-: > /opt/kandev/prepared`
-	err := streams.Exec(prepareCtx, kubeexecutor.ExecRequest{
-		Namespace: pod.Namespace, Pod: pod.Name, Container: container,
-		Command: []string{"sh", "-c", command}, Stdout: output, Stderr: output,
-	})
-	if err == nil {
-		return nil
+` + command
+		err := streams.Exec(runCtx, kubeexecutor.ExecRequest{
+			Namespace: pod.Namespace, Pod: pod.Name, PodUID: pod.UID, Container: container,
+			Command: []string{"sh", "-c", wrapped}, Stdout: output, Stderr: io.MultiWriter(output, stderr),
+		})
+		reason, warned := stderr.result()
+		if reason != "" {
+			fetchReason = reason
+		}
+		historyWarning = historyWarning || warned
+		return output.diagnostic(), err
 	}
-	diagnostic := output.diagnostic()
-	if diagnostic == "" {
-		return fmt.Errorf("kubernetes lifecycle: prepare script failed: %w", err)
+	result, err := runScriptWithRequiredSteps(
+		preparationContext(ctx), prepareScript, requiredScript, "sh", constants.SetupScriptTimeout, run,
+	)
+	if err != nil {
+		return result, kubernetesPrepareFailure(req, fetchReason, err)
 	}
-	return fmt.Errorf("kubernetes lifecycle: prepare script failed: %s: %w", diagnostic, err)
+	if err := streams.Exec(preparationContext(ctx), kubeexecutor.ExecRequest{
+		Namespace: pod.Namespace, Pod: pod.Name, PodUID: pod.UID, Container: container,
+		Command: []string{"sh", "-c", ": > /opt/kandev/prepared"}, Stdout: io.Discard, Stderr: io.Discard,
+	}); err != nil {
+		return result, err
+	}
+	if historyWarning {
+		step := beginStep("Expand Git history")
+		step.Warning = incompleteHistoryWarning
+		completeStepSuccess(&step)
+		reportProgress(req.OnProgress, step, 0, 1)
+	}
+	return result, nil
+}
+
+// kubernetesPrepareFailure names the contribution fetch failure when the
+// required steps could not materialize the contribution.
+func kubernetesPrepareFailure(req *ExecutorCreateRequest, fetchReason gitfetchdiag.Reason, err error) error {
+	_, contribution := req.RemoteContributions[""]
+	if contribution && fetchReason != "" && !errors.Is(err, errEnvironmentScriptNotStopped) {
+		return &BootstrapFailure{Detail: fetchReason.Message()}
+	}
+	return fmt.Errorf("kubernetes lifecycle: prepare script recovery failed: %w", err)
 }
 
 func kubernetesRuntimeEnvironment(req *ExecutorCreateRequest) map[string]string {
@@ -180,6 +310,8 @@ func kubernetesRuntimeEnvironment(req *ExecutorCreateRequest) map[string]string 
 	}
 	if getMetadataBool(req.Metadata, metadataKubernetesTaskOwned) {
 		values[kubernetesEnvInstanceID] = req.TaskEnvironmentID
+		// The shared control file contains only the control nonce and HOME.
+		values[kubeexecutor.SharedControlEnvironmentKey] = "1"
 		delete(values, kubernetesEnvSessionID)
 		delete(values, kubernetesEnvAgentProfile)
 		delete(values, kubernetesEnvExecutionProfile)
@@ -190,7 +322,7 @@ func kubernetesRuntimeEnvironment(req *ExecutorCreateRequest) map[string]string 
 	return values
 }
 
-func kubernetesAuthEnvironment(input map[string]string, nonce string) map[string]string {
+func kubernetesAuthEnvironment(input map[string]string, nonce string, retainHome bool) map[string]string {
 	values := make(map[string]string, len(input)+2)
 	for key, value := range input {
 		if !isKubernetesOwnedControlEnvironmentKey(key) {
@@ -198,11 +330,48 @@ func kubernetesAuthEnvironment(input map[string]string, nonce string) map[string
 		}
 	}
 	values["AGENTCTL_BOOTSTRAP_NONCE"] = nonce
-	values["HOME"] = kubernetesAuthHomePath
+	if !retainHome {
+		values["HOME"] = kubernetesAuthHomePath
+	}
 	if hasManagedGitCredentialBrokerEnv(input) {
 		values[githubauth.CredentialHelperPathEnv] = kubernetesAgentctlPath
 	}
 	return values
+}
+
+// kubernetesPodAuthEnvironment resolves the file the managed entrypoint sources
+// before it starts agentctl. Task-owned Pods receive control credentials and
+// durable-state settings; legacy session Pods keep their session environment.
+func kubernetesPodAuthEnvironment(req *ExecutorCreateRequest, nonce string) map[string]string {
+	var values map[string]string
+	if getMetadataBool(req.Metadata, metadataKubernetesTaskOwned) {
+		values = kubernetesAuthEnvironment(nil, nonce, true)
+	} else {
+		values = kubernetesAuthEnvironment(req.Env, nonce, executorOwnsAgentAuth(req))
+	}
+	mergeKubernetesDurableControlEnv(values, req)
+	return values
+}
+
+func kubernetesDurableStateControlEnv(req *ExecutorCreateRequest) map[string]string {
+	if req == nil || req.StateLayout != string(models.TaskSessionStateLayoutDurableStateV1) ||
+		executorOwnsAgentAuth(req) {
+		return nil
+	}
+	owner := req.TaskEnvironmentID
+	if owner == "" {
+		owner = req.TaskID
+	}
+	return map[string]string{
+		"AGENTCTL_DURABLE_STATE_ROOT":  kubernetesDurableStateSessionsRoot,
+		"AGENTCTL_DURABLE_STATE_OWNER": owner,
+	}
+}
+
+func mergeKubernetesDurableControlEnv(values map[string]string, req *ExecutorCreateRequest) {
+	for key, value := range kubernetesDurableStateControlEnv(req) {
+		values[key] = value
+	}
 }
 
 func isKubernetesOwnedControlEnvironmentKey(key string) bool {
@@ -211,6 +380,7 @@ func isKubernetesOwnedControlEnvironmentKey(key string) bool {
 	}
 	switch key {
 	case kubernetesEnvInstanceID,
+		kubeexecutor.SharedControlEnvironmentKey,
 		"KANDEV_EXECUTION_ID",
 		kubernetesEnvTaskID,
 		kubernetesEnvSessionID,
@@ -238,7 +408,7 @@ func kubernetesWriteFile(
 		stdin = bytes.NewReader(data)
 	}
 	return streams.Exec(ctx, kubeexecutor.ExecRequest{
-		Namespace: pod.Namespace, Pod: pod.Name, Container: container,
+		Namespace: pod.Namespace, Pod: pod.Name, PodUID: pod.UID, Container: container,
 		Command: []string{"sh", "-c", command}, Stdin: stdin,
 		Stdout: io.Discard, Stderr: io.Discard,
 	})
@@ -296,7 +466,7 @@ func kubernetesWriteBootstrapFiles(
 	)
 	data := append(append(make([]byte, 0, len(runtimeEnv)+len(prepare)), runtimeEnv...), prepare...)
 	return streams.Exec(ctx, kubeexecutor.ExecRequest{
-		Namespace: pod.Namespace, Pod: pod.Name, Container: container,
+		Namespace: pod.Namespace, Pod: pod.Name, PodUID: pod.UID, Container: container,
 		Command: []string{"sh", "-c", command}, Stdin: bytes.NewReader(data),
 		Stdout: io.Discard, Stderr: io.Discard,
 	})

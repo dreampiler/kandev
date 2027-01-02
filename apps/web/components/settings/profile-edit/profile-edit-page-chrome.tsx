@@ -2,29 +2,23 @@
 
 import type { ReactNode } from "react";
 import { useState } from "react";
-import { useRouter } from "@/lib/routing/client-router";
 import { IconTrash } from "@tabler/icons-react";
 import { Badge } from "@kandev/ui/badge";
 import { Button } from "@kandev/ui/button";
 import { Checkbox } from "@kandev/ui/checkbox";
-import { Label } from "@kandev/ui/label";
-import { Separator } from "@kandev/ui/separator";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@kandev/ui/dialog";
-import { EXECUTOR_ICON_MAP, getExecutorLabel } from "@/lib/executor-icons";
+import { getExecutorLabel } from "@/lib/executor-icons";
 import type { Executor, ExecutorProfile } from "@/lib/types/http";
 import { useTranslation } from "react-i18next";
-import { SettingsPageHeader, SETTINGS_TYPOGRAPHY } from "@/components/settings/settings-typography";
+import {
+  SETTINGS_INLINE_CONTROL_CLASS,
+  SETTINGS_INLINE_ROW_CLASS,
+  SettingsGroup,
+  SettingsRow,
+} from "@/components/settings/settings-group";
+import { SETTINGS_TYPOGRAPHY, SettingsPageHeader } from "@/components/settings/settings-typography";
 import { settingsActionClassName } from "@/components/settings/settings-control";
+import { SettingsDialog } from "@/components/settings/settings-dialog";
 
-const EXECUTORS_ROUTE = "/settings/executors";
-const DefaultIcon = EXECUTOR_ICON_MAP.local;
 export type SaveStatus = "idle" | "loading" | "success" | "error";
 
 export function upsertExecutorProfile(
@@ -49,58 +43,38 @@ export function upsertExecutorProfile(
   return [...next, { ...executor, profiles: replaceProfile(executor.profiles ?? []) }];
 }
 
-function ExecutorTypeIcon({ type }: { type: string }) {
-  const Icon = EXECUTOR_ICON_MAP[type] ?? DefaultIcon;
-  return <Icon className="h-5 w-5 text-muted-foreground" />;
-}
-
 export function ProfileHeader({
   executor,
   profileName,
   description,
+  tabs,
   actions,
 }: {
   executor: Executor;
   profileName: string;
-  description: string;
+  /** One line under the name, such as the connection state. */
+  description: ReactNode;
+  tabs?: ReactNode;
   actions?: ReactNode;
 }) {
-  const { t } = useTranslation();
-  const router = useRouter();
   return (
-    <>
+    <div className="min-w-0">
       <SettingsPageHeader
         title={
           <span className="flex min-w-0 flex-wrap items-center gap-2 break-words">
-            <ExecutorTypeIcon type={executor.type} />
             <span className="min-w-0 break-words">{profileName}</span>
-            <Badge variant="outline" className={SETTINGS_TYPOGRAPHY.meta}>
-              {getExecutorLabel(executor.type)}
-            </Badge>
+            <Badge variant="outline">{getExecutorLabel(executor.type)}</Badge>
           </span>
         }
         description={description}
-        actions={
-          <div className="flex w-full flex-col gap-2 md:w-auto md:flex-row md:items-center">
-            {actions}
-            <Button
-              variant="outline"
-              onClick={() => router.push(EXECUTORS_ROUTE)}
-              className={settingsActionClassName(
-                "w-full cursor-pointer text-sm md:w-auto md:text-xs",
-              )}
-            >
-              {t("executors:backToExecutors")}
-            </Button>
-          </div>
-        }
+        tabs={tabs}
+        actions={actions}
       />
-      <Separator />
-    </>
+    </div>
   );
 }
 
-export function ProfileFormActions({
+export function DeleteProfileGroup({
   onDelete,
   disabled = false,
 }: {
@@ -108,26 +82,27 @@ export function ProfileFormActions({
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const router = useRouter();
   return (
-    <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-      <Button
-        variant="destructive"
-        onClick={onDelete}
-        disabled={disabled}
-        className={settingsActionClassName("cursor-pointer text-sm md:text-xs")}
-      >
-        <IconTrash className="mr-1 h-4 w-4" />
-        {t("executors:deleteProfile")}
-      </Button>
-      <Button
-        variant="outline"
-        onClick={() => router.push(EXECUTORS_ROUTE)}
-        className={settingsActionClassName("cursor-pointer text-sm md:text-xs")}
-      >
-        {t("common:cancel")}
-      </Button>
-    </div>
+    <SettingsGroup title={t("executors:deleteProfile")}>
+      <SettingsRow
+        label={t("executors:deleteProfileRowLabel")}
+        description={t("executors:deleteProfileRowDescription")}
+        className={SETTINGS_INLINE_ROW_CLASS}
+        controlWrapperClassName={SETTINGS_INLINE_CONTROL_CLASS}
+        control={
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={onDelete}
+            disabled={disabled}
+            className={settingsActionClassName("cursor-pointer")}
+          >
+            <IconTrash className="size-3.5" aria-hidden="true" />
+            {t("executors:deleteProfile")}
+          </Button>
+        }
+      />
+    </SettingsGroup>
   );
 }
 
@@ -155,33 +130,16 @@ export function DeleteProfileDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{t("executors:deleteProfile")}</DialogTitle>
-          <DialogDescription>{t("executors:areYouSureThisActionCannot")}</DialogDescription>
-        </DialogHeader>
-        {hasRelatedContainers && (
-          <div className="space-y-3 rounded-md border p-3">
-            <p className="text-sm text-muted-foreground">
-              {t("executors:relatedDockerContainersRemoved", {
-                count: relatedDockerContainerCount,
-              })}
-            </p>
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="remove-related-docker-containers"
-                checked={shouldRemoveRelatedContainers}
-                onCheckedChange={(checked) => setRemoveRelatedContainers(checked === true)}
-              />
-              <Label htmlFor="remove-related-docker-containers" className="cursor-pointer text-sm">
-                {t("executors:removeRelatedDockerContainers")}
-              </Label>
-            </div>
-          </div>
-        )}
-        <DialogFooter>
+    <SettingsDialog
+      open={open}
+      onOpenChange={handleOpenChange}
+      title={t("executors:deleteProfile")}
+      description={t("executors:areYouSureThisActionCannot")}
+      contentTestId="delete-profile-dialog"
+      footer={
+        <>
           <Button
+            type="button"
             variant="outline"
             onClick={() => onOpenChange(false)}
             className={settingsActionClassName("cursor-pointer")}
@@ -189,6 +147,7 @@ export function DeleteProfileDialog({
             {t("common:cancel")}
           </Button>
           <Button
+            type="button"
             variant="destructive"
             onClick={() =>
               onDelete({ removeRelatedDockerContainers: shouldRemoveRelatedContainers })
@@ -198,8 +157,29 @@ export function DeleteProfileDialog({
           >
             {deleting ? t("executors:deleting") : t("executors:delete")}
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </>
+      }
+    >
+      {hasRelatedContainers && (
+        <div className="space-y-2">
+          <p className={SETTINGS_TYPOGRAPHY.fieldLabel}>
+            {t("executors:relatedDockerContainersRemoved", {
+              count: relatedDockerContainerCount,
+            })}
+          </p>
+          <label
+            htmlFor="remove-related-docker-containers"
+            className="flex cursor-pointer items-center gap-2 text-sm max-md:min-h-11"
+          >
+            <Checkbox
+              id="remove-related-docker-containers"
+              checked={shouldRemoveRelatedContainers}
+              onCheckedChange={(checked) => setRemoveRelatedContainers(checked === true)}
+            />
+            <span>{t("executors:removeRelatedDockerContainers")}</span>
+          </label>
+        </div>
+      )}
+    </SettingsDialog>
   );
 }

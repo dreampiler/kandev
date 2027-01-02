@@ -1,11 +1,12 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PullDropdown } from "./changes-panel-header";
+import { ChangesPanelHeader, PullDropdown } from "./changes-panel-header";
 import {
   ChangesPanelHeaderLeft,
-  ChangesPanelHeaderOverflowActions,
+  ChangesPanelHeaderMenuActions,
 } from "./changes-panel-header-actions";
+import { useChangesFileFilter } from "./changes-panel-file-filter";
 
 vi.mock("@kandev/ui/button", () => ({
   Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
@@ -17,8 +18,18 @@ vi.mock("@kandev/ui/dropdown-menu", () => ({
   DropdownMenu: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   DropdownMenuContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   DropdownMenuTrigger: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  DropdownMenuItem: ({ children, ...props }: { children: React.ReactNode }) => (
-    <div role="menuitem" {...props}>
+  DropdownMenuLabel: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  DropdownMenuSeparator: () => <hr />,
+  DropdownMenuCheckboxItem: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  DropdownMenuItem: ({
+    children,
+    onSelect,
+    ...props
+  }: {
+    children: React.ReactNode;
+    onSelect?: () => void;
+  }) => (
+    <div role="menuitem" onClick={onSelect} {...props}>
       {children}
     </div>
   ),
@@ -43,17 +54,24 @@ vi.mock("./panel-primitives", () => ({
     overflow?: ReactNode;
   }) => (
     <div>
-      {left}
-      {right}
-      {overflow}
+      <div data-testid="header-left">{left}</div>
+      <div data-testid="header-right">{right}</div>
+      <div data-testid="header-overflow">{overflow}</div>
     </div>
   ),
+  PanelHeaderBar: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   PanelHeaderOverflowMenu: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 
 vi.mock("./changes-panel-per-repo-menu", () => ({
   PerRepoPullMenu: () => null,
 }));
+
+vi.mock("./remote-contribution-header-actions", () => ({
+  RemoteContributionHeaderActions: () => null,
+}));
+
+const VIEW_SETTINGS = { showIgnored: false, saving: false, onShowIgnoredChange: () => {} };
 
 afterEach(cleanup);
 
@@ -86,20 +104,12 @@ describe("PullDropdown remote safety", () => {
   });
 });
 
-describe("ChangesPanelHeaderOverflowActions", () => {
-  it("does not expose Diff or Review when the Changes panel has no reviewable content", () => {
-    render(<ChangesPanelHeaderOverflowActions showDiffReview={false} onOpenDiffAll={vi.fn()} />);
-
-    expect(screen.queryByText("Diff")).toBeNull();
-    expect(screen.queryByText("Review")).toBeNull();
-  });
-
-  it("offers only the hidden Diff action, without duplicating visible toolbar actions", () => {
-    render(<ChangesPanelHeaderOverflowActions showDiffReview onOpenDiffAll={vi.fn()} />);
-
-    expect(screen.getByText("Diff")).toBeTruthy();
-    expect(screen.queryByText("Review")).toBeNull();
-    expect(screen.queryByText("Walk me through these changes")).toBeNull();
+describe("ChangesPanelHeaderMenuActions", () => {
+  it("offers Diff for the narrow settings menu", () => {
+    const onOpenDiffAll = vi.fn();
+    render(<ChangesPanelHeaderMenuActions onOpenDiffAll={onOpenDiffAll} />);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Diff" }));
+    expect(onOpenDiffAll).toHaveBeenCalledOnce();
   });
 });
 
@@ -140,5 +150,165 @@ describe("ChangesPanelHeaderLeft feedback", () => {
     ).toBe(true);
     fireEvent.click(review);
     expect(onOpenReview).toHaveBeenCalledTimes(1);
+  });
+});
+
+type HeaderProps = React.ComponentProps<typeof ChangesPanelHeader>;
+
+function headerProps(overrides: Partial<HeaderProps> = {}): HeaderProps {
+  return {
+    refreshStatus: null,
+    hasPriorData: false,
+    failedRepositories: [],
+    hasChanges: true,
+    hasCommits: true,
+    hasPRFiles: false,
+    hasPRCommits: false,
+    displayBranch: "feature/x",
+    baseBranchDisplay: "main",
+    behindCount: 0,
+    isLoading: false,
+    loadingOperation: null,
+    repoNames: [""],
+    perRepoStatus: [],
+    onRepoPull: vi.fn(),
+    onRepoRebase: vi.fn(),
+    onRepoMerge: vi.fn(),
+    credentialDisplay: null,
+    comparisonTargets: [],
+    taskId: null,
+    viewSettings: VIEW_SETTINGS,
+    ...overrides,
+  };
+}
+
+function ChangesHeaderWithFilter({
+  hasChanges = true,
+  hasCommits = true,
+  hasPRFiles = false,
+  hasPRCommits = false,
+  showIgnored = false,
+}: {
+  hasChanges?: boolean;
+  hasCommits?: boolean;
+  hasPRFiles?: boolean;
+  hasPRCommits?: boolean;
+  showIgnored?: boolean;
+} = {}) {
+  const fileFilter = useChangesFileFilter("task/session/environment");
+  return (
+    <ChangesPanelHeader
+      {...headerProps({
+        fileFilter,
+        hasChanges,
+        hasCommits,
+        hasPRFiles,
+        hasPRCommits,
+        viewSettings: { ...VIEW_SETTINGS, showIgnored },
+      })}
+    />
+  );
+}
+
+const SEARCH_FILES = "Search files";
+const SEARCH_FILES_PLACEHOLDER = "Search files...";
+const CLOSE_SEARCH = "Close search";
+
+describe("ChangesPanelHeader file search", () => {
+  it("shows search then view settings as the last right-side actions", () => {
+    render(<ChangesHeaderWithFilter />);
+
+    const right = screen.getByTestId("header-right");
+    const searchButton = within(right).getByRole("button", { name: SEARCH_FILES });
+    const rightButtons = within(right).getAllByRole("button");
+    expect(rightButtons.at(-2)).toBe(searchButton);
+    expect(rightButtons.at(-1)).toBe(within(right).getByRole("button", { name: "View settings" }));
+    expect(
+      screen.getAllByTestId("tooltip-content").some((item) => item.textContent === SEARCH_FILES),
+    ).toBe(true);
+    expect(
+      within(screen.getByTestId("header-overflow")).queryByRole("button", {
+        name: SEARCH_FILES,
+      }),
+    ).toBeNull();
+  });
+
+  it("offers search when only provider commits are present", () => {
+    render(<ChangesHeaderWithFilter hasChanges={false} hasCommits={false} hasPRCommits />);
+
+    expect(screen.getByRole("button", { name: SEARCH_FILES })).toBeTruthy();
+  });
+
+  it("offers search on a clean branch while ignored files are shown", () => {
+    render(<ChangesHeaderWithFilter hasChanges={false} hasCommits={false} showIgnored />);
+
+    expect(screen.getByRole("button", { name: SEARCH_FILES })).toBeTruthy();
+  });
+
+  it("keeps the search button available when live changes disappear while open", async () => {
+    const view = render(<ChangesHeaderWithFilter />);
+
+    fireEvent.click(screen.getByRole("button", { name: SEARCH_FILES }));
+    const input = screen.getByPlaceholderText(SEARCH_FILES_PLACEHOLDER);
+    await waitFor(() => expect(document.activeElement).toBe(input));
+
+    view.rerender(<ChangesHeaderWithFilter hasChanges={false} hasCommits={false} />);
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    await waitFor(() => expect(screen.queryByPlaceholderText(SEARCH_FILES_PLACEHOLDER)).toBeNull());
+    const searchButton = screen.getByRole("button", { name: SEARCH_FILES });
+    expect(searchButton).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(searchButton));
+  });
+
+  it("hides the search button when the panel has no reviewable content", () => {
+    render(
+      <ChangesPanelHeader
+        {...headerProps({
+          hasChanges: false,
+          hasCommits: false,
+          hasPRFiles: false,
+          fileFilter: undefined,
+        })}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: SEARCH_FILES })).toBeNull();
+  });
+
+  it("replaces the header with a focused search bar and closes on Escape", async () => {
+    render(<ChangesHeaderWithFilter />);
+
+    fireEvent.click(screen.getByRole("button", { name: SEARCH_FILES }));
+    const input = screen.getByPlaceholderText(SEARCH_FILES_PLACEHOLDER);
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(screen.queryByTestId("header-left")).toBeNull();
+    expect(screen.queryByTestId("header-right")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "button" } });
+    expect((input as HTMLInputElement).value).toBe("button");
+
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    await waitFor(() => expect(screen.queryByPlaceholderText(SEARCH_FILES_PLACEHOLDER)).toBeNull());
+    expect(screen.getByTestId("header-right")).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: SEARCH_FILES })),
+    );
+  });
+
+  it("closes search with the labelled close button and clears the query", async () => {
+    render(<ChangesHeaderWithFilter />);
+
+    fireEvent.click(screen.getByRole("button", { name: SEARCH_FILES }));
+    const input = screen.getByPlaceholderText(SEARCH_FILES_PLACEHOLDER);
+    fireEvent.change(input, { target: { value: "button" } });
+    fireEvent.click(screen.getByRole("button", { name: CLOSE_SEARCH }));
+
+    await waitFor(() => expect(screen.queryByPlaceholderText(SEARCH_FILES_PLACEHOLDER)).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: SEARCH_FILES }));
+    expect((screen.getByPlaceholderText(SEARCH_FILES_PLACEHOLDER) as HTMLInputElement).value).toBe(
+      "",
+    );
   });
 });

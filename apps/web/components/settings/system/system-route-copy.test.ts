@@ -17,11 +17,14 @@ const databaseStatsState = vi.hoisted(() => ({
   calls: 0,
   cardResult: undefined as unknown,
 }));
+const backupsTableState = vi.hoisted(() => ({ backupDirectory: undefined as string | undefined }));
 
 vi.mock("@/components/state-provider", () => ({
   useAppStore: (selector: (state: { system: { database: unknown } }) => unknown) =>
     selector({ system: { database: databaseState.value } }),
 }));
+vi.mock("@/hooks/domains/auth/use-is-admin", () => ({ useIsAdmin: () => true }));
+vi.mock("./database-cleanup", () => ({ DatabaseCleanup: () => null }));
 vi.mock("@/hooks/domains/system/use-database-stats", () => ({
   useDatabaseStats: () => {
     databaseStatsState.calls += 1;
@@ -31,7 +34,12 @@ vi.mock("@/hooks/domains/system/use-database-stats", () => ({
 vi.mock("@/components/settings/settings-target", () => ({
   SettingsTarget: ({ children }: { children?: ReactNode }) => children ?? null,
 }));
-vi.mock("./backups-table", () => ({ BackupsTable: () => null }));
+vi.mock("./backups-table", () => ({
+  BackupsTable: ({ backupDirectory }: { backupDirectory?: string }) => {
+    backupsTableState.backupDirectory = backupDirectory;
+    return null;
+  },
+}));
 vi.mock("./database-stats-card", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
   return {
@@ -52,8 +60,10 @@ vi.mock("./database-stats-card", async () => {
 vi.mock("./log-viewer", () => ({ LogViewer: () => null }));
 vi.mock("./retention-settings-card", () => ({ RetentionSettingsCard: () => null }));
 vi.mock("./tool-payload-retention-card", () => ({ ToolPayloadRetentionCard: () => null }));
+vi.mock("./archived-data-retention-card", () => ({ ArchivedDataRetentionCard: () => null }));
 afterEach(() => {
   cleanup();
+  window.history.replaceState({}, "", "/");
   databaseState.value = null;
   databaseStatsState.result = {
     database: null,
@@ -64,6 +74,7 @@ afterEach(() => {
   };
   databaseStatsState.calls = 0;
   databaseStatsState.cardResult = undefined;
+  backupsTableState.backupDirectory = undefined;
 });
 
 /**
@@ -83,12 +94,25 @@ afterEach(() => {
  * An i18n migration must not change copy. This table is the check that says so
  * for all nine, not just the one route that happened to have an e2e assertion.
  */
-const ROUTE_COPY: Array<{ route: string; titleKey: string; title: string; description: string }> = [
+const ROUTE_COPY: Array<{
+  route: string;
+  titleKey: string;
+  title: string;
+  description: string;
+  descriptionKey?: string;
+}> = [
   {
     route: "status",
     titleKey: "common:status",
     title: "Status",
     description: "Health checks, disk usage, and version summary.",
+  },
+  {
+    route: "installation-controls",
+    titleKey: "system:navInstallationControls",
+    title: "Installation controls",
+    description: "Permanent installation policy for authentication, SSH, and canvases.",
+    descriptionKey: "system:installationControlsPageDescription",
   },
   {
     route: "feature-toggles",
@@ -138,14 +162,18 @@ const ROUTE_COPY: Array<{ route: string; titleKey: string; title: string; descri
 ];
 
 describe("System route headers keep their pre-migration English", () => {
-  it.each(ROUTE_COPY)("$route", ({ titleKey, title, description }) => {
-    expect(t(titleKey)).toBe(title);
-    const descriptionKey =
-      titleKey === "system:navLogs"
-        ? "settings:logsPageDescription"
-        : `system:${camelRoute(title)}PageDescription`;
-    expect(t(descriptionKey)).toBe(description);
-  });
+  it.each(ROUTE_COPY)(
+    "$route",
+    ({ titleKey, title, description, descriptionKey: exactDescriptionKey }) => {
+      expect(t(titleKey)).toBe(title);
+      const descriptionKey =
+        exactDescriptionKey ??
+        (titleKey === "system:navLogs"
+          ? "settings:logsPageDescription"
+          : `system:${camelRoute(title)}PageDescription`);
+      expect(t(descriptionKey)).toBe(description);
+    },
+  );
 
   /**
    * Backups is separate: its description interpolates the SQL statement and the
@@ -176,10 +204,13 @@ describe("Data & Logs backup location copy", () => {
 
     render(createElement(DataLogsSettings));
 
-    expect(screen.getByText(`VACUUM INTO snapshots stored under ${path}.`)).toBeTruthy();
     expect(screen.getByTestId("database-card-backup-directory").textContent).toBe(path);
     expect(databaseStatsState.calls).toBe(1);
     expect(databaseStatsState.cardResult).toBe(queryResult);
+    cleanup();
+    window.history.replaceState({}, "", "/settings/system/data-storage?tab=backups");
+    render(createElement(DataLogsSettings));
+    expect(backupsTableState.backupDirectory).toBe(path);
   });
 
   it("omits the location when database information is unavailable", () => {
@@ -190,9 +221,10 @@ describe("Data & Logs backup location copy", () => {
       reload: vi.fn(),
       retry: vi.fn(),
     };
+    window.history.replaceState({}, "", "/settings/system/data-storage?tab=backups");
     render(createElement(DataLogsSettings));
 
-    expect(screen.queryByText(/VACUUM INTO snapshots stored under/)).toBeNull();
+    expect(backupsTableState.backupDirectory).toBeUndefined();
   });
 
   it("omits the location when the backend has no backup directory", () => {
@@ -204,9 +236,10 @@ describe("Data & Logs backup location copy", () => {
       retry: vi.fn(),
     };
 
+    window.history.replaceState({}, "", "/settings/system/data-storage?tab=backups");
     render(createElement(DataLogsSettings));
 
-    expect(screen.queryByText(/VACUUM INTO snapshots stored under/)).toBeNull();
+    expect(backupsTableState.backupDirectory).toBeUndefined();
   });
 });
 
@@ -214,9 +247,9 @@ describe("Data & Logs composition", () => {
   it("keeps database, backups, and logs without the Storage section", () => {
     render(createElement(DataLogsSettings));
 
-    expect(screen.getAllByText(t("system:navDatabase")).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(t("system:navDatabase"))).toHaveLength(1);
     expect(screen.queryByText(t("system:navRetention"))).toBeNull();
-    expect(screen.getByRole("heading", { name: t("system:navBackups") })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: t("system:navBackups") })).toBeTruthy();
     expect(screen.getByRole("tab", { name: t("system:navLogs") })).toBeTruthy();
     expect(screen.queryByText(t("system:storageTitle"))).toBeNull();
   });

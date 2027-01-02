@@ -45,6 +45,8 @@ describe("purgeSessionRuntimeState", () => {
       efficiency: 1,
       compactionCount: 0,
     });
+    s.setMcpApplicationWarning(SESSION_ID, true);
+    expect(store.getState().mcpApplicationWarnings[SESSION_ID]).toBe(true);
     s.setSessionTodos(SESSION_ID, [{ description: "do", status: "pending" }]);
     s.beginWorkspaceRestoration("task-1", SESSION_ID, "env-1");
     s.upsertProcessStatus({
@@ -83,6 +85,7 @@ describe("purgeSessionRuntimeState", () => {
     });
 
     const after = store.getState();
+    expect(after.mcpApplicationWarnings[SESSION_ID]).toBeUndefined();
     expect(after.environmentIdBySessionId[SESSION_ID]).toBeUndefined();
     expect(after.contextWindow.bySessionId[SESSION_ID]).toBeUndefined();
     expect(after.sessionTodos.bySessionId[SESSION_ID]).toBeUndefined();
@@ -91,6 +94,7 @@ describe("purgeSessionRuntimeState", () => {
     expect(after.processes.devProcessBySessionId[SESSION_ID]).toBeUndefined();
     expect(after.processes.processesById["proc-1"]).toBeUndefined();
     expect(after.processes.outputsByProcessId["proc-1"]).toBeUndefined();
+    expect(after.processes.outputStartByProcessId["proc-1"]).toBeUndefined();
     expect(after.launchWarning.bySessionId["session-1"]).toBeUndefined();
     // env-scoped buffers gone because no other session references env-1.
     expect(after.shell.outputs["env-1"]).toBeUndefined();

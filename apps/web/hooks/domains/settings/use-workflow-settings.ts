@@ -22,6 +22,8 @@ export function useWorkflowSettings(initialWorkflows: Workflow[], workspaceId?: 
   const scopedStoreWorkflows = useScopedStoreWorkflows(storeWorkflows, workspaceId);
   const [workflowItems, setWorkflowItems] = useState<Workflow[]>(initialWorkflows);
   const [savedWorkflowItems, setSavedWorkflowItems] = useState<Workflow[]>(initialWorkflows);
+  const workflowItemsRef = useRef(workflowItems);
+  workflowItemsRef.current = workflowItems;
   const savedWorkflowItemsRef = useRef(savedWorkflowItems);
   savedWorkflowItemsRef.current = savedWorkflowItems;
 
@@ -109,7 +111,9 @@ export function useWorkflowSettings(initialWorkflows: Workflow[], workspaceId?: 
       const filtered = prev.filter((w) => !deletedIds.has(w.id));
       const updated = filtered.map((workflow) => {
         const server = scopedStoreWorkflows.find((item) => item.id === workflow.id);
-        return server ? mergeSavedWorkflowFromServer(workflow, server) : workflow;
+        const displayed =
+          workflowItemsRef.current.find((item) => item.id === workflow.id) ?? workflow;
+        return server ? mergeSavedWorkflowFromServer(workflow, displayed, server) : workflow;
       });
       if (
         toAdd.length === 0 &&
@@ -144,11 +148,18 @@ function workflowIsDirty(workflow: Workflow, savedWorkflows: Map<string, Workflo
     workflow.name !== saved.name ||
     (workflow.description ?? "") !== (saved.description ?? "") ||
     (workflow.prompt ?? "") !== (saved.prompt ?? "") ||
-    (workflow.agent_profile_id ?? "") !== (saved.agent_profile_id ?? "")
+    (workflow.agent_profile_id ?? "") !== (saved.agent_profile_id ?? "") ||
+    (Boolean(workflow.auto_approve_fork_ci_touched) &&
+      Boolean(workflow.auto_approve_fork_ci) !== Boolean(saved.auto_approve_fork_ci))
   );
 }
 
-type EditableWorkflowField = "name" | "description" | "prompt" | "agent_profile_id";
+type EditableWorkflowField =
+  | "name"
+  | "description"
+  | "prompt"
+  | "agent_profile_id"
+  | "auto_approve_fork_ci";
 
 // Whether the displayed value for `field` has already diverged from the last-known-saved
 // baseline — i.e. the user has an uncommitted local edit that a store refresh must not clobber.
@@ -163,6 +174,13 @@ function hasLocalDraft(
   saved: Workflow | undefined,
   field: EditableWorkflowField,
 ): boolean {
+  if (field === "auto_approve_fork_ci") {
+    return (
+      displayed.auto_approve_fork_ci_touched === true &&
+      saved != null &&
+      Boolean(displayed.auto_approve_fork_ci) !== Boolean(saved.auto_approve_fork_ci)
+    );
+  }
   return saved != null && (displayed[field] ?? "") !== (saved[field] ?? "");
 }
 
@@ -173,9 +191,22 @@ type StoreWorkflowItem = {
   description?: string | null;
   prompt?: string;
   agent_profile_id?: string;
+  auto_approve_fork_ci?: boolean;
   source?: string;
   source_path?: string;
 };
+
+function applyStoreField<K extends EditableWorkflowField>(
+  next: Workflow,
+  displayed: Workflow,
+  saved: Workflow | undefined,
+  field: K,
+  value: Workflow[K],
+): boolean {
+  if (hasLocalDraft(displayed, saved, field) || Object.is(value, displayed[field])) return false;
+  (next as Record<string, unknown>)[field] = value;
+  return true;
+}
 
 // Pulls fresh values from the store into the displayed/editable draft, field by field, skipping
 // any field the user is mid-edit on so a cross-tab update never clobbers an uncommitted change.
@@ -196,59 +227,104 @@ function mergeDisplayedWorkflowFromStore(
     changed = true;
   }
 
-  if (!hasLocalDraft(displayed, saved, "name") && server.name !== displayed.name) {
-    next.name = server.name;
-    changed = true;
-  }
-  if (
-    !hasLocalDraft(displayed, saved, "description") &&
-    server.description !== displayed.description
-  ) {
-    next.description = server.description;
-    changed = true;
-  }
-  if (!hasLocalDraft(displayed, saved, "prompt") && server.prompt !== displayed.prompt) {
-    next.prompt = server.prompt;
-    changed = true;
-  }
+  changed = applyStoreField(next, displayed, saved, "name", server.name) || changed;
+  changed = applyStoreField(next, displayed, saved, "description", server.description) || changed;
+  changed = applyStoreField(next, displayed, saved, "prompt", server.prompt) || changed;
   const serverAgentProfileId =
     server.agent_profile_id !== undefined ? agentProfileId(server.agent_profile_id) : undefined;
+  changed =
+    applyStoreField(next, displayed, saved, "agent_profile_id", serverAgentProfileId) || changed;
   if (
-    !hasLocalDraft(displayed, saved, "agent_profile_id") &&
-    serverAgentProfileId !== displayed.agent_profile_id
+    server.auto_approve_fork_ci !== undefined &&
+    applyStoreField(next, displayed, saved, "auto_approve_fork_ci", server.auto_approve_fork_ci)
   ) {
-    next.agent_profile_id = serverAgentProfileId;
+    next.auto_approve_fork_ci_touched = false;
     changed = true;
   }
   return changed ? next : displayed;
 }
 
-// The dirty-flag baseline always tracks the server's current value for every editable field —
-// unlike the displayed draft, it is never guarded by a local-draft check.
-function mergeSavedWorkflowFromServer(saved: Workflow, server: StoreWorkflowItem): Workflow {
-  const source = server.source ?? saved.source;
-  const sourcePath = server.source_path ?? saved.source_path;
+// Store sync advances the saved baseline for fields that have no local draft. When the server
+// value matches a local draft (for example after a background autosave), keep the previous
+// baseline so the explicit Save changes affordance and dirty state remain until the user saves.
+function advanceSavedStringField(
+  saved: Workflow,
+  displayed: Workflow,
+  next: Workflow,
+  field: "name" | "description" | "prompt",
+  serverValue: string | null | undefined,
+): boolean {
+  const normalizedServer = serverValue ?? "";
+  const normalizedSaved = saved[field] ?? "";
+  const normalizedDisplayed = displayed[field] ?? "";
+  if (hasLocalDraft(displayed, saved, field) && normalizedServer === normalizedDisplayed) {
+    return false;
+  }
+  if (normalizedServer === normalizedSaved) return false;
+  (next as Record<string, unknown>)[field] = serverValue;
+  return true;
+}
+
+function advanceSavedAgentProfileField(
+  saved: Workflow,
+  displayed: Workflow,
+  next: Workflow,
+  serverValue: Workflow["agent_profile_id"] | undefined,
+): boolean {
+  if (
+    hasLocalDraft(displayed, saved, "agent_profile_id") &&
+    (serverValue ?? "") === (displayed.agent_profile_id ?? "")
+  ) {
+    return false;
+  }
+  if (serverValue === saved.agent_profile_id) return false;
+  next.agent_profile_id = serverValue;
+  return true;
+}
+
+function advanceSavedForkCIField(
+  saved: Workflow,
+  displayed: Workflow,
+  next: Workflow,
+  serverValue: boolean | undefined,
+): boolean {
+  const nextValue = Boolean(serverValue ?? saved.auto_approve_fork_ci);
+  if (
+    hasLocalDraft(displayed, saved, "auto_approve_fork_ci") &&
+    nextValue === Boolean(displayed.auto_approve_fork_ci)
+  ) {
+    return false;
+  }
+  if (nextValue === Boolean(saved.auto_approve_fork_ci)) return false;
+  next.auto_approve_fork_ci = nextValue;
+  return true;
+}
+
+function mergeSavedWorkflowFromServer(
+  saved: Workflow,
+  displayed: Workflow,
+  server: StoreWorkflowItem,
+): Workflow {
+  const next = { ...saved };
+  let changed = advanceSavedStringField(saved, displayed, next, "name", server.name);
+  changed =
+    advanceSavedStringField(saved, displayed, next, "description", server.description) || changed;
+  changed = advanceSavedStringField(saved, displayed, next, "prompt", server.prompt) || changed;
   const serverAgentProfileId =
     server.agent_profile_id !== undefined ? agentProfileId(server.agent_profile_id) : undefined;
-  if (
-    server.name === saved.name &&
-    server.description === saved.description &&
-    server.prompt === saved.prompt &&
-    serverAgentProfileId === saved.agent_profile_id &&
-    source === saved.source &&
-    sourcePath === saved.source_path
-  ) {
-    return saved;
+  changed = advanceSavedAgentProfileField(saved, displayed, next, serverAgentProfileId) || changed;
+  changed = advanceSavedForkCIField(saved, displayed, next, server.auto_approve_fork_ci) || changed;
+  const source = server.source ?? saved.source;
+  const sourcePath = server.source_path ?? saved.source_path;
+  if (source !== saved.source) {
+    next.source = source;
+    changed = true;
   }
-  return {
-    ...saved,
-    name: server.name,
-    description: server.description,
-    prompt: server.prompt,
-    agent_profile_id: serverAgentProfileId,
-    source,
-    source_path: sourcePath,
-  };
+  if (sourcePath !== saved.source_path) {
+    next.source_path = sourcePath;
+    changed = true;
+  }
+  return changed ? next : saved;
 }
 
 function useScopedStoreWorkflows<
@@ -259,6 +335,7 @@ function useScopedStoreWorkflows<
     description?: string | null;
     prompt?: string;
     agent_profile_id?: string;
+    auto_approve_fork_ci?: boolean;
     hidden?: boolean;
     style?: string;
   },
@@ -280,6 +357,9 @@ function storeItemToWorkflow(sw: StoreWorkflowItem): Workflow {
     name: sw.name,
     description: sw.description,
     prompt: sw.prompt,
+    ...(sw.auto_approve_fork_ci !== undefined
+      ? { auto_approve_fork_ci: Boolean(sw.auto_approve_fork_ci) }
+      : {}),
     source: sw.source,
     source_path: sw.source_path,
     agent_profile_id:

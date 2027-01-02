@@ -21,6 +21,7 @@ import (
 
 	"github.com/kandev/kandev/internal/agent/agents"
 	"github.com/kandev/kandev/internal/agent/copilotplugins"
+	"github.com/kandev/kandev/internal/agent/hostcli"
 	"github.com/kandev/kandev/internal/agent/managedruntime"
 	"github.com/kandev/kandev/internal/agent/registry"
 	agentctlclient "github.com/kandev/kandev/internal/agent/runtime/agentctl"
@@ -31,6 +32,7 @@ import (
 	"github.com/kandev/kandev/internal/auth/authn"
 	"github.com/kandev/kandev/internal/common/acpprovider"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/internal/executors/policy"
 	"github.com/kandev/kandev/internal/system/storage"
 	"github.com/kandev/kandev/internal/system/storage/tempartifacts"
 	"github.com/kandev/kandev/pkg/agent"
@@ -48,6 +50,7 @@ import (
 //   - RefreshAgent: re-runs the probe against the existing instance.
 //   - Stop(ctx): deletes each instance from agentctl and removes the tmp parent.
 type Manager struct {
+	executionPolicy *policy.Policy
 	registry        *registry.Registry
 	controlHost     string
 	controlPort     int
@@ -72,6 +75,9 @@ type Manager struct {
 
 	mu                            sync.RWMutex
 	instances                     map[string]*instance // keyed by agent type
+	hostCLIRunner                 hostcli.Runner
+	codexLogin                    *codexAttempt
+	capabilityGenerations         map[string]uint64
 	createGroup                   singleflight.Group
 	modelGroup                    singleflight.Group
 	modelGenerationMu             sync.Mutex
@@ -181,6 +187,8 @@ func NewManager(
 		profileCache:                  newProfileCapabilityCache(),
 		profileKey:                    profileKey,
 		instances:                     make(map[string]*instance),
+		hostCLIRunner:                 hostcli.ExecRunner{},
+		capabilityGenerations:         make(map[string]uint64),
 		modelGenerations:              make(map[string]uint64),
 		profileGenerations:            make(map[string]uint64),
 		profileContextGenerations:     make(map[string]uint64),
@@ -245,15 +253,29 @@ func (m *Manager) Start(ctx context.Context) error {
 		return fmt.Errorf("acquire local agent runtime for host utilities: %w", err)
 	}
 
-	// Create a process-scoped parent dir so concurrent kandev processes do not
-	// share state, and so Stop only removes dirs owned by this process.
-	parent, err := os.MkdirTemp("", fmt.Sprintf("kandev-host-utility-%d-*", os.Getpid()))
-	if err != nil {
-		return fmt.Errorf("create host utility tmp dir: %w", err)
-	}
 	m.mu.RLock()
 	artifactRegistry := m.tempArtifacts
 	m.mu.RUnlock()
+	var tempRoot string
+	var err error
+	if artifactRegistry != nil {
+		if err := artifactRegistry.ValidateRoot(); err != nil {
+			return fmt.Errorf("resolve host utility tmp root: %w", err)
+		}
+		tempRoot = artifactRegistry.TempRoot()
+	} else {
+		tempRoot, err = storage.ResolveDefaultTempRoot()
+		if err != nil {
+			return fmt.Errorf("resolve host utility tmp root: %w", err)
+		}
+	}
+
+	// Create a process-scoped parent dir so concurrent kandev processes do not
+	// share state, and so Stop only removes dirs owned by this process.
+	parent, err := os.MkdirTemp(tempRoot, fmt.Sprintf("kandev-host-utility-%d-*", os.Getpid()))
+	if err != nil {
+		return fmt.Errorf("create host utility tmp dir: %w", err)
+	}
 	var tempLease *tempartifacts.Lease
 	if artifactRegistry != nil {
 		tempLease, err = artifactRegistry.RegisterExisting(
@@ -280,6 +302,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Unlock()
 	m.log.Info("host utility parent tmp dir created", zap.String("path", parent))
 
+	if m.executionPolicy.Check("local") != nil {
+		return nil
+	}
 	targets := m.eligibleAgents()
 	if len(targets) == 0 {
 		m.log.Info("no ACP-capable inference agents enabled; host utility idle")
@@ -316,6 +341,7 @@ func (m *Manager) Stop(ctx context.Context) {
 	runtimeCancel := m.runtimeCancel
 	m.runtimeCancel = nil
 	m.runtimeCtx = nil
+	codexLogin := m.codexLogin
 	instances := make([]*instance, 0, len(m.instances))
 	for _, inst := range m.instances {
 		instances = append(instances, inst)
@@ -335,6 +361,10 @@ func (m *Manager) Stop(ctx context.Context) {
 	}
 	m.cancelProfileDiscoveryFlights("")
 	m.runtimeRebindWG.Wait()
+	if codexLogin != nil {
+		codexLogin.cancel()
+		<-codexLogin.done
+	}
 
 	m.loginMu.Lock()
 	login := m.loginAttempt
@@ -500,6 +530,10 @@ func (m *Manager) rebootstrapAgent(ctx context.Context, ia agents.InferenceAgent
 	if !ok {
 		return
 	}
+	generation, current := m.beginCapabilityGenerationForEpoch(ag.ID(), epoch, false)
+	if !current {
+		return
+	}
 	inst, resolvedAgent, err := m.getInstance(ctx, ag.ID())
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -511,23 +545,105 @@ func (m *Manager) rebootstrapAgent(ctx context.Context, ia agents.InferenceAgent
 		}
 		caps := probeFailureCapabilities(ag.ID(), status, err.Error(), 0, time.Now())
 		m.stampConfiguredRuntime(ctx, &caps, ia)
-		m.publishCapabilitiesForEpoch(epoch, nil, caps)
+		caps.HostSetup = m.hostSetupReadiness(ctx, ia, caps, nil, time.Now())
+		m.publishCapabilitiesForEpoch(epoch, nil, caps, generation)
 		return
 	}
 	caps := m.probe(ctx, inst, resolvedAgent, false)
-	m.publishCapabilitiesForEpoch(epoch, inst, caps)
+	m.publishCapabilitiesForEpoch(epoch, inst, caps, generation)
 }
 
-func (m *Manager) publishCapabilitiesForEpoch(epoch uint64, inst *instance, caps AgentCapabilities) {
+func (m *Manager) beginCapabilityGeneration(agentType string, publishProbing bool) uint64 {
+	m.mu.Lock()
+	generation := m.nextCapabilityGenerationLocked(agentType)
+	if publishProbing {
+		m.cache.set(AgentCapabilities{
+			AgentType:     agentType,
+			Status:        StatusProbing,
+			LastCheckedAt: time.Now(),
+		})
+	}
+	m.mu.Unlock()
+	return generation
+}
+
+// beginCapabilityGenerationForEpoch allocates a generation only while the
+// manager is running in the requested runtime epoch.
+func (m *Manager) beginCapabilityGenerationForEpoch(
+	agentType string,
+	epoch uint64,
+	publishProbing bool,
+) (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped || m.runtimeEpoch != epoch {
+		return 0, false
+	}
+	generation := m.nextCapabilityGenerationLocked(agentType)
+	if publishProbing {
+		m.cache.set(AgentCapabilities{
+			AgentType:     agentType,
+			Status:        StatusProbing,
+			LastCheckedAt: time.Now(),
+		})
+	}
+	return generation, true
+}
+
+func (m *Manager) nextCapabilityGenerationLocked(agentType string) uint64 {
+	if m.capabilityGenerations == nil {
+		m.capabilityGenerations = make(map[string]uint64)
+	}
+	m.capabilityGenerations[agentType]++
+	return m.capabilityGenerations[agentType]
+}
+
+func (m *Manager) currentCapabilityGeneration(agentType string) uint64 {
 	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.capabilityGenerations[agentType]
+}
+
+// publishCapabilitiesIfCurrent publishes a probe result only when no newer
+// refresh began after the probe captured its generation.
+func (m *Manager) publishCapabilitiesIfCurrent(
+	agentType string,
+	epoch, generation uint64,
+	caps AgentCapabilities,
+) bool {
+	m.mu.Lock()
 	current := !m.stopped && m.runtimeEpoch == epoch
+	current = current && m.capabilityGenerations[agentType] == generation
+	if current {
+		m.nextCapabilityGenerationLocked(agentType)
+		m.cache.set(caps)
+	}
+	m.mu.Unlock()
+	if !current {
+		return false
+	}
+	m.invalidateModelConfigCache(agentType)
+	m.invalidateProfileCapabilities(agentType)
+	return true
+}
+
+func (m *Manager) publishCapabilitiesForEpoch(
+	epoch uint64,
+	inst *instance,
+	caps AgentCapabilities,
+	generation uint64,
+) bool {
+	m.mu.Lock()
+	current := !m.stopped && m.runtimeEpoch == epoch
+	current = current && m.capabilityGenerations[caps.AgentType] == generation
 	if inst != nil {
 		current = current && m.instances[inst.agentType] == inst && inst.runtimeEpoch == epoch
 	}
-	m.mu.RUnlock()
 	if current {
 		m.cache.set(caps)
 	}
+	m.mu.Unlock()
+	return current
 }
 
 func (m *Manager) currentRuntimeEpoch() uint64 {
@@ -559,15 +675,22 @@ func (m *Manager) eligibleAgents() []agents.InferenceAgent {
 // initial probe. Failures are recorded in the cache with the appropriate
 // status so the UI can surface them.
 func (m *Manager) bootstrapAgent(ctx context.Context, ia agents.InferenceAgent) {
+	ctx, release, err := m.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return
+	}
+	defer release()
 	ag := ia.(agents.Agent)
 	agentType := ag.ID()
 	log := m.log.WithFields(zap.String("agent_type", agentType))
 	epoch := m.currentRuntimeEpoch()
+	generation := m.beginCapabilityGeneration(agentType, true)
 	publish := func(inst *instance, caps AgentCapabilities) {
-		m.publishCapabilitiesForEpoch(epoch, inst, caps)
+		m.publishCapabilitiesForEpoch(epoch, inst, caps, generation)
 	}
 	publishFailure := func(caps AgentCapabilities) {
 		m.stampConfiguredRuntime(ctx, &caps, ia)
+		caps.HostSetup = m.hostSetupReadiness(ctx, ia, caps, nil, time.Now())
 		publish(nil, caps)
 	}
 
@@ -654,6 +777,11 @@ var safeAgentTypeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // createInstance asks the control client to create a new workspace-only
 // agentctl instance in a tmp subdirectory dedicated to this agent type.
 func (m *Manager) createInstance(ctx context.Context, agentType string) (*instance, error) {
+	ctx, release, err := m.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	m.mu.RLock()
 	parentTmpDir := m.parentTmpDir
 	m.mu.RUnlock()
@@ -707,7 +835,7 @@ func (m *Manager) createInstanceWithRequest(
 		return nil, fmt.Errorf("create instance: %w", err)
 	}
 	if lease != nil {
-		if err := lease.CheckCurrent(); err != nil {
+		if err := lease.CheckBound(); err != nil {
 			return nil, fmt.Errorf("host utility instance creation outcome is uncertain after runtime retirement: %w", err)
 		}
 	}
@@ -715,7 +843,7 @@ func (m *Manager) createInstanceWithRequest(
 	if err := m.waitForInstanceHealth(ctx, agentType, workDir, resp.ID, client); err != nil {
 		return nil, err
 	}
-	if lease != nil && lease.CheckCurrent() != nil {
+	if lease != nil && lease.CheckBound() != nil {
 		client.Close()
 		return nil, agentctlclient.ErrRuntimeLeaseRetired
 	}
@@ -817,6 +945,9 @@ var errManagerStopped = errors.New("host utility manager stopped")
 // getInstance returns the warm instance for the agent type, lazily recreating
 // it if missing (e.g. after a previous failure or crash).
 func (m *Manager) getInstance(ctx context.Context, agentType string) (*instance, agents.InferenceAgent, error) {
+	if err := m.executionPolicy.Check("local"); err != nil {
+		return nil, nil, err
+	}
 	if err := m.reconcileRuntimeEpoch(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -953,7 +1084,7 @@ const maxConcurrentBootstraps = 2
 // probe runs an ACP probe against the given instance and translates the result
 // into an AgentCapabilities record suitable for the cache.
 func (m *Manager) probe(ctx context.Context, inst *instance, ia agents.InferenceAgent, refresh bool) AgentCapabilities {
-	return m.probeWithCommand(ctx, inst, ia, refresh, agents.Command{})
+	return m.probeWithOverrides(ctx, inst, ia, refresh, agents.Command{}, "", nil, nil, true)
 }
 
 func (m *Manager) probeWithCommand(
@@ -963,7 +1094,7 @@ func (m *Manager) probeWithCommand(
 	refresh bool,
 	command agents.Command,
 ) AgentCapabilities {
-	return m.probeWithOverrides(ctx, inst, ia, refresh, command, "", nil, nil)
+	return m.probeWithOverrides(ctx, inst, ia, refresh, command, "", nil, nil, false)
 }
 
 func (m *Manager) probeWithOverrides(
@@ -975,7 +1106,14 @@ func (m *Manager) probeWithOverrides(
 	workDir string,
 	env map[string]string,
 	stripEnv []string,
+	checkHostSetup bool,
 ) AgentCapabilities {
+	started := time.Now()
+	ctx, release, err := m.executionPolicy.AdmitLocalJob(ctx)
+	if err != nil {
+		return probeFailureCapabilities(inst.agentType, StatusFailed, err.Error(), 0, time.Now())
+	}
+	defer release()
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	req := buildProbeRequest(inst, ia, refresh, command)
@@ -997,10 +1135,16 @@ func (m *Manager) probeWithOverrides(
 	if err != nil {
 		caps := probeFailureCapabilities(inst.agentType, StatusFailed, err.Error(), 0, time.Now())
 		stampConfiguredRuntimeVersion(&caps, ia, resolvedCommand)
+		if checkHostSetup {
+			caps.HostSetup = m.hostSetupForCommand(probeCtx, ia, caps, nil, started, resolvedCommand)
+		}
 		return caps
 	}
 	caps := capabilitiesFromProbe(inst.agentType, resp, time.Now())
 	stampConfiguredRuntimeVersion(&caps, ia, resolvedCommand)
+	if checkHostSetup {
+		caps.HostSetup = m.hostSetupForCommand(probeCtx, ia, caps, resp.SetupAuth, started, resolvedCommand)
+	}
 	return caps
 }
 

@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	toolStatusComplete  = "complete"
-	toolStatusFailed    = "failed"
-	toolStatusError     = "error"
-	agentEventReasoning = "reasoning"
+	toolStatusComplete         = "complete"
+	toolStatusFailed           = "failed"
+	toolStatusError            = "error"
+	agentEventReasoning        = "reasoning"
+	agentEventMessageStreaming = "message_streaming"
+	messageRoleUser            = "user"
 )
 
 // handleMessageChunkEvent handles a "message_chunk" agent event, accumulating and flushing on newlines.
@@ -38,7 +40,22 @@ const (
 // generation — so no concurrent generation reset can interleave with a single
 // invocation of this handler in the ordinary dispatch flow.
 func (m *Manager) handleMessageChunkEvent(execution *AgentExecution, event agentctl.AgentEvent) {
-	if event.Role == "user" || (event.Text == "" && !event.ReplaceMessageContent) {
+	if event.Role == messageRoleUser {
+		return
+	}
+	if len(event.ContentBlocks) > 0 {
+		m.handleImageMessageEvent(execution, event)
+		return
+	}
+	if event.Text == "" && !event.ReplaceMessageContent {
+		return
+	}
+	if event.RichOutput != nil {
+		if event.CanonicalProjection {
+			m.flushStreamCoalescer(execution)
+			m.publishCanonicalStreamingContent(execution, "message_streaming", event.CanonicalMessageID, event.Text, false, false, decodeCanonicalConversationReceipt(event.CanonicalConversationReceipt), "")
+			m.flushStreamCoalescer(execution)
+		}
 		return
 	}
 	m.publishStreamEvidence(execution, event)
@@ -56,16 +73,27 @@ func (m *Manager) handleMessageChunkEvent(execution *AgentExecution, event agent
 			event.CanonicalMessageAppend,
 			false,
 			decodeCanonicalConversationReceipt(event.CanonicalConversationReceipt),
+			event.ParentToolCallID,
 		)
 		return
 	}
 	if event.ProtocolMessageID != "" {
-		m.flushPendingLegacyMessage(execution, execution.promptGenerationSnapshot(), event.AttemptID)
-		m.publishProtocolMessage(execution, event.ProtocolMessageID, event.Text, execution.promptGenerationSnapshot(), event.AttemptID)
+		promptGeneration := execution.promptGenerationSnapshot()
+		if streams.IsOpencodeScheduledTurnData(event.Data) {
+			promptGeneration = 0
+		}
+		m.flushPendingLegacyMessage(execution, promptGeneration, event.AttemptID)
+		m.publishProtocolMessageWithOwner(execution, event.ProtocolMessageID, event.Text, promptGeneration, event.AttemptID, event.ParentToolCallID)
 		return
+	}
+	if legacyMessageOwnerChanged(execution, event.ParentToolCallID) {
+		m.flushPendingLegacyMessage(execution, execution.promptGenerationSnapshot(), event.AttemptID)
 	}
 
 	execution.messageMu.Lock()
+	if execution.messageBuffer.Len() == 0 {
+		execution.messageBufferParent = event.ParentToolCallID
+	}
 	execution.messageBuffer.WriteString(event.Text)
 	bufferLenAfterWrite := execution.messageBuffer.Len()
 	m.logger.Debug("message_chunk written to buffer",
@@ -82,19 +110,43 @@ func (m *Manager) handleMessageChunkEvent(execution *AgentExecution, event agent
 	}
 	toFlush := bufContent[:lastNewline+1]
 	remainder := bufContent[lastNewline+1:]
+	parentToolCallID := execution.messageBufferParent
 	execution.messageBuffer.Reset()
-	execution.messageBuffer.WriteString(remainder)
+	if remainder != "" {
+		execution.messageBuffer.WriteString(remainder)
+		execution.messageBufferParent = parentToolCallID
+	} else {
+		execution.messageBufferParent = ""
+	}
 	execution.messageMu.Unlock()
 
 	if strings.TrimSpace(toFlush) != "" {
-		m.publishStreamingMessage(execution, toFlush, execution.promptGenerationSnapshot(), event.AttemptID)
+		m.publishStreamingMessageWithOwner(execution, toFlush, parentToolCallID, execution.promptGenerationSnapshot(), event.AttemptID)
 	}
+}
+
+func legacyMessageOwnerChanged(execution *AgentExecution, parentToolCallID string) bool {
+	execution.messageMu.Lock()
+	defer execution.messageMu.Unlock()
+	if execution.messageBuffer.Len() > 0 && execution.messageBufferParent != parentToolCallID {
+		return true
+	}
+	return execution.currentMessageID != "" && execution.currentMessageParent != parentToolCallID
+}
+
+func legacyThinkingOwnerChanged(execution *AgentExecution, parentToolCallID string) bool {
+	execution.messageMu.Lock()
+	defer execution.messageMu.Unlock()
+	if execution.thinkingBuffer.Len() > 0 && execution.thinkingBufferParent != parentToolCallID {
+		return true
+	}
+	return execution.currentThinkingID != "" && execution.currentThinkingParent != parentToolCallID
 }
 
 // publishStreamEvidence keeps source diagnostic observations separate from
 // the already-persisted transcript notification.
 func (m *Manager) publishStreamEvidence(execution *AgentExecution, event agentctl.AgentEvent) {
-	if event.PromptGeneration == 0 {
+	if event.PromptGeneration == 0 && !streams.IsOpencodeScheduledTurnData(event.Data) {
 		event.PromptGeneration = execution.promptGenerationSnapshot()
 	}
 	if event.Type == agentEventReasoning {
@@ -129,15 +181,23 @@ func (m *Manager) handleReasoningEvent(execution *AgentExecution, event agentctl
 			event.CanonicalMessageAppend,
 			false,
 			decodeCanonicalConversationReceipt(event.CanonicalConversationReceipt),
+			event.ParentToolCallID,
 		)
 		return
 	}
 	if event.ProtocolMessageID != "" {
-		m.flushPendingLegacyThinking(execution, execution.promptGenerationSnapshot(), event.AttemptID)
-		m.publishProtocolThinking(execution, event.ProtocolMessageID, event.ReasoningText, execution.promptGenerationSnapshot(), event.AttemptID)
+		promptGeneration := execution.promptGenerationSnapshot()
+		m.flushPendingLegacyThinking(execution, promptGeneration, event.AttemptID)
+		m.publishProtocolThinkingWithOwner(execution, event.ProtocolMessageID, event.ReasoningText, promptGeneration, event.AttemptID, event.ParentToolCallID)
 		return
 	}
+	if legacyThinkingOwnerChanged(execution, event.ParentToolCallID) {
+		m.flushPendingLegacyThinking(execution, execution.promptGenerationSnapshot(), event.AttemptID)
+	}
 	execution.messageMu.Lock()
+	if execution.thinkingBuffer.Len() == 0 {
+		execution.thinkingBufferParent = event.ParentToolCallID
+	}
 	execution.thinkingBuffer.WriteString(event.ReasoningText)
 
 	bufContent := execution.thinkingBuffer.String()
@@ -148,12 +208,18 @@ func (m *Manager) handleReasoningEvent(execution *AgentExecution, event agentctl
 	}
 	toFlush := bufContent[:lastNewline+1]
 	remainder := bufContent[lastNewline+1:]
+	parentToolCallID := execution.thinkingBufferParent
 	execution.thinkingBuffer.Reset()
-	execution.thinkingBuffer.WriteString(remainder)
+	if remainder != "" {
+		execution.thinkingBuffer.WriteString(remainder)
+		execution.thinkingBufferParent = parentToolCallID
+	} else {
+		execution.thinkingBufferParent = ""
+	}
 	execution.messageMu.Unlock()
 
 	if strings.TrimSpace(toFlush) != "" {
-		m.publishStreamingThinking(execution, toFlush, execution.promptGenerationSnapshot(), event.AttemptID)
+		m.publishStreamingThinkingWithOwner(execution, toFlush, parentToolCallID, execution.promptGenerationSnapshot(), event.AttemptID)
 	}
 }
 
@@ -163,12 +229,13 @@ func (m *Manager) publishCanonicalMessageSnapshot(execution *AgentExecution, eve
 	}
 	m.flushStreamCoalescer(execution)
 	trackCanonicalResponseAttemptMessage(execution, event.CanonicalMessageID, event.CanonicalMessageAppend)
-	if event.PromptGeneration == 0 {
+	if event.PromptGeneration == 0 && !streams.IsOpencodeScheduledTurnData(event.Data) {
 		event.PromptGeneration = execution.promptGenerationSnapshot()
 	}
 	m.publishStreamingContentNowWithProjection(
 		execution, eventType, event.CanonicalMessageID, text, event.CanonicalMessageAppend,
 		event.AttemptID, true, false, event.PromptGeneration, decodeCanonicalConversationReceipt(event.CanonicalConversationReceipt),
+		event.ParentToolCallID,
 	)
 	return true
 }
@@ -231,7 +298,7 @@ func (m *Manager) handleCompleteEventMarkState(
 			zap.String("event_text", event.Text),
 			zap.Any("event_data", event.Data),
 			zap.String("agent_command", execution.AgentCommand),
-			zap.String("acp_session_id", execution.ACPSessionID))
+			zap.String("acp_session_id", execution.ACPSessionID()))
 		if err := m.markCompletedWithTurnIDAndAttempt(
 			execution.ID, 1, errorMsg, event.TurnID, failureEvidence, event.AttemptID, event,
 		); err != nil {
@@ -306,20 +373,624 @@ type promptCompletionClaim struct {
 	locked         bool
 }
 
+// validReplyDisposition keeps only recognized transport evidence; an absent or
+// malformed value cannot establish an outcome for the prompt.
+func validReplyDisposition(disposition streams.ReplyDisposition) streams.ReplyDisposition {
+	if disposition.Valid() {
+		return disposition
+	}
+	return ""
+}
+
 func (m *Manager) claimPromptCompletion(
 	execution *AgentExecution,
 	event *agentctl.AgentEvent,
 	isError bool,
 ) (promptCompletionClaim, bool) {
-	claim := promptCompletionClaim{}
+	return m.claimPromptCompletionWithInitialPromptReservation(execution, event, isError, 0)
+}
+
+func (m *Manager) claimPromptCompletionWithInitialPromptReservation(
+	execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	isError bool,
+	initialPromptReservation uint64,
+) (promptCompletionClaim, bool) {
 	if event.PromptGeneration == 0 && event.DeliverySubmissionID == "" {
-		if execution.dispatchedPromptPending.Load() {
-			m.logger.Debug("ignoring unnumbered completion while a dispatched prompt is pending",
-				zap.String("execution_id", execution.ID))
-			return claim, false
-		}
-		return claim, true
+		return m.claimUnnumberedPromptCompletion(execution, event, isError, initialPromptReservation)
 	}
+	return m.claimNumberedPromptCompletion(execution, event, isError)
+}
+
+func (m *Manager) claimUnnumberedPromptCompletion(
+	execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	isError bool,
+	initialPromptReservation uint64,
+) (promptCompletionClaim, bool) {
+	execution.promptLifecycleMu.Lock()
+	if event.ReplayPromptGeneration != 0 && event.ReplayPromptGeneration != execution.promptGeneration {
+		execution.promptLifecycleMu.Unlock()
+		return promptCompletionClaim{}, false
+	}
+	if unnumberedPromptCompletionBlocked(execution, isError, initialPromptReservation) {
+		_ = m.executionStore.WithLock(execution.ID, func(current *AgentExecution) {
+			if current == execution {
+				m.rejectIdleReportLocked(current, event, isError)
+			}
+		})
+		execution.promptLifecycleMu.Unlock()
+		m.logger.Debug("ignoring unnumbered completion while a foreground prompt is pending",
+			zap.String("execution_id", execution.ID))
+		return promptCompletionClaim{}, false
+	}
+	if !isError && m.beforeUnnumberedCompletionStoreLock != nil {
+		m.beforeUnnumberedCompletionStoreLock()
+	}
+	claim, completionAllowed, err := m.claimUnnumberedCompletionUnderStoreLock(execution, event, isError)
+	if err != nil || !completionAllowed {
+		execution.promptLifecycleMu.Unlock()
+		return promptCompletionClaim{}, false
+	}
+	if isError {
+		execution.promptLifecycleMu.Unlock()
+	}
+	return claim, true
+}
+
+func unnumberedPromptCompletionBlocked(
+	execution *AgentExecution,
+	isError bool,
+	initialPromptReservation uint64,
+) bool {
+	initialPromptFailure := isError && initialPromptReservation != 0 &&
+		execution.initialPromptPending && execution.initialPromptReservation == initialPromptReservation
+	return execution.dispatchedPromptPending.Load() ||
+		(execution.initialPromptPending && !initialPromptFailure) ||
+		(isError && initialPromptReservation != 0 && !initialPromptFailure)
+}
+
+func (e *AgentExecution) observeGenerationZeroDeliverySequence(event agentctl.AgentEvent) {
+	if e == nil || event.DeliveryStreamID == "" || event.DeliverySequence == 0 {
+		return
+	}
+	e.deliveryOwnershipMu.Lock()
+	if e.generationZeroSequences == nil {
+		e.generationZeroSequences = make(map[string]uint64)
+	}
+	if last := e.generationZeroSequences[event.DeliveryStreamID]; event.DeliverySequence > last {
+		e.generationZeroSequences[event.DeliveryStreamID] = event.DeliverySequence
+	}
+	e.deliveryOwnershipMu.Unlock()
+}
+
+func (e *AgentExecution) generationZeroCompletionAllowed(event *agentctl.AgentEvent) bool {
+	if event == nil || event.DeliveryStreamID == "" || event.DeliverySequence == 0 {
+		return true
+	}
+	e.deliveryOwnershipMu.Lock()
+	defer e.deliveryOwnershipMu.Unlock()
+	if last := e.generationZeroSequences[event.DeliveryStreamID]; last >= event.DeliverySequence {
+		return false
+	}
+	return e.completedAsyncSequences[event.DeliveryStreamID] < event.DeliverySequence
+}
+
+func (e *AgentExecution) markGenerationZeroCompletion(event *agentctl.AgentEvent) {
+	if e == nil || event == nil || event.DeliveryStreamID == "" || event.DeliverySequence == 0 {
+		return
+	}
+	e.deliveryOwnershipMu.Lock()
+	if e.completedAsyncSequences == nil {
+		e.completedAsyncSequences = make(map[string]uint64)
+	}
+	if last := e.completedAsyncSequences[event.DeliveryStreamID]; event.DeliverySequence > last {
+		e.completedAsyncSequences[event.DeliveryStreamID] = event.DeliverySequence
+	}
+	e.deliveryOwnershipMu.Unlock()
+}
+
+func (e *AgentExecution) generationZeroNativeSessionMatches(event *agentctl.AgentEvent) bool {
+	if e == nil || event == nil || event.SessionID == "" {
+		return true
+	}
+	binding := e.ACPSessionID()
+	return binding == "" || binding == event.SessionID
+}
+
+func (m *Manager) claimUnnumberedCompletionUnderStoreLock(
+	execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	isError bool,
+) (promptCompletionClaim, bool, error) {
+	var claim promptCompletionClaim
+	completionAllowed := false
+	err := m.executionStore.WithLock(execution.ID, func(current *AgentExecution) {
+		if current != execution || isTerminalStatus(current.Status) {
+			return
+		}
+		if !unnumberedGenerationAllowsCompletion(current, event, isError) {
+			m.rejectIdleReportLocked(current, event, isError)
+			return
+		}
+		if !current.generationZeroCompletionAllowed(event) {
+			m.logger.Debug("discarding stale generation-zero completion sequence",
+				zap.String("execution_id", execution.ID),
+				zap.String("session_id", execution.SessionID),
+				zap.String("delivery_stream_id", event.DeliveryStreamID),
+				zap.Uint64("delivery_sequence", event.DeliverySequence))
+			return
+		}
+		if !current.generationZeroNativeSessionMatches(event) {
+			m.logger.Debug("discarding generation-zero completion for a replaced native session",
+				zap.String("execution_id", execution.ID),
+				zap.String("session_id", execution.SessionID),
+				zap.String("event_session_id", event.SessionID),
+				zap.String("native_session_id", current.ACPSessionID()))
+			return
+		}
+		completionAllowed = true
+		if isError {
+			current.markGenerationZeroCompletion(event)
+		} else {
+			claim = claimUnnumberedCompletionState(current, event)
+		}
+	})
+	return claim, completionAllowed, err
+}
+
+func unnumberedGenerationAllowsCompletion(current *AgentExecution, event *agentctl.AgentEvent, isError bool) bool {
+	if current.promptGeneration == 0 || current.promptCompletionGeneration == current.promptGeneration {
+		return true
+	}
+	// The provider session is the source of truth: its idle report wins over a
+	// prompt it never acknowledged and that nothing is still sending.
+	if !isError && isNativeAsyncIdleCompletion(event) &&
+		current.dispatchedPromptGeneration != current.promptGeneration &&
+		current.promptHandoffGeneration != current.promptGeneration {
+		return true
+	}
+	return !isError && current.cancelEscalatedPromptGeneration.Load() == current.promptGeneration &&
+		current.deliverySubmissionIDSnapshot() == ""
+}
+
+func claimUnnumberedCompletionState(current *AgentExecution, event *agentctl.AgentEvent) promptCompletionClaim {
+	claim := promptCompletionClaim{execution: current, locked: true}
+	if current.Status == v1.AgentStatusReady {
+		claim.publishRunning = true
+		current.Status = v1.AgentStatusRunning
+		claim.runningPayload = newAgentEventPayloadWithTurnID(current, event.TurnID)
+		claim.runningPayload.AttemptID = event.AttemptID
+		claim.runningPayload.PromptGeneration = 0
+	}
+	current.Status = v1.AgentStatusReady
+	claim.readyPayload = newAgentEventPayloadWithTurnID(current, event.TurnID)
+	claim.readyPayload.AttemptID = event.AttemptID
+	claim.readyPayload.PromptGeneration = 0
+	copyDeliveryTerminalIdentity(&claim.readyPayload, event, current)
+	nativeAsyncCompletion := isNativeAsyncIdleCompletion(event)
+	claim.readyPayload.NativeAsyncCompletion = nativeAsyncCompletion
+	claim.readyPayload.MaintenanceOnlyCompletion = nativeAsyncCompletion &&
+		streams.IsMaintenanceOnlyCompletion(event.Data)
+	claim.readyPayload.CancelledPromptEnd = streams.IsCancelledPromptEnd(event.Data)
+	if streams.IsOpencodeScheduledTurnData(event.Data) {
+		claim.readyPayload.ScheduledTurnCompletion = true
+		claim.readyPayload.ScheduledTurnID = event.OperationID
+		claim.readyPayload.ScheduledTurnError = scheduledTurnErrorMessage(event)
+		claim.readyPayload.ScheduledTurnReason = scheduledTurnReason(event)
+		claim.readyPayload.ScheduledTurnUncertain = scheduledTurnUncertain(event)
+	}
+	claim.readyPayload.ReplyDisposition = validReplyDisposition(event.ReplyDisposition)
+	current.markGenerationZeroCompletion(event)
+	return claim
+}
+
+func scheduledTurnErrorMessage(event *agentctl.AgentEvent) string {
+	if event == nil {
+		return ""
+	}
+	if event.Error != "" {
+		return event.Error
+	}
+	if data, ok := event.Data["error"].(string); ok {
+		return data
+	}
+	return ""
+}
+
+func scheduledTurnReason(event *agentctl.AgentEvent) string {
+	if event == nil {
+		return ""
+	}
+	if data, ok := event.Data["reason"].(string); ok {
+		return data
+	}
+	if data, ok := event.Data[streams.AgentEventDataScheduledTurnReason].(string); ok {
+		return data
+	}
+	return ""
+}
+
+func scheduledTurnUncertain(event *agentctl.AgentEvent) bool {
+	if event == nil {
+		return false
+	}
+	uncertain, _ := event.Data[streams.AgentEventDataScheduledTurnUncertain].(bool)
+	return uncertain
+}
+
+func scheduledTurnEventID(event *agentctl.AgentEvent) string {
+	if event == nil {
+		return ""
+	}
+	if event.OperationID != "" {
+		return event.OperationID
+	}
+	automationID, _ := event.Data["automation_id"].(string)
+	run, _ := event.Data["automation_run"].(int64)
+	if automationID == "" || run <= 0 {
+		if value, ok := event.Data["automation_run"].(int); ok {
+			run = int64(value)
+		} else if value, ok := event.Data["automation_run"].(float64); ok {
+			run = int64(value)
+		}
+	}
+	if automationID == "" || run <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("opencode-scheduled:%s:%d", automationID, run)
+}
+
+func (m *Manager) scheduledForegroundPromptActiveLocked(execution *AgentExecution) bool {
+	if execution == nil || execution.promptGeneration == 0 ||
+		execution.promptCompletionGeneration == execution.promptGeneration {
+		return false
+	}
+	return execution.dispatchedPromptGeneration == execution.promptGeneration ||
+		execution.dispatchedPromptPending.Load()
+}
+
+type scheduledTurnRelease struct {
+	done   chan struct{}
+	err    error
+	closed bool
+}
+
+func newScheduledTurnRelease() *scheduledTurnRelease {
+	return &scheduledTurnRelease{done: make(chan struct{})}
+}
+
+func closeScheduledTurnRelease(release *scheduledTurnRelease, err error) {
+	if release == nil || release.closed {
+		return
+	}
+	release.err = err
+	release.closed = true
+	close(release.done)
+}
+
+func resetScheduledTurnOwnershipLocked(execution *AgentExecution) {
+	execution.scheduledTurnID = ""
+	execution.scheduledTurnUncertain = false
+	execution.scheduledTurnReason = ""
+}
+
+func clearScheduledTurnLocked(execution *AgentExecution) {
+	resetScheduledTurnOwnershipLocked(execution)
+	release := execution.scheduledTurnRelease
+	execution.scheduledTurnRelease = nil
+	execution.scheduledTurnPublishing = false
+	closeScheduledTurnRelease(release, nil)
+}
+
+func beginScheduledTurnLocked(execution *AgentExecution, id string) {
+	clearScheduledTurnLocked(execution)
+	execution.scheduledTurnID = id
+	execution.scheduledTurnRelease = newScheduledTurnRelease()
+}
+
+func (m *Manager) releaseExecutionScheduledTurn(execution *AgentExecution, err error) {
+	if execution == nil {
+		return
+	}
+	if !execution.promptLifecycleMu.TryLock() {
+		// Stop and removal must not wait behind a prompt lifecycle operation.
+		go func() {
+			execution.promptLifecycleMu.Lock()
+			releaseScheduledTurnOwnershipLocked(execution, err)
+			execution.promptLifecycleMu.Unlock()
+		}()
+		return
+	}
+	releaseScheduledTurnOwnershipLocked(execution, err)
+	execution.promptLifecycleMu.Unlock()
+}
+
+func releaseScheduledTurnOwnershipLocked(execution *AgentExecution, err error) {
+	resetScheduledTurnOwnershipLocked(execution)
+	release := execution.scheduledTurnRelease
+	execution.scheduledTurnRelease = nil
+	execution.scheduledTurnPublishing = false
+	closeScheduledTurnRelease(release, err)
+}
+
+func (m *Manager) noteForegroundTurnStarted(execution *AgentExecution) {
+	if execution == nil {
+		return
+	}
+	execution.promptLifecycleMu.Lock()
+	if execution.scheduledTurnID != "" {
+		m.logger.Debug("fencing scheduled turn after foreground prompt started",
+			zap.String("execution_id", execution.ID),
+			zap.String("scheduled_turn_id", execution.scheduledTurnID))
+		clearScheduledTurnLocked(execution)
+	}
+	execution.promptLifecycleMu.Unlock()
+}
+
+func (sm *SessionManager) waitForScheduledTurnRelease(
+	ctx context.Context, execution *AgentExecution, promptGeneration uint64,
+) error {
+	if execution == nil {
+		return nil
+	}
+	execution.promptLifecycleMu.Lock()
+	if execution.scheduledTurnID == "" && !execution.scheduledTurnPublishing {
+		execution.promptLifecycleMu.Unlock()
+		// The adapter can refuse admission before its scheduled start event
+		// reaches lifecycle and creates the release channel. Wait briefly before
+		// retrying so rejection cannot spin ahead of the RUNNING projection.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return nil
+		}
+	}
+	release := execution.scheduledTurnRelease
+	if release == nil {
+		release = newScheduledTurnRelease()
+		execution.scheduledTurnRelease = release
+	}
+	execution.promptLifecycleMu.Unlock()
+	for {
+		select {
+		case <-release.done:
+			return release.err
+		case <-ctx.Done():
+			return ctx.Err()
+		case signal := <-execution.promptDoneCh:
+			if err, handled := scheduledWaitSignalError(signal, promptGeneration); handled {
+				return err
+			}
+		}
+	}
+}
+
+func scheduledWaitSignalError(
+	signal PromptCompletionSignal, promptGeneration uint64,
+) (error, bool) {
+	if signal.PromptGeneration != promptGeneration || (!signal.IsError && signal.Error == "") {
+		return nil, false
+	}
+	if signal.Error == "" {
+		return ErrCancelEscalated, true
+	}
+	if isCancelReleaseError(signal.Error) {
+		return errors.Join(ErrCancelEscalated, errors.New(signal.Error)), true
+	}
+	return errors.New(signal.Error), true
+}
+
+// admitScheduledTurnEvent claims or validates ownership for one scheduled
+// stream event. It never claims a prompt generation: a pending foreground
+// prompt waits on agentctl admission while the automatic run owns the turn.
+func (m *Manager) admitScheduledTurnEvent(execution *AgentExecution, event *agentctl.AgentEvent) bool {
+	if execution == nil || event == nil {
+		return false
+	}
+	id := scheduledTurnEventID(event)
+	if id == "" {
+		return false
+	}
+	execution.promptLifecycleMu.Lock()
+	defer execution.promptLifecycleMu.Unlock()
+	if event.Type == streams.EventTypeTurnStarted {
+		if execution.scheduledTurnID != "" || execution.scheduledTurnPublishing ||
+			m.scheduledForegroundPromptActiveLocked(execution) {
+			m.logger.Debug("ignoring overlapping scheduled turn start",
+				zap.String("execution_id", execution.ID),
+				zap.String("scheduled_turn_id", id))
+			return false
+		}
+		beginScheduledTurnLocked(execution, id)
+		return true
+	}
+	if execution.scheduledTurnID == "" || execution.scheduledTurnID != id {
+		m.logger.Debug("ignoring stale scheduled observation",
+			zap.String("execution_id", execution.ID),
+			zap.String("scheduled_turn_id", id),
+			zap.String("active_scheduled_turn_id", execution.scheduledTurnID))
+		return false
+	}
+	if event.Type == streams.EventTypeScheduledTurnUncertain {
+		execution.scheduledTurnUncertain = true
+		execution.scheduledTurnReason = scheduledTurnReason(event)
+	}
+	return true
+}
+
+type scheduledTerminalPublication struct {
+	ready          AgentEventPayload
+	running        AgentEventPayload
+	publishRunning bool
+	statusUpdated  bool
+}
+
+// handleScheduledTurnComplete settles the owning scheduled run without
+// touching any pending foreground prompt generation. A terminal from a run
+// superseded by a successor prompt is fenced and has no effect.
+func (m *Manager) handleScheduledTurnComplete(
+	execution *AgentExecution, event agentctl.AgentEvent, attemptID string,
+) bool {
+	if execution == nil {
+		return false
+	}
+	id := scheduledTurnEventID(&event)
+	if id == "" {
+		return false
+	}
+	execution.promptLifecycleMu.Lock()
+	if m.fenceScheduledTerminalLocked(execution, id) {
+		execution.promptLifecycleMu.Unlock()
+		return false
+	}
+	uncertain := scheduledTurnUncertain(&event) || execution.scheduledTurnUncertain
+	reason := scheduledTurnReason(&event)
+	if reason == "" {
+		reason = execution.scheduledTurnReason
+	}
+	// A prompt generation that has not been accepted by agentctl yet remains
+	// independent and keeps its Running status for its eventual dispatch.
+	pendingPrompt := scheduledTurnPendingPrompt(execution)
+	release := execution.scheduledTurnRelease
+	if release == nil {
+		release = newScheduledTurnRelease()
+		execution.scheduledTurnRelease = release
+	}
+	resetScheduledTurnOwnershipLocked(execution)
+	execution.scheduledTurnPublishing = true
+	publication, err := m.settleScheduledTerminalLocked(
+		execution, &event, attemptID, id, reason, uncertain, pendingPrompt,
+	)
+	execution.promptLifecycleMu.Unlock()
+	published := false
+	if err == nil && publication.ready.AgentExecutionID != "" {
+		m.publishScheduledTerminal(execution, event, attemptID, publication)
+		published = true
+	}
+	releaseErr := err
+	if releaseErr == nil && !published {
+		releaseErr = ErrExecutionNotFound
+	}
+	execution.promptLifecycleMu.Lock()
+	if execution.scheduledTurnRelease == release {
+		execution.scheduledTurnPublishing = false
+		execution.scheduledTurnRelease = nil
+	}
+	closeScheduledTurnRelease(release, releaseErr)
+	execution.promptLifecycleMu.Unlock()
+	return true
+}
+
+func (m *Manager) fenceScheduledTerminalLocked(execution *AgentExecution, id string) bool {
+	if execution.scheduledTurnID != "" && execution.scheduledTurnID == id &&
+		!m.scheduledForegroundPromptActiveLocked(execution) {
+		return false
+	}
+	m.logger.Debug("fencing scheduled turn terminal without current ownership",
+		zap.String("execution_id", execution.ID),
+		zap.String("scheduled_turn_id", id),
+		zap.String("active_scheduled_turn_id", execution.scheduledTurnID))
+	if execution.scheduledTurnID == id {
+		clearScheduledTurnLocked(execution)
+	}
+	return true
+}
+
+func scheduledTurnPendingPrompt(execution *AgentExecution) bool {
+	return execution.promptGeneration > 0 &&
+		execution.promptCompletionGeneration != execution.promptGeneration &&
+		execution.dispatchedPromptGeneration != execution.promptGeneration &&
+		!execution.dispatchedPromptPending.Load()
+}
+
+func (m *Manager) settleScheduledTerminalLocked(
+	execution *AgentExecution, event *agentctl.AgentEvent, attemptID, id, reason string,
+	uncertain, pendingPrompt bool,
+) (scheduledTerminalPublication, error) {
+	var publication scheduledTerminalPublication
+	err := m.executionStore.WithLock(execution.ID, func(current *AgentExecution) {
+		if current != execution || current.scheduledTurnID != "" {
+			return
+		}
+		if !pendingPrompt {
+			if current.Status == v1.AgentStatusReady {
+				publication.publishRunning = true
+				publication.running = newAgentEventPayloadWithTurnID(current, event.TurnID)
+				publication.running.AttemptID = attemptID
+				publication.running.PromptGeneration = 0
+			}
+			current.Status = v1.AgentStatusReady
+			publication.statusUpdated = true
+		}
+		publication.ready = newAgentEventPayloadWithTurnID(current, event.TurnID)
+		publication.ready.AttemptID = attemptID
+		publication.ready.PromptGeneration = 0
+		copyDeliveryTerminalIdentity(&publication.ready, event, current)
+		publication.ready.ScheduledTurnCompletion = true
+		publication.ready.ScheduledTurnID = id
+		publication.ready.ScheduledTurnError = scheduledTurnErrorMessage(event)
+		publication.ready.ScheduledTurnReason = reason
+		publication.ready.ScheduledTurnUncertain = uncertain
+	})
+	return publication, err
+}
+
+func (m *Manager) publishScheduledTerminal(
+	execution *AgentExecution, event agentctl.AgentEvent, attemptID string,
+	publication scheduledTerminalPublication,
+) {
+	if publication.statusUpdated {
+		m.persistExecutorRunning(context.Background(), execution)
+	}
+	if publication.publishRunning {
+		m.publishScheduledAgentEvent(events.AgentRunning, publication.running)
+	}
+	m.publishScheduledAgentEvent(events.AgentReady, publication.ready)
+	m.requestBackgroundSessionMCPReconfiguration(context.Background(), execution.SessionID)
+	m.eventPublisher.publishAgentStreamEventWithAttempt(execution, event, attemptID)
+}
+
+func (m *Manager) publishScheduledAgentEvent(eventType string, payload AgentEventPayload) {
+	if err := m.eventPublisher.publishAgentEventPayload(context.Background(), eventType, payload); err != nil {
+		m.logger.Warn("failed to publish scheduled turn event",
+			zap.String("event_type", eventType),
+			zap.String("execution_id", payload.AgentExecutionID),
+			zap.Error(err))
+	}
+}
+
+func (m *Manager) handleScheduledOwnedEvent(
+	execution *AgentExecution, event *agentctl.AgentEvent, attemptID string,
+) bool {
+	if event.Type == streams.EventTypeComplete {
+		m.handleScheduledTurnComplete(execution, *event, attemptID)
+		return true
+	}
+	return !m.admitScheduledTurnEvent(execution, event)
+}
+
+// isNativeAsyncIdleCompletion identifies the live idle terminal emitted when
+// an asynchronous native output turn ends, successfully or with an error.
+// Recovered terminals and dispatched completions keep the submission-bound
+// workflow path. Journal-less legacy terminals carry no delivery stream identity
+// and deliberately keep the subscriber/watchdog recovery path instead of
+// immediate settlement.
+func isNativeAsyncIdleCompletion(event *agentctl.AgentEvent) bool {
+	if event == nil || event.Recovered || event.PromptGeneration != 0 ||
+		event.DeliverySubmissionID != "" || event.DeliveryStreamID == "" || event.DeliverySequence == 0 {
+		return false
+	}
+	return streams.IsSyntheticAsyncTurnIdle(event.Data)
+}
+
+func (m *Manager) claimNumberedPromptCompletion(
+	execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	isError bool,
+) (promptCompletionClaim, bool) {
+	claim := promptCompletionClaim{}
 	if deliverySubmissionIdentityMismatch(execution, event.DeliverySubmissionID) {
 		m.logger.Debug("ignoring completion for superseded prompt submission",
 			zap.String("execution_id", execution.ID),
@@ -329,60 +1000,9 @@ func (m *Manager) claimPromptCompletion(
 	}
 
 	execution.promptLifecycleMu.Lock()
-	claim.locked = true
 	claimed := false
 	err := m.executionStore.WithLock(execution.ID, func(current *AgentExecution) {
-		if current != execution {
-			return
-		}
-		if event.PromptGeneration == 0 && event.DeliverySubmissionID != "" {
-			if current.deliverySubmissionIDSnapshot() != event.DeliverySubmissionID {
-				return
-			}
-			event.PromptGeneration = current.promptGeneration
-		}
-		if current.recoveredPromptGenerationPending.CompareAndSwap(true, false) {
-			current.promptGeneration = event.PromptGeneration
-			if event.TurnID != "" {
-				if current.promptTurnIDs == nil {
-					current.promptTurnIDs = make(map[uint64]string)
-				}
-				current.promptTurnIDs[event.PromptGeneration] = event.TurnID
-			}
-		}
-		if current.promptGeneration != event.PromptGeneration {
-			return
-		}
-		if current.promptCompletionGeneration == event.PromptGeneration {
-			return
-		}
-		current.promptCompletionGeneration = event.PromptGeneration
-		claimed = true
-		claim.execution = current
-		if isError {
-			return
-		}
-		if current.Status != v1.AgentStatusReady {
-			current.firstActivityOnce.Do(func() {
-				claim.publishRunning = true
-				claim.runningPayload = newAgentEventPayloadWithTurnID(current, event.TurnID)
-				claim.runningPayload.AttemptID = event.AttemptID
-			})
-		}
-		current.Status = v1.AgentStatusReady
-		claim.readyPayload = newAgentEventPayloadWithTurnID(current, event.TurnID)
-		claim.readyPayload.AttemptID = event.AttemptID
-		copyDeliveryTerminalIdentity(&claim.readyPayload, event, current)
-		if !event.Recovered && event.TurnID != "" && event.PromptGeneration != 0 &&
-			event.PromptGeneration == current.promptGeneration && event.ConfigurationCommandResult != nil {
-			result := *event.ConfigurationCommandResult
-			claim.readyPayload.ConfigurationCommandResult = &result
-		}
-		// The Office cause belongs to the launch's first turn. Preserve it on
-		// that completion event, then clear it so later user turns on this
-		// session cannot inherit stale run causation.
-		current.CausingRunID = ""
-		current.deleteMetadataValues(MetadataKeyCausingRunID)
+		claim, claimed = claimNumberedPromptCompletionState(current, execution, event, isError)
 	})
 	if err == nil && claimed {
 		if m.turnChangeCaptureHandler != nil && eligibleTurnChangeExecution(execution) && event.TurnID != "" {
@@ -396,6 +1016,66 @@ func (m *Manager) claimPromptCompletion(
 		zap.String("execution_id", execution.ID),
 		zap.Uint64("event_prompt_generation", event.PromptGeneration))
 	return promptCompletionClaim{}, false
+}
+
+func claimNumberedPromptCompletionState(
+	current, execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	isError bool,
+) (promptCompletionClaim, bool) {
+	if current != execution {
+		return promptCompletionClaim{}, false
+	}
+	if event.PromptGeneration == 0 && event.DeliverySubmissionID != "" {
+		if current.deliverySubmissionIDSnapshot() != event.DeliverySubmissionID {
+			return promptCompletionClaim{}, false
+		}
+		event.PromptGeneration = current.promptGeneration
+	}
+	if current.recoveredPromptGenerationPending.CompareAndSwap(true, false) {
+		current.promptGeneration = event.PromptGeneration
+		if event.TurnID != "" {
+			if current.promptTurnIDs == nil {
+				current.promptTurnIDs = make(map[uint64]string)
+			}
+			current.promptTurnIDs[event.PromptGeneration] = event.TurnID
+		}
+	}
+	if current.promptGeneration != event.PromptGeneration ||
+		current.promptCompletionGeneration == event.PromptGeneration {
+		return promptCompletionClaim{}, false
+	}
+	current.promptCompletionGeneration = event.PromptGeneration
+	claim := promptCompletionClaim{execution: current, locked: true}
+	if isError {
+		return claim, true
+	}
+	if current.Status != v1.AgentStatusReady {
+		current.firstActivityOnce.Do(func() {
+			claim.publishRunning = true
+			claim.runningPayload = newAgentEventPayloadWithTurnID(current, event.TurnID)
+			claim.runningPayload.AttemptID = event.AttemptID
+		})
+	}
+	current.Status = v1.AgentStatusReady
+	claim.readyPayload = newAgentEventPayloadWithTurnID(current, event.TurnID)
+	claim.readyPayload.AttemptID = event.AttemptID
+	copyDeliveryTerminalIdentity(&claim.readyPayload, event, current)
+	if isCurrentConfigurationCompletion(current, event) {
+		result := *event.ConfigurationCommandResult
+		claim.readyPayload.ConfigurationCommandResult = &result
+	}
+	claim.readyPayload.ReplyDisposition = validReplyDisposition(event.ReplyDisposition)
+	// The Office cause belongs to the launch's first turn. Preserve it on
+	// that completion event, then clear it so later user turns on this
+	// session cannot inherit stale run causation.
+	current.setOfficeRunIDsLocked("", current.TerminalCausingRunID)
+	return claim, true
+}
+
+func isCurrentConfigurationCompletion(current *AgentExecution, event *agentctl.AgentEvent) bool {
+	return !event.Recovered && event.TurnID != "" && event.PromptGeneration != 0 &&
+		event.PromptGeneration == current.promptGeneration && event.ConfigurationCommandResult != nil
 }
 
 func completeEventResult(event *agentctl.AgentEvent) (bool, string) {
@@ -412,6 +1092,42 @@ func completeEventResult(event *agentctl.AgentEvent) (bool, string) {
 		}
 	}
 	return false, "end_turn"
+}
+
+func failedTerminalPromptUsage(event agentctl.AgentEvent) (agentctl.AgentEvent, bool) {
+	if event.Usage == nil {
+		return agentctl.AgentEvent{}, false
+	}
+	isError := event.Type == streams.EventTypeError
+	if event.Type == streams.EventTypeComplete {
+		isError, _ = completeEventResult(&event)
+	}
+	if !isError {
+		return agentctl.AgentEvent{}, false
+	}
+	return agentctl.AgentEvent{
+		Type:             streams.EventTypePromptUsage,
+		SessionID:        event.SessionID,
+		PromptGeneration: event.PromptGeneration,
+		TurnID:           event.TurnID,
+		AttemptID:        event.AttemptID,
+		CurrentModelID:   event.CurrentModelID,
+		Usage:            event.Usage,
+	}, true
+}
+
+func (m *Manager) publishFailedTerminalUsage(
+	execution *AgentExecution,
+	event agentctl.AgentEvent,
+) error {
+	usageEvent, ok := failedTerminalPromptUsage(event)
+	if !ok || usageEvent.TurnID == "" {
+		return nil
+	}
+	if m.eventPublisher == nil {
+		return fmt.Errorf("publish failed terminal usage: event publisher is unavailable")
+	}
+	return m.eventPublisher.PublishAgentStreamEvent(execution, usageEvent)
 }
 
 func (m *Manager) finishPromptCompletion(
@@ -498,7 +1214,7 @@ func (m *Manager) finishPromptCompletion(
 		// pass the dispatch barrier after this lifecycle lease ends.
 		execution.dispatchedPromptPending.Store(false)
 	}
-	if event.PromptGeneration == 0 || isError {
+	if !claim.locked || isError {
 		if isError {
 			setProviderError(execution, event.ProviderError)
 		}
@@ -518,7 +1234,7 @@ func (m *Manager) finishPromptCompletion(
 	// A session MCP selection may have arrived while this turn was active. The
 	// completion path transitions to Ready directly instead of going through
 	// MarkReady, so explicitly retry any deferred idle-session reconfiguration.
-	m.RequestSessionMCPReconfiguration(context.Background(), claim.execution.SessionID)
+	m.requestBackgroundSessionMCPReconfiguration(context.Background(), claim.execution.SessionID)
 }
 
 func completeEventStopReason(event *agentctl.AgentEvent) string {
@@ -644,6 +1360,14 @@ func (m *Manager) handleCompleteEvent(execution *AgentExecution, event *agentctl
 // lease is held by the event dispatcher. Direct test and legacy callers use
 // handleCompleteEvent, which acquires that lease before entering here.
 func (m *Manager) handleCompleteEventLeased(execution *AgentExecution, event *agentctl.AgentEvent) bool {
+	return m.handleCompleteEventLeasedWithInitialPromptReservation(execution, event, 0)
+}
+
+func (m *Manager) handleCompleteEventLeasedWithInitialPromptReservation(
+	execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	initialPromptReservation uint64,
+) bool {
 	if event.TurnID == "" {
 		// Snapshot before publishing AgentReady. A queued successor may bind a
 		// new turn while the complete stream frame is still crossing the bus.
@@ -658,28 +1382,42 @@ func (m *Manager) handleCompleteEventLeased(execution *AgentExecution, event *ag
 			zap.String("execution_id", execution.ID))
 		return true
 	}
-	claim, claimed := m.claimPromptCompletion(execution, event, isError)
+	claim, claimed := m.claimPromptCompletionWithInitialPromptReservation(
+		execution, event, isError, initialPromptReservation,
+	)
 	if !claimed {
 		return false
+	}
+	if isError && event.Usage != nil && event.TurnID != "" {
+		if claim.locked && event.PromptGeneration != 0 {
+			// Stream publication can synchronously enter the orchestrator, which
+			// may be waiting for this lock while holding the session cancel guard.
+			execution.promptLifecycleMu.Unlock()
+		}
+		publishErr := m.eventPublisher.PublishAgentStreamEvent(execution, agentctl.AgentEvent{
+			Type:             streams.EventTypePromptUsage,
+			SessionID:        event.SessionID,
+			PromptGeneration: event.PromptGeneration,
+			TurnID:           event.TurnID,
+			AttemptID:        event.AttemptID,
+			CurrentModelID:   event.CurrentModelID,
+			Usage:            event.Usage,
+		})
+		if claim.locked && event.PromptGeneration != 0 {
+			execution.promptLifecycleMu.Lock()
+		}
+		if publishErr != nil {
+			m.logger.Warn("failed to publish usage for failed prompt",
+				zap.String("execution_id", execution.ID),
+				zap.String("turn_id", event.TurnID),
+				zap.Error(publishErr))
+		}
 	}
 	if event.DeliverySubmissionID != "" {
 		execution.clearDeliverySubmissionID(event.DeliverySubmissionID)
 		clearInitialDeliverySubmissionID(execution, event.DeliverySubmissionID)
 	}
-	var failureEvidence *PromptAttemptEvidence
-	if isError {
-		evidence := execution.promptAttemptEvidenceSnapshot()
-		if event.ContinuationSafety != nil && event.ContinuationSafety.PromptGeneration == event.PromptGeneration {
-			snapshot := *event.ContinuationSafety
-			evidence.ContinuationSafety = &snapshot
-		}
-		if event.PromptGeneration != 0 && event.CapacityContinuation != nil &&
-			event.CapacityContinuation.PromptGeneration == event.PromptGeneration {
-			snapshot := *event.CapacityContinuation
-			evidence.CapacityContinuation = &snapshot
-		}
-		failureEvidence = &evidence
-	}
+	failureEvidence := promptAttemptFailureEvidence(execution, event, isError)
 	m.finishExecutionWorkspaceActivity(execution, "turn_complete")
 
 	if event.Recovered {
@@ -742,8 +1480,32 @@ func (m *Manager) handleCompleteEventLeased(execution *AgentExecution, event *ag
 	// the drain races with the first SendPrompt's receive and can steal the signal,
 	// leaving the first SendPrompt hung and the second prompt's completion event
 	// never reaching the event bus.
+	// Record turn-end evidence first: publication runs subscribers synchronously,
+	// and one may be waiting for a cancellation that needs this evidence.
+	m.recordProviderTurnEndEvidence(execution, *event)
 	m.finishPromptCompletion(execution, event, isError, claim, failureEvidence)
 	return true
+}
+
+func promptAttemptFailureEvidence(
+	execution *AgentExecution,
+	event *agentctl.AgentEvent,
+	isError bool,
+) *PromptAttemptEvidence {
+	if !isError {
+		return nil
+	}
+	evidence := execution.promptAttemptEvidenceSnapshot()
+	if event.ContinuationSafety != nil && event.ContinuationSafety.PromptGeneration == event.PromptGeneration {
+		snapshot := *event.ContinuationSafety
+		evidence.ContinuationSafety = &snapshot
+	}
+	if event.PromptGeneration != 0 && event.CapacityContinuation != nil &&
+		event.CapacityContinuation.PromptGeneration == event.PromptGeneration {
+		snapshot := *event.CapacityContinuation
+		evidence.CapacityContinuation = &snapshot
+	}
+	return &evidence
 }
 
 // handleToolCallEvent processes the "tool_call" agent event: flushes the message buffer
@@ -784,6 +1546,9 @@ func (m *Manager) handleToolCallEvent(execution *AgentExecution, event agentctl.
 
 // handleToolUpdateEvent stores completed tool results in session history.
 func (m *Manager) handleToolUpdateEvent(execution *AgentExecution, event agentctl.AgentEvent) {
+	if event.SettledToolUpdate {
+		return
+	}
 	if event.ParentToolCallID == "" && isTerminalToolUpdate(event) {
 		m.flushStreamCoalescer(execution)
 		execution.clearActiveTool(event.ToolCallID)
@@ -801,13 +1566,23 @@ func (m *Manager) handleToolUpdateEvent(execution *AgentExecution, event agentct
 // The raw error event is not published to the frontend stream; the agent failure
 // path (handleAgentFailed) sets session FAILED with the error message.
 func (m *Manager) handleErrorEvent(execution *AgentExecution, event agentctl.AgentEvent) bool {
+	return m.handleErrorEventWithInitialPromptReservation(execution, event, 0)
+}
+
+func (m *Manager) handleErrorEventWithInitialPromptReservation(
+	execution *AgentExecution,
+	event agentctl.AgentEvent,
+	initialPromptReservation uint64,
+) bool {
 	data := make(map[string]any, len(event.Data)+1)
 	for key, value := range event.Data {
 		data[key] = value
 	}
 	data["is_error"] = true
 	event.Data = data
-	return m.handleCompleteEventLeased(execution, &event)
+	return m.handleCompleteEventLeasedWithInitialPromptReservation(
+		execution, &event, initialPromptReservation,
+	)
 }
 
 // handleContextWindowEvent processes the "context_window" agent event: logs and publishes it.
@@ -818,6 +1593,27 @@ func (m *Manager) handleContextWindowEvent(execution *AgentExecution, event agen
 		zap.Int64("size", event.ContextWindowSize),
 		zap.Int64("used", event.ContextWindowUsed),
 		zap.Float64("efficiency", event.ContextEfficiency))
+	if event.ContextWindowPlugin {
+		m.eventPublisher.PublishPluginContextWindow(
+			execution,
+			event.ContextWindowSize,
+			event.ContextWindowUsed,
+			event.ContextWindowRemaining,
+			event.ContextEfficiency,
+		)
+		return
+	}
+	if event.ContextWindowState != "" {
+		m.eventPublisher.PublishContextWindowWithState(
+			execution,
+			event.ContextWindowSize,
+			event.ContextWindowUsed,
+			event.ContextWindowRemaining,
+			event.ContextEfficiency,
+			event.ContextWindowState,
+		)
+		return
+	}
 	m.eventPublisher.PublishContextWindow(
 		execution,
 		event.ContextWindowSize,
@@ -840,16 +1636,14 @@ func (m *Manager) handleAvailableCommandsEvent(execution *AgentExecution, event 
 	m.eventPublisher.PublishAvailableCommands(execution, event.AvailableCommands)
 }
 
-// turnContentEventTypes is the set of agent event types that unambiguously
-// signal a real turn is in progress — assistant text, reasoning, tool work,
-// plan/permission updates. These are the only events that drive the
-// Ready → Running flip for wakeup-driven turns; boot/metadata events
+// turnContentEventTypes is the set of agent event types that can represent
+// turn activity. Boot/metadata events
 // (agent_capabilities, available_commands, session_mode/models/status,
 // context_window, etc.) can arrive *after* MarkBootReady has put the
 // execution into Ready (e.g. claude-agent-acp emits available_commands
 // asynchronously ~50ms after session/new, well after dispatchInitialPrompt
-// has fired MarkBootReady for a no-prompt task) and must NOT be treated
-// as turn starts. Terminal events (complete/error) are excluded too —
+// has fired MarkBootReady for a no-prompt task) and are not turn activity.
+// Terminal events (complete/error) are excluded too —
 // they own their own status transitions via handleCompleteEvent and a
 // dedicated empty-turn fallback in handleCompleteEventMarkState.
 var turnContentEventTypes = map[string]struct{}{
@@ -860,6 +1654,32 @@ var turnContentEventTypes = map[string]struct{}{
 	"plan":               {},
 	"agent_plan":         {},
 	"permission_request": {},
+}
+
+// startsMainAgentTurn allows READY to reopen only for main-agent turn activity.
+func startsMainAgentTurn(event agentctl.AgentEvent) bool {
+	if event.ParentToolCallID != "" || event.ProviderDiagnosticCandidate {
+		return false
+	}
+	switch event.Type {
+	case streams.EventTypeMessageChunk, agentEventReasoning, streams.EventTypeToolCall,
+		streams.EventTypePlan, streams.EventTypeAgentPlan:
+		return true
+	case streams.EventTypePermissionRequest:
+		return !event.PermissionBackground && event.PermissionParentToolCallID == ""
+	case streams.EventTypeToolUpdate:
+		return startsMainAgentToolUpdate(event)
+	default:
+		return false
+	}
+}
+
+func startsMainAgentToolUpdate(event agentctl.AgentEvent) bool {
+	if isTerminalToolUpdate(event) || isStatuslessToolUpdate(event) {
+		return false
+	}
+	payload := event.NormalizedPayload
+	return payload == nil || (!payload.IsActiveBackgroundWork() && payload.Kind() != streams.ToolKindSubagentTask)
 }
 
 func isTerminalToolUpdate(event agentctl.AgentEvent) bool {
@@ -897,12 +1717,12 @@ func isStatuslessToolUpdate(event agentctl.AgentEvent) bool {
 // AgentReady event, the orchestrator never calls completeTurnForSession,
 // and workflow on_turn_complete + queued-message dispatch silently break.
 //
-// The flip is gated on `turnContentEventTypes` so post-boot metadata events
-// (available_commands_update arriving 50ms after MarkBootReady, etc.) don't
-// accidentally re-arm a freshly-booted no-prompt session as Running. A
-// tool_update with no status carries metadata only and is treated like a
-// terminal update here: the finalizer ignores it, so it must not start a turn.
+// The flip is gated on main-agent turn content so background activity and
+// post-boot metadata cannot re-arm a READY execution as Running.
 func (m *Manager) recordActivity(execution *AgentExecution, event agentctl.AgentEvent) {
+	if event.SettledToolUpdate {
+		return
+	}
 	promptLifecycleLocked := false
 	unlockPromptLifecycle := func() {
 		if promptLifecycleLocked {
@@ -921,7 +1741,14 @@ func (m *Manager) recordActivity(execution *AgentExecution, event agentctl.Agent
 			return
 		}
 	}
+	payload := m.recordActivityState(execution, event)
+	unlockPromptLifecycle()
+	if payload != nil {
+		_ = m.eventPublisher.publishAgentEventPayload(context.Background(), events.AgentRunning, *payload)
+	}
+}
 
+func (m *Manager) recordActivityState(execution *AgentExecution, event agentctl.AgentEvent) *AgentEventPayload {
 	_, isTurnContent := turnContentEventTypes[event.Type]
 	isProviderDiagnostic := event.Type == "message_chunk" && event.ProviderDiagnosticCandidate
 	if isTurnContent {
@@ -943,48 +1770,68 @@ func (m *Manager) recordActivity(execution *AgentExecution, event agentctl.Agent
 		}
 		execution.lastActivityAtMu.Unlock()
 	}
+	// Snapshot status and event fields together. Ready executions ignore delayed
+	// metadata, while fresh turn content can resume a wakeup-driven execution.
+	ready, payload := m.captureRunningActivity(execution, true)
+	if ready && m.executionStore != nil && startsMainAgentTurn(event) {
+		payload = m.resumeRunningActivity(execution, event.Type)
+	}
+	return payload
+}
 
-	// Gate firstActivityOnce on `Status != Ready` so a delayed metadata
-	// event arriving after MarkBootReady can't accidentally fire
-	// AgentRunning. In practice the adapter always emits agent_capabilities
-	// during Initialize (before MarkBootReady), so firstActivityOnce fires
-	// while Status is still Running — this is defensive hardening.
-	if execution.Status != v1.AgentStatusReady {
-		publishRunning := false
-		execution.firstActivityOnce.Do(func() {
-			publishRunning = true
-		})
-		unlockPromptLifecycle()
-		if publishRunning {
-			m.eventPublisher.PublishAgentEvent(context.Background(), events.AgentRunning, execution)
+// captureRunningActivity reads status and event fields from the same store snapshot.
+func (m *Manager) captureRunningActivity(execution *AgentExecution, firstOnly bool) (bool, *AgentEventPayload) {
+	var ready bool
+	var payload *AgentEventPayload
+	capture := func(current *AgentExecution) {
+		if current.Status == v1.AgentStatusReady {
+			ready = true
+			return
 		}
-		return
+		if firstOnly {
+			current.firstActivityOnce.Do(func() {
+				event := newAgentEventPayloadPromptLocked(current)
+				payload = &event
+			})
+		} else if current.Status == v1.AgentStatusRunning {
+			event := newAgentEventPayloadPromptLocked(current)
+			payload = &event
+		}
 	}
 	if m.executionStore == nil {
-		unlockPromptLifecycle()
-		return
+		capture(execution)
+		return ready, payload
 	}
-	if isTerminalToolUpdate(event) || isStatuslessToolUpdate(event) {
-		unlockPromptLifecycle()
-		return
-	}
-	if _, ok := turnContentEventTypes[event.Type]; !ok || isProviderDiagnostic {
-		unlockPromptLifecycle()
-		return
-	}
+	_ = m.executionStore.WithLock(execution.ID, func(current *AgentExecution) {
+		if current != execution {
+			return
+		}
+		capture(current)
+	})
+	return ready, payload
+}
+
+func (m *Manager) resumeRunningActivity(execution *AgentExecution, eventType string) *AgentEventPayload {
 	if err := m.UpdateStatus(execution.ID, v1.AgentStatusRunning); err != nil {
-		unlockPromptLifecycle()
 		m.logger.Warn("failed to persist wakeup-driven running status",
 			zap.String("execution_id", execution.ID),
 			zap.Error(err))
-		return
+		return nil
 	}
 	m.logger.Info("wakeup-driven turn detected; flipping execution back to Running",
 		zap.String("execution_id", execution.ID),
 		zap.String("session_id", execution.SessionID),
-		zap.String("trigger_event_type", event.Type))
-	unlockPromptLifecycle()
-	m.eventPublisher.PublishAgentEvent(context.Background(), events.AgentRunning, execution)
+		zap.String("trigger_event_type", eventType))
+	_, payload := m.captureRunningActivity(execution, false)
+	return payload
+}
+
+func (m *Manager) streamDisconnectExecutionIsCurrent(execution *AgentExecution) bool {
+	if execution == nil || m.executionStore == nil {
+		return false
+	}
+	current, exists := m.executionStore.Get(execution.ID)
+	return exists && current == execution
 }
 
 // handleStreamDisconnect handles unexpected updates stream disconnections.
@@ -998,6 +1845,24 @@ func (m *Manager) handleStreamDisconnect(
 	m.handleStreamDisconnectWithAttempt(execution, err, promptGeneration, "", nil)
 }
 
+func (m *Manager) streamDisconnectIdleExecution(execution *AgentExecution, promptGeneration uint64) bool {
+	if execution == nil || currentDeliverySubmissionID(execution) != "" {
+		return false
+	}
+	idle := false
+	err := m.executionStore.WithPromptLifecycleLock(execution.ID, func(current *AgentExecution) {
+		if current != execution || current.Status != v1.AgentStatusReady {
+			return
+		}
+		if promptGeneration != 0 &&
+			(current.promptCompletionGeneration != promptGeneration || current.promptSettlementGeneration != 0) {
+			return
+		}
+		idle = true
+	})
+	return err == nil && idle
+}
+
 func (m *Manager) handleStreamDisconnectWithAttempt(
 	execution *AgentExecution,
 	err error,
@@ -1005,6 +1870,15 @@ func (m *Manager) handleStreamDisconnectWithAttempt(
 	attemptID string,
 	startupGeneration *uint64,
 ) {
+	if execution == nil {
+		m.logger.Debug("ignoring stream disconnect without an execution")
+		return
+	}
+	if !m.streamDisconnectExecutionIsCurrent(execution) {
+		m.logger.Debug("ignoring stream disconnect from a removed execution",
+			zap.String("execution_id", execution.ID), zap.String("session_id", execution.SessionID))
+		return
+	}
 	if !m.runtimeExecutionCurrent(execution) && !errors.Is(err, agentctl.ErrRuntimeLeaseRetired) {
 		m.logger.Debug("ignoring stream disconnect from a retired local runtime generation",
 			zap.String("execution_id", execution.ID), zap.String("session_id", execution.SessionID),
@@ -1035,6 +1909,11 @@ func (m *Manager) handleStreamDisconnectWithAttempt(
 	} else {
 		m.logger.Warn("agent updates stream disconnected", disconnectFields...)
 	}
+	if errors.Is(err, errStreamTransportRetriesExhausted) &&
+		m.streamDisconnectIdleExecution(execution, promptGeneration) {
+		m.logger.Debug("keeping idle execution available after stream reattach exhaustion", disconnectFields...)
+		return
+	}
 	if promptGeneration == 0 && currentDeliverySubmissionID(execution) != "" {
 		m.recordUncertainPromptFailure(execution, promptGeneration, currentDeliverySubmissionID(execution))
 		m.publishStreamDisconnectErrorWithAttempt(execution, errors.Join(ErrUncertainPromptDelivery, err), attemptID)
@@ -1063,7 +1942,8 @@ func (m *Manager) handleStreamDisconnectWithAttempt(
 			// Unsettled durable submissions still require reconciliation.
 			if current.Status == v1.AgentStatusReady &&
 				current.promptCompletionGeneration == promptGeneration &&
-				current.promptSettlementGeneration == 0 && uncertainSubmissionID == "" {
+				current.promptSettlementGeneration == 0 && uncertainSubmissionID == "" &&
+				!errors.Is(err, errStreamRecoveryBlocked) {
 				return
 			}
 			if current.cancelEscalatedPromptGeneration.Load() == promptGeneration {
@@ -1082,6 +1962,11 @@ func (m *Manager) handleStreamDisconnectWithAttempt(
 		})
 		if statusErr != nil {
 			execution.promptLifecycleMu.Unlock()
+			if errors.Is(statusErr, ErrExecutionNotFound) {
+				m.logger.Debug("ignoring stream disconnect after execution removal",
+					zap.String("execution_id", execution.ID))
+				return
+			}
 			m.logger.Warn("failed to persist stream disconnect failed status",
 				zap.String("execution_id", execution.ID),
 				zap.Error(statusErr))
@@ -1142,10 +2027,15 @@ func (m *Manager) handleStreamDisconnectWithAttempt(
 	m.flushMessageBuffer(execution, execution.promptGenerationSnapshot(), attemptID)
 	m.flushAssistantHistory(execution)
 
-	if err := m.UpdateStatus(execution.ID, v1.AgentStatusFailed); err != nil {
+	if statusErr := m.UpdateStatus(execution.ID, v1.AgentStatusFailed); statusErr != nil {
+		if errors.Is(statusErr, ErrExecutionNotFound) {
+			m.logger.Debug("ignoring stream disconnect after execution removal",
+				zap.String("execution_id", execution.ID))
+			return
+		}
 		m.logger.Warn("failed to persist stream disconnect failed status",
 			zap.String("execution_id", execution.ID),
-			zap.Error(err))
+			zap.Error(statusErr))
 	}
 
 	m.publishStreamDisconnectErrorWithAttempt(execution, err, attemptID)
@@ -1157,6 +2047,15 @@ func (m *Manager) handleStreamDisconnectWithStartupGeneration(
 	promptGeneration uint64,
 	startupGeneration uint64,
 ) {
+	if execution == nil {
+		m.logger.Debug("ignoring stream disconnect without an execution")
+		return
+	}
+	if !m.streamDisconnectExecutionIsCurrent(execution) {
+		m.logger.Debug("ignoring stream disconnect from a removed execution",
+			zap.String("execution_id", execution.ID), zap.String("session_id", execution.SessionID))
+		return
+	}
 	if !m.runtimeExecutionCurrent(execution) && !errors.Is(err, agentctl.ErrRuntimeLeaseRetired) {
 		m.logger.Debug("ignoring stream disconnect from a retired local runtime generation",
 			zap.String("execution_id", execution.ID), zap.String("session_id", execution.SessionID),
@@ -1406,51 +2305,6 @@ func (m *Manager) publishStreamDisconnectErrorWithAttempt(
 	)
 }
 
-// handlePromptHandoffEvent finalizes lifecycle's shared streaming-buffer and
-// completion-wait ownership at the same generation-bearing boundary where the
-// ACP adapter made one human successor eligible to inherit prompt ownership.
-// It does not mark the execution Ready: foreground/background activity and
-// coarse turn completion remain separate orchestrator/provider concerns.
-func (m *Manager) handlePromptHandoffEvent(
-	execution *AgentExecution,
-	event agentctl.AgentEvent,
-) {
-	handoff, _ := event.Data[streams.AgentEventDataPromptHandoff].(bool)
-	if !handoff || event.PromptGeneration == 0 {
-		return
-	}
-
-	execution.promptLifecycleMu.Lock()
-	defer execution.promptLifecycleMu.Unlock()
-
-	ownsGeneration := false
-	err := m.executionStore.WithLock(execution.ID, func(current *AgentExecution) {
-		ownsGeneration = current == execution &&
-			current.promptGeneration == event.PromptGeneration
-	})
-	if err != nil || !ownsGeneration {
-		m.logger.Debug("ignoring prompt handoff for superseded generation",
-			zap.String("execution_id", execution.ID),
-			zap.Uint64("event_prompt_generation", event.PromptGeneration))
-		return
-	}
-
-	m.flushMessageBuffer(execution, event.PromptGeneration, event.AttemptID)
-	execution.messageMu.Lock()
-	execution.clearProtocolMessageCorrelationLocked()
-	execution.commitResponseAttemptLocked()
-	execution.messageMu.Unlock()
-	m.flushAssistantHistory(execution)
-
-	execution.signalPromptCompletionForStartupGenerationLeased(
-		execution.startupAttemptSnapshot(),
-		PromptCompletionSignal{
-			StopReason:       streams.EventTypeForegroundIdle,
-			PromptGeneration: event.PromptGeneration,
-		},
-	)
-}
-
 // handleAgentEvent processes incoming agent events from the agent
 func (m *Manager) handleAgentEvent(execution *AgentExecution, event agentctl.AgentEvent) {
 	startupGeneration := execution.startupAttemptSnapshot()
@@ -1523,6 +2377,15 @@ func (m *Manager) handleAgentEventAtContextResetBoundaryInternal(
 			zap.String("event_type", event.Type), zap.Uint64("runtime_epoch", execution.runtimeEpoch))
 		return
 	}
+	m.ensureWakeupHoldLoaded(execution)
+	if event.Type == streams.EventTypeWakeupHoldBlocked {
+		m.handleNativeWakeupHoldBlocked(execution)
+		return
+	}
+	m.observeWakeupHoldWork(execution, event)
+	if execution.providerMCPEffectsClosed() && m.executionStore.ActivePromptGeneration(execution.ID) == 0 && (event.Type == streams.EventTypeError || event.Type == streams.EventTypeComplete) {
+		return
+	}
 	event.AttemptID = attemptID
 	if !idleSuspensionReplay && execution.bufferIdleSuspensionEvent(idleSuspensionEvent{
 		event: event, enforceResetBoundary: enforceResetBoundary, attemptID: attemptID,
@@ -1560,6 +2423,9 @@ func (m *Manager) handleAgentEventAtContextResetBoundaryInternal(
 	if m.handleCodexMCPStartupWarningEvent(execution, &event, attemptID) {
 		return
 	}
+	if m.handleCopilotManagedPluginsWarningEvent(execution, event, attemptID) {
+		return
+	}
 	if streams.CopilotInterruptionNoticeType(event.Data) != "" {
 		if event.TurnID == "" && event.PromptGeneration != 0 {
 			event.TurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
@@ -1570,8 +2436,30 @@ func (m *Manager) handleAgentEventAtContextResetBoundaryInternal(
 		}
 		event.Data = withoutCopilotInterruptionNotice(event.Data)
 	}
-	if event.PromptGeneration == 0 || (event.Type != toolStatusComplete && event.Type != toolStatusError) {
-		m.recordActivity(execution, event)
+	blockedWakeup, historyOnlyWakeup := event.WakeupHoldBlocked, event.WakeupHoldHistoryOnly
+	if !event.WakeupHoldGuarded {
+		blockedWakeup, historyOnlyWakeup = m.guardHeldWakeup(execution, event, enforceResetBoundary, attemptID)
+	}
+	if blockedWakeup && !historyOnlyWakeup {
+		return
+	}
+	if streams.IsOpencodeScheduledTurnData(event.Data) {
+		if m.handleScheduledOwnedEvent(execution, &event, attemptID) {
+			return
+		}
+	} else if event.Type == streams.EventTypeTurnStarted {
+		m.noteForegroundTurnStarted(execution)
+	}
+	event = m.resolveSettledToolUpdate(execution, event)
+	m.acceptInitialPromptWorkIfObserved(execution, event, attemptID)
+	if event.PromptGeneration == 0 && event.Type != toolStatusComplete && event.Type != toolStatusError && !event.SettledToolUpdate {
+		execution.observeGenerationZeroDeliverySequence(event)
+	}
+	if !event.SettledToolUpdate && (event.PromptGeneration == 0 || (event.Type != toolStatusComplete && event.Type != toolStatusError)) {
+		// A replayed report was recorded when it first arrived.
+		if !historyOnlyWakeup && event.ReplayPromptGeneration == 0 {
+			m.recordActivity(execution, event)
+		}
 	}
 
 	m.logger.Debug("handleAgentEvent entry",
@@ -1585,10 +2473,85 @@ func (m *Manager) handleAgentEventAtContextResetBoundaryInternal(
 	}
 
 	event = m.handleAgentEventState(execution, event)
+	if event.Type != streams.EventTypeComplete && event.Type != streams.EventTypeError {
+		m.recordProviderTurnEndEvidence(execution, event)
+	}
 	if shouldDeferStartupSessionModels(execution, event) {
 		return
 	}
 	m.eventPublisher.publishAgentStreamEventWithAttempt(execution, event, attemptID)
+}
+
+func (m *Manager) recordProviderTurnEndEvidence(execution *AgentExecution, event agentctl.AgentEvent) {
+	if !event.ProviderTurnEndEvidence || event.PromptGeneration != 0 ||
+		event.SessionID == "" || event.SessionID != execution.ACPSessionID() {
+		return
+	}
+	switch event.Type {
+	case streams.EventTypeComplete, streams.EventTypeError,
+		streams.EventTypeForegroundIdle, streams.EventTypeBackgroundComplete:
+		execution.providerTurnEndSequence.Add(1)
+	}
+}
+
+func (m *Manager) acceptInitialPromptWorkIfObserved(
+	execution *AgentExecution,
+	event agentctl.AgentEvent,
+	attemptID string,
+) {
+	if !isInitialPromptWorkEvidence(event) {
+		return
+	}
+	promptGeneration := event.PromptGeneration
+	if promptGeneration == 0 {
+		promptGeneration = execution.promptGenerationSnapshot()
+	}
+	if promptGeneration == 0 {
+		return
+	}
+	execution.acceptInitialPromptWork(
+		promptGeneration, event.SessionSettingsSourceGeneration, attemptID,
+	)
+}
+
+func isInitialPromptWorkEvidence(event agentctl.AgentEvent) bool {
+	if event.Recovered || event.SettledToolUpdate || event.ReplayPromptGeneration != 0 ||
+		streams.IsOpencodeScheduledTurnData(event.Data) {
+		return false
+	}
+	switch event.Type {
+	case streams.EventTypeMessageChunk:
+		return initialPromptMessageHasContent(event)
+	case streams.EventTypeReasoning:
+		return initialPromptReasoningHasContent(event)
+	case streams.EventTypeToolCall:
+		return initialPromptToolCallHasEffect(event)
+	case streams.EventTypeToolUpdate:
+		return initialPromptToolUpdateHasEffect(event)
+	case streams.EventTypePlan, streams.EventTypeAgentPlan:
+		return event.Text != "" || len(event.Data) > 0
+	case streams.EventTypePermissionRequest:
+		return event.PendingID != "" || event.RequestID != "" || event.PermissionTitle != ""
+	default:
+		return false
+	}
+}
+
+func initialPromptMessageHasContent(event agentctl.AgentEvent) bool {
+	return event.Role != messageRoleUser && !event.ProviderDiagnosticCandidate &&
+		(event.Text != "" || event.ReplaceMessageContent)
+}
+
+func initialPromptReasoningHasContent(event agentctl.AgentEvent) bool {
+	return !event.ProviderDiagnosticCandidate && (event.ReasoningText != "" || event.ReplaceMessageContent)
+}
+
+func initialPromptToolCallHasEffect(event agentctl.AgentEvent) bool {
+	return event.ToolCallID != "" || event.ToolName != "" || event.ToolTitle != "" || len(event.ToolCallContents) > 0
+}
+
+func initialPromptToolUpdateHasEffect(event agentctl.AgentEvent) bool {
+	return !event.ToolStatusMissing && event.ToolCallID != "" && event.ToolStatus != ""
 }
 
 func (m *Manager) handleCopilotInterruptionNoticeEvent(
@@ -1605,6 +2568,7 @@ func (m *Manager) handleCopilotInterruptionNoticeEvent(
 			event.CanonicalMessageAppend,
 			false,
 			decodeCanonicalConversationReceipt(event.CanonicalConversationReceipt),
+			event.ParentToolCallID,
 		)
 		return
 	}
@@ -1645,6 +2609,37 @@ func (m *Manager) handleCodexMCPStartupWarningEvent(
 	event.ToolStatusMissing = false
 	event.ToolCallContents = nil
 	m.eventPublisher.publishAgentStreamEventWithAttempt(execution, *event, attemptID)
+	return true
+}
+
+// handleCopilotManagedPluginsWarningEvent routes the verified Copilot
+// managed-plugin refresh warning outside turn, activity, and assistant message
+// handling. The durable projection already committed the session timestamp;
+// this only publishes the event so the backend can announce the first value.
+func (m *Manager) handleCopilotManagedPluginsWarningEvent(
+	execution *AgentExecution,
+	event agentctl.AgentEvent,
+	attemptID string,
+) bool {
+	if event.Type != streams.EventTypeCopilotManagedPluginsWarning {
+		return false
+	}
+	event.PromptGeneration = 0
+	event.TurnID = ""
+	event.DeliverySubmissionID = ""
+	event.ProtocolMessageID = ""
+	event.Text = ""
+	event.Role = ""
+	event.CanonicalMessageID = ""
+	event.CanonicalMessageBaseID = ""
+	event.CanonicalMessageAppend = false
+	event.CanonicalProjection = false
+	event.ToolName = ""
+	event.ToolTitle = ""
+	event.ToolStatus = ""
+	event.ToolStatusMissing = false
+	event.ToolCallContents = nil
+	m.eventPublisher.publishAgentStreamEventWithAttempt(execution, event, attemptID)
 	return true
 }
 
@@ -1752,6 +2747,9 @@ func (m *Manager) handleAgentEventWithoutPublication(execution *AgentExecution, 
 }
 
 func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentctl.AgentEvent) agentctl.AgentEvent {
+	if streams.IsOpencodeScheduledTurnData(event.Data) {
+		return event
+	}
 	switch event.Type {
 	case streams.EventTypePromptSuggestion:
 		// Bound only to its originating prompt; an unknown origin gets no turn.
@@ -1759,6 +2757,12 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 			event.TurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
 		}
 	case streams.EventTypeUsageObservation:
+		if event.TurnID == "" {
+			// A delayed observation without a generation is resolved by its
+			// durable provider binding in the orchestrator.
+			event.TurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
+		}
+	case streams.EventTypeTurnStarted:
 		if event.TurnID == "" {
 			if event.PromptGeneration != 0 {
 				event.TurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
@@ -1781,7 +2785,7 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 		}
 		return m.handleToolCallEvent(execution, event, promptGeneration)
 	case "tool_update":
-		if event.PromptGeneration == 0 {
+		if !event.SettledToolUpdate && event.PromptGeneration == 0 {
 			event.PromptGeneration = execution.promptGenerationSnapshot()
 		}
 		m.handleToolUpdateEvent(execution, event)
@@ -1797,12 +2801,18 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 			AvailableModes: event.AvailableModes,
 		})
 	case "session_models":
+		complete, _ := event.Data[streams.ConfigOptionsCompleteKey].(bool)
+		displayOnly, _ := event.Data[streams.ConfigOptionsDisplayOnlyKey].(bool)
 		baselineCandidate, settled := execution.SetModelStateApplyingSettlement(&CachedModelState{
-			CurrentModelID: event.CurrentModelID,
-			Models:         event.SessionModels,
-			ConfigOptions:  event.ConfigOptions,
-			ConfigSource:   agentEventDataString(event.Data, streams.ConfigOptionsSourceKey),
-			ConfigID:       agentEventDataString(event.Data, "config_options_config_id"),
+			CurrentModelID:            event.CurrentModelID,
+			Models:                    event.SessionModels,
+			ConfigOptions:             event.ConfigOptions,
+			ConfigSource:              agentEventDataString(event.Data, streams.ConfigOptionsSourceKey),
+			ConfigID:                  agentEventDataString(event.Data, streams.ConfigOptionsConfigIDKey),
+			SessionSettingsGeneration: event.SessionSettingsGeneration,
+			ConfigOptionsComplete:     complete,
+			ConfigOptionsDisplayOnly:  displayOnly,
+			VerifiedConfigOptionIDs:   event.VerifiedConfigOptionIDs,
 		})
 		if settled {
 			event.ConfigBaselineCandidate = baselineCandidate.ConfigOptions
@@ -1810,9 +2820,13 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 				event.Data = make(map[string]any)
 			}
 			event.Data["config_options_settled"] = true
+			if execution.startupModelNoticeAttemptCurrent(
+				event.AttemptID, event.SessionSettingsSourceGeneration,
+			) {
+				m.settleStartupModelNotices(execution,
+					startupModelProofFromState(execution.GetModelState(), 0))
+			}
 		}
-	case streams.EventTypeForegroundIdle:
-		m.handlePromptHandoffEvent(execution, event)
 	}
 	return event
 }

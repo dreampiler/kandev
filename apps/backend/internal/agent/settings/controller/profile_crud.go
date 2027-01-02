@@ -116,15 +116,17 @@ type CreateProfileRequest struct {
 	CommandPrefix string
 	// ProviderKind / ProviderBaseURL / ProviderAPIKeySecretID configure an
 	// injected OpenAI-compatible provider. Empty ProviderKind = native.
-	ProviderKind            string
-	ProviderBaseURL         string
-	ProviderAPIKeySecretID  string
-	CursorMCPAuthEnabled    *bool
-	CursorPluginsMCPEnabled *bool
-	MCPSelectionMode        *string
-	MCPSelectedServers      *[]string
-	CopilotSelectedPlugins  *[]string
-	Dynamic                 *dto.DynamicAgentProfileDTO
+	ProviderKind                    string
+	ProviderBaseURL                 string
+	ProviderAPIKeyWorkspaceSlotID   string
+	ProviderAPIKeyWorkspaceProvided *bool
+	ProviderAPIKeySecretID          string
+	CursorMCPAuthEnabled            *bool
+	CursorPluginsMCPEnabled         *bool
+	MCPSelectionMode                *string
+	MCPSelectedServers              *[]string
+	CopilotSelectedPlugins          *[]string
+	Dynamic                         *dto.DynamicAgentProfileDTO
 }
 
 // AgentProfileExists reports whether id names a profile. It exists so callers
@@ -142,6 +144,20 @@ func (c *Controller) AgentProfileExists(ctx context.Context, id string) (bool, e
 		return false, err
 	}
 	return profile != nil, nil
+}
+
+func (c *Controller) AgentProfileName(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	profile, err := c.repo.GetAgentProfile(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if profile == nil {
+		return "", nil
+	}
+	return profile.Name, nil
 }
 
 func (c *Controller) CreateProfile(ctx context.Context, req CreateProfileRequest) (*dto.AgentProfileDTO, error) {
@@ -177,6 +193,9 @@ func (c *Controller) CreateProfile(ctx context.Context, req CreateProfileRequest
 		return nil, err
 	}
 	if agent.Name == agents.DynamicAgentID {
+		if profileEnvHasWorkspaceSlots(req.EnvVars) || workspaceProviderRequested(req.ProviderAPIKeyWorkspaceSlotID, req.ProviderAPIKeyWorkspaceProvided) {
+			return nil, fmt.Errorf("%w: workspace slots require a concrete profile", ErrInvalidProfileEnvVars)
+		}
 		return c.createDynamicProfile(ctx, agent, displayName, req)
 	}
 	cliFlags := cliFlagsFromDTO(req.CLIFlags)
@@ -187,6 +206,7 @@ func (c *Controller) CreateProfile(ctx context.Context, req CreateProfileRequest
 	} else if err := validatePassthroughOnlyCLIFlags(agentConfig, req.CLIFlags, req.CLIPassthrough); err != nil {
 		return nil, err
 	}
+	cliFlags = normalizeAntigravityCLIFlags(agentConfig.ID(), cliFlags)
 	if err := validateProfileEnvVarDTOs(req.EnvVars); err != nil {
 		return nil, err
 	}
@@ -210,32 +230,46 @@ func (c *Controller) CreateProfile(ctx context.Context, req CreateProfileRequest
 		return nil, err
 	}
 	profile := &models.AgentProfile{
-		AgentID:                 req.AgentID,
-		Name:                    req.Name,
-		ExecutionGrade:          req.ExecutionGrade,
-		AgentDisplayName:        displayName,
-		Model:                   req.Model,
-		FallbackModel:           strings.TrimSpace(req.FallbackModel),
-		AutoFallback:            req.AutoFallback,
-		RequireExactModel:       req.RequireExactModel,
-		Mode:                    mode,
-		ConfigOptions:           profileconfig.SanitizeConfigOptions(req.ConfigOptions),
-		AllowIndexing:           req.AllowIndexing,
-		AutoApprove:             req.AutoApprove,
-		CLIPassthrough:          req.CLIPassthrough,
-		CursorMCPAuthEnabled:    cursorMCPAuthEnabled(req.CursorMCPAuthEnabled),
-		CursorPluginsMCPEnabled: cursorPluginsMCPEnabled(req.CursorPluginsMCPEnabled),
-		MCPSelectionMode:        mcpSelectionMode,
-		MCPSelectedServers:      mcpSelectedServers,
-		CopilotSelectedPlugins:  copilotPlugins,
-		Enabled:                 true,
-		CLIFlags:                cliFlags,
-		EnvVars:                 envVarsFromDTO(envVars),
-		CommandPrefix:           strings.TrimSpace(req.CommandPrefix),
-		ProviderKind:            req.ProviderKind,
-		ProviderBaseURL:         req.ProviderBaseURL,
-		ProviderAPIKeySecretID:  req.ProviderAPIKeySecretID,
-		UserModified:            true,
+		AgentID:                       req.AgentID,
+		Name:                          req.Name,
+		ExecutionGrade:                req.ExecutionGrade,
+		AgentDisplayName:              displayName,
+		Model:                         req.Model,
+		FallbackModel:                 strings.TrimSpace(req.FallbackModel),
+		AutoFallback:                  req.AutoFallback,
+		RequireExactModel:             req.RequireExactModel,
+		Mode:                          mode,
+		ConfigOptions:                 profileconfig.SanitizeConfigOptions(req.ConfigOptions),
+		AllowIndexing:                 req.AllowIndexing,
+		AutoApprove:                   req.AutoApprove,
+		CLIPassthrough:                req.CLIPassthrough,
+		CursorMCPAuthEnabled:          cursorMCPAuthEnabled(req.CursorMCPAuthEnabled),
+		CursorPluginsMCPEnabled:       cursorPluginsMCPEnabled(req.CursorPluginsMCPEnabled),
+		MCPSelectionMode:              mcpSelectionMode,
+		MCPSelectedServers:            mcpSelectedServers,
+		CopilotSelectedPlugins:        copilotPlugins,
+		Enabled:                       true,
+		CLIFlags:                      cliFlags,
+		EnvVars:                       envVarsFromDTO(envVars),
+		CommandPrefix:                 strings.TrimSpace(req.CommandPrefix),
+		ProviderKind:                  req.ProviderKind,
+		ProviderBaseURL:               req.ProviderBaseURL,
+		ProviderAPIKeySecretID:        req.ProviderAPIKeySecretID,
+		ProviderAPIKeyWorkspaceSlotID: req.ProviderAPIKeyWorkspaceSlotID,
+		UserModified:                  true,
+	}
+	if agent.Name == agents.CopilotACPAgentID {
+		if err := cliflags.ValidateFusion(profile.CLIFlags, profile.Model, profile.ConfigOptions, profile.CLIPassthrough); err != nil {
+			return nil, err
+		}
+	}
+	prepared, err := profileenv.PrepareSlots(profile.EnvVars, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidProfileEnvVars, err)
+	}
+	profile.EnvVars = prepared
+	if err := prepareProviderSlot(profile, nil, req.ProviderAPIKeyWorkspaceProvided, req.ProviderAPIKeyWorkspaceSlotID != ""); err != nil {
+		return nil, err
 	}
 	canonicalizePiThinkingProfile(agent.Name, profile, false)
 	if err := c.normalizeProviderConfig(ctx, profile, agent.Name); err != nil {
@@ -257,6 +291,10 @@ func (c *Controller) createDynamicProfile(
 ) (*dto.AgentProfileDTO, error) {
 	if !c.dynamicAgentRoutingEnabled {
 		return nil, ErrDynamicAgentRoutingDisabled
+	}
+	tiersActivation, err := c.prepareTierSelections(nil, "", req.Dynamic)
+	if err != nil {
+		return nil, err
 	}
 	dynamicRepo, err := c.dynamicProfileRepository()
 	if err != nil {
@@ -287,7 +325,16 @@ func (c *Controller) createDynamicProfile(
 	if err := c.repo.CreateAgentProfile(ctx, profile); err != nil {
 		return nil, err
 	}
-	dynamic := &models.DynamicAgentProfile{ProfileID: profile.ID, Version: 1}
+	dynamic := &models.DynamicAgentProfile{
+		ProfileID: profile.ID, Version: 1,
+		MidTurnFailoverEnabled:      boolValue(req.Dynamic.MidTurnFailoverEnabled),
+		FailedRouteAutoRetryEnabled: boolValue(req.Dynamic.FailedRouteAutoRetryEnabled),
+		FailedRouteAutoRetryMax:     models.DefaultFailedRouteAutoRetryMax,
+		TiersActivation:             tiersActivation,
+	}
+	if req.Dynamic.FailedRouteAutoRetryMax != nil {
+		dynamic.FailedRouteAutoRetryMax = *req.Dynamic.FailedRouteAutoRetryMax
+	}
 	if err := dynamicRepo.CreateDynamicAgentProfile(ctx, dynamic, routes); err != nil {
 		if cleanupErr := c.repo.DeleteAgentProfile(ctx, profile.ID); cleanupErr != nil {
 			return nil, fmt.Errorf("%w; cleanup dynamic profile parent: %v", err, cleanupErr)
@@ -417,6 +464,13 @@ func validateDynamicAgentProfile(profile *dto.DynamicAgentProfileDTO) error {
 		if err := normalizeDynamicCandidatePolicy(&profile.Candidates[position]); err != nil {
 			return err
 		}
+		if err := validateTierSelection(profile.Candidates[position].Policies.Selection, position); err != nil {
+			return err
+		}
+	}
+	if limit := profile.FailedRouteAutoRetryMax; limit != nil && !models.ValidFailedRouteAutoRetryMax(*limit) {
+		return fmt.Errorf("%w: failed_route_auto_retry_max must be between %d and %d",
+			ErrDynamicProfileRule, models.MinFailedRouteAutoRetryMax, models.MaxFailedRouteAutoRetryMax)
 	}
 	return nil
 }
@@ -449,9 +503,35 @@ func dynamicProfileDTO(profile *models.DynamicAgentProfile, routes []models.Dyna
 	if profile == nil {
 		return nil, nil
 	}
+	midTurnFailoverEnabled := profile.MidTurnFailoverEnabled
+	failedRouteAutoRetryEnabled := profile.FailedRouteAutoRetryEnabled
+	failedRouteAutoRetryMax := profile.FailedRouteAutoRetryMax
+	if !models.ValidFailedRouteAutoRetryMax(failedRouteAutoRetryMax) {
+		failedRouteAutoRetryMax = models.DefaultFailedRouteAutoRetryMax
+	}
+	activation := profile.TiersActivation
+	if activation == "" {
+		hasTiers := false
+		for _, route := range routes {
+			policy, decodeErr := decodeDynamicPolicyDocument(route.RulesJSON, route.Position)
+			if decodeErr != nil {
+				continue
+			}
+			object, objectErr := tierObject(policy.Selection)
+			if objectErr == nil && hasOwnedTierFields(object) {
+				hasTiers = true
+				break
+			}
+		}
+		activation = models.NormalizeTiersActivation("", hasTiers)
+	}
 	result := &dto.DynamicAgentProfileDTO{
-		Version:    profile.Version,
-		Candidates: make([]dto.DynamicAgentCandidateDTO, 0, len(routes)),
+		Version:                     profile.Version,
+		Candidates:                  make([]dto.DynamicAgentCandidateDTO, 0, len(routes)),
+		MidTurnFailoverEnabled:      &midTurnFailoverEnabled,
+		FailedRouteAutoRetryEnabled: &failedRouteAutoRetryEnabled,
+		FailedRouteAutoRetryMax:     &failedRouteAutoRetryMax,
+		TiersActivation:             activation,
 	}
 	for _, route := range routes {
 		policy, err := decodeDynamicPolicyDocument(route.RulesJSON, route.Position)
@@ -466,6 +546,49 @@ func dynamicProfileDTO(profile *models.DynamicAgentProfile, routes []models.Dyna
 		})
 	}
 	return result, nil
+}
+
+// applyDynamicProfileSettings fills the profile-level routing settings of an
+// update. An omitted setting keeps the value stored at the expected version;
+// when the stored version has moved on, the versioned write rejects the update
+// anyway, so a stale editor never overwrites a newer value.
+func applyDynamicProfileSettings(
+	ctx context.Context,
+	repo store.DynamicProfileRepository,
+	dynamic *models.DynamicAgentProfile,
+	request *dto.DynamicAgentProfileDTO,
+) error {
+	if limit := request.FailedRouteAutoRetryMax; limit != nil && !models.ValidFailedRouteAutoRetryMax(*limit) {
+		return fmt.Errorf("%w: failed_route_auto_retry_max must be between %d and %d",
+			ErrDynamicProfileRule, models.MinFailedRouteAutoRetryMax, models.MaxFailedRouteAutoRetryMax)
+	}
+	dynamic.FailedRouteAutoRetryMax = models.DefaultFailedRouteAutoRetryMax
+	if request.MidTurnFailoverEnabled == nil || request.FailedRouteAutoRetryEnabled == nil ||
+		request.FailedRouteAutoRetryMax == nil {
+		stored, _, err := repo.GetDynamicAgentProfile(ctx, dynamic.ProfileID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && stored != nil && stored.Version == request.Version {
+			dynamic.MidTurnFailoverEnabled = stored.MidTurnFailoverEnabled
+			dynamic.FailedRouteAutoRetryEnabled = stored.FailedRouteAutoRetryEnabled
+			dynamic.FailedRouteAutoRetryMax = stored.FailedRouteAutoRetryMax
+		}
+	}
+	if request.MidTurnFailoverEnabled != nil {
+		dynamic.MidTurnFailoverEnabled = *request.MidTurnFailoverEnabled
+	}
+	if request.FailedRouteAutoRetryEnabled != nil {
+		dynamic.FailedRouteAutoRetryEnabled = *request.FailedRouteAutoRetryEnabled
+	}
+	if request.FailedRouteAutoRetryMax != nil {
+		dynamic.FailedRouteAutoRetryMax = *request.FailedRouteAutoRetryMax
+	}
+	return nil
+}
+
+func boolValue(value *bool) bool {
+	return value != nil && *value
 }
 
 type UpdateProfileRequest struct {
@@ -487,26 +610,29 @@ type UpdateProfileRequest struct {
 	// unchanged" — the UI always sends the full desired list on save.
 	CLIFlags *[]dto.CLIFlagDTO
 	// EnvVars replaces the entire list when non-nil.
-	EnvVars *[]dto.ProfileEnvVarDTO
+	EnvVars                       *[]dto.ProfileEnvVarDTO
+	RemovedWorkspaceSecretSlotIDs []string
 	// CommandPrefix replaces the value when non-nil. Nil means "leave
 	// unchanged" — the UI always sends the desired value on save.
 	CommandPrefix *string
 	// Provider* replace their value when non-nil. When any of the three is
 	// non-nil the provider configuration is re-validated and normalized.
-	ProviderKind            *string
-	ProviderBaseURL         *string
-	ProviderAPIKeySecretID  *string
-	CursorMCPAuthEnabled    *bool
-	CursorPluginsMCPEnabled *bool
-	MCPSelectionMode        *string
-	MCPSelectedServers      *[]string
-	CopilotSelectedPlugins  *[]string
-	Dynamic                 *dto.DynamicAgentProfileDTO
-	Force                   bool
+	ProviderKind                    *string
+	ProviderBaseURL                 *string
+	ProviderAPIKeyWorkspaceSlotID   *string
+	ProviderAPIKeyWorkspaceProvided *bool
+	ProviderAPIKeySecretID          *string
+	CursorMCPAuthEnabled            *bool
+	CursorPluginsMCPEnabled         *bool
+	MCPSelectionMode                *string
+	MCPSelectedServers              *[]string
+	CopilotSelectedPlugins          *[]string
+	Dynamic                         *dto.DynamicAgentProfileDTO
+	Force                           bool
 }
 
 func (req UpdateProfileRequest) touchesProvider() bool {
-	return req.ProviderKind != nil || req.ProviderBaseURL != nil || req.ProviderAPIKeySecretID != nil
+	return req.ProviderAPIKeyWorkspaceSlotID != nil || req.ProviderAPIKeyWorkspaceProvided != nil || req.ProviderKind != nil || req.ProviderBaseURL != nil || req.ProviderAPIKeySecretID != nil
 }
 
 func enabledOnlyUpdate(req UpdateProfileRequest) bool {
@@ -533,6 +659,7 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 	if err != nil {
 		return nil, ErrAgentProfileNotFound
 	}
+	profile.CaptureCredentialSources()
 	savedModel := profile.Model
 	savedRequireExactModel := profile.RequireExactModel
 	savedEnvVars := append([]models.ProfileEnvVar(nil), profile.EnvVars...)
@@ -550,18 +677,13 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 		agentNameResolved = true
 		return resolvedAgentName, nil
 	}
-	if req.CopilotSelectedPlugins != nil {
-		agentName, agentErr := resolveAgentName()
-		if agentErr != nil {
-			return nil, agentErr
-		}
-		selection, validateErr := normalizeCopilotPluginSelection(agentName, req.CopilotSelectedPlugins, profile.CopilotSelectedPlugins)
-		if validateErr != nil {
-			return nil, validateErr
-		}
-		profile.CopilotSelectedPlugins = selection
+	if err := applyCopilotPluginSelection(profile, req.CopilotSelectedPlugins, resolveAgentName); err != nil {
+		return nil, err
 	}
 	isDynamic := profileKind(profile) == dynamicProfileKind
+	if isDynamic && dynamicUpdateHasWorkspaceSlots(req) {
+		return nil, fmt.Errorf("%w: workspace slots require a concrete profile", ErrInvalidProfileEnvVars)
+	}
 	if isDynamic && !c.dynamicAgentRoutingEnabled {
 		return nil, ErrDynamicAgentRoutingDisabled
 	}
@@ -574,6 +696,22 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 		if req.Dynamic.Version <= 0 {
 			return nil, fmt.Errorf("dynamic profile version is required")
 		}
+		dynamicRepo, err = c.dynamicProfileRepository()
+		if err != nil {
+			return nil, err
+		}
+		storedDynamic, storedRoutes, loadErr := dynamicRepo.GetDynamicAgentProfile(ctx, profile.ID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		storedActivation := ""
+		if storedDynamic != nil {
+			storedActivation = storedDynamic.TiersActivation
+		}
+		tiersActivation, err := c.prepareTierSelections(storedRoutes, storedActivation, req.Dynamic)
+		if err != nil {
+			return nil, err
+		}
 		dynamicRoutes, err = c.validateDynamicCandidates(ctx, profile.ID, req.Dynamic)
 		if err != nil {
 			return nil, err
@@ -582,8 +720,153 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 		if err != nil {
 			return nil, err
 		}
-		dynamic = &models.DynamicAgentProfile{ProfileID: profile.ID}
+		dynamic = &models.DynamicAgentProfile{ProfileID: profile.ID, TiersActivation: tiersActivation}
+		if err := applyDynamicProfileSettings(ctx, dynamicRepo, dynamic, req.Dynamic); err != nil {
+			return nil, err
+		}
+		dynamic.TiersActivation = tiersActivation
 	}
+	var validateEnabledChange func() error
+	if req.Enabled != nil {
+		validateEnabledChange = func() error {
+			return c.validateProfileEnabledChange(ctx, req)
+		}
+	}
+	if err := c.applyProfileChanges(ctx, profile, req, savedModel, savedRequireExactModel, savedEnvVars, isDynamic, resolveAgentName, validateEnabledChange); err != nil {
+		return nil, err
+	}
+	if enabledOnlyUpdate(req) {
+		updatedAt, err := c.repo.UpdateAgentProfileEnabled(ctx, profile.ID, profile.Enabled)
+		if err != nil {
+			return nil, err
+		}
+		profile.UpdatedAt = updatedAt
+		result := toProfileDTO(profile)
+		c.decorateProviderSupportByAgentID(ctx, &result)
+		return &result, nil
+	}
+	if dynamic != nil {
+		result, handled, atomicErr := c.updateDynamicProfileAtomically(
+			ctx, profile, dynamic, req.Dynamic.Version, dynamicRoutes, req.Enabled,
+		)
+		if atomicErr != nil {
+			return nil, atomicErr
+		}
+		if handled {
+			return result, nil
+		}
+	}
+	if dynamicRepo != nil && dynamic != nil {
+		if err := dynamicRepo.UpdateDynamicAgentProfile(ctx, dynamic, req.Dynamic.Version, dynamicRoutes); err != nil {
+			return nil, err
+		}
+	}
+	selectionIntent := req.CopilotSelectedPlugins
+	if selectionIntent != nil {
+		selectionIntent = &profile.CopilotSelectedPlugins
+	}
+	if intent, ok := c.repo.(store.AgentProfileSelectionIntent); ok {
+		if err := intent.UpdateAgentProfileWithSelectionIntent(ctx, profile, req.Enabled, selectionIntent); err != nil {
+			return nil, err
+		}
+	} else if err := c.repo.UpdateAgentProfileWithEnabledIntent(ctx, profile, req.Enabled); err != nil {
+		return nil, err
+	}
+	result := toProfileDTO(profile)
+	c.decorateProviderSupportByAgentID(ctx, &result)
+	if dynamicRepo != nil && dynamic != nil {
+		result.Dynamic, err = dynamicProfileDTO(dynamic, dynamicRoutes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &result, nil
+}
+
+func (c *Controller) validateProfileEnabledChange(ctx context.Context, req UpdateProfileRequest) error {
+	dynamicRefs, err := c.listDynamicProfileReferences(ctx, req.ID)
+	if err != nil {
+		return err
+	}
+	if *req.Enabled || req.Force {
+		return nil
+	}
+	detail := &ErrProfileInUseDetail{DynamicProfiles: dynamicRefs}
+	if c.utilityDeps != nil {
+		detail.UtilityAgents, err = c.utilityDeps.ListUtilityAgentsByAgentProfile(ctx, req.ID)
+		if err != nil {
+			return fmt.Errorf("check utility agents using this profile: %w", err)
+		}
+	}
+	if len(detail.DynamicProfiles) == 0 && len(detail.UtilityAgents) == 0 {
+		return nil
+	}
+	return detail
+}
+
+func applyCopilotPluginSelection(
+	profile *models.AgentProfile,
+	requested *[]string,
+	resolveAgentName func() (string, error),
+) error {
+	if requested == nil {
+		return nil
+	}
+	agentName, err := resolveAgentName()
+	if err != nil {
+		return err
+	}
+	selection, err := normalizeCopilotPluginSelection(agentName, requested, profile.CopilotSelectedPlugins)
+	if err != nil {
+		return err
+	}
+	profile.CopilotSelectedPlugins = selection
+	return nil
+}
+
+func (c *Controller) applyProfileChanges(
+	ctx context.Context,
+	profile *models.AgentProfile,
+	req UpdateProfileRequest,
+	savedModel string,
+	savedRequireExactModel bool,
+	savedEnvVars []models.ProfileEnvVar,
+	isDynamic bool,
+	resolveAgentName func() (string, error),
+	validateEnabledChange func() error,
+) error {
+	applyProfileScalarChanges(profile, req)
+	if err := validateRequireExactModelPolicy(profile.Model, profile.RequireExactModel, profile.CLIPassthrough, isDynamic); err != nil {
+		return err
+	}
+	if req.Enabled != nil {
+		if validateEnabledChange != nil {
+			if err := validateEnabledChange(); err != nil {
+				return err
+			}
+		}
+		profile.Enabled = *req.Enabled
+	}
+	if enabledOnlyUpdate(req) {
+		profile.UserModified = true
+		return nil
+	}
+	if err := c.applyProfileCLIFlagChanges(ctx, profile, req, resolveAgentName); err != nil {
+		return err
+	}
+	if err := c.applyProfileEnvironmentChanges(
+		ctx, profile, req, savedModel, savedRequireExactModel, savedEnvVars, resolveAgentName,
+	); err != nil {
+		return err
+	}
+	if err := c.applyProfileRuntimeChanges(ctx, profile, req, resolveAgentName); err != nil {
+		return err
+	}
+	profile.UserModified = true
+	return nil
+}
+
+func applyProfileScalarChanges(profile *models.AgentProfile, req UpdateProfileRequest) {
 	if req.Name != nil {
 		profile.Name = *req.Name
 	}
@@ -626,45 +909,30 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 	if req.MCPSelectedServers != nil {
 		profile.MCPSelectedServers = append([]string{}, (*req.MCPSelectedServers)...)
 	}
+}
 
-	if err := validateRequireExactModelPolicy(profile.Model, profile.RequireExactModel, profile.CLIPassthrough, isDynamic); err != nil {
-		return nil, err
-	}
-	if req.Enabled != nil {
-		dynamicRefs, err := c.listDynamicProfileReferences(ctx, req.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !*req.Enabled && !req.Force {
-			detail := &ErrProfileInUseDetail{DynamicProfiles: dynamicRefs}
-			if c.utilityDeps != nil {
-				detail.UtilityAgents, err = c.utilityDeps.ListUtilityAgentsByAgentProfile(ctx, req.ID)
-				if err != nil {
-					return nil, fmt.Errorf("check utility agents using this profile: %w", err)
-				}
-			}
-			if len(detail.DynamicProfiles) > 0 || len(detail.UtilityAgents) > 0 {
-				return nil, detail
-			}
-		}
-		profile.Enabled = *req.Enabled
-	}
-	if enabledOnlyUpdate(req) {
-		profile.UserModified = true
-		updatedAt, err := c.repo.UpdateAgentProfileEnabled(ctx, profile.ID, profile.Enabled)
-		if err != nil {
-			return nil, err
-		}
-		profile.UpdatedAt = updatedAt
-		result := toProfileDTO(profile)
-		c.decorateProviderSupportByAgentID(ctx, &result)
-		return &result, nil
-	}
+func (c *Controller) applyProfileCLIFlagChanges(
+	ctx context.Context,
+	profile *models.AgentProfile,
+	req UpdateProfileRequest,
+	resolveAgentName func() (string, error),
+) error {
 	if req.CLIFlags != nil {
 		if err := validateCLIFlagDTOs(*req.CLIFlags); err != nil {
-			return nil, err
+			return err
 		}
 		profile.CLIFlags = cliFlagsFromDTO(*req.CLIFlags)
+	}
+	if len(profile.CLIFlags) > 0 && (req.CLIFlags != nil || req.Model != nil || req.ConfigOptions != nil || req.CLIPassthrough != nil) {
+		name, err := resolveAgentName()
+		if err != nil {
+			return err
+		}
+		if name == agents.CopilotACPAgentID {
+			if err := cliflags.ValidateFusion(profile.CLIFlags, profile.Model, profile.ConfigOptions, profile.CLIPassthrough); err != nil {
+				return err
+			}
+		}
 	}
 	// Judge the flags the profile ends up with against the passthrough mode it
 	// ends up in. Validating only the submitted list let a partial update that
@@ -673,102 +941,90 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 	// value at this point.
 	if req.CLIFlags != nil || req.CLIPassthrough != nil {
 		if agentConfig, ok := c.agentConfigForProfile(ctx, profile); ok {
+			profile.CLIFlags = normalizeAntigravityCLIFlags(agentConfig.ID(), profile.CLIFlags)
 			if err := validatePassthroughOnlyCLIFlags(
 				agentConfig, cliFlagsToDTO(profile.CLIFlags), profile.CLIPassthrough,
 			); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+func (c *Controller) applyProfileEnvironmentChanges(
+	ctx context.Context,
+	profile *models.AgentProfile,
+	req UpdateProfileRequest,
+	savedModel string,
+	savedRequireExactModel bool,
+	savedEnvVars []models.ProfileEnvVar,
+	resolveAgentName func() (string, error),
+) error {
 	if req.EnvVars != nil {
 		if err := validateProfileEnvVarDTOs(*req.EnvVars); err != nil {
-			return nil, err
+			return err
 		}
-		if err := c.validateGlobalSecretRefs(ctx, *req.EnvVars); err != nil {
-			return nil, err
+		if err := c.validateGlobalSecretRefs(ctx, *req.EnvVars, savedEnvVars); err != nil {
+			return err
 		}
-		profile.EnvVars = envVarsFromDTO(*req.EnvVars)
+		prepared, err := profileenv.PrepareSlots(envVarsFromDTO(*req.EnvVars), savedEnvVars, req.RemovedWorkspaceSecretSlotIDs...)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidProfileEnvVars, err)
+		}
+		profile.EnvVars = prepared
 	}
 	if (req.Model != nil || req.RequireExactModel != nil || req.EnvVars != nil) &&
 		isNewClaudeExactModelAliasConflict(
 			profile.Model, profile.RequireExactModel, profile.EnvVars,
 			savedModel, savedRequireExactModel, savedEnvVars,
 		) {
-		agentName, agentErr := resolveAgentName()
-		if agentErr != nil {
-			return nil, agentErr
+		agentName, err := resolveAgentName()
+		if err != nil {
+			return err
 		}
-		if err := validateClaudeExactModelAliasConflict(
-			agentName, profile.Model, profile.RequireExactModel, profile.EnvVars,
-		); err != nil {
-			return nil, err
+		if err := validateClaudeExactModelAliasConflict(agentName, profile.Model, profile.RequireExactModel, profile.EnvVars); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func (c *Controller) applyProfileRuntimeChanges(
+	ctx context.Context,
+	profile *models.AgentProfile,
+	req UpdateProfileRequest,
+	resolveAgentName func() (string, error),
+) error {
 	if req.ExecutionGrade != nil {
 		profile.ExecutionGrade = *req.ExecutionGrade
 	}
 	if req.CommandPrefix != nil {
 		if err := validateCommandPrefix(*req.CommandPrefix); err != nil {
-			return nil, err
+			return err
 		}
 		profile.CommandPrefix = strings.TrimSpace(*req.CommandPrefix)
 	}
 	if err := c.applyProviderConfigUpdate(ctx, req, profile); err != nil {
-		return nil, err
+		return err
 	}
 	if req.Mode != nil || req.ConfigOptions != nil {
-		agentName, agentErr := resolveAgentName()
-		if agentErr != nil {
-			return nil, agentErr
+		agentName, err := resolveAgentName()
+		if err != nil {
+			return err
 		}
 		canonicalizePiThinkingProfile(agentName, profile, req.ConfigOptions == nil)
 	}
 	if req.Mode != nil || req.EnvVars != nil {
-		agentName, agentErr := resolveAgentName()
-		if agentErr != nil {
-			return nil, agentErr
+		agentName, err := resolveAgentName()
+		if err != nil {
+			return err
 		}
 		if err := validateDevinProfilePermissionIntent(agentName, profile.Mode, envVarsToDTO(profile.EnvVars)); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	profile.UserModified = true
-	if dynamic != nil {
-		result, handled, atomicErr := c.updateDynamicProfileAtomically(
-			ctx, profile, dynamic, req.Dynamic.Version, dynamicRoutes, req.Enabled,
-		)
-		if atomicErr != nil {
-			return nil, atomicErr
-		}
-		if handled {
-			return result, nil
-		}
-	}
-	if dynamicRepo != nil && dynamic != nil {
-		if err := dynamicRepo.UpdateDynamicAgentProfile(ctx, dynamic, req.Dynamic.Version, dynamicRoutes); err != nil {
-			return nil, err
-		}
-	}
-	selectionIntent := req.CopilotSelectedPlugins
-	if selectionIntent != nil {
-		selectionIntent = &profile.CopilotSelectedPlugins
-	}
-	if intent, ok := c.repo.(store.AgentProfileSelectionIntent); ok {
-		if err := intent.UpdateAgentProfileWithSelectionIntent(ctx, profile, req.Enabled, selectionIntent); err != nil {
-			return nil, err
-		}
-	} else if err := c.repo.UpdateAgentProfileWithEnabledIntent(ctx, profile, req.Enabled); err != nil {
-		return nil, err
-	}
-	result := toProfileDTO(profile)
-	c.decorateProviderSupportByAgentID(ctx, &result)
-	if dynamicRepo != nil && dynamic != nil {
-		result.Dynamic, err = dynamicProfileDTO(dynamic, dynamicRoutes)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &result, nil
+	return nil
 }
 
 // applyProviderConfigUpdate applies any provider-field overrides carried by req,
@@ -780,6 +1036,8 @@ func (c *Controller) UpdateProfile(ctx context.Context, req UpdateProfileRequest
 func (c *Controller) applyProviderConfigUpdate(
 	ctx context.Context, req UpdateProfileRequest, profile *models.AgentProfile,
 ) error {
+	previous := *profile
+	savedKind, savedURL, savedKey := profile.ProviderKind, profile.ProviderBaseURL, profile.ProviderAPIKeySecretID
 	if req.touchesProvider() {
 		if req.ProviderKind != nil {
 			profile.ProviderKind = *req.ProviderKind
@@ -790,6 +1048,12 @@ func (c *Controller) applyProviderConfigUpdate(
 		if req.ProviderAPIKeySecretID != nil {
 			profile.ProviderAPIKeySecretID = *req.ProviderAPIKeySecretID
 		}
+	}
+	if req.ProviderAPIKeyWorkspaceSlotID != nil {
+		profile.ProviderAPIKeyWorkspaceSlotID = *req.ProviderAPIKeyWorkspaceSlotID
+	}
+	if err := prepareProviderSlot(profile, &previous, req.ProviderAPIKeyWorkspaceProvided, req.ProviderAPIKeyWorkspaceSlotID != nil || req.ProviderAPIKeySecretID != nil); err != nil {
+		return err
 	}
 	modelChangedOnProviderProfile := req.Model != nil &&
 		strings.TrimSpace(profile.ProviderKind) == models.ProviderKindOpenAICompatible
@@ -802,7 +1066,7 @@ func (c *Controller) applyProviderConfigUpdate(
 	if ag, agErr := c.repo.GetAgent(ctx, profile.AgentID); agErr == nil && ag != nil {
 		agentName = ag.Name
 	}
-	return c.normalizeProviderConfig(ctx, profile, agentName)
+	return c.normalizeProviderConfig(ctx, profile, agentName, savedKind == profile.ProviderKind && savedURL == profile.ProviderBaseURL && savedKey == profile.ProviderAPIKeySecretID && secrets.IsOrgSecretID(savedKey))
 }
 
 // validateRequireExactModelPolicy validates the merged profile policy before
@@ -846,7 +1110,9 @@ func (c *Controller) updateDynamicProfileAtomically(
 }
 
 type DuplicateProfileRequest struct {
-	ID string
+	ID        string
+	Changes   *UpdateProfileRequest
+	MCPConfig *UpdateAgentProfileMcpConfigRequest
 }
 
 // DuplicateProfile creates an independent copy of an existing profile. The
@@ -886,14 +1152,48 @@ func (c *Controller) DuplicateProfile(ctx context.Context, req DuplicateProfileR
 	if profileKind(source) == dynamicProfileKind {
 		return nil, ErrDynamicProfileDuplicationUnsupported
 	}
-	if storedAgent, err := c.repo.GetAgent(ctx, source.AgentID); err == nil && storedAgent != nil {
+	if req.Changes != nil && req.Changes.Dynamic != nil {
+		return nil, ErrDuplicateProfileChangesDynamic
+	}
+	var storedAgent *models.Agent
+	if agent, err := c.repo.GetAgent(ctx, source.AgentID); err == nil && agent != nil {
+		storedAgent = agent
 		if agentConfig, ok := c.agentRegistry.Get(storedAgent.Name); ok && isDisabledOptionalAgent(agentConfig) {
 			return nil, ErrAgentFeatureDisabled
 		}
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	if req.MCPConfig != nil {
+		if storedAgent == nil {
+			return nil, ErrAgentNotFound
+		}
+		if !storedAgent.SupportsMCP {
+			return nil, ErrAgentMcpUnsupported
+		}
+	}
 	for attempt := 0; ; attempt++ {
+		clone := duplicateClone(source)
+		if req.Changes != nil {
+			changes := *req.Changes
+			changes.ID = source.ID
+			changes.Force = false
+			remapDuplicateWorkspaceSlots(source, clone, &changes)
+			clone.CaptureCredentialSources()
+			resolveAgentName := func() (string, error) {
+				return c.agentNameForProfile(ctx, clone)
+			}
+			if err := applyCopilotPluginSelection(clone, changes.CopilotSelectedPlugins, resolveAgentName); err != nil {
+				return nil, err
+			}
+			if err := c.applyProfileChanges(
+				ctx, clone, changes, clone.Model, clone.RequireExactModel,
+				append([]models.ProfileEnvVar(nil), clone.EnvVars...), profileKind(clone) == dynamicProfileKind,
+				resolveAgentName, nil,
+			); err != nil {
+				return nil, err
+			}
+		}
 		// A source without an MCP row leaves the copy without one: the
 		// default-config semantics and boot EnsureDefaultMcpConfig cover
 		// MCP-supporting agents.
@@ -905,9 +1205,13 @@ func (c *Controller) DuplicateProfile(ctx context.Context, req DuplicateProfileR
 		if errors.Is(err, sql.ErrNoRows) {
 			sourceMcp = nil
 		}
-		clone := duplicateClone(source)
 		var mcpCopy *models.AgentProfileMcpConfig
-		if sourceMcp != nil {
+		if req.MCPConfig != nil {
+			mcpCopy, err = profileMcpConfigToModel(clone.ID, *req.MCPConfig)
+			if err != nil {
+				return nil, err
+			}
+		} else if sourceMcp != nil {
 			mcpCopy = &models.AgentProfileMcpConfig{
 				Enabled: sourceMcp.Enabled,
 				Servers: cloneStringInterfaceMap(sourceMcp.Servers),
@@ -945,6 +1249,43 @@ func (c *Controller) DuplicateProfile(ctx context.Context, req DuplicateProfileR
 	}
 }
 
+func remapDuplicateWorkspaceSlots(source, clone *models.AgentProfile, req *UpdateProfileRequest) {
+	oldToNew := make(map[string]string, len(source.EnvVars)+1)
+	if source.ProviderAPIKeyWorkspaceSlotID != "" && clone.ProviderAPIKeyWorkspaceSlotID != "" {
+		oldToNew[source.ProviderAPIKeyWorkspaceSlotID] = clone.ProviderAPIKeyWorkspaceSlotID
+	}
+	for i := 0; i < len(source.EnvVars) && i < len(clone.EnvVars); i++ {
+		oldSlot := source.EnvVars[i].WorkspaceSecretSlotID
+		newSlot := clone.EnvVars[i].WorkspaceSecretSlotID
+		if oldSlot != "" && newSlot != "" {
+			oldToNew[oldSlot] = newSlot
+		}
+	}
+	if req.ProviderAPIKeyWorkspaceSlotID != nil {
+		if slot := oldToNew[*req.ProviderAPIKeyWorkspaceSlotID]; slot != "" {
+			req.ProviderAPIKeyWorkspaceSlotID = &slot
+		}
+	}
+	if req.EnvVars != nil {
+		entries := append([]dto.ProfileEnvVarDTO(nil), (*req.EnvVars)...)
+		for i := range entries {
+			if slot := oldToNew[entries[i].WorkspaceSecretSlotID]; slot != "" {
+				entries[i].WorkspaceSecretSlotID = slot
+			}
+		}
+		req.EnvVars = &entries
+	}
+	if len(req.RemovedWorkspaceSecretSlotIDs) > 0 {
+		removed := append([]string(nil), req.RemovedWorkspaceSecretSlotIDs...)
+		for i, oldSlot := range removed {
+			if slot := oldToNew[oldSlot]; slot != "" {
+				removed[i] = slot
+			}
+		}
+		req.RemovedWorkspaceSecretSlotIDs = removed
+	}
+}
+
 func isDisabledOptionalAgent(agentConfig agents.Agent) bool {
 	if agentConfig == nil || agentConfig.Enabled() {
 		return false
@@ -974,48 +1315,49 @@ func isRetryableDuplicateErr(err error) bool {
 // last-run timestamp, or consecutive-failure count.
 func duplicateClone(source *models.AgentProfile) *models.AgentProfile {
 	return &models.AgentProfile{
-		AgentID:                    source.AgentID,
-		Name:                       strings.TrimSpace(source.Name) + " Copy",
-		ExecutionGrade:             source.ExecutionGrade,
-		AgentDisplayName:           source.AgentDisplayName,
-		Model:                      source.Model,
-		FallbackModel:              strings.TrimSpace(source.FallbackModel),
-		AutoFallback:               source.AutoFallback,
-		RequireExactModel:          source.RequireExactModel,
-		Mode:                       source.Mode,
-		ConfigOptions:              profileconfig.SanitizeConfigOptions(cloneStringMap(source.ConfigOptions)),
-		AllowIndexing:              source.AllowIndexing,
-		AutoApprove:                source.AutoApprove,
-		CLIPassthrough:             source.CLIPassthrough,
-		CLIFlags:                   cloneCLIFlags(source.CLIFlags),
-		EnvVars:                    cloneEnvVars(source.EnvVars),
-		CommandPrefix:              source.CommandPrefix,
-		ProviderKind:               source.ProviderKind,
-		ProviderBaseURL:            source.ProviderBaseURL,
-		ProviderAPIKeySecretID:     source.ProviderAPIKeySecretID,
-		CursorMCPAuthEnabled:       source.CursorMCPAuthEnabled,
-		CursorPluginsMCPEnabled:    source.CursorPluginsMCPEnabled,
-		MCPSelectionMode:           mcpSelectionModeOrInherit(&source.MCPSelectionMode),
-		MCPSelectedServers:         append([]string{}, source.MCPSelectedServers...),
-		CopilotSelectedPlugins:     append([]string{}, source.CopilotSelectedPlugins...),
-		UserModified:               true,
-		Enabled:                    source.Enabled,
-		WorkspaceID:                source.WorkspaceID,
-		Role:                       source.Role,
-		Icon:                       source.Icon,
-		ReportsTo:                  source.ReportsTo,
-		SkillIDs:                   source.SkillIDs,
-		DesiredSkills:              source.DesiredSkills,
-		MaxConcurrentSessions:      source.MaxConcurrentSessions,
-		CooldownSec:                source.CooldownSec,
-		SkipIdleRuns:               source.SkipIdleRuns,
-		FailureThreshold:           cloneIntPtr(source.FailureThreshold),
-		ExecutorPreference:         source.ExecutorPreference,
-		BudgetMonthlyCents:         source.BudgetMonthlyCents,
-		Settings:                   source.Settings,
-		Permissions:                source.Permissions,
-		DangerouslySkipPermissions: source.DangerouslySkipPermissions,
-		CustomPrompt:               source.CustomPrompt,
+		AgentID:                       source.AgentID,
+		Name:                          strings.TrimSpace(source.Name) + " Copy",
+		ExecutionGrade:                source.ExecutionGrade,
+		AgentDisplayName:              source.AgentDisplayName,
+		Model:                         source.Model,
+		FallbackModel:                 strings.TrimSpace(source.FallbackModel),
+		AutoFallback:                  source.AutoFallback,
+		RequireExactModel:             source.RequireExactModel,
+		Mode:                          source.Mode,
+		ConfigOptions:                 profileconfig.SanitizeConfigOptions(cloneStringMap(source.ConfigOptions)),
+		AllowIndexing:                 source.AllowIndexing,
+		AutoApprove:                   source.AutoApprove,
+		CLIPassthrough:                source.CLIPassthrough,
+		CLIFlags:                      cloneCLIFlags(source.CLIFlags),
+		EnvVars:                       cloneEnvVars(source.EnvVars),
+		CommandPrefix:                 source.CommandPrefix,
+		ProviderKind:                  source.ProviderKind,
+		ProviderBaseURL:               source.ProviderBaseURL,
+		ProviderAPIKeySecretID:        source.ProviderAPIKeySecretID,
+		ProviderAPIKeyWorkspaceSlotID: cloneSlotID(source.ProviderAPIKeyWorkspaceSlotID),
+		CursorMCPAuthEnabled:          source.CursorMCPAuthEnabled,
+		CursorPluginsMCPEnabled:       source.CursorPluginsMCPEnabled,
+		MCPSelectionMode:              mcpSelectionModeOrInherit(&source.MCPSelectionMode),
+		MCPSelectedServers:            append([]string{}, source.MCPSelectedServers...),
+		CopilotSelectedPlugins:        append([]string{}, source.CopilotSelectedPlugins...),
+		UserModified:                  true,
+		Enabled:                       source.Enabled,
+		WorkspaceID:                   source.WorkspaceID,
+		Role:                          source.Role,
+		Icon:                          source.Icon,
+		ReportsTo:                     source.ReportsTo,
+		SkillIDs:                      source.SkillIDs,
+		DesiredSkills:                 source.DesiredSkills,
+		MaxConcurrentSessions:         source.MaxConcurrentSessions,
+		CooldownSec:                   source.CooldownSec,
+		SkipIdleRuns:                  source.SkipIdleRuns,
+		FailureThreshold:              cloneIntPtr(source.FailureThreshold),
+		ExecutorPreference:            source.ExecutorPreference,
+		BudgetMonthlyCents:            source.BudgetMonthlyCents,
+		Settings:                      source.Settings,
+		Permissions:                   source.Permissions,
+		DangerouslySkipPermissions:    source.DangerouslySkipPermissions,
+		CustomPrompt:                  source.CustomPrompt,
 	}
 }
 
@@ -1041,6 +1383,10 @@ func cloneCLIFlags(in []models.CLIFlag) []models.CLIFlag {
 func cloneEnvVars(in []models.ProfileEnvVar) []models.ProfileEnvVar {
 	out := make([]models.ProfileEnvVar, len(in))
 	copy(out, in)
+	for i := range out {
+		out[i].WorkspaceSecretSlotID = cloneSlotID(out[i].WorkspaceSecretSlotID)
+		out[i].WorkspaceProvided = nil
+	}
 	return out
 }
 
@@ -1080,15 +1426,15 @@ func cloneIntPtr(in *int) *int {
 	return &v
 }
 
-func (c *Controller) validateGlobalSecretRefs(ctx context.Context, envVars []dto.ProfileEnvVarDTO) error {
-	if c.secretStore == nil {
-		return nil
-	}
+func (c *Controller) validateGlobalSecretRefs(ctx context.Context, envVars []dto.ProfileEnvVarDTO, previous ...[]models.ProfileEnvVar) error {
 	for i, envVar := range envVars {
-		if strings.TrimSpace(envVar.SecretID) == "" {
+		if strings.TrimSpace(envVar.SecretID) == "" || (c.secretStore == nil && !secrets.IsOrgSecretID(envVar.SecretID)) {
 			continue
 		}
-		if err := secrets.ValidateGlobalReference(ctx, c.secretStore, envVar.SecretID); err != nil {
+		if secrets.IsOrgSecretID(envVar.SecretID) && unchangedOrgEnvReference(previous, envVar.Key, envVar.SecretID) {
+			continue
+		}
+		if err := c.validateProfileSecretReference(ctx, envVar.SecretID); err != nil {
 			return fmt.Errorf("%w: env_vars[%d] secret must be global", ErrInvalidProfileEnvVars, i)
 		}
 	}
@@ -1105,11 +1451,11 @@ func (c *Controller) validateGlobalSecretRefs(ctx context.Context, envVars []dto
 func validateCLIFlagDTOs(in []dto.CLIFlagDTO) error {
 	for i, f := range in {
 		if strings.TrimSpace(f.Flag) == "" {
-			return fmt.Errorf("cli_flags[%d].flag is required", i)
+			return invalidCLIFlagValidationError{cause: fmt.Errorf("cli_flags[%d].flag is required", i)}
 		}
 		tokens, err := cliflags.Tokenise(f.Flag)
 		if err != nil {
-			return fmt.Errorf("cli_flags[%d]: %w", i, err)
+			return invalidCLIFlagValidationError{cause: fmt.Errorf("cli_flags[%d]: %w", i, err)}
 		}
 		// Reject entries where the primary token (the flag name itself) is
 		// empty — e.g. `""` or `''` passes TrimSpace but tokenises to a
@@ -1117,11 +1463,19 @@ func validateCLIFlagDTOs(in []dto.CLIFlagDTO) error {
 		// argv and likely confuse the agent. Secondary tokens can still
 		// be empty (`--empty ""` legitimately passes an empty value).
 		if len(tokens) == 0 || tokens[0] == "" {
-			return fmt.Errorf("cli_flags[%d].flag is required", i)
+			return invalidCLIFlagValidationError{cause: fmt.Errorf("cli_flags[%d].flag is required", i)}
 		}
 	}
 	return nil
 }
+
+type invalidCLIFlagValidationError struct{ cause error }
+
+func (e invalidCLIFlagValidationError) Error() string { return e.cause.Error() }
+
+func (e invalidCLIFlagValidationError) Unwrap() error { return e.cause }
+
+func (e invalidCLIFlagValidationError) Is(target error) bool { return target == ErrInvalidCLIFlags }
 
 // validateCommandPrefix rejects a launcher prefix with malformed shell tokens
 // (unterminated quotes, trailing backslash). An empty/whitespace-only prefix is
@@ -1156,11 +1510,12 @@ func (c *Controller) providerSupported(agentName string) bool {
 // routes a slash-prefixed model to its built-in vendor provider). The secret
 // ref, when set, must resolve to a global secret, and the base URL must then be
 // https or a loopback host so the bearer key is never sent in cleartext.
-func (c *Controller) normalizeProviderConfig(ctx context.Context, p *models.AgentProfile, agentName string) error {
+func (c *Controller) normalizeProviderConfig(ctx context.Context, p *models.AgentProfile, agentName string, preserveOrgReference ...bool) error {
 	if strings.TrimSpace(p.ProviderKind) != models.ProviderKindOpenAICompatible {
 		p.ProviderKind = models.ProviderKindNative
 		p.ProviderBaseURL = ""
 		p.ProviderAPIKeySecretID = ""
+		p.ProviderAPIKeyWorkspaceSlotID = ""
 		return nil
 	}
 	p.ProviderKind = models.ProviderKindOpenAICompatible
@@ -1173,7 +1528,7 @@ func (c *Controller) normalizeProviderConfig(ctx context.Context, p *models.Agen
 	p.ProviderBaseURL = strings.TrimSpace(p.ProviderBaseURL)
 	p.ProviderAPIKeySecretID = strings.TrimSpace(p.ProviderAPIKeySecretID)
 	validateBaseURL := acpprovider.ValidateBaseURL
-	if p.ProviderAPIKeySecretID != "" {
+	if p.ProviderAPIKeySecretID != "" || p.ProviderAPIKeyWorkspaceSlotID != "" {
 		validateBaseURL = acpprovider.ValidateCredentialedBaseURL
 	}
 	if err := validateBaseURL(p.ProviderBaseURL); err != nil {
@@ -1182,8 +1537,8 @@ func (c *Controller) normalizeProviderConfig(ctx context.Context, p *models.Agen
 	if strings.Contains(p.Model, "/") {
 		return fmt.Errorf("%w: model id %q must not contain '/'", ErrInvalidProviderConfig, p.Model)
 	}
-	if p.ProviderAPIKeySecretID != "" && c.secretStore != nil {
-		if err := secrets.ValidateGlobalReference(ctx, c.secretStore, p.ProviderAPIKeySecretID); err != nil {
+	if p.ProviderAPIKeySecretID != "" && c.secretStore != nil && (len(preserveOrgReference) == 0 || !preserveOrgReference[0]) {
+		if err := c.validateProfileSecretReference(ctx, p.ProviderAPIKeySecretID); err != nil {
 			return fmt.Errorf("%w: API key secret must be global", ErrInvalidProviderConfig)
 		}
 	}
@@ -1493,9 +1848,19 @@ func (c *Controller) cleanupEphemeralTasks(ctx context.Context, profileID string
 }
 
 func (c *Controller) toAgentDTO(agent *models.Agent, profiles []*models.AgentProfile) dto.AgentDTO {
+	return c.toAgentDTOWithAccountBlock(agent, profiles, false)
+}
+
+func (c *Controller) toAgentDTOWithAccountBlock(
+	agent *models.Agent, profiles []*models.AgentProfile, includeAccountBlock bool,
+) dto.AgentDTO {
 	profileDTOs := make([]dto.AgentProfileDTO, 0, len(profiles))
 	for _, profile := range profiles {
-		profileDTOs = append(profileDTOs, toProfileDTO(profile))
+		profileDTO := toProfileDTO(profile)
+		if includeAccountBlock {
+			profileDTO.AccountBlockHeld = c.accountBlockHeld(profile)
+		}
+		profileDTOs = append(profileDTOs, profileDTO)
 	}
 	result := dto.AgentDTO{
 		ID:            agent.ID,
@@ -1564,37 +1929,38 @@ func (c *Controller) decorateAgentDTO(ctx context.Context, result *dto.AgentDTO)
 
 func toProfileDTO(profile *models.AgentProfile) dto.AgentProfileDTO {
 	return dto.AgentProfileDTO{
-		ID:                      profile.ID,
-		AgentID:                 profile.AgentID,
-		Kind:                    profileKind(profile),
-		Name:                    profile.Name,
-		AgentDisplayName:        profile.AgentDisplayName,
-		Model:                   profile.Model,
-		FallbackModel:           profile.FallbackModel,
-		AutoFallback:            profile.AutoFallback,
-		RequireExactModel:       profile.RequireExactModel,
-		Mode:                    profile.Mode,
-		ConfigOptions:           profileconfig.SanitizeConfigOptions(profile.ConfigOptions),
-		AllowIndexing:           profile.AllowIndexing,
-		AutoApprove:             profile.AutoApprove,
-		CLIFlags:                cliFlagsToDTO(profile.CLIFlags),
-		EnvVars:                 envVarsToDTO(profile.EnvVars),
-		ExecutionGrade:          profile.ExecutionGrade,
-		CLIPassthrough:          profile.CLIPassthrough,
-		Enabled:                 profile.Enabled,
-		CommandPrefix:           profile.CommandPrefix,
-		ProviderKind:            profile.ProviderKind,
-		ProviderBaseURL:         profile.ProviderBaseURL,
-		ProviderAPIKeySecretID:  profile.ProviderAPIKeySecretID,
-		CursorMCPAuthEnabled:    profile.CursorMCPAuthEnabled,
-		CursorPluginsMCPEnabled: profile.CursorPluginsMCPEnabled,
-		MCPSelectionMode:        mcpSelectionModeOrInherit(&profile.MCPSelectionMode),
-		MCPSelectedServers:      append([]string{}, profile.MCPSelectedServers...),
-		CopilotSelectedPlugins:  append([]string{}, profile.CopilotSelectedPlugins...),
-		UserModified:            profile.UserModified,
-		WorkspaceID:             profile.WorkspaceID,
-		CreatedAt:               profile.CreatedAt,
-		UpdatedAt:               profile.UpdatedAt,
+		ID:                            profile.ID,
+		AgentID:                       profile.AgentID,
+		Kind:                          profileKind(profile),
+		Name:                          profile.Name,
+		AgentDisplayName:              profile.AgentDisplayName,
+		Model:                         profile.Model,
+		FallbackModel:                 profile.FallbackModel,
+		AutoFallback:                  profile.AutoFallback,
+		RequireExactModel:             profile.RequireExactModel,
+		Mode:                          profile.Mode,
+		ConfigOptions:                 profileconfig.SanitizeConfigOptions(profile.ConfigOptions),
+		AllowIndexing:                 profile.AllowIndexing,
+		AutoApprove:                   profile.AutoApprove,
+		CLIFlags:                      cliFlagsToDTO(profile.CLIFlags),
+		EnvVars:                       envVarsToDTO(profile.EnvVars),
+		ExecutionGrade:                profile.ExecutionGrade,
+		CLIPassthrough:                profile.CLIPassthrough,
+		Enabled:                       profile.Enabled,
+		CommandPrefix:                 profile.CommandPrefix,
+		ProviderKind:                  profile.ProviderKind,
+		ProviderBaseURL:               profile.ProviderBaseURL,
+		ProviderAPIKeySecretID:        profile.ProviderAPIKeySecretID,
+		ProviderAPIKeyWorkspaceSlotID: profile.ProviderAPIKeyWorkspaceSlotID,
+		CursorMCPAuthEnabled:          profile.CursorMCPAuthEnabled,
+		CursorPluginsMCPEnabled:       profile.CursorPluginsMCPEnabled,
+		MCPSelectionMode:              mcpSelectionModeOrInherit(&profile.MCPSelectionMode),
+		MCPSelectedServers:            append([]string{}, profile.MCPSelectedServers...),
+		CopilotSelectedPlugins:        append([]string{}, profile.CopilotSelectedPlugins...),
+		UserModified:                  profile.UserModified,
+		WorkspaceID:                   profile.WorkspaceID,
+		CreatedAt:                     profile.CreatedAt,
+		UpdatedAt:                     profile.UpdatedAt,
 	}
 }
 
@@ -1646,7 +2012,7 @@ func envVarsToDTO(in []models.ProfileEnvVar) []dto.ProfileEnvVarDTO {
 	}
 	out := make([]dto.ProfileEnvVarDTO, len(in))
 	for i, ev := range in {
-		out[i] = dto.ProfileEnvVarDTO{Key: ev.Key, Value: ev.Value, SecretID: ev.SecretID}
+		out[i] = dto.ProfileEnvVarDTO{Key: ev.Key, Value: ev.Value, SecretID: ev.SecretID, WorkspaceSecretSlotID: ev.WorkspaceSecretSlotID}
 	}
 	return out
 }
@@ -1658,9 +2024,10 @@ func envVarsFromDTO(in []dto.ProfileEnvVarDTO) []models.ProfileEnvVar {
 			continue
 		}
 		out = append(out, models.ProfileEnvVar{
-			Key:      strings.TrimSpace(ev.Key),
-			Value:    ev.Value,
-			SecretID: ev.SecretID,
+			Key:               strings.TrimSpace(ev.Key),
+			Value:             ev.Value,
+			SecretID:          ev.SecretID,
+			WorkspaceProvided: ev.WorkspaceProvided, WorkspaceSecretSlotID: ev.WorkspaceSecretSlotID,
 		})
 	}
 	return out
@@ -1673,7 +2040,7 @@ const (
 func validateProfileEnvVarDTOs(in []dto.ProfileEnvVarDTO) error {
 	entries := make([]models.ProfileEnvVar, len(in))
 	for i, ev := range in {
-		entries[i] = models.ProfileEnvVar{Key: ev.Key, Value: ev.Value, SecretID: ev.SecretID}
+		entries[i] = models.ProfileEnvVar{Key: ev.Key, Value: ev.Value, SecretID: ev.SecretID, WorkspaceProvided: ev.WorkspaceProvided, WorkspaceSecretSlotID: ev.WorkspaceSecretSlotID}
 	}
 	if err := profileenv.Validate(entries); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidProfileEnvVars, err)

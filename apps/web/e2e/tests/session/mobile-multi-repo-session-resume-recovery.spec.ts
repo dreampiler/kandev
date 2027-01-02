@@ -1,3 +1,4 @@
+import { switchMobileTaskView } from "../../helpers/mobile-task-views";
 import fs from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "../../fixtures/test-base";
@@ -30,6 +31,10 @@ import {
   type ManagedCloneRecoveryGitOperationGate,
   type MultiRepoRelocationFixture,
 } from "../../helpers/multi-repo-managed-clone-recovery";
+import {
+  expectRecoveryNoticeActionAbsent,
+  recoveryNoticeAction,
+} from "../../helpers/recovery-notice";
 
 type MultiRepoFixture = MultiRepoRelocationFixture;
 type BackendRuntime = { tmpDir: string };
@@ -71,7 +76,7 @@ async function restoreWorkspaceAndReadRelocationStamp(
   launch: SessionLaunchCapture,
   recovery: SessionRecoveryCapture,
 ) {
-  const restore = page.getByTestId("recovery-restore-workspace-button");
+  const restore = await recoveryNoticeAction(page, page, "recovery-restore-workspace-button");
   await expect(restore).toBeVisible({ timeout: 30_000 });
   await expect(restore).toBeInViewport();
   expect((await restore.boundingBox())!.height).toBeGreaterThanOrEqual(44);
@@ -106,8 +111,8 @@ async function restoreWorkspaceAndReadRelocationStamp(
   await expect(page.getByTestId("managed-clone-relocate-button")).toHaveCount(1);
   await expect(page.getByTestId("managed-clone-relocate-button")).toBeInViewport();
   await expect(page.getByTestId("recovery-resume-button")).toHaveCount(0);
-  await expect(page.getByTestId("recovery-fresh-button")).toHaveCount(0);
-  await expect(page.getByTestId("recovery-restore-workspace-button")).toHaveCount(0);
+  await expectRecoveryNoticeActionAbsent(page, page, "recovery-fresh-button");
+  await expectRecoveryNoticeActionAbsent(page, page, "recovery-restore-workspace-button");
   return durableStamp as string;
 }
 
@@ -379,7 +384,9 @@ test.describe("mobile: multi-repository managed clone recovery", () => {
     const progress = testPage.getByTestId("workspace-recovery-progress");
     await expect(progress).toBeVisible({ timeout: 30_000 });
     await expect(progress).toHaveAttribute("data-recovery-phase", "publishing");
-    await expect(testPage.getByTestId("managed-clone-relocate-button")).toBeHidden();
+    const relocate = testPage.getByTestId("managed-clone-relocate-button");
+    await expect(relocate).toBeVisible();
+    await expect(relocate).toBeDisabled();
     expect(recovery.requestCounts.relocate_and_resume).toBe(1);
     await assertNoDocumentHorizontalOverflow(testPage, "reconnected mobile recovery");
 
@@ -422,7 +429,7 @@ test.describe("mobile: multi-repository managed clone recovery", () => {
     expect(recovery.requestCounts.relocate_and_resume).toBe(1);
     await expect(progress).toHaveCount(0, { timeout: 30_000 });
 
-    await testPage.getByRole("button", { name: "Files", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Files");
     const repositoryNames = await Promise.all(
       fixture.slots.map(
         async (slot) => (await apiClient.getRepository(slot.repositoryId))?.name ?? "",
@@ -451,7 +458,7 @@ test.describe("mobile: multi-repository managed clone recovery", () => {
     expect((await contextAction.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     await contextAction.tap();
     await fixture.session.fileTreeTouchAddToChatContextItem().tap();
-    await testPage.getByRole("button", { name: "Chat", exact: true }).tap();
+    await switchMobileTaskView(testPage, "Chat");
     await expect(fixture.session.chatContextFile(canonicalPath)).toContainText(repositoryName);
     await assertNoDocumentHorizontalOverflow(testPage, "mobile repository-labelled Files search");
   });

@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -119,7 +120,7 @@ export async function openSelectedFilters(
   await expect(page).toHaveURL(new RegExp(`/t/${seeded.taskId}`));
   await new SessionPage(page).waitForLoad();
   if (mobile) {
-    await page.getByTestId("mobile-task-picker-trigger").tap();
+    await openPhoneTaskSwitcher(page);
     const tasks = page.getByRole("dialog", { name: "Tasks", exact: true });
     await expect(tasks).toBeVisible();
     await waitForFiniteAnimations(tasks);
@@ -147,6 +148,15 @@ export async function verifySelectedFilters(
   const picker = page.getByTestId("filter-value-multi-popover");
   const rows = picker.getByTestId("filter-value-multi-option");
   await expect(rows).toHaveCount(seeded.source.length);
+  await expect
+    .poll(async () => {
+      const labels = (await rows.allTextContents()).map((label) => label.trim());
+      return [
+        labels.slice(0, seeded.selected.length).sort(),
+        labels.slice(seeded.selected.length).sort(),
+      ];
+    })
+    .toEqual([[...seeded.selected].sort(), [...seeded.unselected].sort()]);
   const initialLabels = (await rows.allTextContents()).map((label) => label.trim());
   expect(initialLabels.slice(0, seeded.selected.length).sort()).toEqual(
     [...seeded.selected].sort(),

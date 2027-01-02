@@ -1,7 +1,8 @@
 "use client";
 
-import type { Ref } from "react";
-import { FileBrowserSearchHeader } from "./file-browser-search-header";
+import type { ComponentProps, Ref } from "react";
+import { useTranslation } from "react-i18next";
+import { PanelSearchHeader } from "./panel-search-header";
 import { FileBrowserToolbar } from "./file-browser-parts";
 import { useFileBrowserSearch } from "./file-browser-hooks";
 
@@ -23,6 +24,7 @@ export type FileBrowserHeaderProps = {
   onAddSources?: (opener: HTMLButtonElement) => void;
   addSourcesButtonRef?: Ref<HTMLButtonElement>;
   addSourcesDisabledReason?: string;
+  viewSettings: ComponentProps<typeof FileBrowserToolbar>["viewSettings"];
 };
 
 export function FileBrowserHeader({
@@ -43,16 +45,20 @@ export function FileBrowserHeader({
   onAddSources,
   addSourcesButtonRef,
   addSourcesDisabledReason,
+  viewSettings,
 }: FileBrowserHeaderProps) {
+  const { t } = useTranslation();
   if (!treeLoaded) return null;
   if (search.isSearchActive) {
     return (
-      <FileBrowserSearchHeader
+      <PanelSearchHeader
         isSearching={search.isSearching}
-        localSearchQuery={search.localSearchQuery}
+        query={search.localSearchQuery}
         searchInputRef={search.searchInputRef}
-        onSearchChange={search.handleSearchChange}
-        onCloseSearch={search.handleCloseSearch}
+        onQueryChange={search.handleSearchChange}
+        onClose={search.handleCloseSearch}
+        placeholder={t("task:searchFiles2")}
+        closeLabel={t("task:closeSearch")}
       />
     );
   }
@@ -74,6 +80,7 @@ export function FileBrowserHeader({
       onAddSources={onAddSources}
       addSourcesButtonRef={addSourcesButtonRef}
       addSourcesDisabledReason={addSourcesDisabledReason}
+      viewSettings={viewSettings}
     />
   );
 }

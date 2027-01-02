@@ -2,20 +2,13 @@
 
 import { useTranslation } from "react-i18next";
 import { Fragment, type ReactNode } from "react";
-import {
-  IconCopy,
-  IconEdit,
-  IconPencil,
-  IconPin,
-  IconPinFilled,
-  IconTrash,
-} from "@tabler/icons-react";
+import { IconCopy, IconEdit, IconPin, IconPinFilled, IconTrash } from "@tabler/icons-react";
 import {
   ContextMenuItem,
   ContextMenuSeparator,
   ContextMenuSub,
   ContextMenuSubTrigger,
-} from "@kandev/ui/context-menu";
+} from "./task-action-sheet-items";
 import type { TaskMoveWorkflow } from "@/components/task/task-move-context-menu";
 import {
   KanbanCardContextMenuItems,
@@ -24,16 +17,19 @@ import {
 import { TaskNestContextMenuItems } from "@/components/task/task-nest-context-menu";
 import { useTaskWorkflowMove } from "@/hooks/use-task-workflow-move";
 import { useUpdateTaskPriority } from "@/hooks/use-update-task-priority";
+import { TaskFlagItem } from "./task-flag-menu-item";
 import { TaskColorMenu } from "./task-switcher-color-menu";
 import { TaskPluginLinkMenu, selectTaskLinkActions } from "./task-switcher-link-menu";
 import {
   TaskArchiveItem,
   TaskCreateSubtaskItem,
-  TaskDeleteItem,
   TaskDetachItem,
+  TaskInterruptionDismissItem,
+  TaskRenameItem,
   TaskShowInGraphItem,
   TaskTurnErrorDismissItem,
 } from "./task-switcher-action-items";
+import { SingleRemoveGroup } from "./task-switcher-context-remove-group";
 import {
   useTaskPluginLinkActions,
   type PluginLinkMenuAction,
@@ -64,10 +60,13 @@ type SingleGroupProps = Pick<
   | "onTogglePin"
   | "onEditTask"
   | "onRenameTask"
+  | "flagActions"
   | "onCreateSubtask"
   | "onDetachTask"
   | "onArchiveTask"
+  | "onUnarchiveTask"
   | "onDeleteTask"
+  | "isUnarchiving"
   | "closeMenu"
   | "actingIds"
   | "actingOnSelection"
@@ -81,6 +80,7 @@ type SingleGroupProps = Pick<
   | "isMixedWorkflowSelection"
   | "moveTasks"
   | "nativeUnlinkEntries"
+  | "openedInterruptionStamp"
 > & {
   linkActions?: LinkActions;
   pluginLinkActions?: PluginLinkMenuAction[];
@@ -134,6 +134,7 @@ function useSingleMenuState(props: SingleSelectionMenuProps): SingleMenuState {
     currentMoveSteps,
     actingOnSelection,
     isMixedWorkflowSelection: props.isMixedWorkflowSelection,
+    onChangeWorkspace: props.onChangeWorkspace,
   });
   const hasLinkGroup = Object.values(linkActions).some(Boolean) || pluginLinkActions.length > 0;
   const hasRelationshipsGroup = Boolean(
@@ -207,9 +208,10 @@ function hasSingleMoveGroup({
   currentMoveSteps,
   actingOnSelection,
   isMixedWorkflowSelection,
+  onChangeWorkspace,
 }: Pick<
   SingleSelectionMenuProps,
-  "task" | "workflows" | "actingOnSelection" | "isMixedWorkflowSelection"
+  "task" | "workflows" | "actingOnSelection" | "isMixedWorkflowSelection" | "onChangeWorkspace"
 > & {
   workflowId: string | undefined;
   currentMoveSteps: StepDef[];
@@ -220,19 +222,34 @@ function hasSingleMoveGroup({
   const hasCrossWorkflowMove = (workflows ?? []).some(
     (workflow) => !workflow.hidden && workflow.id !== workflowId,
   );
-  return hasSameWorkflowMove || hasCrossWorkflowMove;
+  // A single task can always be moved to another workspace, even from a
+  // one-step workflow with no other workflow.
+  const hasWorkspaceMove = Boolean(onChangeWorkspace);
+  return hasSameWorkflowMove || hasCrossWorkflowMove || hasWorkspaceMove;
 }
 
 function hasSingleRemoveGroup({
+  task,
   actingOnSelection,
   onArchiveTask,
+  onUnarchiveTask,
   onBulkArchive,
   onDeleteTask,
 }: Pick<
   SingleSelectionMenuProps,
-  "actingOnSelection" | "onArchiveTask" | "onBulkArchive" | "onDeleteTask"
+  | "task"
+  | "actingOnSelection"
+  | "onArchiveTask"
+  | "onUnarchiveTask"
+  | "onBulkArchive"
+  | "onDeleteTask"
 >) {
-  return Boolean(onArchiveTask || onDeleteTask || (actingOnSelection && onBulkArchive));
+  return Boolean(
+    onArchiveTask ||
+    (task.isArchived && !actingOnSelection && onUnarchiveTask) ||
+    onDeleteTask ||
+    (actingOnSelection && onBulkArchive),
+  );
 }
 
 function SingleMarkGroup({
@@ -242,9 +259,16 @@ function SingleMarkGroup({
   actingOnSelection,
   onClearSelection,
   onTogglePin,
+  openedInterruptionStamp,
 }: Pick<
   SingleGroupProps,
-  "task" | "isPinned" | "isDeleting" | "actingOnSelection" | "onClearSelection" | "onTogglePin"
+  | "task"
+  | "isPinned"
+  | "isDeleting"
+  | "actingOnSelection"
+  | "onClearSelection"
+  | "onTogglePin"
+  | "openedInterruptionStamp"
 >) {
   const updateTaskPriority = useUpdateTaskPriority();
   return (
@@ -269,6 +293,11 @@ function SingleMarkGroup({
           onSelect={(priority) => void updateTaskPriority(task.id, priority)}
         />
       )}
+      <TaskInterruptionDismissItem
+        task={task}
+        stamp={openedInterruptionStamp}
+        disabled={isDeleting}
+      />
       <TaskTurnErrorDismissItem task={task} disabled={isDeleting} />
     </>
   );
@@ -279,10 +308,11 @@ function SingleEditGroup({
   isDeleting,
   onEditTask,
   onRenameTask,
+  flagActions,
   nativeUnlinkEntries,
 }: Pick<
   SingleGroupProps,
-  "task" | "isDeleting" | "onEditTask" | "onRenameTask" | "nativeUnlinkEntries"
+  "task" | "isDeleting" | "onEditTask" | "onRenameTask" | "flagActions" | "nativeUnlinkEntries"
 >) {
   const { t } = useTranslation();
   return (
@@ -307,6 +337,7 @@ function SingleEditGroup({
         <TaskEditItem task={task} disabled={isDeleting} onEditTask={onEditTask} />
       )}
       <TaskRenameItem task={task} disabled={isDeleting} onRenameTask={onRenameTask} />
+      <TaskFlagItem task={task} disabled={isDeleting} actions={flagActions} />
       {taskRowActionAvailability(task).mark && (
         <ContextMenuItem disabled>
           <IconCopy className="mr-2 h-4 w-4" />
@@ -362,46 +393,6 @@ function SingleRelationshipsGroup({
         />
       )}
       <TaskDetachItem task={task} disabled={isDeleting} onDetachTask={onDetachTask} />
-    </>
-  );
-}
-
-function SingleRemoveGroup({
-  task,
-  isDeleting,
-  isArchiving,
-  onArchiveTask,
-  onDeleteTask,
-  actingIds,
-  actingOnSelection,
-  onBulkArchive,
-}: Pick<
-  SingleGroupProps,
-  | "task"
-  | "isDeleting"
-  | "isArchiving"
-  | "onArchiveTask"
-  | "onDeleteTask"
-  | "actingIds"
-  | "actingOnSelection"
-  | "onBulkArchive"
->) {
-  return (
-    <>
-      <TaskArchiveItem
-        taskId={task.id}
-        actingIds={actingIds}
-        actingOnSelection={actingOnSelection}
-        disabled={isDeleting || isArchiving}
-        onArchiveTask={onArchiveTask}
-        onBulkArchive={onBulkArchive}
-      />
-      <TaskDeleteItem
-        taskId={task.id}
-        isDeleting={isDeleting}
-        onDeleteTask={onDeleteTask}
-        showSeparator={false}
-      />
     </>
   );
 }
@@ -577,25 +568,6 @@ function TaskPinItem({
     <ContextMenuItem disabled={disabled} onSelect={() => onTogglePin(taskId)}>
       {isPinned ? <IconPinFilled className="mr-2 h-4 w-4" /> : <IconPin className="mr-2 h-4 w-4" />}
       {isPinned ? t("task:unpin") : t("task:annotationPin")}
-    </ContextMenuItem>
-  );
-}
-
-function TaskRenameItem({
-  task,
-  disabled,
-  onRenameTask,
-}: {
-  task: TaskSwitcherItem;
-  disabled?: boolean;
-  onRenameTask?: (taskId: string, currentTitle: string) => void;
-}) {
-  const { t } = useTranslation();
-  if (!onRenameTask) return null;
-  return (
-    <ContextMenuItem disabled={disabled} onSelect={() => onRenameTask(task.id, task.title)}>
-      <IconPencil className="mr-2 h-4 w-4" />
-      {t("task:rename")}
     </ContextMenuItem>
   );
 }

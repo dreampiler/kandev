@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -387,6 +388,58 @@ func TestPersistTaskEnvironment_DockerBootstrapNonceBecomesEnvironmentHandle(t *
 	}
 	if got := attach.Metadata[lifecycle.MetadataKeyContainerControlAuthSecret]; got != "container-control-secret-1" {
 		t.Fatalf("container control secret reference = %v, want canonical environment handle", got)
+	}
+}
+
+func TestPersistTaskEnvironment_SpritesTokenReferenceBecomesEnvironmentHandle(t *testing.T) {
+	repo := newMockRepository()
+	env := &models.TaskEnvironment{
+		ID: "env-sprites", TaskID: "task-sprites", ExecutorType: string(models.ExecutorTypeSprites),
+		Status: models.TaskEnvironmentStatusCreating, MaterializationSessionID: "session-sprites",
+	}
+	repo.taskEnvironments[env.ID] = env
+	e := newTestExecutor(t, &mockAgentManager{}, repo)
+	session := &models.TaskSession{ID: "session-sprites", TaskID: "task-sprites", TaskEnvironmentID: env.ID}
+
+	if err := e.persistTaskEnvironment(context.Background(), "task-sprites", session, env,
+		&LaunchAgentRequest{TaskID: "task-sprites", ExecutorType: string(models.ExecutorTypeSprites)},
+		&LaunchAgentResponse{Metadata: map[string]interface{}{
+			lifecycle.MetadataKeySpriteName:         "sprite-sprites",
+			lifecycle.MetadataKeySpritesTokenSecret: "launch-secret",
+		}},
+		executorConfig{ExecutorID: "sprites"}); err != nil {
+		t.Fatalf("persistTaskEnvironment: %v", err)
+	}
+	if got := repo.taskEnvironments[env.ID].SpritesTokenSecretID; got != "launch-secret" {
+		t.Fatalf("SpritesTokenSecretID = %q, want launch-secret", got)
+	}
+}
+
+func TestPersistTaskEnvironment_DoesNotStoreLiteralSpritesToken(t *testing.T) {
+	repo := newMockRepository()
+	env := &models.TaskEnvironment{
+		ID: "env-sprites-literal", TaskID: "task-sprites-literal", ExecutorType: string(models.ExecutorTypeSprites),
+		Status: models.TaskEnvironmentStatusReady, SandboxID: "sprite-old", SpritesTokenSecretID: "old-secret",
+	}
+	repo.taskEnvironments[env.ID] = env
+	e := newTestExecutor(t, &mockAgentManager{}, repo)
+	session := &models.TaskSession{ID: "session-sprites-literal", TaskID: "task-sprites-literal", TaskEnvironmentID: env.ID}
+
+	if err := e.persistTaskEnvironment(context.Background(), "task-sprites-literal", session, env,
+		&LaunchAgentRequest{TaskID: "task-sprites-literal", ExecutorType: string(models.ExecutorTypeSprites)},
+		&LaunchAgentResponse{Metadata: map[string]interface{}{
+			lifecycle.MetadataKeySpriteName:      "sprite-new",
+			lifecycle.MetadataKeySpritesAPIToken: "literal-profile-token",
+		}},
+		executorConfig{ExecutorID: "sprites"}); err != nil {
+		t.Fatalf("persistTaskEnvironment: %v", err)
+	}
+	persisted := repo.taskEnvironments[env.ID]
+	if persisted.SandboxID != "sprite-new" {
+		t.Fatalf("SandboxID = %q, want sprite-new", persisted.SandboxID)
+	}
+	if persisted.SpritesTokenSecretID != "" {
+		t.Fatalf("SpritesTokenSecretID = %q, want empty for a literal token", persisted.SpritesTokenSecretID)
 	}
 }
 
@@ -1053,6 +1106,31 @@ func TestPreparedWorkspaceInventoryRequestRequiresReuseForPersistedRuntime(t *te
 	}
 }
 
+func TestPreparedWorkspaceInventoryRequestIgnoresUnboundTaskProfile(t *testing.T) {
+	repo := newMockRepository()
+	repo.executors["executor-worktree"] = &models.Executor{ID: "executor-worktree", Type: models.ExecutorTypeWorktree}
+	repo.executors["executor-plugin"] = &models.Executor{ID: "executor-plugin", Type: models.ExecutorTypePluginRemote}
+	repo.executorProfiles["profile-plugin"] = &models.ExecutorProfile{
+		ID: "profile-plugin", ExecutorID: "executor-plugin",
+	}
+	executor := newTestExecutor(t, &mockAgentManager{}, repo)
+	task := &v1.Task{
+		ID: "task", WorkspaceID: "workspace",
+		Metadata: map[string]interface{}{
+			models.MetaKeyExecutorID:        "executor-plugin",
+			models.MetaKeyExecutorProfileID: "profile-plugin",
+		},
+	}
+	session := &models.TaskSession{ID: "session", ExecutorID: "executor-worktree"}
+
+	req := executor.preparedWorkspaceInventoryRequest(
+		context.Background(), task, session, "executor-worktree", nil, nil,
+	)
+	if req.ExecutorType != string(models.ExecutorTypeWorktree) {
+		t.Fatalf("ExecutorType = %q, want %q", req.ExecutorType, models.ExecutorTypeWorktree)
+	}
+}
+
 // TestApplyExecutorRunningMetadata_SkipsSessionScopedKeys pins the guard
 // that prevents a SECOND session on the same task from inheriting the FIRST
 // session's session-scoped runtime resources — agentctl PID/port, remote
@@ -1395,6 +1473,15 @@ func TestApplyRepositoryConfig_DockerRejectsRemoteRepositoryPathFallback(t *test
 
 	if _, err := e.applyRepositoryConfig(req, task, info, execCfg, nil); !errors.Is(err, ErrNoCloneURL) {
 		t.Fatalf("applyRepositoryConfig error = %v, want ErrNoCloneURL", err)
+	}
+}
+
+func TestErrNoCloneURLNamesCauseAndRemedies(t *testing.T) {
+	message := ErrNoCloneURL.Error()
+	for _, expected := range []string{"no cloneable remote", "origin remote", "local executor"} {
+		if !strings.Contains(message, expected) {
+			t.Errorf("ErrNoCloneURL = %q, want it to contain %q", message, expected)
+		}
 	}
 }
 

@@ -173,6 +173,7 @@ func TestSessionRecoveryGuardConflictResponseMapsRetryableToConflict(t *testing.
 		Cause:     errors.New("session is guarded pending recovery"),
 		SessionID: "session-1",
 		Retryable: true,
+		Reason:    "executor_plugin_unavailable",
 	}
 
 	response, responseErr := sessionRecoveryGuardConflictResponse(msg, err)
@@ -183,6 +184,7 @@ func TestSessionRecoveryGuardConflictResponseMapsRetryableToConflict(t *testing.
 	require.Equal(t, "session_recovery_in_progress", payload.Details["kind"])
 	require.Equal(t, true, payload.Details["retryable"])
 	require.Equal(t, "session-1", payload.Details["session_id"])
+	require.Equal(t, "executor_plugin_unavailable", payload.Details["reason"])
 }
 
 func TestSessionRecoveryGuardConflictResponseMapsNonRetryableToUnavailable(t *testing.T) {
@@ -313,4 +315,23 @@ func TestWsRecoverRelocationRequiresErrorStampBeforeServiceAccess(t *testing.T) 
 	payload := parseError(t, response)
 	require.Equal(t, ws.ErrorCodeValidation, payload.Code)
 	require.Contains(t, payload.Message, "error_stamp")
+}
+
+func TestAdHocValidation(t *testing.T) {
+	h := setupOrchestratorHandlers(t)
+	for key, value := range map[string]any{"auto_start": true, "session_id": "s", "workflow_step_id": "w", "activation_source": "session_open", "intent": "resume", "recovery_action": "fresh_start"} {
+		response, err := h.wsLaunchSession(t.Context(), createTestMessage(t, "session.launch", map[string]any{"task_id": "task", "ad_hoc": true, key: value}))
+		require.NoError(t, err)
+		require.Equal(t, ws.ErrorCodeValidation, parseError(t, response).Code, key)
+	}
+}
+
+func TestAdHocLaunchErrorsUseValidationCode(t *testing.T) {
+	for _, err := range []error{
+		orchestrator.ErrInvalidAdHocLaunch,
+		orchestrator.ErrAdHocOfficeSessionUnsupported,
+	} {
+		require.True(t, isLaunchValidationError(err), err.Error())
+	}
+	require.False(t, isLaunchValidationError(errors.New("unexpected launch failure")))
 }

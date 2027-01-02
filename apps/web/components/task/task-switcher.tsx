@@ -29,6 +29,7 @@ const TASK_ROW_HANDLER_KEYS = [
   "onEditTask",
   "onRenameTask",
   "onArchiveTask",
+  "onUnarchiveTask",
   "onCreateSubtask",
   "onDeleteTask",
   "onDetachTask",
@@ -104,6 +105,7 @@ function buildTaskRowProps(
     onEditTask: optionalHandler(props, handlers, "onEditTask"),
     onRenameTask: optionalHandler(props, handlers, "onRenameTask"),
     onArchiveTask: optionalHandler(props, handlers, "onArchiveTask"),
+    onUnarchiveTask: optionalHandler(props, handlers, "onUnarchiveTask"),
     onCreateSubtask: optionalHandler(props, handlers, "onCreateSubtask"),
     onDeleteTask: optionalHandler(props, handlers, "onDeleteTask"),
     onDetachTask: optionalHandler(props, handlers, "onDetachTask"),
@@ -119,6 +121,7 @@ function buildTaskRowProps(
     onTogglePin: optionalHandler(props, handlers, "onTogglePin"),
     pinnedTaskIds: props.pinnedTaskIds,
     deletingTaskId: props.deletingTaskId,
+    unarchivingTaskIds: props.unarchivingTaskIds,
     selectedTaskIds: props.selectedTaskIds,
     onToggleSelectTask: optionalHandler(props, handlers, "onToggleSelectTask"),
     onSelectTaskRange: optionalHandler(props, handlers, "onSelectTaskRange"),
@@ -239,14 +242,15 @@ export const TaskSwitcher = memo(function TaskSwitcher(props: TaskSwitcherProps)
     return (
       <>
         {loadErrorNotice}
-        {!loadError && (
-          <div
-            data-slot="task-switcher-empty-state"
-            className="px-3 py-3 text-xs text-muted-foreground"
-          >
-            {t("sidebar:noTasksYet")}
-          </div>
-        )}
+        {!loadError &&
+          (props.emptyState ?? (
+            <div
+              data-slot="task-switcher-empty-state"
+              className="px-3 py-3 text-xs text-muted-foreground"
+            >
+              {t("sidebar:noTasksYet")}
+            </div>
+          ))}
       </>
     );
   }

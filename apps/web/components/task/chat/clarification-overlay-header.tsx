@@ -164,7 +164,7 @@ function ClarificationSizeToggle({
           type="button"
           variant="ghost"
           size="icon"
-          className="h-7 w-7 flex-shrink-0 cursor-pointer rounded transition-[color,background-color,transform] duration-150 active:scale-[0.96] aria-disabled:cursor-not-allowed aria-disabled:opacity-50 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 max-md:h-11 max-md:w-11"
+          className="phone-action flex-shrink-0 cursor-pointer rounded transition-[color,background-color,transform] duration-150 active:scale-[0.96] aria-disabled:cursor-not-allowed aria-disabled:opacity-50 md:pointer-coarse:h-11 md:pointer-coarse:w-11"
           aria-label={label}
           aria-controls={ariaControls}
           aria-disabled={disabled ? "true" : undefined}
@@ -198,7 +198,7 @@ function ClarificationSkipButton({
         type="button"
         onClick={onSkip}
         disabled={isSubmitting}
-        className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-[color,background-color,transform] duration-150 hover:bg-muted hover:text-foreground active:scale-[0.96] disabled:opacity-50 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:rounded-lg [@media(pointer:coarse)]:bg-muted/60"
+        className="control-face phone-action inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-muted-foreground transition-[color,background-color,transform] duration-150 hover:bg-muted hover:text-foreground active:scale-[0.96] disabled:opacity-50 md:pointer-coarse:h-11 md:pointer-coarse:w-11 md:pointer-coarse:rounded-lg md:pointer-coarse:bg-muted/60"
         data-testid="clarification-skip"
         aria-label={label}
       >
@@ -214,6 +214,26 @@ function ClarificationSkipButton({
       <TooltipTrigger asChild>{button}</TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
+  );
+}
+
+function CollapseToggle({ onCollapse, contentId }: { onCollapse: () => void; contentId?: string }) {
+  const { t } = useTranslation();
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      aria-label={t("chat:collapseClarification")}
+      aria-expanded={true}
+      aria-controls={contentId}
+      title={t("chat:collapseClarification")}
+      data-testid="clarification-collapse-toggle"
+      onClick={onCollapse}
+      className="control-face phone-action flex-shrink-0 cursor-pointer rounded aria-expanded:bg-transparent transition-[color,background-color,transform] duration-150 active:scale-[0.96] md:pointer-coarse:h-11 md:pointer-coarse:w-11 md:pointer-coarse:rounded-lg md:pointer-coarse:bg-muted/60"
+    >
+      <IconChevronDown className="h-4 w-4" />
+    </Button>
   );
 }
 
@@ -238,23 +258,26 @@ export function ClarificationHeaderActions({
   const { t } = useTranslation();
   if (lateMode) {
     return (
-      <div className="flex shrink-0 items-center justify-end gap-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+        {reviewAction}
         {attachmentActions}
+        {!onCollapse && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="control-face phone-action cursor-pointer"
+            onClick={onLateClose}
+            disabled={isSubmitting}
+            data-testid="clarification-late-close"
+          >
+            {t("task:closeClarification")}
+          </Button>
+        )}
         <Button
           type="button"
-          variant="ghost"
           size="sm"
-          className="min-h-11 cursor-pointer md:min-h-0"
-          onClick={onLateClose}
-          disabled={isSubmitting}
-          data-testid="clarification-late-close"
-        >
-          {t("task:closeClarification")}
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          className="min-h-11 cursor-pointer gap-1.5 md:min-h-0"
+          className="control-face phone-action cursor-pointer gap-1.5"
           onClick={onSubmit}
           disabled={!allAnswered || isSubmitting}
           data-testid="clarification-late-submit"
@@ -262,6 +285,7 @@ export function ClarificationHeaderActions({
           {isSubmitting ? t("task:lateAnswerSending") : t("task:lateAnswerSend")}
           {!isSubmitting && <IconCheck className="h-3 w-3" />}
         </Button>
+        {onCollapse && <CollapseToggle onCollapse={onCollapse} contentId={collapseContentId} />}
       </div>
     );
   }
@@ -289,18 +313,20 @@ export function ClarificationHeaderActions({
           enabled={!isSubmitting}
         >
           <span
-            className="inline-flex min-w-28 flex-1 md:min-w-0 md:flex-none"
+            className="inline-flex shrink-0"
             data-testid="clarification-submit-shortcut"
             tabIndex={!allAnswered && !isSubmitting ? 0 : undefined}
           >
-            <button
+            <Button
               type="button"
               onClick={onSubmit}
               disabled={!allAnswered || isSubmitting}
+              variant="default"
+              size="default"
               aria-label={t("task:submit")}
               data-testid="clarification-submit"
               className={cn(
-                "inline-flex w-full items-center justify-center gap-2 rounded-lg px-4 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 active:scale-[0.96] md:w-auto md:gap-1 md:rounded md:px-3 [@media(pointer:coarse)]:min-h-11",
+                "phone-action w-auto gap-2 rounded-lg px-4 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 active:scale-[0.96] md:gap-1 md:rounded md:px-3 md:pointer-coarse:min-h-11",
                 allAnswered && !isSubmitting
                   ? "cursor-pointer bg-blue-500 text-white shadow-sm hover:bg-blue-500/90"
                   : "bg-muted text-muted-foreground cursor-not-allowed",
@@ -308,7 +334,7 @@ export function ClarificationHeaderActions({
             >
               {isSubmitting ? t("task:submitting") : t("task:submit")}
               {!isSubmitting && <IconCheck className="h-3 w-3" />}
-            </button>
+            </Button>
           </span>
         </KeyboardShortcutTooltip>
       )}
@@ -324,22 +350,7 @@ export function ClarificationHeaderActions({
         onSkip={onSkip}
         label={t("task:skipAllQuestions")}
       />
-      {onCollapse && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          aria-label={t("chat:collapseClarification")}
-          aria-expanded={true}
-          aria-controls={collapseContentId}
-          title={t("chat:collapseClarification")}
-          data-testid="clarification-collapse-toggle"
-          onClick={onCollapse}
-          className="h-6 w-6 flex-shrink-0 cursor-pointer rounded transition-[color,background-color,transform] duration-150 active:scale-[0.96] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:rounded-lg [@media(pointer:coarse)]:bg-muted/60"
-        >
-          <IconChevronDown className="h-4 w-4" />
-        </Button>
-      )}
+      {onCollapse && <CollapseToggle onCollapse={onCollapse} contentId={collapseContentId} />}
     </div>
   );
 }

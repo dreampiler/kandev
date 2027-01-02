@@ -371,6 +371,62 @@ func TestPipeOutputForwardsAgentFailureContext(t *testing.T) {
 }
 
 // @covers AC-PLATFORM-DIAGNOSTIC-SIGNAL-001.5
+func TestPipeOutputForwardsDeliveryFailureContext(t *testing.T) {
+	for _, reason := range []string{"stream_limit_reached", "event_too_large"} {
+		t.Run(reason, func(t *testing.T) {
+			line := encodeChildLogLine(t, zapcore.ErrorLevel, "durable delivery write failed",
+				zap.String("reason", reason),
+				zap.String("error_class", "event_too_large"),
+				zap.Int64("retained_bytes", 32768),
+				zap.Int64("limit_bytes", 4096),
+				zap.String("error", "private storage error"),
+			)
+
+			observed, _ := forwardChildLogLine(t, line)
+			entries := observed.All()
+			require.Len(t, entries, 1)
+			decoded := decodedChildMessage(t, entries[0].Message)
+			require.Equal(t, reason, decoded["reason"])
+			require.NotContains(t, decoded, "error_class")
+			require.Equal(t, float64(32768), decoded["retained_bytes"])
+			require.Equal(t, float64(4096), decoded["limit_bytes"])
+			require.NotContains(t, entries[0].Message, "private storage error")
+		})
+	}
+}
+
+// @covers AC-PLATFORM-DIAGNOSTIC-SIGNAL-001.5
+func TestPipeOutputRejectsUnsafeDeliveryFailureContext(t *testing.T) {
+	t.Run("unknown reason and invalid measurement", func(t *testing.T) {
+		line := encodeChildLogLine(t, zapcore.ErrorLevel, "durable delivery write failed",
+			zap.String("reason", "filesystem mystery"),
+			zap.Int64("retained_bytes", -1),
+			zap.Int64("limit_bytes", 4096),
+			zap.String("error", "private storage error"),
+		)
+		observed, _ := forwardChildLogLine(t, line)
+		entries := observed.All()
+		require.Len(t, entries, 1)
+		decoded := decodedChildMessage(t, entries[0].Message)
+		require.NotContains(t, decoded, "reason")
+		require.NotContains(t, decoded, "retained_bytes")
+		require.Equal(t, float64(4096), decoded["limit_bytes"])
+		require.NotContains(t, entries[0].Message, "private storage error")
+	})
+
+	t.Run("duplicate reason", func(t *testing.T) {
+		line := encodeChildLogLine(t, zapcore.ErrorLevel, "durable delivery write failed",
+			zap.String("reason", "stream_limit_reached"),
+			zap.String("reason", "stream_limit_reached"),
+		)
+		observed, _ := forwardChildLogLine(t, line)
+		entries := observed.All()
+		require.Len(t, entries, 1)
+		require.NotContains(t, decodedChildMessage(t, entries[0].Message), "reason")
+	})
+}
+
+// @covers AC-PLATFORM-DIAGNOSTIC-SIGNAL-001.5
 func TestPipeOutputRejectsUnsupportedAgentFailureContext(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -386,4 +442,79 @@ func TestPipeOutputRejectsUnsupportedAgentFailureContext(t *testing.T) {
 			require.False(t, childLogContextValidators[tt.key](json.RawMessage(tt.raw)))
 		})
 	}
+}
+
+// @covers AC-PLATFORM-DIAGNOSTIC-SIGNAL-001.5
+func TestPipeOutputForwardsRequestWarningContext(t *testing.T) {
+	line := encodeChildLogLine(t, zapcore.WarnLevel, "http",
+		zap.String("component", "control-server"),
+		zap.String("server", "agentctl-control"),
+		zap.String("method", "POST"),
+		zap.String("path", "/api/v1/instances/private-id/reclaim"),
+		zap.Int("status", 409),
+		zap.Int64("duration_ms", 12),
+		zap.Int("bytes", 40),
+		zap.String("route", "/api/v1/instances/:id/reclaim"),
+	)
+	observed, _ := forwardChildLogLine(t, line)
+	entries := observed.All()
+	require.Len(t, entries, 1)
+	decoded := decodedChildMessage(t, entries[0].Message)
+	require.Equal(t, "POST", decoded["method"])
+	require.Equal(t, float64(409), decoded["status"])
+	require.Equal(t, float64(12), decoded["duration_ms"])
+	require.Equal(t, "/api/v1/instances/:id/reclaim", decoded["route"])
+	require.NotContains(t, decoded, "path")
+	require.NotContains(t, entries[0].Message, "private-id")
+}
+
+// @covers AC-PLATFORM-DIAGNOSTIC-SIGNAL-001.5
+func TestPipeOutputForwardsOfflineBudgetContext(t *testing.T) {
+	line := encodeChildLogLine(t, zapcore.WarnLevel, "offline budget",
+		zap.Bool("turn_running", true),
+		zap.Bool("record_present", false),
+		zap.String("reason", "budget_cancel_failed"),
+		zap.String("error", "private cancel error"),
+	)
+	observed, _ := forwardChildLogLine(t, line)
+	entries := observed.All()
+	require.Len(t, entries, 1)
+	decoded := decodedChildMessage(t, entries[0].Message)
+	require.Equal(t, "budget_cancel_failed", decoded["reason"])
+	require.Equal(t, true, decoded["turn_running"])
+	require.Equal(t, false, decoded["record_present"])
+	require.NotContains(t, entries[0].Message, "private cancel error")
+	require.True(t, childLogContextValidators["reason"](json.RawMessage(`"budget_exhausted"`)))
+}
+
+// @covers AC-PLATFORM-DIAGNOSTIC-SIGNAL-001.5
+func TestPipeOutputRejectsUnsafeRequestContext(t *testing.T) {
+	for _, route := range []string{`"/"`, `"/debug/pprof/"`} {
+		require.True(t, childLogContextValidators["route"](json.RawMessage(route)), route)
+	}
+	for key, values := range map[string][]string{
+		"method":         {`"POST /private"`, `"get"`, `1`},
+		"route":          {`"/api/v1/x?token=private"`, `"/files/%2Fprivate"`, `"/a b"`, `"relative/path"`, `"/home/user/file.txt"`, `""`, `null`},
+		"status":         {`"409"`, `99`, `600`, `409.5`, `null`},
+		"duration_ms":    {`-1`, `"12"`},
+		"turn_running":   {`"true"`, `1`, `null`},
+		"record_present": {`"false"`, `0`, `null`},
+	} {
+		for _, value := range values {
+			require.False(t, childLogContextValidators[key](json.RawMessage(value)), "%s=%s", key, value)
+		}
+	}
+}
+
+func TestPipeOutputForwardsChangedGitEvidence(t *testing.T) {
+	line := encodeChildLogLine(t, zapcore.WarnLevel, "git status capture failed due to changing repository evidence",
+		zap.String("operation", "git_inspection"),
+		zap.String("error_class", "evidence_changed"),
+		zap.String("evidence", "index"),
+	)
+	observed, _ := forwardChildLogLine(t, line)
+	entries := observed.All()
+	require.Len(t, entries, 1)
+	require.Equal(t, "index", decodedChildMessage(t, entries[0].Message)["evidence"])
+	require.False(t, childLogContextValidators["evidence"](json.RawMessage(`"refs/heads/private"`)))
 }

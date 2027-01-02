@@ -3,9 +3,12 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/kandev/kandev/internal/common/githubhost"
 	"github.com/kandev/kandev/internal/gitcredentials"
@@ -174,12 +177,20 @@ type githubOperationFence struct {
 func withGitHubOperationFence(ctx context.Context, s *Service, workspaceID string, resolved *resolvedServiceClient) context.Context {
 	return context.WithValue(ctx, githubOperationFenceKey{}, githubOperationFence{service: s, workspaceID: workspaceID, resolved: resolved})
 }
+
+// ErrGitHubOperationFence reports that a host or credential changed after the
+// operation started, before the provider request was sent.
+var ErrGitHubOperationFence = errors.New("GitHub operation fence changed")
+
 func requireGitHubOperationCurrent(ctx context.Context) error {
 	fence, ok := ctx.Value(githubOperationFenceKey{}).(githubOperationFence)
 	if !ok {
 		return nil
 	}
-	return fence.service.requireCurrentHost(ctx, fence.workspaceID, fence.resolved)
+	if err := fence.service.requireCurrentHost(ctx, fence.workspaceID, fence.resolved); err != nil {
+		return fmt.Errorf("%w: %w", ErrGitHubOperationFence, err)
+	}
+	return nil
 }
 
 func githubResourceResponseKey(host, owner, repo string, number int) string {
@@ -192,11 +203,24 @@ func githubResourceResponseKey(host, owner, repo string, number int) string {
 
 type githubWorkspaceMutationKey struct{}
 
+// githubWorkspaceMutationLease marks a context as running under a workspace
+// mutation lock. It grants re-entry only until the lock is released, and only to
+// work nested synchronously inside the holder.
+type githubWorkspaceMutationLease struct {
+	lock     *sync.RWMutex
+	released atomic.Bool
+}
+
+// holdsWorkspaceMutation reports whether ctx already holds the lock stripe that
+// guards workspaceID. Distinct workspaces can share a stripe.
+func (s *Service) holdsWorkspaceMutation(ctx context.Context, workspaceID string) bool {
+	lease, _ := ctx.Value(githubWorkspaceMutationKey{}).(*githubWorkspaceMutationLease)
+	return lease != nil && !lease.released.Load() &&
+		lease.lock == s.workspaceConnectionMutationLock(workspaceID)
+}
+
 func (s *Service) lockResourceMutation(ctx context.Context, workspaceID string) (context.Context, func(), error) {
-	if workspaceID == "" {
-		return ctx, func() {}, requireGitHubOperationCurrent(ctx)
-	}
-	if held, _ := ctx.Value(githubWorkspaceMutationKey{}).(string); held == workspaceID {
+	if workspaceID == "" || s.holdsWorkspaceMutation(ctx, workspaceID) {
 		return ctx, func() {}, requireGitHubOperationCurrent(ctx)
 	}
 	lock := s.workspaceConnectionMutationLock(workspaceID)
@@ -205,7 +229,12 @@ func (s *Service) lockResourceMutation(ctx context.Context, workspaceID string) 
 		lock.Unlock()
 		return ctx, func() {}, err
 	}
-	return context.WithValue(ctx, githubWorkspaceMutationKey{}, workspaceID), lock.Unlock, nil
+	lease := &githubWorkspaceMutationLease{lock: lock}
+	release := func() {
+		lease.released.Store(true)
+		lock.Unlock()
+	}
+	return context.WithValue(ctx, githubWorkspaceMutationKey{}, lease), release, nil
 }
 
 func (s *Service) requireAttachedGitHubHost(ctx context.Context, repositoryID string, host githubhost.Host) error {

@@ -24,8 +24,15 @@ var ErrWorkflowAllocationRecorded = errors.New("workflow entry already has a rec
 // to the task's current workflow step entry.
 var ErrWorkflowAllocationStaleEntry = errors.New("workflow allocation entry is no longer current")
 
+// ErrOfficeTaskEditScope indicates a changed or inaccessible board relationship.
+var ErrOfficeTaskEditScope = errors.New("task or parent is outside the authorized project")
+
 // ErrTaskNotFound reports that no task row matched the supplied id.
 var ErrTaskNotFound = errors.New("task not found")
+
+// ErrProjectMembershipChanged reports that an Office project no longer has
+// the workspace membership admitted before task creation.
+var ErrProjectMembershipChanged = errors.New("project workspace membership changed")
 
 // ErrTurnChangeSetNotFound reports that no historical turn-change summary
 // matched the task, session, and server-owned change-set identity.
@@ -71,6 +78,17 @@ var ErrTaskCompletionHumanConfirmationRequired = errors.New("human confirmation 
 // ErrTaskOperationConflict reports reuse of an exact operation identity with
 // a different task or payload.
 var ErrTaskOperationConflict = errors.New("task operation identity conflict")
+
+// ErrWorkflowCompletionVersionConflict reports a retry or link selection
+// based on a workflow completion status that has changed.
+var ErrWorkflowCompletionVersionConflict = errors.New("workflow completion status changed")
+
+// ErrWorkflowCompletionLinkNotFound reports that a selected change request is
+// not currently attached to the task in its workspace.
+var ErrWorkflowCompletionLinkNotFound = errors.New("workflow completion link not found")
+
+// ErrWorkflowCompletionRequestInvalid reports malformed retry or selection input.
+var ErrWorkflowCompletionRequestInvalid = errors.New("workflow completion request is invalid")
 
 // ErrSilentRestoreAttemptConflict reports reuse of a restore-attempt ID for a
 // different durable source identity.
@@ -217,3 +235,26 @@ var ErrRepositoryBranchPolicyNameConflict = errors.New("repository branch policy
 
 // ErrTaskHierarchyConflict means a child arrived before final parent deletion.
 var ErrTaskHierarchyConflict = errors.New("task has children at final deletion; retry the task deletion")
+
+// ErrChatTaskWriteScope reports that an Office chat no longer has write scope for a task.
+var ErrChatTaskWriteScope = errors.New("task out of scope")
+
+// ErrAgentSubscriptionLimit reports that a subscriber reached the active-row limit.
+var ErrAgentSubscriptionLimit = errors.New("active subscription limit reached")
+
+// ErrAgentSubscriptionWouldNeverSettle reports a settled watch cycle that is self-blocking.
+var ErrAgentSubscriptionWouldNeverSettle = errors.New("settled subscription would never complete")
+
+// ErrRepositoryActiveTaskSessions reports a conditional delete blocked by active sessions.
+var ErrRepositoryActiveTaskSessions = errors.New("repository has active task sessions")
+
+// ErrWorkflowStepRoutingConflict reports that a move's validated step agent
+// choice no longer matches the task, workflow, step, or saved choice rows at
+// commit time. The task, saved map, and destination queue stay unchanged.
+var ErrWorkflowStepRoutingConflict = errors.New("workflow step routing changed while validating")
+
+// ErrAgentSubscriptionTargetUnavailable reports a stale or ended admission target.
+var ErrAgentSubscriptionTargetUnavailable = errors.New("subscription target unavailable")
+
+// ErrAgentSubscriptionNotLinked reports a change request outside the caller's linked task targets.
+var ErrAgentSubscriptionNotLinked = errors.New("change request is not linked to the task")

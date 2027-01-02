@@ -9,45 +9,39 @@ owners:
 
 # Task and workflow system
 
-## Purpose
-
-Owns durable work items, task relationships, execution lifecycle, workflow
-steps, queued launches, and task process contracts.
-
 ## Ownership
 
-Owns task identity, metadata, [workspace discovery](requirements/workspace-search.md),
-documents, attachments, hierarchy, creation, launch, runtime state, workflows,
-completion, and scheduling.
+Owns task identity, metadata, relationships, documents, attachments, creation,
+launch queues, execution, workflows, completion, scheduling, process contracts,
+and [workspace discovery](requirements/workspace-search.md).
 
-Turn change sets bind immutable repository intervals to capture policy,
-history, and transcript anchors. Workspaces own checkout identity; runtime owns
-ordered executor access.
+Turn change sets bind repository intervals to policy, history, and transcript
+anchors. Workspaces own checkout identity; runtime owns executor access.
 
 ## Exclusions
 
-- Agent identity, permissions, and runtime profiles belong to the
-  [agent system](../agents).
-- Repository and worktree ownership belongs to the
-  [workspace system](../workspaces).
-- Office-specific autonomous agent identities and dashboards belong to the
-  [Office system](../office).
-- Presentation-only behavior belongs to the [UI specifications](../ui).
+- [Agents](../agents) owns agent identity, permissions, and runtime profiles.
+- [Workspaces](../workspaces) owns repositories and worktrees.
+- [Office](../office) owns autonomous agent identities and dashboards.
+- [UI](../ui) owns presentation.
 
 ## Specification map
 
 ### Requirements
 
+- [HTTP repository IDs](requirements/http-task-repository-selection.md)
 - [Initial task brief](requirements/initial-task-brief.md)
 
 - [Bounded Session History Storage](requirements/bounded-session-history.md)
-- [Task completion, conversation follow-ups, and workspace access](requirements/task-completion.md)
+- [Task completion](requirements/task-completion.md)
 
 - [Agent-Generated Task Titles](requirements/agent-generated-titles.md)
 - [Additional Session Workspace Reuse](requirements/additional-session-workspace-reuse.md)
 - [Task Archive Confirmation](requirements/archive-confirmation.md)
+- [Task Unarchive](requirements/task-unarchive.md)
 - [Task removal navigation](requirements/removal-navigation.md)
 - [Attach Workspace Sources](requirements/attach-workspace-sources.md)
+- [Mixed repository selection](requirements/mixed-repository-selection.md)
 - [Task Autopilot Mode](requirements/autopilot-mode.md)
 - [Blocked Task Escalation](requirements/blocked-task-escalation.md)
 - [Board priority sort and filter](requirements/board-priority-sort-filter.md)
@@ -65,7 +59,7 @@ ordered executor access.
 - [External task ID idempotency scenarios](requirements/external-id-idempotency-scenarios.md)
 - [External task ID idempotency](requirements/external-id-idempotency.md)
 - [Interrupted Task Indicator](requirements/interrupted-task-indicator.md)
-- [Kanban task cache preserves executor fields across merges](requirements/kanban-task-executor-cache-staleness.md)
+- [Kanban executor cache](requirements/kanban-task-executor-cache-staleness.md)
 - [Task Labels](requirements/labels.md)
 - [Link Existing Task to External References](requirements/link-existing-task-github-issue.md)
 - [MCP-Created Task Agent Profile Default](requirements/mcp-task-agent-profile-default.md)
@@ -128,12 +122,14 @@ ordered executor access.
 - [Worktree metadata recovery](requirements/worktree-metadata-recovery.md)
 - [Audited cross-workspace task transfers](requirements/cross-workspace-task-transfer.md)
 - [Task priority visibility](requirements/task-priority-visibility.md)
+- [Medium priority icon](requirements/medium-priority-icon.md)
 - [Threads task actions](requirements/threads-task-actions.md)
 - [Task Title Length Limit](requirements/title-length-limit.md)
 - [User Question Turn Boundary](requirements/user-question-turn-boundary.md)
 - [WIP Limits and Visible Overflow Queues](requirements/wip-limit-pull-system.md)
 - [Tasks Without Repositories](requirements/without-repositories.md)
 - [Workspace root files](requirements/workspace-root-files.md)
+- [Workspace overview task wait reasons](requirements/control-wait-reasons.md)
 - [Workflow completion-signal payload delivery](requirements/workflow-completion-signal-payload-delivery.md)
 - [Cancelled Turn Completion](requirements/workflow-cancelled-turn-completion.md)
 - [Workflow Cycle Guardrails](requirements/workflow-cycle-guardrails.md)
@@ -159,15 +155,17 @@ ordered executor access.
 
 ### System design
 
+- [HTTP repository IDs](system-design/http-task-repository-selection.md)
 - [Bounded Session History Storage](system-design/bounded-session-history.md)
 - [Initial task brief](system-design/initial-task-brief.md)
 
-- [Task completion, conversation follow-ups, and workspace access](system-design/task-completion.md)
+- [Task completion](system-design/task-completion.md)
 
 - [Additional Session Workspace Reuse](system-design/additional-session-workspace-reuse.md)
 - [Environment-Owned Git Status](system-design/environment-owned-git-status.md)
 - [Workspace root files](system-design/workspace-root-files.md)
 - [Attach Workspace Sources](system-design/attach-workspace-sources.md)
+- [Mixed repository selection](system-design/mixed-repository-selection.md)
 - [Command-panel archived task results](system-design/command-panel-archived-task-results.md)
 - [Detached Workspace Continuity](system-design/detached-workspace-continuity.md)
 - [Quick Chat Agent Titles](system-design/quick-chat-agent-titles.md)
@@ -182,6 +180,7 @@ ordered executor access.
 - [MCP workspace modes](system-design/mcp-workspace-mode.md)
 - [Remote Contribution Tasks](system-design/remote-contribution-tasks.md)
 - [Rich task title previews](system-design/rich-task-title-previews.md)
+- [Task title length limit](system-design/title-length-limit.md)
 - [Branch history explanations](system-design/branch-history-explanations.md)
 - [Passthrough Queued Prompt Dispatch](system-design/passthrough-queued-prompt-dispatch.md)
 - [Saved Prompt Delivery](system-design/saved-prompt-delivery.md)
@@ -191,6 +190,7 @@ ordered executor access.
 - [Task menu grouping](system-design/task-menu-grouping.md)
 - [Subtask re-parenting by drag and drop](system-design/subtask-reparenting-drag-drop.md)
 - [Task Archive Confirmation](system-design/archive-confirmation.md)
+- [Task Unarchive](system-design/task-unarchive.md)
 - [Task removal navigation](system-design/removal-navigation.md)
 - [Task plan content size limit](system-design/plan-content-size-limit.md)
 - [Task Plan Comments](system-design/plan-comments.md)
@@ -235,8 +235,7 @@ ordered executor access.
 
 ## Migration record
 
-Migration remains in progress. Files that retain migration wrappers still need
-extraction before this system can return to a complete migration state.
+Files with migration wrappers still need extraction.
 
 ## Related systems
 

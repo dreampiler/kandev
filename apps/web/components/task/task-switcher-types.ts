@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type {
   ForegroundActivity,
   TaskOrigin,
@@ -29,6 +30,7 @@ export type StepDef = {
 export type TaskLinkHandler = (taskId: string, taskTitle?: string) => void;
 
 export type TaskSwitcherItem = {
+  flagNote?: string;
   id: string;
   title: string;
   autopilot?: boolean;
@@ -41,6 +43,8 @@ export type TaskSwitcherItem = {
   foregroundActivity?: ForegroundActivity | null;
   /** True when the task's session was mid-turn when the backend died. */
   interrupted?: boolean;
+  /** Opaque identity for the currently visible restart warning. */
+  interruptionStamp?: string;
   /** True when parked on background work (spec docs/specs/disambiguate-waiting). */
   parkedOnBackgroundWork?: boolean;
   description?: string;
@@ -82,6 +86,8 @@ export type TaskSwitcherItem = {
   continuationParentTitle?: string;
   /** Number of filtered descendants reported by the paged sidebar query. */
   subtaskCount?: number;
+  /** Number of filtered descendants with a running session, from the same query. */
+  runningSubtaskCount?: number;
   workspaceMode?: "inherit_parent" | "new_workspace" | "shared_group";
   prInfo?: { number: number; state: string; aggregateState?: string };
   /** Number of prompts currently en-queued for this task (mail badge). */
@@ -118,6 +124,7 @@ export type TaskSwitcherProps = {
   onEditTask?: (task: TaskSwitcherItem) => void;
   onRenameTask?: (taskId: string, currentTitle: string) => void;
   onArchiveTask?: (taskId: string, opts?: { cascade?: boolean }) => void;
+  onUnarchiveTask?: (taskId: string) => void;
   onCreateSubtask?: (taskId: string, taskTitle: string) => void;
   onDeleteTask?: (taskId: string) => void;
   onDetachTask?: (taskId: string) => void;
@@ -137,11 +144,13 @@ export type TaskSwitcherProps = {
   onNestTask?: (taskId: string, parentTaskId: string) => void;
   pinnedTaskIds?: string[];
   deletingTaskId?: string | null;
+  unarchivingTaskIds?: ReadonlySet<string>;
   isLoading?: boolean;
   loadError?: string | null;
   onRetryLoad?: () => void;
   retryLabel?: string;
   totalTaskCount?: number;
+  emptyState?: ReactNode;
   showActivityTime?: boolean;
   /** Defaults on for callers which predate the saved-view preference. */
   groupIndent?: boolean;

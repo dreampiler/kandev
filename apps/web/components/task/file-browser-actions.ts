@@ -3,12 +3,13 @@
 import {
   shouldOpenFilePreview,
   previewFileState,
-  canFindViewerForFileType,
+  fileStateAfterReadFailure,
 } from "@/lib/plugins/file-viewer-selection";
 
 import { useEffect, useRef } from "react";
 import { getWebSocketClient } from "@/lib/ws/connection";
-import { requestFileTree, requestFileContent } from "@/lib/ws/workspace-files";
+import { requestFileContent } from "@/lib/ws/workspace-files";
+import { keepIgnoreFlag, requestFilesTree } from "./file-browser-ignored";
 import type { FileTreeNode, FileContentResponse, OpenFileTab } from "@/lib/types/backend";
 import { getFilesPanelScrollPosition, setFilesPanelScrollPosition } from "@/lib/local-storage";
 import type { useToast } from "@/components/toast-provider";
@@ -81,23 +82,41 @@ export async function loadNodeChildren(
   if (!options.force && node.children && node.children.length > 0) return true;
   // Dedupe in-flight fetches so rapid double-clicks don't issue two WS round-trips.
   if (treeState.isLoading(node.path)) return false;
+  const folderRead = treeState.beginFolderRead(node.path);
   treeState.showLoading(node.path);
   try {
     const client = getWebSocketClient();
-    if (!client) return false;
+    if (!client) {
+      folderRead.fail();
+      return false;
+    }
     const response = await (treeState.readTree?.(node.path) ??
-      requestFileTree(client, sessionId, node.path, 1));
-    if (!response.root) return false;
+      requestFilesTree(client, sessionId, node.path));
+    if (!response.root || !folderRead.isCurrent()) {
+      folderRead.fail();
+      return false;
+    }
     const updateNode = (n: FileTreeNode): FileTreeNode => {
-      if (n.path === node.path) return { ...n, children: response.root.children };
+      if (n.path === node.path) {
+        const previous = new Map(n.children?.map((child) => [child.path, child]));
+        const children = response.root.children?.map((child) =>
+          keepIgnoreFlag(previous.get(child.path), child),
+        );
+        return { ...n, children };
+      }
       return n.children ? { ...n, children: n.children.map(updateNode) } : n;
     };
     treeState.setTree((currentTree) => {
-      if (options.shouldApply && !options.shouldApply()) return currentTree;
+      if (!folderRead.isCurrent() || (options.shouldApply && !options.shouldApply())) {
+        folderRead.fail();
+        return currentTree;
+      }
+      folderRead.applied();
       return currentTree ? updateNode(currentTree) : currentTree;
     });
     return true;
   } catch (error) {
+    folderRead.fail();
     console.error("Failed to load children:", error);
     return false;
   } finally {
@@ -172,8 +191,9 @@ export async function fetchAndOpenFile(
     });
   } catch (error) {
     if (cancelled()) return;
-    if (canFindViewerForFileType(path)) {
-      onOpenFile(previewFileState(path, repo));
+    const fallback = fileStateAfterReadFailure(error, path, repo);
+    if (fallback) {
+      onOpenFile(fallback);
       return;
     }
     const reason = error instanceof Error ? error.message : t("common:unknownError");

@@ -41,6 +41,13 @@ type Config struct {
 	// Used for logging and debug capture. Adapters should use this instead of hardcoded names.
 	AgentID string
 
+	// UsageAccountID carries a verified provider account namespace. Empty
+	// withholds cumulative counters and records an explicit identity gap.
+	UsageAccountID string
+	// UsageCounterEpoch carries a proved provider counter epoch. Empty
+	// withholds cumulative counters and records an explicit identity gap.
+	UsageCounterEpoch string
+
 	// AgentName is the human-readable agent name (e.g., "Auggie", "AMP", "Claude Code").
 	// Used for display purposes.
 	AgentName string
@@ -97,6 +104,8 @@ type Config struct {
 	// CopilotNativeSessionEvents enables Copilot's opt-in native compaction and
 	// attributed usage notifications for this launch.
 	CopilotNativeSessionEvents bool
+
+	SessionNotices bool
 }
 
 // GetPermissionTimeout returns the configured permission timeout or the default.

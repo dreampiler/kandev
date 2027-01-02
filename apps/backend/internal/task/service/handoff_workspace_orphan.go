@@ -27,12 +27,34 @@ var errWorkspaceMetadataChangedConcurrently = errors.New("workspace metadata cha
 // (cascade and manual root) must clear exactly what was stamped — routing
 // the mutation through one place is what keeps them from drifting apart.
 const (
-	orphanedWorkspaceKey         = "orphaned"
-	orphanedReasonWorkspaceKey   = "orphaned_reason"
-	orphanedParentIDKey          = "orphaned_parent_id"
-	orphanedAtKey                = "orphaned_at"
+	orphanedWorkspaceKey         = models.WorkspaceOrphanedKey
+	orphanedReasonWorkspaceKey   = models.WorkspaceOrphanedReasonKey
+	orphanedParentIDKey          = models.WorkspaceOrphanedParentIDKey
+	orphanedAtKey                = models.WorkspaceOrphanedAtKey
 	orphanedReasonParentArchived = "parent_archived"
 )
+
+type taskEnvironmentByTaskIDReader interface {
+	GetTaskEnvironmentByTaskID(ctx context.Context, taskID string) (*models.TaskEnvironment, error)
+}
+
+func isUnmaterializedInheritParentChild(
+	ctx context.Context,
+	environments taskEnvironmentByTaskIDReader,
+	child *models.Task,
+) (bool, error) {
+	if child == nil || child.ArchivedAt != nil || taskWorkspaceMode(child.Metadata) != workspaceModeInheritParent {
+		return false, nil
+	}
+	if environments == nil {
+		return true, nil
+	}
+	ownEnvironment, err := environments.GetTaskEnvironmentByTaskID(ctx, child.ID)
+	if err != nil {
+		return false, err
+	}
+	return ownEnvironment == nil, nil
+}
 
 // taskWorkspaceMetadataCASSetter is the optional compare-and-set capability
 // used to guard every $.workspace write against a concurrent archive,
@@ -107,19 +129,14 @@ func (s *HandoffService) markOrphanedInheritParentChild(
 	envRepo workspaceEnvironmentRepository,
 	archived, child *models.Task,
 ) {
-	if child == nil || taskWorkspaceMode(child.Metadata) != workspaceModeInheritParent {
+	shouldMark, err := isUnmaterializedInheritParentChild(ctx, envRepo, child)
+	if err != nil {
+		s.logf().Warn("check child task environment for orphan marking failed",
+			zap.String("task_id", child.ID), zap.String("parent_task_id", archived.ID), zap.Error(err))
 		return
 	}
-	if envRepo != nil {
-		ownEnv, err := envRepo.GetTaskEnvironmentByTaskID(ctx, child.ID)
-		if err != nil {
-			s.logf().Warn("check child task environment for orphan marking failed",
-				zap.String("task_id", child.ID), zap.String("parent_task_id", archived.ID), zap.Error(err))
-			return
-		}
-		if ownEnv != nil {
-			return
-		}
+	if !shouldMark {
+		return
 	}
 
 	workspace, _ := child.Metadata["workspace"].(map[string]interface{})

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kandev/kandev/internal/common/sshlaunch"
+	"github.com/kandev/kandev/internal/common/taskmemory"
 )
 
 // InternalAgentctlStartupConfigEnv carries the resolved agentctl-owned startup
@@ -38,17 +39,8 @@ type AgentctlStartupConfig struct {
 	// "disabled for this launch" answer agentctl must not second-guess with
 	// its own default.
 	AgentSurvivalEnabled bool `json:"agentSurvivalEnabled"`
-	// AgentBackgroundWorkEnabled carries the effective
-	// features.agentBackgroundWork runtime flag for this launch. As with
-	// AgentSurvivalEnabled, a managed launch always sets Configured=true, so
-	// false is a meaningful "disabled for this launch" answer and never an
-	// unresolved value. A backend older than this field omits it, which decodes
-	// as false and keeps the provider-neutral behavior.
+	// Managed launches enable inspection. Older peers may omit this field or send false.
 	AgentBackgroundWorkEnabled bool `json:"agentBackgroundWorkEnabled"`
-	// OpenCodePluginEnabled carries the effective features.opencodePlugin value
-	// for this launch. A backend older than this field omits it, which decodes
-	// as false and preserves the legacy launch.
-	OpenCodePluginEnabled bool `json:"opencodePluginEnabled"`
 	// PromptCancelJoinTimeout is the managed ACP cancellation acknowledgement bound.
 	// Zero preserves agentctl's built-in default for non-E2E launches.
 	PromptCancelJoinTimeout time.Duration `json:"promptCancelJoinTimeout"`
@@ -58,6 +50,9 @@ type AgentctlStartupConfig struct {
 	// for a backend that predates the field, which keeps legacy launches
 	// working without proof.
 	SSHLaunch *sshlaunch.Binding `json:"sshLaunch,omitempty"`
+	// TaskMemory is the optional task memory pool contract for this launch.
+	// The zero value leaves task memory disabled.
+	TaskMemory taskmemory.Config `json:"taskMemory,omitzero"`
 }
 
 // ManagedAgentctlStartupConfig returns the agentctl settings resolved by the
@@ -75,8 +70,7 @@ func (c *Config) ManagedAgentctlStartupConfig() AgentctlStartupConfig {
 		UnownedPeriod:              c.Agentctl.UnownedPeriod,
 		DetachedEventLimit:         c.Agentctl.DetachedEventLimit,
 		AgentSurvivalEnabled:       c.Features.AgentSurvival,
-		AgentBackgroundWorkEnabled: c.Features.AgentBackgroundWork,
-		OpenCodePluginEnabled:      c.Features.OpenCodePlugin,
+		AgentBackgroundWorkEnabled: true,
 		PromptCancelJoinTimeout:    e2ePromptCancelJoinTimeout(),
 	}
 }
@@ -133,6 +127,9 @@ func (c AgentctlStartupConfig) Validate() error {
 		if err := c.SSHLaunch.Validate(); err != nil {
 			return fmt.Errorf("agentctl SSH launch binding: %w", err)
 		}
+	}
+	if err := c.TaskMemory.Validate(); err != nil {
+		return fmt.Errorf("agentctl task memory: %w", err)
 	}
 	return nil
 }

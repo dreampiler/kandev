@@ -1,4 +1,5 @@
-import { expect, type Page } from "@playwright/test";
+import { openComposerMCP } from "./mcp-composer";
+import { expect, test, type Page } from "@playwright/test";
 import type { SeedData } from "../fixtures/test-base";
 import type { ApiClient } from "./api-client";
 import { SessionPage } from "../pages/session-page";
@@ -20,7 +21,7 @@ async function openPackages(page: Page, api: ApiClient, seed: SeedData, touch: b
   const session = new SessionPage(page);
   await session.waitForLoad();
   await session.waitForChatIdle();
-  await activate(page.getByTestId("mcp-status-trigger"), touch);
+  await openComposerMCP(page);
   await activate(page.getByTestId("mcp-customize-tab"), touch);
   await expect(page.getByTestId("builtin-mcp-package-configuration")).toBeVisible();
   return task;
@@ -45,8 +46,9 @@ export async function checkBuiltinPendingAddition(
   expect((await saved).ok()).toBe(true);
   await activate(page.getByTestId("mcp-connections-tab"), touch);
   const pending = page.getByTestId("builtin-mcp-pending-configuration");
-  await expect(pending).toContainText("Configuration");
-  await expect(pending).toContainText("Add");
+  await expect(page.getByTestId("builtin-mcp-pending-changes")).toContainText("Saved selection");
+  await expect(pending.getByText("Configuration", { exact: true })).toBeVisible();
+  await expect(pending.getByText("Selected", { exact: true })).toBeVisible();
   await expect(page.getByTestId("mcp-server-row-kandev-configuration")).toHaveCount(0);
   await activate(pending, touch);
   await expect(page.getByTestId("builtin-mcp-choice-configuration")).toContainText("On");
@@ -115,7 +117,7 @@ export async function checkBuiltinPackageDetail(
   await expect(back).toBeVisible();
   await expect(
     detail.getByText(
-      "Applies when a new agent process starts. Running or resumed agents keep their current tools.",
+      "Saved task changes apply automatically when a supported agent can resume safely. Other agents keep their current tools until their next normal process start.",
       { exact: true },
     ),
   ).toHaveCount(1);
@@ -169,8 +171,10 @@ export async function checkBuiltinUnavailableAcceptance(
       "Configuration",
     );
     await expect(page.getByTestId("builtin-mcp-pending-configuration")).toContainText("Selected");
-    await expect(page.getByTestId("builtin-mcp-pending-changes")).toContainText(
-      "Current agent packages are unknown",
+    await expect(page.getByTestId("builtin-mcp-pending-changes")).toContainText("Saved selection");
+    await expect(page.getByTestId("builtin-mcp-application")).toHaveAttribute(
+      "data-state",
+      "pending",
     );
     await expect(page.getByTestId("mcp-server-row-kandev-configuration")).toHaveCount(0);
   } finally {
@@ -207,7 +211,7 @@ export async function checkBuiltinInheritance(
   };
   await expect.poll(getChoice).toBe("on");
   await page.getByTestId(touch ? "mcp-server-explorer" : "builtin-mcp-packages").screenshot({
-    path: `../../artifacts/mcp-switches/list-task-override-${touch ? "phone" : "desktop"}.png`,
+    path: test.info().outputPath(`list-task-override-${touch ? "phone" : "desktop"}.png`),
   });
   const inherit = page.getByTestId("builtin-mcp-inherit-diagnostics");
   if (touch) await inherit.tap();
@@ -223,6 +227,6 @@ export async function checkBuiltinInheritance(
   await expect.poll(getChoice).toBeUndefined();
   await expect(page.getByTestId("settings-floating-save")).toHaveCount(0);
   await page.getByTestId(touch ? "mcp-server-explorer" : "builtin-mcp-packages").screenshot({
-    path: `../../artifacts/mcp-switches/list-task-inherited-${touch ? "phone" : "desktop"}.png`,
+    path: test.info().outputPath(`list-task-inherited-${touch ? "phone" : "desktop"}.png`),
   });
 }

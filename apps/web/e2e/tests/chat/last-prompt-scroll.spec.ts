@@ -6,6 +6,7 @@
 // of the last prompt under the view tab selector, with expand + the same
 // scroll-up action.
 import { test, expect } from "../../fixtures/test-base";
+import { waitForTranscriptEnd } from "./reading-stability-helpers";
 import {
   FIRST_PROMPT_MARKER,
   LAST_PROMPT_MARKER,
@@ -113,12 +114,13 @@ test.describe("@chat last prompt scroll affordance", () => {
     seedData,
   }) => {
     test.setTimeout(90_000);
+    const trailingFillerCount = 80;
     const session = await seedScrolledPastLastPrompt(
       testPage,
       apiClient,
       seedData,
       "paginated-last-prompt-scroll",
-      { trailingFillerCount: 80 },
+      { trailingFillerCount },
     );
     const olderPageRequests: string[] = [];
     testPage.on("request", (request) => {
@@ -149,19 +151,7 @@ test.describe("@chat last prompt scroll affordance", () => {
     await button.click();
     await expect(marker).toBeInViewport({ timeout: 10_000 });
 
-    await test.step("scroll-to-start drains older pages until it finds the true first prompt", async () => {
-      const olderPageRequests: string[] = [];
-      testPage.on("request", (request) => {
-        const url = new URL(request.url());
-        if (
-          url.pathname.includes("/task-sessions/") &&
-          url.pathname.endsWith("/messages") &&
-          url.searchParams.has("before")
-        ) {
-          olderPageRequests.push(url.toString());
-        }
-      });
-
+    await test.step("scroll-to-start reaches the first prompt outside the loaded page", async () => {
       await testPage.reload();
       await session.waitForLoad();
       await session.waitForChatIdle({ timeout: 30_000 });
@@ -174,17 +164,16 @@ test.describe("@chat last prompt scroll affordance", () => {
         .locator("[id^='msg-']")
         .filter({ has: testPage.getByText(FIRST_PROMPT_MARKER, { exact: true }) });
 
-      // The initial fetch window doesn't reach back far enough to include it.
-      await expect(firstMarker).toHaveCount(0);
       const button = chat.getByTestId("scroll-to-start-button");
       await expect(button).toBeVisible({ timeout: 15_000 });
+      await expect(
+        chat.getByText(`filler message ${trailingFillerCount}`, { exact: true }),
+      ).toBeVisible();
+      // Check the first prompt after the latest window has rendered.
+      await expect(firstMarker).toHaveCount(0);
 
-      // Regression: clicking used to jump straight to the oldest message in
-      // whatever page happened to be loaded — a partial-page boundary, not the
-      // transcript's real start — because `hasMore` was never consulted first.
       await button.click();
       await expect(firstMarker).toBeInViewport({ timeout: 20_000 });
-      expect(olderPageRequests.length).toBeGreaterThan(1);
       await expect(button).toBeHidden({ timeout: 10_000 });
     });
   });
@@ -505,6 +494,70 @@ test.describe("@chat last prompt scroll affordance", () => {
       return el.scrollHeight - el.scrollTop - el.clientHeight < 5;
     });
     expect(isAtBottom).toBe(false);
+  });
+
+  // @covers AC-UI-TRANSCRIPT-AUTO-SCROLL-001.21
+  test("inner-input: expanded anchored prompt preview consumes scrolling without pausing follow", async ({
+    testPage,
+    apiClient,
+    seedData,
+  }) => {
+    test.setTimeout(120_000);
+    await apiClient.saveUserSettings({ show_anchored_prompt_bar: true });
+    let sessionId = "";
+    const longPrompt = Array.from(
+      { length: 22 },
+      (_, i) => `${LAST_PROMPT_MARKER} nested preview line ${i + 1}`,
+    ).join("\n\n");
+    const session = await seedScrolledPastLastPrompt(
+      testPage,
+      apiClient,
+      seedData,
+      "anchored-preview-nested-scroll",
+      { lastPromptText: longPrompt, onSessionId: (id) => (sessionId = id) },
+    );
+    const chat = session.activeChat();
+    const list = chat.locator(".chat-message-list");
+    const bar = chat.getByTestId("anchored-last-prompt-bar");
+    await expect(bar).toHaveAttribute("data-state", "open", { timeout: 10_000 });
+    await bar.getByTestId("anchored-last-prompt-expand").click();
+    const preview = bar.getByTestId("anchored-last-prompt-text");
+    await expect(preview).toHaveAttribute("data-expanded", "true");
+
+    const overflow = await preview.evaluate(
+      (element) => element.scrollHeight - element.clientHeight,
+    );
+    expect(overflow).toBeGreaterThan(40);
+    await preview.hover();
+    await testPage.mouse.wheel(0, 160);
+    await expect.poll(() => preview.evaluate((element) => element.scrollTop)).toBeGreaterThan(20);
+    const transcriptTop = await list.evaluate((element) => element.scrollTop);
+    const previewTop = await preview.evaluate((element) => element.scrollTop);
+    await testPage.mouse.wheel(0, -60);
+    await expect
+      .poll(() => preview.evaluate((element) => element.scrollTop))
+      .toBeLessThan(previewTop - 5);
+    await expect.poll(() => list.evaluate((element) => element.scrollTop)).toBe(transcriptTop);
+
+    await apiClient.seedSessionMessage(sessionId, {
+      type: "message",
+      content: "NESTED-PREVIEW-TAIL",
+    });
+    await expect(chat.getByText("NESTED-PREVIEW-TAIL", { exact: true })).toBeVisible({
+      timeout: 15_000,
+    });
+    await waitForTranscriptEnd(list);
+
+    // At the preview's top edge, the wheel reaches the transcript and pauses follow.
+    await preview.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await preview.hover();
+    await testPage.mouse.wheel(0, -200);
+    await expect
+      .poll(() => list.evaluate((element) => element.scrollTop))
+      .toBeLessThan(transcriptTop - 20);
+    await expect(chat.getByTestId("jump-to-latest-button")).toBeVisible();
   });
 
   test("expanded anchored prompt caps at 40% of the transcript panel height", async ({

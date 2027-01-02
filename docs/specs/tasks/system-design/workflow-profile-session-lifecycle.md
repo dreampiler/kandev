@@ -1,5 +1,5 @@
 ---
-status: draft
+status: current
 system: tasks
 requirements:
   - REQ-TASKS-WORKFLOW-PROFILE-SESSIONS-001
@@ -18,10 +18,10 @@ extension below is dated 2026-09-09; profile-only behavior remains compatible.
 The destination owns selection; the source owns retirement. Runtime owns
 process launch, resume, and stop. Task environments remain shared.
 
-The workflow engine selects transitions and steps; this change adds no action,
-event, or workflow state. The orchestrator handoff carries both step settings.
+The workflow engine selects transitions and steps; this adds no action, event,
+or workflow state. The orchestrator handoff carries both step settings.
 
-Conditional original-session settings remain separate. They change one
+Conditional settings remain separate; they change one
 session's model settings without switching profiles.
 
 ## Requirement mapping
@@ -40,16 +40,16 @@ session's model settings without switching profiles.
 - The workflow repository persists both settings on each `workflow_steps` row.
 - `workflow/models.StepPortable` carries both settings through export, import,
   templates, and workflow sync.
-- Workflow step request and response DTOs carry both settings through create,
-  update, duplication, boot data, and WebSocket updates.
-- The transition integration supplies the source and destination steps to the
-  orchestrator session handoff.
+- Step request and response DTOs carry both settings through create, update,
+  duplication, boot data, and WebSocket updates.
+- The transition integration passes the source and destination steps to the
+  orchestrator handoff.
 - The destination start setting controls reusable-session lookup.
 - The source end setting controls completion or parking.
 - Terminal callbacks consume matching stop intents, retire that execution, and
   skip failure or workflow handling.
-- The workflow step draft and coordinated save path own the profile and both
-  lifecycle settings.
+- The step draft and coordinated save path own the profile and both lifecycle
+  settings.
 - `WorkflowStepAgentProfileSelector` shows the profile and lifecycle settings
   in one surface.
 
@@ -95,38 +95,39 @@ consumed tombstone remains durable.
 ## Control flow
 
 1. Obtain the source step and destination step for the transition.
-2. Resolve the destination step's effective profile.
-3. For a profile-only step, if the normalized start policy is `reuse` and the
-   profile is empty or matches the active session, preserve the current
-   session. If the policy is `new`, create a fresh conversation even when the
-   profile matches the active session. For an explicit target, use the explicit
-   routing flow below, including same-profile fresh sessions.
+2. Resolve the destination step's effective profile. A completing step with
+   no target, own or replacement profile, or on-enter action resolves none,
+   shared by entry, preflight, and primary.
+3. For a profile-only step, an empty effective profile keeps the current
+   session. Otherwise preserve it when start policy is `reuse` and the profile
+   matches the active session; with `new`, create a fresh conversation even
+   when it matches. For an explicit target, use the routing flow below,
+   including same-profile fresh sessions.
 4. Normalize the destination start setting and the source end setting.
 5. If the start setting is `reuse`, select the newest eligible nonterminal
    matching session. Exclude the source session.
 6. If the start setting is `new`, do not perform a reusable-session lookup.
 7. Preflight executor admission, then managed Git credentials, for the
    selected or new destination (a new one inherits the source's bindings).
-8. Prepare and promote the destination session before source mutation.
-9. If the end setting is `complete`, mark the source `COMPLETED`. Then stop
+8. Prepare and promote the destination session before source mutation. Write
+   `SCHEDULING` only when nonterminal.
+9. If the end setting is `complete`, mark the source `COMPLETED`, then stop
    its runtime.
 10. If the end setting is `park`, persist the execution-stamped stop intent.
     Set the source to `WAITING_FOR_INPUT` and clear `CompletedAt`.
 11. Release the source lifecycle guard before runtime stop. If the caller owns
-    the guard, schedule the stop after the lifecycle operation returns.
+    it during queued `on_turn_start`, stop after the operation. Requeue with
+    `turn_start_already_processed` so the new primary prompts once. On switch
+    failure, the prompt stays queued on the source.
 12. Consume only the old execution's stamped intent; treat its stream close as
     teardown acknowledgement and skip normal terminal processing.
-
-The existing handoff accepts separate policies. Reusable-session lookup accepts
-the destination start setting. Source cleanup accepts the source end setting.
 
 Legacy transitions and manual moves resolve both steps and pass them to session
 preparation. Every entry path, including direct engine entry, must retain the
 source step ID or normalized end setting for explicit recipient changes too.
 
-The workflow engine core remains unchanged. The engine integration and
-orchestrator handoff contract change because session routing now needs both sides
-of the transition.
+The workflow engine core is unchanged; its orchestrator handoff carries both
+sides of the transition.
 
 ## Failure and recovery
 
@@ -181,15 +182,14 @@ rows use the same logo and label treatment as the new-task selector.
 
 The desktop popover has this hierarchy:
 
-1. A fixed **Session lifecycle** row shows the compact start and end summary
-   above search and recipient choices. It is outside search filtering and the
-   scrolling list, so many profiles cannot hide it.
-2. The list groups **Workflow sessions** (initial, then earlier steps) and
-   **Agent profiles** (existing default and explicit profile choices).
-   Earlier-step rows use `Step name · Profile label`; the initial row uses a
-   generic icon and explains that task creation determines the agent.
-3. The lifecycle view explains that the start setting selects the target's
-   conversation and the end setting applies when leaving that conversation.
+1. The search field.
+2. The list groups **Workflow default**, **Continue a conversation** (initial, then
+   earlier steps), and **Agent profiles**. Earlier-step rows name the step and
+   the agent it uses; the initial row uses a generic icon and explains that task
+   creation determines the agent.
+3. A fixed row below the list states the start and end behavior and opens the
+   lifecycle view. It stays outside search and scrolling. The lifecycle view explains that the start
+   setting selects the target's conversation and the end setting applies when leaving that conversation.
    Profile-only choices preserve the current session for same-profile `reuse`;
    `new` replaces it even when profile IDs match.
 4. **When this step starts** offers:
@@ -205,9 +205,6 @@ The desktop popover has this hierarchy:
 6. The Back control returns to the profile list.
 7. The existing **Save changes** action persists all three step settings.
 
-The component does not use the old combined labels, such as **Park and reuse the
-previous session**. Those labels mix source and destination behavior.
-
 Profile health, workflow-default fallback, conditional-session incompatibility,
 and dirty tracking remain workflow-specific. The selector can reuse
 hierarchical picker primitives without using model-specific data types.
@@ -215,7 +212,7 @@ hierarchical picker primitives without using model-specific data types.
 A synchronized workflow permits opening and navigating the selector but disables
 mutations. When a step has a conditional `configure_session` action, recipient
 changes remain disabled with visible guidance to remove the rules first.
-Initial targeting does not mean restoring original ACP model settings.
+Initial targeting does not mean restoring user settings.
 
 The closed trigger shows the explicit target's label, including source step
 name, rather than displaying an empty profile as **No profile override**.
@@ -224,9 +221,9 @@ Draft derivation uses the full edited step list supplied through
 immediately; invalid references remain visible until repaired. The save
 coordinator owns save/discard, including changes across multiple steps.
 
-When a draft reorder, source removal, or override removal invalidates a target,
+When a draft reorder or source removal invalidates a target,
 keep the selected source visible with an error and identify each dependent step.
-Provide **Choose another target**, **Use no profile override**, and the existing
+Provide **Choose another target**, the default agent, and the existing
 discard/undo path. Disable Save until the final draft is valid. A replacement
 target preserves the start/end policies. Undo restores the previous reference.
 Use target repair updates before the source mutation when each intermediate
@@ -243,16 +240,15 @@ the error and direct repair to the source file, with no local mutation controls.
 - **Mobile entry point:** The same trigger appears in the step card.
 - **Nearest shipped exemplar:** The new-task profile selector supplies
   `AgentLogo` treatment. `ModelConfigSelector` supplies nested navigation.
-- **Hierarchy:** A fixed lifecycle row precedes search and grouped recipient
-  choices. **Session lifecycle** opens one focused view with both groups.
+- **Hierarchy:** Search precedes the grouped recipient choices, and a fixed
+  lifecycle row follows them. The row opens one focused view with both groups.
 - **Presentation:** A phone uses an inset bottom drawer. A desktop uses a
   popover.
 - **Geometry:** Each phone row has a 44 px active dimension. The drawer uses
   `100dvh` constraints, one internal scroll region, and safe-area padding.
 - **Surface rationale:** This is a temporary configuration choice, so the
   existing inset drawer fits. Reuse `MobilePickerSheet`, which already has
-  settings consumers, and add a fixed-content slot for lifecycle/search above
-  its scrolling children. Do not copy its shell. Its implementation is currently
+  settings consumers, with fixed content around its scrolling children. Do not copy its shell. Its implementation is currently
   `components/task/mobile/mobile-picker-sheet.tsx`; moving it to a shared path
   is optional and must preserve every consumer. Keep desktop density separate
   from coarse-pointer hit areas. The search keyboard reduces the list viewport;
@@ -293,10 +289,10 @@ its existing payloads do not exercise the new field. Preserve omission versus
 null through each layer, including emitted `workflow_step.*` payloads.
 
 A `step` target must name an earlier position in the same workflow, whose
-configuration has a direct profile override and no target of its own. This
+configuration has no target of its own. This
 bounded source rule avoids recursive references. Workflow transition cycles
 remain supported; source availability is conditional on the path taken.
-Deletion, reorder, and profile removal must validate incoming references.
+Deletion, reorder, and adding a target must validate incoming references.
 Coordinated saves repair dependents before removing their source. A failed or
 partial save must preserve unsaved drafts and expose the validation error.
 
@@ -375,7 +371,12 @@ logical `agent_profile_id`, nullable `session_id`, and step-entry identity.
 The internal target key is `step:<workflow-step-id>`. Initial provenance remains
 in the task snapshot.
 
-Each successful entry to a direct-profile step records its selected session
+A source with a fixed profile accepts only a binding with that profile. Any other
+source takes the profile from its binding, because the task decides its agent.
+Without a usable binding, resolution uses the agent the source step would use for
+the task, and falls back to the initial session when it has none.
+
+Each successful entry to a step without a target records its selected session
 against that step. This includes keeping the current session and reusing a
 session originally created elsewhere. Re-entry replaces that step's binding.
 A Review entry targeting Implement reads Implement's binding; Review does not
@@ -412,7 +413,7 @@ do not add another schema owner.
 
 1. Resolve a typed destination containing target kind, source identity, logical
    profile, and an optional exact session ID. Initial uses its immutable snapshot;
-   step uses its latest binding and the source step's current direct profile.
+   step uses its latest binding and the source step's effective profile.
 2. If no source binding exists because the step was skipped, use its configured
    profile with no candidate. A profile change invalidates the old candidate.
    Do not run the source step's entry actions.
@@ -445,8 +446,7 @@ Transport checks apply after recipient resolution for ACP and passthrough.
 Initial task start binds the first session once; a start step targeting initial
 must not create a throwaway session and immediately replace it. Subsequent
 entries honor `new`. The source step is required whenever an existing session
-is retired. Initial targeting with conditional `configure_session` remains
-invalid; that feature still acts only on the immutable original session.
+is retired. Each step selects one recipient. Conditional rules use the active session, excluding explicit targets (AC-TASKS-WORKFLOW-PROFILE-SESSIONS-002.12).
 
 Explicit resolution failures use existing workflow/session error surfaces and
 leave prompts undelivered. Log target kind, source step, destination session,
@@ -465,12 +465,11 @@ Backend tests prove these four combinations:
 | `reuse` | `park` | Reuse an eligible destination and park the source |
 | `new` | `park` | Create a destination and park the source |
 
-Focused persistence tests prove separate defaults and round-trip behavior.
-Portable, template, duplication, and sync tests prove that each field remains on
-its step.
+Persistence tests prove separate defaults and round trips. Portable, template,
+duplication, and sync tests prove each field stays on its step.
 
-Transition tests prove that the source end setting and destination start setting
-come from different steps. They cover legacy, manual, queued, and direct engine
+Transition tests prove the source end setting and destination start setting come
+from different steps. They cover legacy, manual, queued, and direct engine
 entry paths. Existing tests retain delayed callback, durable intent, stop error,
 promotion race, and queue rollback coverage.
 
@@ -489,8 +488,8 @@ contains internal identifiers but no credentials or prompt content.
 
 ## Observability
 
-Profile-switch logs include source step ID, destination step ID, start setting,
-end setting, source outcome, and destination outcome. Stop-event suppression
+Profile-switch logs include source and destination step IDs, start and end
+settings, and source and destination outcomes. Stop-event suppression
 logs include session ID, execution ID, and intent stamp.
 
 ## Implementation plans
@@ -505,6 +504,7 @@ logs include session ID, execution ID, and intent stamp.
   follows normal recovery without changing its workflow recipient role.
 - [Explicit session targeting](../../../plans/workflow-session-targeting/plan.md)
 - [Same-profile fresh-session repair](../../../plans/workflow-same-profile-new-session/plan.md)
+- [Completing-step session continuity](../../../plans/completing-step-session-continuity/plan.md)
 
 ## Manual move recipient focus
 

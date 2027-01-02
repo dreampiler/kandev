@@ -10,6 +10,7 @@ import { useContextFilesStore } from "@/lib/state/context-files-store";
 import { useLayoutStore } from "@/lib/state/layout-store";
 import { useDockviewStore } from "@/lib/state/dockview-store";
 import { generateUUID } from "@/lib/utils";
+import { useOrderedWorkflowSteps } from "./use-workflow-steps-by-id";
 import { useImplementFresh } from "./use-implement-fresh";
 import { markPlanImplementationStarted } from "@/lib/api/domains/plan-api";
 import type {
@@ -17,12 +18,26 @@ import type {
   MessageAttachment,
 } from "@/components/task/chat/chat-input-container";
 import type { WorkflowMoveEntryOptions } from "@/lib/api/domains/kanban-api";
-import type { KanbanState } from "@/lib/state/slices";
 
 const PLAN_CONTEXT_PATH = "plan:context";
-const EMPTY_WORKFLOW_STEPS: KanbanState["steps"] = [];
 
 const AUTO_TRANSITION_ACTIONS = ["move_to_next", "move_to_previous", "move_to_step"];
+
+type Step = ReturnType<typeof useOrderedWorkflowSteps>[number];
+
+function hasEntryAction(step: Step | null, type: string) {
+  return step?.events?.on_enter?.some((action) => action.type === type) ?? false;
+}
+
+function autoTransitions(step: Step | null) {
+  return (
+    step?.events?.on_turn_complete?.some(
+      (action) =>
+        AUTO_TRANSITION_ACTIONS.includes(action.type) &&
+        (step.auto_advance_requires_signal !== true || action.type !== "move_to_next"),
+    ) ?? false
+  );
+}
 
 export function useNextWorkflowStep(taskId: string | null) {
   const { toast } = useToast();
@@ -34,23 +49,13 @@ export function useNextWorkflowStep(taskId: string | null) {
   );
   const workflowId = taskProjection?.workflowId ?? null;
   const taskStepId = taskProjection?.workflowStepId ?? null;
-  const steps = useAppStore((s) => {
-    if (!workflowId) return EMPTY_WORKFLOW_STEPS;
-    if (workflowId === s.kanban.workflowId) return s.kanban.steps;
-    const snapshot = s.kanbanMulti.snapshots[workflowId];
-    if (!snapshot || snapshot.isPlaceholder === true || snapshot.workflowId !== workflowId) {
-      return EMPTY_WORKFLOW_STEPS;
-    }
-    return snapshot.steps;
-  });
+  const sortedSteps = useOrderedWorkflowSteps(workflowId);
 
   // Track agent switching: isMoving stays true from "proceed" click until the
   // new session is adopted (activeSessionId changes from the original).
   const [moveFromSessionId, setMoveFromSessionId] = useState<string | null>(null);
   const activeSessionId = useAppStore((s) => s.tasks.activeSessionId);
   const isMoving = moveFromSessionId != null && activeSessionId === moveFromSessionId;
-
-  const sortedSteps = useMemo(() => [...steps].sort((a, b) => a.position - b.position), [steps]);
 
   const { currentStep, nextStep } = useMemo(() => {
     const currentIndex = sortedSteps.findIndex((s) => s.id === taskStepId);
@@ -62,28 +67,12 @@ export function useNextWorkflowStep(taskId: string | null) {
     return { currentStep: current, nextStep: next };
   }, [sortedSteps, taskStepId]);
 
-  const currentStepAutoTransitions = useMemo(() => {
-    if (!currentStep) return false;
-    return (
-      currentStep.events?.on_turn_complete?.some(
-        (a) =>
-          AUTO_TRANSITION_ACTIONS.includes(a.type) &&
-          (currentStep.auto_advance_requires_signal !== true || a.type !== "move_to_next"),
-      ) ?? false
-    );
-  }, [currentStep]);
-
-  const nextStepIsWorkStep = useMemo(() => {
-    if (!nextStep) return false;
-    const hasAutoStart =
-      nextStep.events?.on_enter?.some((a) => a.type === "auto_start_agent") ?? false;
-    const hasPlanMode =
-      nextStep.events?.on_enter?.some((a) => a.type === "enable_plan_mode") ?? false;
-    return hasAutoStart && !hasPlanMode;
-  }, [nextStep]);
+  const currentStepAutoTransitions = autoTransitions(currentStep);
+  const nextStepIsWorkStep =
+    hasEntryAction(nextStep, "auto_start_agent") && !hasEntryAction(nextStep, "enable_plan_mode");
 
   const proceed = useCallback(
-    async (entryOptions?: WorkflowMoveEntryOptions) => {
+    async (entryOptions?: WorkflowMoveEntryOptions, stepAgentProfileId?: string) => {
       if (!taskId || !workflowId || !nextStep) return false;
       const capturedSessionId = activeSessionId;
       setMoveFromSessionId(capturedSessionId);
@@ -93,6 +82,9 @@ export function useNextWorkflowStep(taskId: string | null) {
           workflow_step_id: nextStep.id,
           position: 0,
           entry_options: entryOptions,
+          ...(stepAgentProfileId !== undefined
+            ? { step_agent_profile_id: stepAgentProfileId }
+            : {}),
         });
         // Safety: if the next step reuses the same session (no agent-profile
         // override), activeSessionId never changes and isMoving would be stuck.
@@ -114,7 +106,7 @@ export function useNextWorkflowStep(taskId: string | null) {
           variant: "error",
         });
         setMoveFromSessionId(null);
-        return false;
+        throw err;
       }
     },
     [taskId, workflowId, nextStep, activeSessionId, t, toast],
@@ -126,7 +118,21 @@ export function useNextWorkflowStep(taskId: string | null) {
     taskId && workflowId && nextStep
       ? { taskId, workflowId, workflowStepId: nextStep.id }
       : undefined;
-  return { proceedStepName, proceedPreviewTarget, nextStepIsWorkStep, proceed, isMoving };
+  const placementResolved = Boolean(
+    taskProjection && (currentStep || (!workflowId && !taskStepId)),
+  );
+  const planningStep = hasEntryAction(currentStep, "enable_plan_mode");
+  return {
+    proceedStepName,
+    proceedPreviewTarget,
+    nextStepIsWorkStep,
+    proceed,
+    isMoving,
+    placementResolved,
+    planningStep,
+    workflowId,
+    taskStepId,
+  };
 }
 
 // i18n-exempt: system block sent verbatim to the agent.
@@ -291,34 +297,38 @@ function useDirectDisablePlanMode(resolvedSessionId: string | null) {
   ]);
 }
 
-export function usePlanActions(opts: {
+type PlanActionOptions = {
   resolvedSessionId: string | null;
   taskId: string | null;
   planModeEnabled: boolean;
-  handlePlanModeChange: (enabled: boolean) => void;
-  chatInputRef: React.RefObject<ChatInputContainerHandle | null>;
-}) {
-  const implementPlan = useImplementPlanRunner({
-    resolvedSessionId: opts.resolvedSessionId,
-    taskId: opts.taskId,
-    handlePlanModeChange: opts.handlePlanModeChange,
-    chatInputRef: opts.chatInputRef,
-  });
+  handlePlanModeChange?: (enabled: boolean) => void;
+  chatInputRef?: React.RefObject<ChatInputContainerHandle | null>;
+  fromPanel?: boolean;
+};
+
+export function usePlanActions(opts: PlanActionOptions) {
+  const { taskId, resolvedSessionId, planModeEnabled, fromPanel } = opts;
+  const { toast } = useToast();
+  const { t } = useTranslation("task");
+  const setTaskPlan = useAppStore((s) => s.setTaskPlan);
+  const implementPlan = useImplementPlanRunner({ ...opts, clearPlanModeAfterSend: !fromPanel });
   const {
     proceedStepName,
     proceedPreviewTarget,
     nextStepIsWorkStep,
     proceed: rawProceed,
     isMoving,
-  } = useNextWorkflowStep(opts.taskId);
-
-  const disablePlanMode = useDirectDisablePlanMode(opts.resolvedSessionId);
-  const { planModeEnabled } = opts;
+    placementResolved,
+    planningStep,
+    workflowId,
+    taskStepId,
+  } = useNextWorkflowStep(taskId);
+  const disablePlanMode = useDirectDisablePlanMode(resolvedSessionId);
   // Disable plan mode only after a successful move. A failed workflow move
   // should leave the plan layout and context intact for retry.
   const proceed = useCallback(
-    async (entryOptions?: WorkflowMoveEntryOptions) => {
-      const moved = await rawProceed(entryOptions);
+    async (entryOptions?: WorkflowMoveEntryOptions, stepAgentProfileId?: string) => {
+      const moved = await rawProceed(entryOptions, stepAgentProfileId);
       if (moved && planModeEnabled) {
         disablePlanMode();
       }
@@ -327,16 +337,39 @@ export function usePlanActions(opts: {
     [planModeEnabled, disablePlanMode, rawProceed],
   );
 
-  const showImplement = opts.planModeEnabled;
-  const implementPlanHandler = showImplement
-    ? async (fresh: boolean) => {
-        const attachments = opts.chatInputRef.current?.getAttachments() ?? [];
-        if (!planAttachmentsAreReady(attachments)) return false;
-        if (nextStepIsWorkStep) return proceed();
-        return implementPlan(fresh);
-      }
-    : undefined;
-  return { implementPlanHandler, proceedStepName, proceedPreviewTarget, proceed, isMoving };
+  // The move already reported its own failure; the plan stays open for a retry.
+  const proceedOrStay = () => proceed().catch(() => false);
+  const shouldMove = (planModeEnabled || planningStep) && nextStepIsWorkStep;
+  const implementationTarget = shouldMove ? proceedPreviewTarget?.workflowStepId : null;
+
+  async function implement(fresh: boolean) {
+    if (!taskId || !resolvedSessionId) return false;
+    const attachments = opts.chatInputRef?.current?.getAttachments() ?? [];
+    if (!planAttachmentsAreReady(attachments)) return false;
+    if (fresh) return !fromPanel && shouldMove ? proceedOrStay() : implementPlan(true);
+    if (!placementResolved) {
+      toast({ description: t("task:workflowAgentsLoadError"), variant: "error" });
+      return false;
+    }
+    if (!shouldMove) return implementPlan(false);
+    const moved = await proceedOrStay();
+    if (moved) {
+      await markPlanImplementationStartedBestEffort(taskId, resolvedSessionId, setTaskPlan);
+    }
+    return moved;
+  }
+
+  return {
+    implementPlanHandler: fromPanel || planModeEnabled ? implement : undefined,
+    proceedStepName,
+    proceedPreviewTarget,
+    proceed,
+    isMoving,
+    workflowId,
+    taskStepId,
+    implementationTarget,
+    placementResolved,
+  };
 }
 
 export function useImplementPlanRunner(opts: {

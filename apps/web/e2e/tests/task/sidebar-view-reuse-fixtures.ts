@@ -1,3 +1,4 @@
+import { openPhoneTaskSwitcher } from "../../helpers/phone-task-navigation";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -25,15 +26,15 @@ function deferredVoid() {
   return { promise, resolve };
 }
 
-/** Resolves when any single sidebar query reaches its fifth rejected attempt. */
-function sidebarFailureBarrier() {
+/** Resolves when a sidebar query reaches the final failure in its recovery schedule. */
+function sidebarFailureBarrier(finalAttempt = 5) {
   const counts = new Map<string, number>();
   const exhausted = deferredVoid();
   const count = (body: unknown) => {
     const key = JSON.stringify(body);
     const attempts = (counts.get(key) ?? 0) + 1;
     counts.set(key, attempts);
-    if (attempts === 5) exhausted.resolve();
+    if (attempts === finalAttempt) exhausted.resolve();
   };
   return { count, exhausted: exhausted.promise };
 }
@@ -139,7 +140,7 @@ async function verifySidebarViewReuse(
   await page.goto(`/t/${current.id}`);
   const session = new SessionPage(page);
   await session.waitForLoad();
-  if (mobile) await page.getByTestId("mobile-task-picker-trigger").tap();
+  if (mobile) await openPhoneTaskSwitcher(page);
   const surface = mobile ? page.getByRole("dialog", { name: "Tasks" }) : session.sidebar;
   // Real backend membership proves the previously rejected selection loads.
   for (const id of taskIds)
@@ -183,10 +184,10 @@ async function verifySidebarViewReuse(
 
   const arrived = gate(),
     release = gate();
-  const refreshFailures = sidebarFailureBarrier();
+  const refreshFailures = sidebarFailureBarrier(9);
   let failRefresh = false;
   await page.bringToFront();
-  await page.route("**/sidebar/query", async (route) => {
+  await page.route("**/sidebar/query*", async (route) => {
     const query = route.request().postDataJSON();
     if (query.filters?.[0]?.dimension !== "repository") return route.continue();
     arrived.release();
@@ -257,7 +258,7 @@ async function verifySidebarViewReuse(
   ).toBe(true);
   const initialFailures = sidebarFailureBarrier();
   await page.bringToFront();
-  await page.route("**/sidebar/query", (route) => {
+  await page.route("**/sidebar/query*", (route) => {
     initialFailures.count(route.request().postDataJSON());
     return route.fulfill({
       status: 503,
@@ -268,7 +269,7 @@ async function verifySidebarViewReuse(
   try {
     await page.reload();
     await session.waitForLoad();
-    if (mobile) await page.getByTestId("mobile-task-picker-trigger").tap();
+    if (mobile) await openPhoneTaskSwitcher(page);
     await expect(surface.locator("[data-task-row-id]")).toHaveCount(0);
     await expect(surface.getByRole("alert")).toHaveCount(0);
     await initialFailures.exhausted;
@@ -299,7 +300,7 @@ async function verifyQueryRejections(
   ids: string[],
 ) {
   let status = 400;
-  await page.route("**/sidebar/query", (route) => {
+  await page.route("**/sidebar/query*", (route) => {
     if (route.request().postDataJSON().filters?.[0]?.dimension !== "repository")
       return route.continue();
     return route.fulfill({
@@ -334,7 +335,7 @@ async function verifyQueryRejections(
   await page.reload();
   await new SessionPage(page).waitForLoad();
   const mobilePicker = page.getByTestId("mobile-task-picker-trigger");
-  if (await mobilePicker.isVisible()) await mobilePicker.tap();
+  if (await mobilePicker.isVisible()) await openPhoneTaskSwitcher(page);
   await filters.selectViewByName("Other");
   await filters.selectViewByName("Repositories");
   for (const id of ids) await expect(surface.locator(`[data-task-row-id="${id}"]`)).toBeVisible();

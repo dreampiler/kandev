@@ -2,9 +2,9 @@ import path from "node:path";
 
 import { test, expect } from "../../fixtures/test-base";
 import {
-  ACP_V2_CARD,
+  RESTART_REQUIRED_CARD,
   gotoFeatureToggles,
-  saveAcpV2RestartOverride,
+  saveRestartRequiredOverride,
   stubCapabilityFailure,
   stubFeatureToggles,
 } from "./feature-toggles-restart-helpers";
@@ -19,24 +19,32 @@ const SHOT_DIR = path.join(__dirname, "..", "..", ".restart-screenshots");
  * clicks Restart, which would bounce the worker's backend.
  */
 test.describe("Feature Toggles restart action", () => {
-  test("saves an ACP v2 opt-in for the next restart", async ({ testPage }) => {
-    await saveAcpV2RestartOverride(testPage, false);
+  test("saves a restart-required override for the next restart", async ({ testPage }) => {
+    await saveRestartRequiredOverride(testPage, false);
   });
 
-  test("locks the ACP v2 toggle when the environment controls it", async ({
+  test("locks the Agent Projects toggle when the environment controls it", async ({
     backend,
     testPage,
   }) => {
-    const release = await backend.useEnv({ KANDEV_FEATURES_ACP_V2: "true" });
+    const release = await backend.useEnv({ KANDEV_FEATURES_AGENT_PROJECTS: "true" });
     try {
       const settings = await gotoFeatureToggles(testPage);
-      const card = settings.getByTestId(ACP_V2_CARD);
-      const toggle = card.getByRole("switch", { name: "Toggle ACP v2 preview" });
+      const card = settings.getByTestId(RESTART_REQUIRED_CARD);
+      const toggle = card.getByRole("switch", { name: "Toggle Agent Projects" });
       await expect(toggle).toBeChecked();
       await expect(toggle).toBeDisabled();
     } finally {
       await release();
     }
+  });
+
+  test("omits the retired ACP v2 and OpenCode plugin controls", async ({ testPage }) => {
+    const settings = await gotoFeatureToggles(testPage);
+
+    await expect(settings.getByTestId("feature-toggle-features.acpV2")).toHaveCount(0);
+    await expect(settings.getByTestId("feature-toggle-features.opencodePlugin")).toHaveCount(0);
+    await expect(settings.getByTestId(RESTART_REQUIRED_CARD)).toBeVisible();
   });
 
   test("offers an in-app restart when the backend reports a supervisor", async ({ testPage }) => {

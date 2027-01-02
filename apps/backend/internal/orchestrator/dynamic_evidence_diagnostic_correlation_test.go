@@ -4,9 +4,59 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kandev/kandev/internal/agent/runtime/routingerr"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/orchestrator/watcher"
 )
+
+func TestDynamicAttemptAntigravityNativeQuota(t *testing.T) {
+	const notice = "Antigravity quota reached: Your usage limit has been reached. Contact your administrator to enable overages"
+	for _, tc := range []struct{ output, effect bool }{{}, {output: true}, {effect: true}} {
+		var service Service
+		service.beginPromptAttempt("session-1", "execution-1", 1, true)
+		data := service.withPromptAttemptEvidence(watcher.AgentEventData{
+			SessionID: "session-1", AgentExecutionID: "execution-1", AgentID: "antigravity-acp", PromptGeneration: 1,
+			EvidenceKnown: true, ProviderDiagnosticCandidate: true, ProviderDiagnosticText: notice,
+			OutputObserved: tc.output, EffectObserved: tc.effect, ErrorMessage: notice,
+			ProviderError: &streams.ProviderError{
+				Source: streams.ProviderErrorSourceAntigravityNative, ProviderID: "antigravity-acp",
+				Message: notice, OccurredAt: time.Now().UTC(),
+			},
+		})
+		classified := classifyKanbanFailure(data)
+		if classified.Code != routingerr.CodeQuotaLimited || !classified.FallbackAllowed ||
+			dynamicPreResultSafe(data) != (!tc.output && !tc.effect) {
+			t.Fatalf("unexpected fallback for %+v: %+v, %+v", tc, data, classified)
+		}
+	}
+}
+
+func TestDynamicAttemptEvidenceMatchesRelativeQuotaNotice(t *testing.T) {
+	const notice = "Error: You have reached your current quota for this period. Your limit will reset in 1 hour, 30 minutes."
+	for _, effectObserved := range []bool{false, true} {
+		var service Service
+		service.beginPromptAttempt("session-1", "execution-1", 1, true)
+		observedAt := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+		data := watcher.AgentEventData{
+			SessionID: "session-1", AgentExecutionID: "execution-1", AgentID: "codex-acp", PromptGeneration: 1,
+			EvidenceKnown: true, ProviderDiagnosticCandidate: true, ProviderDiagnosticText: notice,
+			OutputObserved: effectObserved, EffectObserved: effectObserved,
+			ProviderError: &streams.ProviderError{
+				Source: streams.ProviderErrorSourceAgentMessage, ProviderID: "codex-acp",
+				Message: streams.SanitizeProviderMessage(notice), OccurredAt: observedAt,
+			},
+		}
+		got := service.withPromptAttemptEvidence(data)
+		if got.EffectObserved != effectObserved || dynamicPreResultSafe(got) == effectObserved {
+			t.Fatalf("evidence after tool activity %t = %+v", effectObserved, got)
+		}
+		classified := classifyKanbanFailure(got)
+		if classified.Code != routingerr.CodeQuotaLimited || !classified.ResetHintInferred ||
+			classified.ResetHint == nil || !classified.ResetHint.Equal(observedAt.Add(90*time.Minute)) {
+			t.Fatalf("classification = %+v, want a quota error with an inferred reset", classified)
+		}
+	}
+}
 
 func TestDynamicAttemptEvidenceMatchesCodexUsageLimitDiagnostic(t *testing.T) {
 	var service Service

@@ -59,15 +59,32 @@ func TestSSHLiveDeliveryRecoveryReplacesLostTransport(t *testing.T) {
 
 func sshDeliveryRecoveryFixture(t *testing.T) (*SSHExecutor, *models.ExecutorRunning, *fakeSSHServer) {
 	t.Helper()
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	return sshDeliveryRecoveryFixtureWithAgentStreamAndSubmission(
+		t,
+		"native-execution-id",
+		http.NotFound,
+		sshDeliveryRecoveryTerminalSubmission(),
+	)
+}
+
+func sshDeliveryRecoveryFixtureWithAgentStreamAndSubmission(
+	t *testing.T,
+	instanceID string,
+	agentStream http.HandlerFunc,
+	submission journal.Submission,
+) (*SSHExecutor, *models.ExecutorRunning, *fakeSSHServer) {
+	t.Helper()
+	controlHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("Authorization") != "Bearer refreshed-auth-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch req.URL.Path {
-		case "/api/v1/instances/native-execution-id":
-			if err := json.NewEncoder(w).Encode(agentctl.InstanceInfo{ID: "native-execution-id", Port: 41234, Status: "running", WorkspacePath: "/remote/task", SessionID: "session-ssh", TaskID: "task-ssh"}); err != nil {
+		case "/api/v1/agent/stream":
+			agentStream(w, req)
+		case "/api/v1/instances/" + instanceID:
+			if err := json.NewEncoder(w).Encode(agentctl.InstanceInfo{ID: instanceID, Port: 41234, Status: "running", WorkspacePath: "/remote/task", SessionID: "session-ssh", TaskID: "task-ssh"}); err != nil {
 				t.Error(err)
 			}
 		case "/api/v1/agent/delivery":
@@ -75,7 +92,7 @@ func sshDeliveryRecoveryFixture(t *testing.T) (*SSHExecutor, *models.ExecutorRun
 				t.Error(err)
 			}
 		case "/api/v1/agent/submissions/prompt-ssh":
-			if err := json.NewEncoder(w).Encode(journal.Submission{ID: "prompt-ssh", SessionID: "session-ssh", IncarnationID: "incarnation-ssh", HarnessGeneration: 1, StreamID: "stream-ssh", State: journal.SubmissionCompleted, TerminalEventRetained: true, TerminalSequence: 1}); err != nil {
+			if err := json.NewEncoder(w).Encode(submission); err != nil {
 				t.Error(err)
 			}
 		case "/api/v1/status":
@@ -96,8 +113,17 @@ func sshDeliveryRecoveryFixture(t *testing.T) (*SSHExecutor, *models.ExecutorRun
 		default:
 			http.NotFound(w, req)
 		}
-	}))
+	})
+	control := httptest.NewServer(controlHandler)
 	t.Cleanup(control.Close)
+	agentAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/agent/stream" {
+			agentStream(w, req)
+			return
+		}
+		controlHandler.ServeHTTP(w, req)
+	}))
+	t.Cleanup(agentAPI.Close)
 	server := newFakeSSHServer(t, func(command, _ string) sshExecResult {
 		switch {
 		case strings.Contains(command, "ps -p 4242 -o command="):
@@ -108,21 +134,38 @@ func sshDeliveryRecoveryFixture(t *testing.T) (*SSHExecutor, *models.ExecutorRun
 			return sshExecResult{Stderr: "unexpected mutation or probe", ExitCode: 127}
 		}
 	})
-	server.forwardTo(control.Listener.Addr().String())
+	server.tcpTarget = func(port uint32) string {
+		switch port {
+		case 41234:
+			return agentAPI.Listener.Addr().String()
+		case 41235:
+			return control.Listener.Addr().String()
+		default:
+			return ""
+		}
+	}
 	metadata := sshConnectionMetadata(t, server)
 	metadata[MetadataKeySSHRemoteAgentctlPID] = "4242"
 	metadata[MetadataKeySSHRemoteAgentctlPort] = "41234"
 	metadata[MetadataKeySSHRemoteControlPort] = "41235"
 	metadata[MetadataKeySSHRemoteSessionDir] = "/remote/session"
 	metadata[MetadataKeySSHRemoteTaskDir] = "/remote/task"
-	metadata[MetadataKeySSHAgentctlInstanceID] = "native-execution-id"
-	rt := NewSSHExecutor(nil, nil, nil, newTestLogger())
+	metadata[MetadataKeySSHAgentctlInstanceID] = instanceID
+	rt := newRetainedWireSSHTestExecutor(newTestLogger())
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	return rt, &models.ExecutorRunning{ID: "session-ssh", SessionID: "session-ssh", TaskID: "task-ssh", AgentExecutionID: "execution-ssh", Runtime: agentruntime.RuntimeSSH, PID: 4242, TransientAuthToken: "refreshed-auth-token", Metadata: metadata}, server
 }
 
-// @covers AC-PLATFORM-DURABLE-AGENT-DELIVERY-006.4
-func TestSSHLiveDeliveryRecoveryManagerReconcilesOriginalOwner(t *testing.T) {
+func sshDeliveryRecoveryTerminalSubmission() journal.Submission {
+	return journal.Submission{
+		ID: "prompt-ssh", SessionID: "session-ssh", IncarnationID: "incarnation-ssh",
+		HarnessGeneration: 1, StreamID: "stream-ssh", State: journal.SubmissionCompleted,
+		TerminalEventRetained: true, TerminalSequence: 1,
+	}
+}
+
+func newSSHDeliveryManager(t *testing.T) (*Manager, *SSHExecutor, *AgentExecution, *sshSessionState, *captureExecutorRunningWriter) {
+	t.Helper()
 	rt, record, _ := sshDeliveryRecoveryFixture(t)
 	instances, _, err := rt.RecoverInstancesDetailed(context.Background(), []*models.ExecutorRunning{record})
 	require.NoError(t, err)
@@ -134,18 +177,19 @@ func TestSSHLiveDeliveryRecoveryManagerReconcilesOriginalOwner(t *testing.T) {
 	rt.mu.Lock()
 	old := rt.sessions[record.AgentExecutionID]
 	rt.mu.Unlock()
-	rt.transportTeardown(record.AgentExecutionID, old, "test_disconnect", 0)
+
 	mgr := newTestManager(t)
 	mgr.executorRegistry = NewExecutorRegistry(newTestLogger())
 	mgr.executorRegistry.Register(rt)
-	mgr.secretStore = &mockSecretStore{store: map[string]string{"test-auth": "refreshed-auth-token"}}
+	mgr.secretStore = &mockSecretStore{store: map[string]string{kubernetesRuntimeSecretID(record.AgentExecutionID, runtimeAuthKind): "refreshed-auth-token"}}
 	writer := &captureExecutorRunningWriter{prior: record}
 	mgr.SetExecutorRunningWriter(writer)
 	execution := &AgentExecution{ID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID, RuntimeName: record.Runtime,
-		WorkspacePath: "/remote/task", ACPSessionID: "native-conversation-ssh", agentctl: instance.Client,
+		WorkspacePath: "/remote/task", agentctl: instance.Client,
 		DeliveryMode: DurableDeliveryV1, DeliveryIncarnationID: "incarnation-ssh", DeliveryHarnessGeneration: 1, DeliveryStreamID: "stream-ssh", promptGeneration: 1}
+	execution.setACPSessionID("native-conversation-ssh")
 	execution.metadata = cloneSSHMetadata(instance.Metadata)
-	execution.setMetadataValue(MetadataKeyAuthTokenSecret, "test-auth")
+	execution.setMetadataValue(MetadataKeyAuthTokenSecret, kubernetesRuntimeSecretID(record.AgentExecutionID, runtimeAuthKind))
 	execution.setDeliverySubmissionID("prompt-ssh")
 	execution.SetWorkspaceStream(stale)
 	require.NoError(t, mgr.executionStore.Add(execution))
@@ -158,13 +202,23 @@ func TestSSHLiveDeliveryRecoveryManagerReconcilesOriginalOwner(t *testing.T) {
 		require.Equal(t, "stream-ssh", id.StreamID)
 		return s.TerminalEventRetained && s.State == journal.SubmissionCompleted, nil
 	}
-	identity := AgentDeliveryRecoveryIdentity{TaskID: record.TaskID, SessionID: record.SessionID, ExecutionID: record.AgentExecutionID, SubmissionID: "prompt-ssh", StreamID: "stream-ssh", IncarnationID: "incarnation-ssh", HarnessGeneration: 1, PromptGeneration: 1}
+	return mgr, rt, execution, old, writer
+}
+
+// @covers AC-PLATFORM-DURABLE-AGENT-DELIVERY-006.4
+func TestSSHLiveDeliveryRecoveryManagerReconcilesOriginalOwner(t *testing.T) {
+	mgr, rt, execution, old, writer := newSSHDeliveryManager(t)
+	stale := execution.GetWorkspaceStream()
+	original, release := execution.AcquireAgentCtlClient()
+	release()
+	rt.transportTeardown(execution.ID, old, "test_disconnect", 0)
+	identity := sshDeliveryRecoveryIdentity(writer.prior)
 	result := mgr.RecoverAgentPromptStreamWithIdentity(context.Background(), identity)
 	require.Equal(t, DeliveryReconciliationTerminalSettled, result.Outcome, "%+v", result)
-	require.Equal(t, "native-conversation-ssh", execution.ACPSessionID)
+	require.Equal(t, "native-conversation-ssh", execution.ACPSessionID())
 	current, release := execution.AcquireAgentCtlClient()
 	release()
-	require.NotSame(t, instance.Client, current)
+	require.NotSame(t, original, current)
 	require.Equal(t, execution.ID, writer.running.AgentExecutionID)
 	require.Equal(t, "stream-ssh", execution.DeliveryStreamID)
 	require.Eventually(t, func() bool { ws := execution.GetWorkspaceStream(); return ws != nil && ws != stale },

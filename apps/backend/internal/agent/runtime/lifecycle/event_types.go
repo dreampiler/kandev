@@ -9,6 +9,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/mcpconfig"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/events"
+	"github.com/kandev/kandev/internal/repoclone"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -32,24 +33,31 @@ type AgentEventPayload struct {
 	DeliverySequence           uint64                              `json:"delivery_sequence,omitempty"`
 	DeliverySubmissionID       string                              `json:"delivery_submission_id,omitempty"`
 	DeliveryOutcome            string                              `json:"delivery_outcome,omitempty"`
-	AgentID                    string                              `json:"agent_id,omitempty"`
-	AgentProfileID             string                              `json:"agent_profile_id"`
-	ExecutionProfileID         string                              `json:"execution_profile_id,omitempty"`
-	ResourceCircuitKey         string                              `json:"resource_circuit_key,omitempty"`
-	ContainerID                string                              `json:"container_id,omitempty"`
-	Status                     string                              `json:"status"`
-	StartedAt                  time.Time                           `json:"started_at"`
-	FinishedAt                 *time.Time                          `json:"finished_at,omitempty"`
-	ErrorMessage               string                              `json:"error_message,omitempty"`
-	FailureCode                string                              `json:"failure_code,omitempty"`
-	FailureDetails             string                              `json:"failure_details,omitempty"`
-	StartupFailureReason       string                              `json:"startup_reason,omitempty"`
-	StartupFailureAttempts     int                                 `json:"startup_attempts,omitempty"`
-	StartupFailureNPMCode      string                              `json:"startup_npm_code,omitempty"`
-	ProviderError              *streams.ProviderError              `json:"provider_error,omitempty"`
-	PromptFailureDisposition   streams.PromptFailureDisposition    `json:"prompt_failure_disposition,omitempty"`
-	CausingRunID               string                              `json:"causing_run_id,omitempty"`
-	TerminalCausingRunID       string                              `json:"terminal_causing_run_id,omitempty"`
+	// EventTime is the production time of a stream terminal, serialized for
+	// the watcher round-trip and omitted when zero.
+	EventTime                time.Time                        `json:"event_time,omitzero"`
+	AgentID                  string                           `json:"agent_id,omitempty"`
+	AgentProfileID           string                           `json:"agent_profile_id"`
+	ExecutionProfileID       string                           `json:"execution_profile_id,omitempty"`
+	ResourceCircuitKey       string                           `json:"resource_circuit_key,omitempty"`
+	ContainerID              string                           `json:"container_id,omitempty"`
+	Status                   string                           `json:"status"`
+	StartedAt                time.Time                        `json:"started_at"`
+	FinishedAt               *time.Time                       `json:"finished_at,omitempty"`
+	ErrorMessage             string                           `json:"error_message,omitempty"`
+	FailureCode              string                           `json:"failure_code,omitempty"`
+	FailureDetails           string                           `json:"failure_details,omitempty"`
+	StartupFailureReason     string                           `json:"startup_reason,omitempty"`
+	StartupFailureAttempts   int                              `json:"startup_attempts,omitempty"`
+	StartupFailureNPMCode    string                           `json:"startup_npm_code,omitempty"`
+	ProviderError            *streams.ProviderError           `json:"provider_error,omitempty"`
+	PromptFailureDisposition streams.PromptFailureDisposition `json:"prompt_failure_disposition,omitempty"`
+	// ReplyDisposition is transport-normalized terminal evidence for the
+	// completed prompt. It is set only on a successful ready event and is
+	// bound to the same prompt generation as the turn identity.
+	ReplyDisposition     streams.ReplyDisposition `json:"reply_disposition,omitempty"`
+	CausingRunID         string                   `json:"causing_run_id,omitempty"`
+	TerminalCausingRunID string                   `json:"terminal_causing_run_id,omitempty"`
 	// SessionSettingsPolicy is a host-owned snapshot of the policy used by this
 	// execution's startup. It lets delayed lifecycle callbacks retain their
 	// startup provenance after the orchestrator releases the admission attempt.
@@ -81,6 +89,28 @@ type AgentEventPayload struct {
 	// Storage is the immutable host-owned storage evidence captured at the
 	// terminal failure boundary. It never contains provider prose.
 	Storage *models.AgentErrorStorage `json:"storage,omitempty"`
+
+	// NativeAsyncCompletion marks a live native idle terminal that closed an
+	// asynchronous output turn rather than a dispatched prompt.
+	NativeAsyncCompletion bool   `json:"native_async_completion,omitempty"`
+	BackgroundActivity    string `json:"background_activity,omitempty"`
+	// NativeAsyncFailure marks a live native error terminal that ended an
+	// asynchronous output turn rather than a dispatched prompt. Turns that
+	// contained only provider maintenance are not marked.
+	NativeAsyncFailure bool `json:"native_async_failure,omitempty"`
+	// MaintenanceOnlyCompletion marks a native idle terminal whose turn
+	// contained only provider maintenance and must not evaluate workflow actions.
+	MaintenanceOnlyCompletion bool `json:"maintenance_only_completion,omitempty"`
+	// CancelledPromptEnd marks an agent that ended a prompt after its cancelled
+	// outcome was settled. It closes a reopened turn without workflow evaluation.
+	CancelledPromptEnd bool `json:"cancelled_prompt_end,omitempty"`
+	// ScheduledTurnCompletion marks a native scheduled-run terminal that must
+	// settle the conversation without evaluating workflow placement.
+	ScheduledTurnCompletion bool   `json:"scheduled_turn_completion,omitempty"`
+	ScheduledTurnID         string `json:"scheduled_turn_id,omitempty"`
+	ScheduledTurnError      string `json:"scheduled_turn_error,omitempty"`
+	ScheduledTurnReason     string `json:"scheduled_turn_reason,omitempty"`
+	ScheduledTurnUncertain  bool   `json:"scheduled_turn_uncertain,omitempty"`
 }
 
 // PromptAttemptEvidence is the immutable lifecycle snapshot attached to a
@@ -183,29 +213,34 @@ type ACPSessionCreatedPayload struct {
 
 // PrepareProgressEventPayload is the payload for environment preparation progress events.
 type PrepareProgressEventPayload struct {
-	TaskID               string                         `json:"task_id"`
-	SessionID            string                         `json:"session_id"`
-	ExecutionID          string                         `json:"execution_id"`
-	PreparationID        string                         `json:"preparation_id,omitempty"`
-	PreparationStartedAt string                         `json:"preparation_started_at,omitempty"`
-	StepName             string                         `json:"step_name"`
-	StepKind             string                         `json:"step_kind,omitempty"`
-	MCPProvider          string                         `json:"mcp_provider,omitempty"`
-	MCPServerID          string                         `json:"mcp_server_id,omitempty"`
-	Diagnostic           *mcpconfig.NativeMCPDiagnostic `json:"mcp_diagnostic,omitempty"`
-	RemotePlatform       string                         `json:"remote_platform,omitempty"`
-	FailureCode          string                         `json:"failure_code,omitempty"`
-	StepCommand          string                         `json:"step_command,omitempty"`
-	StepIndex            int                            `json:"step_index"`
-	TotalSteps           int                            `json:"total_steps"`
-	Status               string                         `json:"status"`
-	Output               string                         `json:"output,omitempty"`
-	Error                string                         `json:"error,omitempty"`
-	Warning              string                         `json:"warning,omitempty"`
-	WarningDetail        string                         `json:"warning_detail,omitempty"`
-	StartedAt            *time.Time                     `json:"started_at,omitempty"`
-	EndedAt              *time.Time                     `json:"ended_at,omitempty"`
-	Timestamp            string                         `json:"timestamp"`
+	Transfer                     *repoclone.Transfer            `json:"transfer,omitempty"`
+	Sequence                     uint64                         `json:"sequence,omitempty"`
+	TaskID                       string                         `json:"task_id"`
+	SessionID                    string                         `json:"session_id"`
+	ExecutionID                  string                         `json:"execution_id"`
+	PreparationID                string                         `json:"preparation_id,omitempty"`
+	PreparationStartedAt         string                         `json:"preparation_started_at,omitempty"`
+	StepName                     string                         `json:"step_name"`
+	StepKind                     string                         `json:"step_kind,omitempty"`
+	MCPProvider                  string                         `json:"mcp_provider,omitempty"`
+	MCPServerID                  string                         `json:"mcp_server_id,omitempty"`
+	Diagnostic                   *mcpconfig.NativeMCPDiagnostic `json:"mcp_diagnostic,omitempty"`
+	RemotePlatform               string                         `json:"remote_platform,omitempty"`
+	FailureCode                  string                         `json:"failure_code,omitempty"`
+	StepCommand                  string                         `json:"step_command,omitempty"`
+	EnvironmentSetupKind         string                         `json:"environment_setup_kind,omitempty"`
+	EnvironmentSetupRepositoryID string                         `json:"environment_setup_repository_id,omitempty"`
+	StepIndex                    int                            `json:"step_index"`
+	TotalSteps                   int                            `json:"total_steps"`
+	Status                       string                         `json:"status"`
+	ExitCode                     *int                           `json:"exit_code,omitempty"`
+	Output                       string                         `json:"output,omitempty"`
+	Error                        string                         `json:"error,omitempty"`
+	Warning                      string                         `json:"warning,omitempty"`
+	WarningDetail                string                         `json:"warning_detail,omitempty"`
+	StartedAt                    *time.Time                     `json:"started_at,omitempty"`
+	EndedAt                      *time.Time                     `json:"ended_at,omitempty"`
+	Timestamp                    string                         `json:"timestamp"`
 }
 
 // GetSessionID returns the session ID for this event (used by event routing).
@@ -237,28 +272,43 @@ func (p PrepareCompletedEventPayload) GetSessionID() string {
 type AgentStreamEventData struct {
 	Type         string `json:"type"`
 	ACPSessionID string `json:"acp_session_id,omitempty"`
+	// EventTime is the production time derived from the durable replay age.
+	// It is serialized only for the internal watcher round-trip, omitted when
+	// zero, and never part of a durable delivery payload.
+	EventTime time.Time `json:"event_time,omitzero"`
 	// OperationID carries a provider operation identity when the protocol
 	// emits one. Native Codex turn IDs use it at turn boundaries.
-	OperationID                 string                              `json:"operation_id,omitempty"`
-	ProtocolMessageID           string                              `json:"protocol_message_id,omitempty"`
-	Text                        string                              `json:"text,omitempty"`
-	ProviderDiagnosticCandidate bool                                `json:"provider_diagnostic_candidate,omitempty"`
-	ToolCallID                  string                              `json:"tool_call_id,omitempty"`
-	ToolName                    string                              `json:"tool_name,omitempty"`
-	ToolTitle                   string                              `json:"tool_title,omitempty"`
-	ToolStatus                  string                              `json:"tool_status,omitempty"`
-	Error                       string                              `json:"error,omitempty"`
-	PromptFailureDisposition    streams.PromptFailureDisposition    `json:"prompt_failure_disposition,omitempty"`
-	ProviderError               *streams.ProviderError              `json:"provider_error,omitempty"`
-	SessionStatus               string                              `json:"session_status,omitempty"` // "resumed" or "new" for session_status events
-	SessionSettingsPolicy       streams.SessionSettingsPolicy       `json:"session_settings_policy,omitempty"`
-	SessionSettingsGeneration   uint64                              `json:"session_settings_generation,omitempty"`
-	PromptGeneration            uint64                              `json:"prompt_generation,omitempty"`
-	TurnID                      string                              `json:"turn_id,omitempty"`
-	ConfigurationCommandResult  *streams.ConfigurationCommandResult `json:"configuration_result,omitempty"`
-	Data                        interface{}                         `json:"data,omitempty"`
-	CanonicalProjection         bool                                `json:"canonical_projection,omitempty"`
-	ShellOutputHasContent       bool                                `json:"shell_output_has_content,omitempty"`
+	OperationID                 string                           `json:"operation_id,omitempty"`
+	ProtocolMessageID           string                           `json:"protocol_message_id,omitempty"`
+	Text                        string                           `json:"text,omitempty"`
+	ProviderDiagnosticCandidate bool                             `json:"provider_diagnostic_candidate,omitempty"`
+	ToolCallID                  string                           `json:"tool_call_id,omitempty"`
+	ToolName                    string                           `json:"tool_name,omitempty"`
+	ToolTitle                   string                           `json:"tool_title,omitempty"`
+	ToolStatus                  string                           `json:"tool_status,omitempty"`
+	Error                       string                           `json:"error,omitempty"`
+	PromptFailureDisposition    streams.PromptFailureDisposition `json:"prompt_failure_disposition,omitempty"`
+	ReplyDisposition            streams.ReplyDisposition         `json:"reply_disposition,omitempty"`
+	ProviderError               *streams.ProviderError           `json:"provider_error,omitempty"`
+	SessionStatus               string                           `json:"session_status,omitempty"` // "resumed" or "new" for session_status events
+	SessionSettingsPolicy       streams.SessionSettingsPolicy    `json:"session_settings_policy,omitempty"`
+	SessionSettingsGeneration   uint64                           `json:"session_settings_generation,omitempty"`
+	PromptGeneration            uint64                           `json:"prompt_generation,omitempty"`
+	// DeliveryStreamID, DeliveryIncarnationID, DeliveryHarnessGeneration,
+	// DeliverySequence, and DeliverySubmissionID carry the same durable terminal
+	// identity as the companion agent.ready payload.
+	DeliveryStreamID           string                              `json:"delivery_stream_id,omitempty"`
+	DeliveryIncarnationID      string                              `json:"delivery_incarnation_id,omitempty"`
+	DeliveryHarnessGeneration  uint64                              `json:"delivery_harness_generation,omitempty"`
+	DeliverySequence           uint64                              `json:"delivery_sequence,omitempty"`
+	DeliverySubmissionID       string                              `json:"delivery_submission_id,omitempty"`
+	TurnID                     string                              `json:"turn_id,omitempty"`
+	ConfigurationCommandResult *streams.ConfigurationCommandResult `json:"configuration_result,omitempty"`
+	Data                       interface{}                         `json:"data,omitempty"`
+	CanonicalProjection        bool                                `json:"canonical_projection,omitempty"`
+	ShellOutputHasContent      bool                                `json:"shell_output_has_content,omitempty"`
+	SettledToolUpdate          bool                                `json:"-"`
+	ToolOriginResolved         bool                                `json:"-"`
 
 	// ConversationReceipt covers only committed host source mutations.
 	ConversationReceipt *models.ConversationMutationReceipt `json:"conversation_receipt,omitempty"`
@@ -333,9 +383,10 @@ type AgentStreamEventData struct {
 	AuthMethods                      []streams.AuthMethodInfo `json:"auth_methods,omitempty"`
 
 	// Session models (from "session_models" event)
-	CurrentModelID string                     `json:"current_model_id,omitempty"`
-	SessionModels  []streams.SessionModelInfo `json:"session_models,omitempty"`
-	ConfigOptions  []streams.ConfigOption     `json:"config_options,omitempty"`
+	CurrentModelID          string                     `json:"current_model_id,omitempty"`
+	SessionModels           []streams.SessionModelInfo `json:"session_models,omitempty"`
+	ConfigOptions           []streams.ConfigOption     `json:"config_options,omitempty"`
+	VerifiedConfigOptionIDs []string                   `json:"verified_config_option_ids,omitempty"`
 	// ConfigBaselineCandidate is an authoritative startup response snapshot.
 	// ConfigOptions remains the latest live provider state.
 	ConfigBaselineCandidate []streams.ConfigOption `json:"config_baseline_candidate,omitempty"`
@@ -353,9 +404,10 @@ type AgentStreamEventData struct {
 	ModelSelectionWarning *streams.ModelSelectionWarning `json:"model_selection_warning,omitempty"`
 
 	// Session info (from "session_info" event)
-	SessionTitle     string         `json:"session_title,omitempty"`
-	SessionUpdatedAt string         `json:"session_updated_at,omitempty"`
-	SessionMeta      map[string]any `json:"session_meta,omitempty"`
+	SessionTitle       string         `json:"session_title,omitempty"`
+	TaskTitleCandidate bool           `json:"task_title_candidate,omitempty"`
+	SessionUpdatedAt   string         `json:"session_updated_at,omitempty"`
+	SessionMeta        map[string]any `json:"session_meta,omitempty"`
 
 	// Usage (attached to "complete" event)
 	Usage            *streams.PromptUsage            `json:"usage,omitempty"`
@@ -379,6 +431,9 @@ type AgentStreamEventData struct {
 
 	// BackgroundWork contains background workload observation data.
 	BackgroundWork *streams.WorkloadRunObservation `json:"background_work,omitempty"`
+
+	// ReplayShellExits carries confirmed outcomes for previously recorded shells.
+	ReplayShellExits map[string]streams.ReplayShellExit `json:"replay_shell_exits,omitempty"`
 
 	// BackgroundWorkOutput contains background workload output chunk data.
 	BackgroundWorkOutput *streams.WorkloadOutputChunk `json:"background_work_output,omitempty"`
@@ -597,14 +652,22 @@ type PermissionRequestEventPayload struct {
 	RunSessionID     string             `json:"run_session_id,omitempty"`
 	RunAttempt       int                `json:"run_attempt,omitempty"`
 	AgentProfileID   string             `json:"agent_profile_id,omitempty"`
+	DeliveryStreamID string             `json:"delivery_stream_id,omitempty"`
+	DeliverySequence uint64             `json:"delivery_sequence,omitempty"`
+	EventTime        time.Time          `json:"event_time"`
 	RequestID        string             `json:"request_id"`
 	PendingID        string             `json:"pending_id"`
 	ToolCallID       string             `json:"tool_call_id"`
+	// ParentToolCallID is the launch call of the subagent that asks.
+	ParentToolCallID string             `json:"parent_tool_call_id,omitempty"`
 	Title            string             `json:"title"`
 	Options          []PermissionOption `json:"options"`
 	// HumanInput marks a provider-native question only a person can answer.
 	// Automatic consumers must leave it pending.
-	HumanInput bool   `json:"human_input,omitempty"`
+	HumanInput bool `json:"human_input,omitempty"`
+	// Background marks a request from a background subagent, which must not
+	// open a turn.
+	Background bool   `json:"background,omitempty"`
 	ActionType string `json:"action_type"`
 	// AutoApprovedOptionID names the option agentctl already selected. A
 	// nonempty value makes this payload an audit record of an answered
@@ -666,6 +729,7 @@ func (p ProcessOutputEventPayload) GetSessionID() string {
 type ProcessStatusEventPayload struct {
 	SessionID  string `json:"session_id"`
 	ProcessID  string `json:"process_id"`
+	InstanceID string `json:"instance_id,omitempty"`
 	Kind       string `json:"kind"`
 	ScriptName string `json:"script_name,omitempty"`
 	Status     string `json:"status"`
@@ -689,6 +753,7 @@ type ContextWindowEventPayload struct {
 	ContextWindowUsed      int64   `json:"context_window_used"`
 	ContextWindowRemaining int64   `json:"context_window_remaining"`
 	ContextEfficiency      float64 `json:"context_efficiency"`
+	ContextWindowState     string  `json:"context_window_state,omitempty"`
 	// CompactionInferenceDisabled excludes this sample from usage-drop
 	// compaction inference. It is derived from the trusted provider type, not
 	// from the payload's agent_id execution identifier, and is omitted for
@@ -697,8 +762,11 @@ type ContextWindowEventPayload struct {
 	// CopilotNativeSessionEvents reports whether this launch negotiated the
 	// Copilot native event stream. False on Copilot means native counting is
 	// unavailable, not that zero compactions occurred.
-	CopilotNativeSessionEvents bool   `json:"copilot_native_session_events,omitempty"`
-	Timestamp                  string `json:"timestamp"`
+	CopilotNativeSessionEvents bool `json:"copilot_native_session_events,omitempty"`
+	// PluginObservation marks a measurement supplied by the OpenCode
+	// integration plugin. It cannot change inferred compaction counts.
+	PluginObservation bool   `json:"plugin_observation,omitempty"`
+	Timestamp         string `json:"timestamp"`
 }
 
 // GetSessionID returns the session ID for this event (used by event routing).
@@ -953,6 +1021,7 @@ type SessionPromptUsageEventPayload struct {
 	UsageObservation *streams.NativeUsageObservation `json:"usage_observation,omitempty"`
 	Timestamp        string                          `json:"timestamp"`
 	TurnID           string                          `json:"turn_id,omitempty"`
+	UsageBindingID   string                          `json:"usage_binding_id,omitempty"`
 	UsageEventID     string                          `json:"usage_event_id,omitempty"`
 }
 

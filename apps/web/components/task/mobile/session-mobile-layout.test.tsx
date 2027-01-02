@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, renderHook, act, screen } from "@testing-library/react";
-import { useState } from "react";
+import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
+import { useState, type ComponentProps } from "react";
 import type { OpenFileTab } from "@/lib/types/backend";
 import type { MobileSessionPanel } from "@/lib/state/slices/ui/types";
 import type { ReviewItemSummary } from "@/lib/plugins/types";
@@ -25,6 +25,44 @@ vi.mock("../task-plan-panel", () => ({
   ),
 }));
 
+vi.mock("@/hooks/domains/session/use-subagents", () => ({
+  useSubagents: () => ({
+    agents: [
+      {
+        id: "call-1",
+        title: "Review auth",
+        state: "running",
+        sourceMessageId: "source-msg",
+        hasDetails: true,
+        depth: 0,
+      },
+    ],
+    counts: { running: 1, failed: 0 },
+    isInitialLoading: false,
+    loadError: false,
+    reload: vi.fn(),
+  }),
+}));
+
+vi.mock("../chat/subagents/agent-detail-panel", () => ({
+  AgentDetailPanel: ({
+    onShowInChat,
+    onClose,
+  }: {
+    onShowInChat?: (messageId: string) => void;
+    onClose?: () => void;
+  }) => (
+    <div data-testid="mock-mobile-agent-detail">
+      <button type="button" onClick={() => onShowInChat?.("source-msg")}>
+        Show in chat
+      </button>
+      <button type="button" onClick={onClose}>
+        Close
+      </button>
+    </div>
+  ),
+}));
+
 vi.mock("@/hooks/use-visual-viewport-offset", () => ({
   useVisualViewportOffset: () => ({ keyboardOpen: false, bottomOffset: 0 }),
 }));
@@ -43,9 +81,16 @@ vi.mock("../review-item-selector", () => ({
   ),
 }));
 
-vi.mock("@/components/state-provider", () => ({
+vi.mock("@/components/state-provider", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/state-provider")>()),
   useAppStore: (selector: (state: Record<string, unknown>) => unknown) =>
-    selector({ tasks: { activeTaskId: "task-1", activeSessionId: "session-1" } }),
+    selector({
+      tasks: { activeTaskId: "task-1", activeSessionId: "session-1" },
+      taskOverview: { byId: { "task-1": { workspaceId: "workspace-mobile" } } },
+      taskPlans: { byTaskId: {} },
+      markTaskPlanSeen: vi.fn(),
+      messages: { bySession: {}, timelineBySession: {} },
+    }),
 }));
 
 vi.mock("../review-detail-panel", async () => {
@@ -307,6 +352,42 @@ describe("useMobilePanelHandlers selection state", () => {
   });
 });
 
+describe("useMobilePanelHandlers file viewer close", () => {
+  beforeEach(() => {
+    fetchAndOpenFileMock.mockReset();
+  });
+
+  it("closes a chat-opened viewer back to chat", () => {
+    const { result, handlePanelChange } = renderHandlers();
+    act(() => result.current.handleOpenFileFromChat(CHAT_LINK_PATH));
+    const openFile = fetchAndOpenFileMock.mock.calls[0]?.[2] as (file: OpenFileTab) => void;
+    act(() => openFile(MOCK_FILE));
+    expect(handlePanelChange).toHaveBeenLastCalledWith("files");
+
+    act(() => result.current.handleCloseFileViewer());
+
+    expect(result.current.selectedFile).toBeNull();
+    expect(handlePanelChange).toHaveBeenLastCalledWith("chat");
+  });
+
+  it("closes a Files viewer back to Files", () => {
+    const handlePanelChange = vi.fn();
+    const { result } = renderHook(() =>
+      useMobilePanelHandlers({
+        effectiveSessionId: "s1",
+        handlePanelChange,
+        activePanel: "files",
+      }),
+    );
+    act(() => result.current.handleOpenFile(MOCK_FILE));
+
+    act(() => result.current.handleCloseFileViewer());
+
+    expect(result.current.selectedFile).toBeNull();
+    expect(handlePanelChange).toHaveBeenLastCalledWith("files");
+  });
+});
+
 describe("useMobilePanelHandlers request cancellation", () => {
   beforeEach(() => {
     fetchAndOpenFileMock.mockReset();
@@ -390,6 +471,11 @@ describe("resolveMobileCorePanel", () => {
     expect(resolveMobileCorePanel("background-work", null, false)).toBe("chat");
   });
 
+  it("keeps a managed Agents selection and falls back when unavailable", () => {
+    expect(resolveMobileCorePanel("agents", null, true, true)).toBe("agents");
+    expect(resolveMobileCorePanel("agents", null, true, false)).toBe("chat");
+  });
+
   it("still falls back from an unavailable review surface", () => {
     expect(resolveMobileCorePanel("review", null, true)).toBe("chat");
     expect(resolveMobileCorePanel("review", "reviews", true)).toBe("review");
@@ -435,10 +521,10 @@ describe("MobilePanelArea PR identity", () => {
           handleClearSelectedDiff={vi.fn()}
           handleOpenFile={vi.fn()}
           handlePanelChangeAndClearSheet={vi.fn()}
+          handleCloseSubscriptions={vi.fn()}
           onNavigateToPrompt={vi.fn()}
           mobileScrollTarget={null}
           topPadding="3.5rem"
-          bottomNavHeight="3.25rem"
           reviews={reviews}
           selectedReview={selectedReview}
           onSelectReview={setSelectedReview}
@@ -457,7 +543,7 @@ describe("MobilePanelArea PR identity", () => {
 });
 
 describe("MobilePanelArea Plan formatting offset", () => {
-  it("passes the bottom navigation height to the Plan panel", () => {
+  it("leaves the Plan panel free of a footer offset", () => {
     render(
       <MobilePanelArea
         currentMobilePanel="plan"
@@ -471,10 +557,10 @@ describe("MobilePanelArea Plan formatting offset", () => {
         handleClearSelectedDiff={vi.fn()}
         handleOpenFile={vi.fn()}
         handlePanelChangeAndClearSheet={vi.fn()}
+        handleCloseSubscriptions={vi.fn()}
         onNavigateToPrompt={vi.fn()}
         mobileScrollTarget={null}
         topPadding="3.5rem"
-        bottomNavHeight="3.25rem"
         reviews={[]}
         selectedReview={null}
         onSelectReview={vi.fn()}
@@ -484,11 +570,14 @@ describe("MobilePanelArea Plan formatting offset", () => {
     expect(screen.getByTestId("mock-task-plan-panel").getAttribute("data-task-id")).toBe("task-1");
     expect(
       screen.getByTestId("mock-task-plan-panel").getAttribute("data-mobile-bottom-offset"),
-    ).toBe("3.25rem");
+    ).toBeNull();
   });
 });
 
-function renderMobilePanel(currentMobilePanel: string) {
+function renderMobilePanel(
+  currentMobilePanel: string,
+  overrides: Partial<ComponentProps<typeof MobilePanelArea>> = {},
+) {
   return render(
     <MobilePanelArea
       currentMobilePanel={currentMobilePanel as never}
@@ -502,13 +591,14 @@ function renderMobilePanel(currentMobilePanel: string) {
       handleClearSelectedDiff={vi.fn()}
       handleOpenFile={vi.fn()}
       handlePanelChangeAndClearSheet={vi.fn()}
+      handleCloseSubscriptions={vi.fn()}
       onNavigateToPrompt={vi.fn()}
       mobileScrollTarget={null}
       topPadding="3.5rem"
-      bottomNavHeight="3.25rem"
       reviews={[]}
       selectedReview={null}
       onSelectReview={vi.fn()}
+      {...overrides}
     />,
   );
 }
@@ -519,10 +609,15 @@ describe("MobilePanelArea — plugin task panel (AC7)", () => {
   });
 
   it("renders the plugin's Component with mobile presentation when selected", () => {
-    function Notes(props: { panelId: string; taskId: string; presentation: string }) {
+    function Notes(props: {
+      panelId: string;
+      taskId: string;
+      workspaceId: string;
+      presentation: string;
+    }) {
       return (
         <div data-testid="notes-mobile-body">
-          {props.panelId}|{props.taskId}|{props.presentation}
+          {props.panelId}|{props.taskId}|{props.workspaceId}|{props.presentation}
         </div>
       );
     }
@@ -533,7 +628,7 @@ describe("MobilePanelArea — plugin task panel (AC7)", () => {
     renderMobilePanel("plugin:kandev-plugin-notes:notes");
 
     expect(screen.getByTestId("notes-mobile-body").textContent).toBe(
-      "plugin:kandev-plugin-notes:notes|task-1|mobile",
+      "plugin:kandev-plugin-notes:notes|task-1|workspace-mobile|mobile",
     );
   });
 
@@ -543,16 +638,31 @@ describe("MobilePanelArea — plugin task panel (AC7)", () => {
   });
 });
 
+describe("MobilePanelArea — Agents", () => {
+  it("renders the Agents list in its own drawer provider and routes Show in chat", async () => {
+    const onNavigateToPrompt = vi.fn(() => ({ status: "accepted" as const }));
+    renderMobilePanel("agents", { onNavigateToPrompt });
+
+    expect(screen.getByTestId("agents-mobile-panel")).toBeTruthy();
+    expect(screen.getByTestId("agent-list")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Open agent, Review auth/ }));
+
+    expect(await screen.findByTestId("mock-mobile-agent-detail")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show in chat" }));
+    expect(onNavigateToPrompt).toHaveBeenCalledWith("source-msg");
+  });
+});
+
 describe("terminalPaddingBottom", () => {
   it("pads by the keybar height alone when the keyboard is closed", () => {
-    expect(terminalPaddingBottom(false, 0, "3.25rem")).toBe("58px");
+    expect(terminalPaddingBottom(false, 0)).toBe("58px");
     // bottomOffset is irrelevant while the keyboard is closed.
-    expect(terminalPaddingBottom(false, 300, "3.25rem")).toBe("58px");
+    expect(terminalPaddingBottom(false, 300)).toBe("58px");
   });
 
-  it("subtracts the bottom nav and adds the live keyboard offset when the keyboard is open", () => {
-    expect(terminalPaddingBottom(true, 300, "3.25rem")).toBe(
-      "calc(358px - 3.25rem - env(safe-area-inset-bottom, 0px))",
+  it("uses the live keyboard offset with the safe-area padding already applied when the keyboard is open", () => {
+    expect(terminalPaddingBottom(true, 300)).toBe(
+      "calc(58px + max(0px, 300px - env(safe-area-inset-bottom, 0px)))",
     );
   });
 });

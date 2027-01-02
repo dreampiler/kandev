@@ -262,49 +262,56 @@ func TestNormalizePromptErrorAfterCancel_MapsTimeoutCanceledRPCToAbandonedPrompt
 	}
 }
 
-func TestTransferredPromptOwnsCancelAndReleasesGate(t *testing.T) {
+func TestSerializedPromptOwnsCancelAndReleasesGate(t *testing.T) {
 	a := newTestAdapter()
 	a.agentID = claudeAgentID
 	t.Cleanup(func() { _ = a.Close() })
 
-	_, first := newPromptTurnState(context.Background(), 1, true)
-	if err := a.acquirePromptTurn(context.Background(), first, true); err != nil {
+	_, first := newPromptTurnState(context.Background(), 1)
+	if err := a.acquirePromptTurn(context.Background(), first); err != nil {
 		t.Fatalf("acquire first prompt: %v", err)
 	}
-	if !a.markPromptHandoff("session-1", 1) {
-		t.Fatal("first prompt did not accept authoritative handoff")
+	_, second := newPromptTurnState(context.Background(), 2)
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- a.acquirePromptTurn(context.Background(), second)
+	}()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second prompt acquired before first released: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
-
-	_, second := newPromptTurnState(context.Background(), 2, true)
-	if err := a.acquirePromptTurn(context.Background(), second, true); err != nil {
-		t.Fatalf("transfer prompt gate: %v", err)
-	}
-	a.finishPromptTurn(first)
 
 	cancelled := a.signalPromptTurnAbort()
-	if cancelled != second {
-		t.Fatalf("cancel targeted %p, want transferred successor %p", cancelled, second)
-	}
-	select {
-	case <-second.abortCh:
-	default:
-		t.Fatal("transferred successor did not receive cancel signal")
+	if cancelled != first {
+		t.Fatalf("cancel targeted %p, want active first prompt %p", cancelled, first)
 	}
 	select {
 	case <-first.abortCh:
-		t.Fatal("transferred predecessor received successor cancel signal")
+	default:
+		t.Fatal("active prompt did not receive cancel signal")
+	}
+	select {
+	case <-second.abortCh:
+		t.Fatal("queued prompt received cancel signal meant for the active prompt")
 	default:
 	}
 
-	// The same cleanup runs on prompt failure, cancellation, or normal return.
-	// Once the successor finishes, a synthetic prompt must be able to acquire
-	// the physical token rather than leaking behind the transferred owner.
+	a.finishPromptTurn(first)
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second prompt acquire: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued prompt did not acquire after first released")
+	}
 	a.finishPromptTurn(second)
-	_, synthetic := newPromptTurnState(context.Background(), 0, false)
+	_, synthetic := newPromptTurnState(context.Background(), 0)
 	acquireCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := a.acquirePromptTurn(acquireCtx, synthetic, false); err != nil {
-		t.Fatalf("synthetic prompt remained blocked after successor cleanup: %v", err)
+	if err := a.acquirePromptTurn(acquireCtx, synthetic); err != nil {
+		t.Fatalf("synthetic prompt remained blocked after cleanup: %v", err)
 	}
 	a.finishPromptTurn(synthetic)
 }
@@ -312,15 +319,23 @@ func TestTransferredPromptOwnsCancelAndReleasesGate(t *testing.T) {
 func TestQueuedPromptOwnershipWaiterUnblocksOnAdapterClose(t *testing.T) {
 	a := newTestAdapter()
 
-	_, owner := newPromptTurnState(context.Background(), 1, false)
-	if err := a.acquirePromptTurn(context.Background(), owner, true); err != nil {
+	_, owner := newPromptTurnState(
+		context.Background(), 1,
+	)
+	if err := a.acquirePromptTurn(
+		context.Background(), owner,
+	); err != nil {
 		t.Fatalf("acquire owner: %v", err)
 	}
 
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, waiter := newPromptTurnState(context.Background(), 2, false)
-		waiterDone <- a.acquirePromptTurn(context.Background(), waiter, true)
+		_, waiter := newPromptTurnState(
+			context.Background(), 2,
+		)
+		waiterDone <- a.acquirePromptTurn(
+			context.Background(), waiter,
+		)
 	}()
 
 	if err := a.Close(); err != nil {
@@ -335,4 +350,47 @@ func TestQueuedPromptOwnershipWaiterUnblocksOnAdapterClose(t *testing.T) {
 		t.Fatal("adapter close leaked queued prompt ownership waiter")
 	}
 	a.finishPromptTurn(owner)
+}
+
+func TestOpenCodeAutomaticCancel(t *testing.T) {
+	a := newTestAdapter()
+	t.Cleanup(func() { _ = a.Close() })
+	a.agentID = openCodeAgentID
+	a.sessionID = "native"
+	a.nativeGeneration = 1
+	started := make(chan string, 1)
+	result := make(chan string)
+	a.SetAutomaticControl(func(ctx context.Context, id string, generation uint64, mode string) (string, error) {
+		if id != "native" || generation != 1 || mode != "interrupt" {
+			return "", fmt.Errorf("wrong target")
+		}
+		started <- mode
+		select {
+		case r := <-result:
+			return r, nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- a.Cancel(t.Context()) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("returned without proof: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("early success: %v", err)
+	default:
+	}
+	result <- "interrupted"
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := a.Cancel(ctx); err == nil {
+		t.Fatal("unconfirmed interrupt accepted")
+	}
 }

@@ -1,3 +1,4 @@
+import { WebSocketRequestError } from "@/lib/ws/request-error";
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import {
@@ -17,6 +18,8 @@ const getWebSocketClientMock = vi.hoisted(() => vi.fn());
 const listTaskSessionsMock = vi.hoisted(() => vi.fn());
 const queueMock = vi.hoisted(() => vi.fn());
 const addMessageMock = vi.hoisted(() => vi.fn());
+const SESSION_UNAVAILABLE_CODE = "session-unavailable";
+const WS_FORBIDDEN_CODE = "FORBIDDEN";
 const TASK_ID = "task-1";
 const SESSION_ID = "session-1";
 const RETRY_ID_ONE = "client-message-1";
@@ -26,6 +29,7 @@ const CONTEXT_DIRECTORY_PATH = "src/components";
 const storeState = vi.hoisted(() => ({
   current: {
     taskSessions: { items: {} as Record<string, unknown> },
+    turns: { activeBySession: {} as Record<string, string | null> },
     queue: { metaBySessionId: {} as Record<string, { count: number }> },
     addMessage: addMessageMock,
   },
@@ -52,6 +56,7 @@ const IMPROVE_HARNESS_CONTENT = "Review this session for durable harness improve
 beforeEach(() => {
   queueMock.mockResolvedValue(true);
   listTaskSessionsMock.mockResolvedValue({ sessions: [{ id: SESSION_ID }], total: 1 });
+  storeState.current.turns.activeBySession = {};
 });
 
 function makeState(overrides: Partial<AppState> = {}): AppState {
@@ -537,7 +542,7 @@ describe("useMessageHandler input routing", () => {
     getWebSocketClientMock.mockReturnValue({ request: vi.fn().mockResolvedValue(undefined) });
   });
 
-  it("sends directly for RUNNING background work despite another generating session", async () => {
+  it("queues for RUNNING background work", async () => {
     selectedSession("RUNNING", "background");
     const { result } = renderMessageHandler();
 
@@ -545,18 +550,16 @@ describe("useMessageHandler input routing", () => {
       await result.current.handleSendMessage(submit("follow up"));
     });
 
-    expect(getWebSocketClientMock().request).toHaveBeenCalledWith(
-      MESSAGE_ADD_ACTION,
-      expect.objectContaining({ session_id: SESSION_ID, content: "follow up" }),
-      10000,
+    expect(queueMock).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: TASK_ID, content: "follow up" }),
     );
-    expect(queueMock).not.toHaveBeenCalled();
+    expect(getWebSocketClientMock().request).not.toHaveBeenCalled();
   });
 
   it("reads the selected session at action time instead of capturing an earlier mode", async () => {
     selectedSession("RUNNING", "generating");
     const { result } = renderMessageHandler();
-    selectedSession("RUNNING", "background");
+    selectedSession("WAITING_FOR_INPUT");
 
     await act(async () => {
       await result.current.handleSendMessage(submit("fresh state"));
@@ -624,7 +627,7 @@ describe("useMessageHandler input routing", () => {
     const { result } = renderMessageHandler();
 
     await expect(result.current.handleSendMessage(submit("too late"))).rejects.toMatchObject({
-      code: "session-unavailable",
+      code: SESSION_UNAVAILABLE_CODE,
       message: "Session has ended. Please create a new session to continue.",
     });
     expect(queueMock).not.toHaveBeenCalled();
@@ -638,7 +641,7 @@ describe("useMessageHandler input routing", () => {
       const { result } = renderMessageHandler();
 
       await expect(result.current.handleSendMessage(submit("too late"))).rejects.toMatchObject({
-        code: "session-unavailable",
+        code: SESSION_UNAVAILABLE_CODE,
         message: "Session has ended. Please create a new session to continue.",
       });
     },
@@ -649,11 +652,123 @@ describe("useMessageHandler input routing", () => {
     const { result } = renderMessageHandler();
 
     await expect(result.current.handleSendMessage(submit("too late"))).rejects.toMatchObject({
-      code: "session-unavailable",
+      code: SESSION_UNAVAILABLE_CODE,
       message: "The selected session is not available for input.",
     });
     expect(queueMock).not.toHaveBeenCalled();
     expect(getWebSocketClientMock().request).not.toHaveBeenCalled();
+  });
+});
+
+// @covers AC-UI-COMPOSER-SEND-NOW-001.3, AC-UI-COMPOSER-SEND-NOW-001.6
+describe("useMessageHandler Send now", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getWebSocketClientMock.mockReturnValue({ request: vi.fn().mockResolvedValue(undefined) });
+  });
+
+  async function sendNow(session: Record<string, unknown>, hasPendingClarification = false) {
+    storeState.current.taskSessions.items = { [SESSION_ID]: session };
+    if (session.state === "RUNNING") {
+      storeState.current.turns.activeBySession[SESSION_ID] = "turn-1";
+    }
+    const { result } = renderHook(() =>
+      useMessageHandler({
+        resolvedSessionId: SESSION_ID,
+        taskId: TASK_ID,
+        sessionModel: null,
+        activeModel: null,
+        planModeEnabled: true,
+        hasPendingClarification,
+      }),
+    );
+    await act(async () => {
+      await result.current.handleSendMessage({
+        message: "change course",
+        sendNow: true,
+        attachments: [{ type: "image", attachment_id: "image-1", mime_type: "image/png" }],
+      });
+    });
+  }
+
+  it.each([
+    { name: "a generating turn", session: { state: "RUNNING" } },
+    {
+      name: "a turn that would take a plain send",
+      session: { state: "RUNNING", supports_steering: true },
+    },
+  ])("admits the whole message for immediate delivery over $name", async ({ session }) => {
+    await sendNow(session);
+
+    expect(queueMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: "change course",
+        planMode: true,
+        attachments: [expect.objectContaining({ attachment_id: "image-1" })],
+        sendNow: true,
+        expectedTurnId: "turn-1",
+      }),
+    );
+    expect(getWebSocketClientMock().request).not.toHaveBeenCalled();
+  });
+
+  it("keeps A as the target when A ends and B starts during admission recovery", async () => {
+    storeState.current.taskSessions.items = { [SESSION_ID]: { state: "RUNNING" } };
+    const appState = storeState.current as unknown as AppState;
+    appState.turns.activeBySession[SESSION_ID] = "turn-before-admission";
+    const { result } = renderHook(() =>
+      useMessageHandler({
+        resolvedSessionId: SESSION_ID,
+        taskId: TASK_ID,
+        sessionModel: null,
+        activeModel: null,
+        planModeEnabled: false,
+        hasPendingClarification: false,
+      }),
+    );
+
+    await act(async () => {
+      const request = result.current.handleSendMessage({ message: "change course", sendNow: true });
+      storeState.current.taskSessions.items[SESSION_ID] = { state: "IDLE" };
+      appState.turns.activeBySession[SESSION_ID] = null;
+      storeState.current.taskSessions.items[SESSION_ID] = { state: "RUNNING" };
+      appState.turns.activeBySession[SESSION_ID] = "successor-turn";
+      await request;
+    });
+
+    expect(queueMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sendNow: true, expectedTurnId: "turn-before-admission" }),
+    );
+  });
+
+  it("is an ordinary direct send while idle", async () => {
+    await sendNow({ state: "IDLE" });
+
+    expect(queueMock).not.toHaveBeenCalled();
+    expect(getWebSocketClientMock().request).toHaveBeenCalled();
+  });
+
+  it("keeps background work behind the queue", async () => {
+    await sendNow({ state: "RUNNING", foreground_activity: "background" });
+
+    expect(queueMock).toHaveBeenCalledOnce();
+    expect(queueMock.mock.calls[0][0].sendNow).toBeUndefined();
+    expect(getWebSocketClientMock().request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "a starting session", session: { state: "STARTING" }, pending: false },
+    {
+      name: "a turn that is being cancelled",
+      session: { state: "RUNNING", cancellation_pending: true },
+      pending: false,
+    },
+    { name: "a pending question", session: { state: "RUNNING" }, pending: true },
+  ])("only queues behind $name", async ({ session, pending }) => {
+    await sendNow(session, pending);
+
+    expect(queueMock).toHaveBeenCalledOnce();
+    expect(queueMock.mock.calls[0][0].sendNow).toBeUndefined();
   });
 });
 
@@ -724,3 +839,87 @@ describe("directory context file submission", () => {
     expect(request.mock.calls[0][1].context_files[0]).toMatchObject({ is_directory: true });
   });
 });
+
+// @covers AC-WORKSPACES-ORG-SECRETS-003.4
+it("reports a definitive permission rejection as known unsent without retrying", async () => {
+  const request = vi.fn().mockRejectedValue(
+    new WebSocketRequestError("Cannot send messages to this session", WS_FORBIDDEN_CODE, {
+      code: "message_not_accepted",
+    }),
+  );
+  getWebSocketClientMock.mockReturnValue({ request });
+  await expect(
+    sendMessageRequest({
+      taskId: TASK_ID,
+      resolvedSessionId: SESSION_ID,
+      finalMessage: "Denied org credential prompt",
+      modelToSend: undefined,
+      planMode: false,
+    }),
+  ).rejects.toMatchObject({
+    name: "MessageSendError",
+    code: SESSION_UNAVAILABLE_CODE,
+    message: "The selected session is not available for input.",
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it.each([undefined, { code: "unknown_rejection" }])(
+  "preserves uncertainty for an unmarked permission rejection (%j)",
+  async (details) => {
+    const rejection = new WebSocketRequestError(
+      "Cannot send messages to this session",
+      WS_FORBIDDEN_CODE,
+      details,
+    );
+    const request = vi.fn().mockRejectedValue(rejection);
+    getWebSocketClientMock.mockReturnValue({ request });
+    await expect(
+      sendMessageRequest({
+        taskId: TASK_ID,
+        resolvedSessionId: SESSION_ID,
+        finalMessage: "Potential replay",
+        modelToSend: undefined,
+        planMode: false,
+      }),
+    ).rejects.toBe(rejection);
+    expect(request).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([
+  { kind: "marked", marked: true, name: "MessageSendError", code: SESSION_UNAVAILABLE_CODE },
+  {
+    kind: "unmarked replay",
+    marked: false,
+    name: "WebSocketRequestError",
+    code: WS_FORBIDDEN_CODE,
+  },
+])(
+  "reconciles a lost rejection then preserves $kind admission certainty",
+  async ({ marked, name, code }) => {
+    const rejection = new WebSocketRequestError(
+      "Cannot send messages to this session",
+      WS_FORBIDDEN_CODE,
+      marked ? { code: "message_not_accepted" } : undefined,
+    );
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("WebSocket request timed out: message.add"))
+      .mockResolvedValueOnce({ messages: [] })
+      .mockRejectedValueOnce(rejection)
+      .mockResolvedValueOnce({ messages: [] });
+    getWebSocketClientMock.mockReturnValue({ request, getStatus: () => "connected" });
+    await expect(
+      sendMessageRequest({
+        taskId: TASK_ID,
+        resolvedSessionId: SESSION_ID,
+        clientMessageId: RETRY_ID_ONE,
+        finalMessage: "Retry after a lost rejection",
+        modelToSend: undefined,
+        planMode: false,
+      }),
+    ).rejects.toMatchObject({ name, code });
+    expect(request).toHaveBeenCalledTimes(4);
+  },
+);

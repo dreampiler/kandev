@@ -39,7 +39,7 @@ type agentDeliveryRetentionCandidate struct {
 	cursorIdentityValid   bool
 	projectedSequence     int64
 	retiredSequence       int64
-	firstTerminalSequence sql.NullInt64
+	accountingProtected   bool
 }
 
 type agentDeliveryPromptRetentionCandidate struct {
@@ -60,7 +60,7 @@ type agentDeliveryPromptRetentionCandidate struct {
 }
 
 // RunAgentDeliveryRetentionBatch compacts projected canonical output and
-// retires only contiguous, replay-expired event prefixes. Every mutation and
+// removes replay-expired receipts that pass their own proof. Every mutation and
 // progress update commits atomically in one bounded writer transaction.
 func (r *Repository) RunAgentDeliveryRetentionBatch(
 	ctx context.Context,
@@ -79,10 +79,34 @@ func (r *Repository) runAgentDeliveryRetentionBatch(
 	if err := workCtx.Err(); err != nil {
 		return models.AgentDeliveryRetentionBatchResult{}, err
 	}
+	now := r.nowUTC()
+	preflight, err := r.preflightAgentDeliveryRetentionBatch(workCtx, options, now)
+	if err != nil {
+		return models.AgentDeliveryRetentionBatchResult{}, err
+	}
+	if preflight.idle {
+		return preflight.result, nil
+	}
+	if preflight.progressOnly != nil && !r.agentDeliveryRetentionForceFullPath {
+		result, committed, err := r.commitAgentDeliveryRetentionProgressOnly(
+			workCtx, options, now, preflight.progressOnly,
+		)
+		if err != nil {
+			return models.AgentDeliveryRetentionBatchResult{}, err
+		}
+		if committed {
+			return result, nil
+		}
+		if err := workCtx.Err(); err != nil {
+			return models.AgentDeliveryRetentionBatchResult{}, err
+		}
+	}
 	if err := r.prepareAgentDeliveryReloadStatement(workCtx); err != nil {
 		return models.AgentDeliveryRetentionBatchResult{}, err
 	}
-	now := r.nowUTC()
+	if r.agentDeliveryRetentionBeginTxHook != nil {
+		r.agentDeliveryRetentionBeginTxHook()
+	}
 	tx, err := r.db.BeginTxx(workCtx, nil)
 	if err != nil {
 		return models.AgentDeliveryRetentionBatchResult{}, fmt.Errorf("begin agent delivery retention batch: %w", err)
@@ -97,8 +121,9 @@ func (r *Repository) runAgentDeliveryRetentionBatch(
 		return models.AgentDeliveryRetentionBatchResult{}, err
 	}
 	cutoff := now.Add(-options.PayloadGrace)
-	selected, promptSelected, wrapped, promptWrapped, nextPhase, err := r.selectAgentDeliveryRetentionBatch(
-		workCtx, tx, progress, options, cutoff,
+	ageCutoff := now.Add(-options.ReplayAge)
+	selected, promptSelected, visit, promptWrapped, nextPhase, err := r.selectAgentDeliveryRetentionBatch(
+		workCtx, tx, progress, options, cutoff, ageCutoff,
 	)
 	if err != nil {
 		return models.AgentDeliveryRetentionBatchResult{}, err
@@ -132,13 +157,13 @@ func (r *Repository) runAgentDeliveryRetentionBatch(
 	result := models.AgentDeliveryRetentionBatchResult{Candidates: len(candidates) + len(prompts)}
 	result.EligibleCandidates, result.OldestEligibleAgeSeconds = retentionBacklogStats(candidates, prompts, now)
 	if err := r.commitAgentDeliveryRetentionBatch(
-		workCtx, tx, progress, candidates, prompts, now, wrapped, promptWrapped, nextPhase, options, &result,
+		workCtx, tx, progress, candidates, prompts, now, visit, promptWrapped, nextPhase, options, &result,
 	); err != nil {
 		return models.AgentDeliveryRetentionBatchResult{}, err
 	}
-	result.DiscoveryAdvanced = agentDeliveryDiscoveryAdvanced(progress, candidates, prompts, wrapped)
+	result.DiscoveryAdvanced = agentDeliveryDiscoveryAdvanced(progress, candidates, prompts, visit)
 	result.DiscoveryBefore = agentDeliveryDiscoveryVector(progress)
-	next := nextAgentDeliveryRetentionProgress(progress, candidates, prompts, wrapped, promptWrapped)
+	next := nextAgentDeliveryRetentionProgress(progress, candidates, prompts, visit, promptWrapped)
 	result.DiscoveryAfter = agentDeliveryDiscoveryVector(next)
 	return result, nil
 }
@@ -148,24 +173,24 @@ func (r *Repository) selectAgentDeliveryRetentionBatch(
 	tx *sqlx.Tx,
 	progress agentDeliveryRetentionProgress,
 	options models.AgentDeliveryRetentionBatchOptions,
-	cutoff time.Time,
-) ([]agentDeliveryRetentionCandidate, []agentDeliveryPromptRetentionCandidate, bool, bool, string, error) {
+	cutoff, ageCutoff time.Time,
+) ([]agentDeliveryRetentionCandidate, []agentDeliveryPromptRetentionCandidate, agentDeliveryReceiptVisit, bool, string, error) {
 	if progress.sweepPhase != agentDeliveryRetentionPhaseEvents {
-		return r.selectAgentDeliveryRetentionPromptsFirst(ctx, tx, progress, options, cutoff)
+		return r.selectAgentDeliveryRetentionPromptsFirst(ctx, tx, progress, options, cutoff, ageCutoff)
 	}
-	events, eventWrapped, err := r.selectAgentDeliveryEventRetentionPages(
-		ctx, tx, progress, options.MaxCandidates, cutoff,
+	events, visit, err := r.selectAgentDeliveryEventRetentionPages(
+		ctx, tx, progress, options.MaxCandidates, cutoff, ageCutoff, options.ReplayEvents,
 	)
 	if err != nil {
-		return nil, nil, false, false, "", err
+		return nil, nil, agentDeliveryReceiptVisit{}, false, "", err
 	}
 	prompts, promptWrapped, err := r.selectAgentDeliveryPromptRetentionCandidates(
 		ctx, tx, progress.lastSubmissionID, options.MaxCandidates-len(events), options.MaxPayloadBytes, cutoff,
 	)
 	if err != nil {
-		return nil, nil, false, false, "", err
+		return nil, nil, agentDeliveryReceiptVisit{}, false, "", err
 	}
-	return events, prompts, eventWrapped, promptWrapped, agentDeliveryRetentionPhasePrompts, nil
+	return events, prompts, visit, promptWrapped, agentDeliveryRetentionPhasePrompts, nil
 }
 
 func (r *Repository) selectAgentDeliveryRetentionPromptsFirst(
@@ -173,21 +198,21 @@ func (r *Repository) selectAgentDeliveryRetentionPromptsFirst(
 	tx *sqlx.Tx,
 	progress agentDeliveryRetentionProgress,
 	options models.AgentDeliveryRetentionBatchOptions,
-	cutoff time.Time,
-) ([]agentDeliveryRetentionCandidate, []agentDeliveryPromptRetentionCandidate, bool, bool, string, error) {
+	cutoff, ageCutoff time.Time,
+) ([]agentDeliveryRetentionCandidate, []agentDeliveryPromptRetentionCandidate, agentDeliveryReceiptVisit, bool, string, error) {
 	prompts, promptWrapped, err := r.selectAgentDeliveryPromptRetentionCandidates(
 		ctx, tx, progress.lastSubmissionID, options.MaxCandidates, options.MaxPayloadBytes, cutoff,
 	)
 	if err != nil {
-		return nil, nil, false, false, "", err
+		return nil, nil, agentDeliveryReceiptVisit{}, false, "", err
 	}
-	events, eventWrapped, err := r.selectAgentDeliveryEventRetentionPages(
-		ctx, tx, progress, options.MaxCandidates-len(prompts), cutoff,
+	events, visit, err := r.selectAgentDeliveryEventRetentionPages(
+		ctx, tx, progress, options.MaxCandidates-len(prompts), cutoff, ageCutoff, options.ReplayEvents,
 	)
 	if err != nil {
-		return nil, nil, false, false, "", err
+		return nil, nil, agentDeliveryReceiptVisit{}, false, "", err
 	}
-	return events, prompts, eventWrapped, promptWrapped, agentDeliveryRetentionPhaseEvents, nil
+	return events, prompts, visit, promptWrapped, agentDeliveryRetentionPhaseEvents, nil
 }
 
 func promptRetentionPayloadBytes(candidates []agentDeliveryPromptRetentionCandidate) int64 {
@@ -238,16 +263,17 @@ func (r *Repository) commitAgentDeliveryRetentionBatch(
 	candidates []agentDeliveryRetentionCandidate,
 	prompts []agentDeliveryPromptRetentionCandidate,
 	now time.Time,
-	wrapped bool,
+	visit agentDeliveryReceiptVisit,
 	promptWrapped bool,
 	nextPhase string,
 	options models.AgentDeliveryRetentionBatchOptions,
 	result *models.AgentDeliveryRetentionBatchResult,
 ) error {
-	if err := r.compactAgentDeliveryCandidates(ctx, tx, candidates, now, options.MaxPayloadBytes, options.ReplayAge, options.ReplayEvents, result); err != nil {
+	window := newAgentDeliveryExpiryWindow(options, now)
+	if err := r.compactAgentDeliveryCandidates(ctx, tx, candidates, now, window, result); err != nil {
 		return err
 	}
-	if err := r.retireAgentDeliveryPrefixes(ctx, tx, candidates, now, options.ReplayAge, options.ReplayEvents, result); err != nil {
+	if err := r.expireAgentDeliveryStreams(ctx, tx, candidates, now, window, result); err != nil {
 		return err
 	}
 	if err := r.pruneAgentDeliveryPromptPayloads(
@@ -259,7 +285,7 @@ func (r *Repository) commitAgentDeliveryRetentionBatch(
 		return err
 	}
 	if err := r.writeAgentDeliveryRetentionProgress(
-		ctx, tx, progress, candidates, prompts, now, wrapped, promptWrapped, nextPhase,
+		ctx, tx, progress, candidates, prompts, now, visit, promptWrapped, nextPhase,
 	); err != nil {
 		return err
 	}
@@ -345,11 +371,11 @@ func (r *Repository) writeAgentDeliveryRetentionProgress(
 	candidates []agentDeliveryRetentionCandidate,
 	prompts []agentDeliveryPromptRetentionCandidate,
 	now time.Time,
-	wrapped bool,
+	visit agentDeliveryReceiptVisit,
 	promptWrapped bool,
 	nextPhase string,
 ) error {
-	progress := nextAgentDeliveryRetentionProgress(previous, candidates, prompts, wrapped, promptWrapped)
+	progress := nextAgentDeliveryRetentionProgress(previous, candidates, prompts, visit, promptWrapped)
 	if err := r.failAgentDeliveryRetention("before_progress"); err != nil {
 		return err
 	}

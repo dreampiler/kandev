@@ -87,8 +87,11 @@ function TaskActionsMenuEditDialog({
         id: taskId,
         title: taskTitle,
         description: boardRow.description,
+        projection: boardRow.projection,
+        descriptionTruncated: boardRow.descriptionTruncated,
         workflowStepId: boardRow.workflowStepId ?? "",
         state: boardRow.state,
+        priority: boardRow.priority,
         repositoryId: boardRow.repositoryId,
         repositories: boardRow.repositories,
       }}
@@ -96,6 +99,7 @@ function TaskActionsMenuEditDialog({
         title: taskTitle,
         description: boardRow.description,
         state: boardRow.state,
+        priority: boardRow.priority,
         repositoryId: boardRow.repositoryId,
         repositories: boardRow.repositories,
       }}

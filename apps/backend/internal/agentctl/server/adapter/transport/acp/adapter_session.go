@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/coder/acp-go-sdk"
 	"github.com/kandev/kandev/internal/agentctl/acpcompat"
+	acpclient "github.com/kandev/kandev/internal/agentctl/server/acp"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
 	"github.com/kandev/kandev/internal/agentctl/sessionmodel"
 	"github.com/kandev/kandev/internal/agentctl/types"
@@ -169,15 +171,20 @@ func (a *Adapter) GetSessionRestoreCapabilities() shared.SessionRestoreCapabilit
 
 // NewSession creates a new agent session.
 func (a *Adapter) NewSession(ctx context.Context, mcpServers []types.McpServer) (string, error) {
+	return a.NewSessionWithAdditionalDirectories(ctx, mcpServers, nil)
+}
+
+// NewSessionWithAdditionalDirectories creates a new ACP session and grants
+// the listed server-selected workspace directories to the agent.
+func (a *Adapter) NewSessionWithAdditionalDirectories(ctx context.Context, mcpServers []types.McpServer, directories []string) (string, error) {
 	if err := a.lockSessionTransition(ctx); err != nil {
 		return "", err
 	}
 	defer a.sessionTransitionMu.Unlock()
-	return a.newSession(ctx, mcpServers)
+	return a.newSession(ctx, mcpServers, directories)
 }
 
-//nolint:funlen // pre-existing session creation flow retained for transition ordering
-func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) (string, error) {
+func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer, directories []string) (string, error) {
 	// Session replacement and live config changes share one ordering boundary:
 	// each ACP response carries a complete config snapshot for its session.
 	if err := a.lockConfigChange(ctx); err != nil {
@@ -189,35 +196,27 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	}
 	a.mu.Lock()
 	conn := a.acpConn
+	credentialCheck := a.credentialCheck
+	capabilities := a.capabilities
 	priorSessionID := a.sessionID
 	a.pendingCopilotNative = nil
 	a.pendingCopilotNativeDropped = false
+	a.bindingStartupNoticeOrigin = ""
 	a.clearCopilotInterruptionLocked()
 	a.mu.Unlock()
 
 	if conn == nil {
 		return "", fmt.Errorf("adapter not initialized")
 	}
+	if err := validateAdditionalDirectories(capabilities, directories); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	priorPromptTurn := a.currentPromptTurn()
 
-	// A fresh session invalidates any pending wakeup keyed to the prior
-	// session. Reset pendingWakeups and cancel the scheduler under one
-	// a.mu critical section so a concurrent handleWakeupEvent can't slip
-	// a stale entry between the two operations.
-	a.mu.Lock()
-	a.pendingWakeups = make(map[string]*pendingWakeup)
-	a.clearCodexSubagentCorrelationsLocked("")
-	a.clearClaudeSubagentsLocked("")
-	a.clearCursorTaskMetaLocked("")
-	a.clearPromptHandoffToolTrackingLocked()
-	clear(a.usageBySession)
-	clear(a.contextCompactions)
-	a.wakeup.cancel()
-	a.mu.Unlock()
-	a.cancelAllAsyncTurnCompletes()
+	a.resetNewSessionWork()
 
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.new")
 	defer span.End()
@@ -234,40 +233,26 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	a.mu.Lock()
 	// Publish the binding barrier only once every pre-RPC return has been
 	// cleared, so a failed preparation cannot strand the previous session.
-	a.bindingCopilotNative = a.copilotNativeSessionEvents
+	a.bindingCopilotNative = a.copilotNativeSessionEvents || a.cfg.SessionNotices
+	a.bindingStartupNoticeOrigin = startupNoticeBindingOrigin(ctx)
 	a.sessionCreationPending = true
 	a.pendingSessionStartupWarnings = nil
 	a.mu.Unlock()
 	resp, err := conn.NewSession(ctx, acp.NewSessionRequest{
-		Cwd:        a.cfg.WorkDir,
-		McpServers: toACPMcpServers(filteredServers),
-		Meta:       a.promptSuggestionSessionMeta(),
+		Cwd:                   a.cfg.WorkDir,
+		McpServers:            toACPMcpServers(filteredServers),
+		AdditionalDirectories: directories,
+		Meta:                  a.promptSuggestionSessionMeta(),
 	})
+	if err == nil {
+		err = acpclient.CheckZCodeCredentials(ctx, conn, credentialCheck, resp.ConfigOptions)
+		if err != nil {
+			// The prior session stays bound. Only the provisional session is disposable.
+			a.closeSupersededSessionLocked(ctx, conn, string(resp.SessionId), priorSessionID)
+		}
+	}
 	if err != nil {
-		authenticationFailure := ProjectSessionOperationFailure(err, nil) != nil
-		if !authenticationFailure {
-			a.emitMCPAttachmentStart(ctx)
-			a.emitMCPDecisionEvidence(ctx, decisions)
-			for _, server := range filteredServers {
-				a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_new_failed", err.Error())
-			}
-		}
-		// An agent may have emitted provisional usage before returning an RPC
-		// error. Clear at the FIFO boundary so an already queued notification
-		// cannot repopulate the tracker after this failure cleanup.
-		clearFailedCreation := func() {
-			a.mu.Lock()
-			a.bindingCopilotNative = false
-			a.pendingCopilotNative = nil
-			a.pendingCopilotNativeDropped = false
-			a.sessionCreationPending = false
-			a.pendingSessionStartupWarnings = nil
-			a.mu.Unlock()
-			a.clearUsageTrackers()
-		}
-		if !a.syncNotifQueueThen(clearFailedCreation) {
-			clearFailedCreation()
-		}
+		authenticationFailure := a.handleFailedSessionCreation(ctx, decisions, filteredServers, err)
 		span.RecordError(err)
 		if a.maybeEmitAuthRequired(err) {
 			return "", fmt.Errorf("authentication required: %w", err)
@@ -277,99 +262,16 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 		}
 		return "", fmt.Errorf("failed to create session: %w", err)
 	}
-	a.emitMCPAttachmentStart(ctx)
-	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
-	for _, server := range filteredServers {
-		a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceSessionAccepted, "", "")
-	}
-	a.emitProjectMCPSessionAccepted(ctx, projectAccepted)
+	a.emitAcceptedSessionServers(ctx, decisions, filteredServers)
 
-	sessionID := string(resp.SessionId)
-	if !a.syncNotifQueueThen(func() {
-		a.mu.Lock()
-		a.retainConsumedUsageBaselineLocked(sessionID)
-		a.mu.Unlock()
-	}) {
-		a.clearUsageTrackers()
-		a.discardPendingSessionStartupWarnings()
-		barrierErr := context.Cause(a.lifetimeCtx)
-		if barrierErr == nil {
-			barrierErr = context.Canceled
-		}
-		return "", fmt.Errorf("failed to synchronize new session notifications: %w", barrierErr)
+	sessionID, err := a.finishNewSession(span, resp, priorSessionID, priorPromptTurn)
+	if err != nil {
+		return "", err
 	}
-
-	initialModels, initialConfigOptions := a.initialSessionConfigState(resp.Meta, resp.ConfigOptions, resp.LegacyModels)
-	a.mu.Lock()
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.sessionSettingsPolicy = ""
-	a.configGeneration++
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	// Reset session-scoped model caches before computing the new session's
-	// state so a session without a model surface can't reuse the previous
-	// session's models / configOptions for validation in SetModel.
-	a.availableModels = nil
-	a.retainAvailableCommandsForSessionLocked(sessionID)
-	a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
-	a.resetSessionModeLocked()
-	if initialModels != nil {
-		a.availableModels = initialModels.AvailableModels
+	a.replaceSessionBuiltinMCPServers(sessionID, filteredServers)
+	if priorSessionID != sessionID {
+		a.clearSessionBuiltinMCPServers(priorSessionID)
 	}
-	if resp.Modes == nil {
-		a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
-	}
-	a.mu.Unlock()
-	if sessionID != priorSessionID {
-		// Only a proven conversation replacement discards the prior suggestion
-		// window. A failed transition or a same-ID restore keeps the old
-		// conversation, so its pending suggestion must stay ambiguous.
-		a.resetPromptSuggestionOrigin(priorPromptTurn)
-	}
-	a.invalidatePromptTurnOwnership(priorPromptTurn)
-	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
-		a.discardPendingSessionStartupWarnings()
-		barrierErr := context.Cause(a.lifetimeCtx)
-		if barrierErr == nil {
-			barrierErr = context.Canceled
-		}
-		return "", fmt.Errorf("failed to bind new session notifications: %w", barrierErr)
-	}
-	for _, event := range retiredWatches {
-		a.sendUpdate(event)
-	}
-	a.resetClaudeMonitorReadersForSessionTransition(priorSessionID, sessionID)
-	a.attachMgr.SetSessionID(sessionID)
-
-	span.SetAttributes(attribute.String("session_id", sessionID))
-	a.logger.Info("created new session", zap.String("session_id", sessionID))
-
-	// Emit initial session mode if the agent returned mode state
-	if resp.Modes != nil {
-		a.emitInitialModeState(sessionID, resp.Modes, "")
-	} else {
-		a.emitInitialModeConfigState(sessionID, initialConfigOptions, "")
-	}
-
-	// Emit session models when the session exposes a model-shaped config option.
-	if initialModels != nil {
-		a.emitSessionModels(sessionID, initialModels, resp.Meta, resp.ConfigOptions, "")
-	} else if len(initialConfigOptions) > 0 {
-		a.emitSessionConfigOptionsState(sessionID, initialConfigOptions, "")
-	}
-
-	// Emit session status event to normalize with other adapters.
-	// This eliminates the need for ReportsStatusViaStream flag.
-	a.sendUpdate(AgentEvent{
-		Type:          streams.EventTypeSessionStatus,
-		SessionID:     sessionID,
-		SessionStatus: streams.SessionStatusNew,
-		Data: map[string]any{
-			"session_status": streams.SessionStatusNew,
-			"init":           true,
-		},
-	})
-
 	return sessionID, nil
 }
 
@@ -659,9 +561,13 @@ func mapToHTTPHeaders(headers map[string]string) []acp.HttpHeader {
 // without history replay and otherwise using session/load.
 // mcpServers are passed to the agent so it can reconnect to MCP servers on the new
 // agentctl instance (critical for agents that receive MCP configs via the protocol).
-//
-//nolint:funlen // pre-existing length preserved from adapter.go file split
 func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
+	return a.LoadSessionWithAdditionalDirectories(ctx, sessionID, mcpServers, nil)
+}
+
+// LoadSessionWithAdditionalDirectories restores an existing session and grants
+// the listed server-selected workspace directories to the agent.
+func (a *Adapter) LoadSessionWithAdditionalDirectories(ctx context.Context, sessionID string, mcpServers []types.McpServer, directories []string) error {
 	if err := a.lockSessionTransition(ctx); err != nil {
 		return err
 	}
@@ -689,33 +595,14 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 		return err
 	}
 
-	if !capabilities.LoadSession && capabilities.SessionCapabilities.Resume == nil {
-		a.logger.Debug("session/load rejected: agent does not advertise LoadSession capability",
-			zap.String("session_id", sessionID))
-		return &SessionRestoreError{
-			Reason: SessionRestoreReasonNativeResumeUnsupported,
-			Cause:  fmt.Errorf("agent does not support session loading (LoadSession capability is false)"),
-		}
+	if err := a.checkSessionLoadCapabilities(capabilities, sessionID, directories); err != nil {
+		return err
 	}
 	priorPromptTurn := a.currentPromptTurn()
 
-	// Loading a different session invalidates any pending wakeup or async turn
-	// finalizer keyed to the prior session — same reset block as NewSession to
-	// avoid leaving an armed timer for a session id that's about to change and
-	// accumulating stale pendingWakeups entries across reloads.
-	a.mu.Lock()
-	a.pendingWakeups = make(map[string]*pendingWakeup)
-	a.clearCodexSubagentCorrelationsLocked("")
-	a.clearClaudeSubagentsLocked("")
-	a.clearCursorTaskMetaLocked("")
-	a.clearPromptHandoffToolTrackingLocked()
-	if priorSessionID != sessionID {
-		clear(a.contextCompactions)
-	}
-	a.wakeup.cancel()
-	a.mu.Unlock()
-	a.cancelAllAsyncTurnCompletes()
-
+	restoreCursorTodos := a.snapshotCursorTodos()
+	defer func() { restoreCursorTodos() }()
+	a.resetPendingSessionWork(priorSessionID, sessionID)
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.restore")
 	defer span.End()
 
@@ -730,14 +617,15 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 		return err
 	}
 
-	// Suppress history replay notifications during load.
-	// ACP session/load replays the entire conversation history asynchronously.
-	// We set a flag to suppress these notifications to avoid duplicating messages in the database.
-	// The flag will be cleared when we send the next prompt (see Prompt method).
+	// A resume attempt has no history replay, so only the load fallback turns
+	// on replay suppression. Buffer native events in both cases until the
+	// binding barrier accepts the response identity.
 	a.mu.Lock()
-	a.isLoadingSession = true
-	a.loadingSessionID = sessionID
-	a.loadReplayPlan = nil
+	a.bindingCopilotNative = a.copilotNativeSessionEvents || a.cfg.SessionNotices
+	a.bindingStartupNoticeOrigin = startupNoticeBindingOrigin(ctx)
+	a.isLoadingSession = false
+	a.loadingSessionID = ""
+	a.clearCopilotSkillBudgetWarningEchoLocked()
 	a.copilotInterruption = copilotInterruptionState{
 		sessionID:        sessionID,
 		coreMCPDelivered: copilotCoreMCPDelivered(mcpServers, a.projectDeliveryEvidence()),
@@ -745,134 +633,30 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 	delete(a.usageBySession, sessionID)
 	a.mu.Unlock()
 
-	resp, err := a.restoreSessionState(ctx, conn, capabilities, acp.LoadSessionRequest{
-		SessionId:  acp.SessionId(sessionID),
-		Cwd:        a.cfg.WorkDir,
-		McpServers: toACPMcpServers(filteredServers),
-		Meta:       a.promptSuggestionSessionMeta(),
+	previousBuiltinServers := a.replaceSessionBuiltinMCPServers(sessionID, filteredServers)
+	resp, replayed, err := a.restoreSessionState(ctx, conn, capabilities, acp.LoadSessionRequest{
+		SessionId:             acp.SessionId(sessionID),
+		Cwd:                   a.cfg.WorkDir,
+		McpServers:            toACPMcpServers(filteredServers),
+		AdditionalDirectories: directories,
+		Meta:                  a.promptSuggestionSessionMeta(),
 	})
 
 	if err != nil {
-		if ProjectSessionOperationFailure(err, nil) == nil {
-			a.emitMCPAttachmentStart(ctx)
-			a.emitMCPDecisionEvidence(ctx, decisions)
-			for _, server := range filteredServers {
-				a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_load_failed", err.Error())
-			}
-		}
-		// Notifications sent before the failed RPC response may still be queued
-		// on the adapter worker. Clear replay suppression only at a FIFO barrier,
-		// otherwise those frames can escape as live messages, tools, or plans
-		// after LoadSession returns its error.
-		clearFailedLoad := func() {
-			a.mu.Lock()
-			a.isLoadingSession = false
-			a.loadingSessionID = ""
-			a.loadReplayPlan = nil
-			a.pendingCopilotNative = nil
-			a.pendingCopilotNativeDropped = false
-			a.clearCopilotInterruptionLocked()
-			a.mu.Unlock()
-		}
-		if !a.syncNotifQueueThen(clearFailedLoad) {
-			// Close cancels lifetimeCtx and drops the remaining queue. The
-			// barrier callback will not run in that case, so clean up directly.
-			clearFailedLoad()
-		}
+		a.restoreSessionBuiltinMCPServers(sessionID, previousBuiltinServers)
+		a.handleFailedSessionLoad(ctx, decisions, filteredServers, err)
 		span.RecordError(err)
 		return &SessionRestoreError{Reason: sessionRestoreReason(err), Cause: err}
 	}
-	a.emitMCPAttachmentStart(ctx)
-	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
-	for _, server := range filteredServers {
-		a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceSessionAccepted, "", "")
+	a.emitAcceptedSessionServers(ctx, decisions, filteredServers)
+	if err := a.finishSessionLoad(span, resp, priorSessionID, sessionID, priorPromptTurn, settingsPolicy, replayed); err != nil {
+		a.restoreSessionBuiltinMCPServers(sessionID, previousBuiltinServers)
+		return err
 	}
-	a.emitProjectMCPSessionAccepted(ctx, projectAccepted)
-
-	initialModels, initialConfigOptions := a.initialSessionConfigState(resp.Meta, resp.ConfigOptions, resp.LegacyModels)
-
-	// The SDK may finish the load RPC while replay notifications are still
-	// queued in the adapter worker. Keep suppression active until a FIFO barrier
-	// proves every replay frame has been processed, then mark replayed cumulative
-	// usage/cost as the baseline for the first new prompt.
-	a.syncNotifQueue()
-
-	a.mu.Lock()
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.sessionSettingsPolicy = providerRestoredPolicy(settingsPolicy)
-	a.configGeneration++
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	a.consumeUsageBaselineLocked(sessionID)
-	replayPlan := a.loadReplayPlan
-	a.loadReplayPlan = nil
-	// Reset session-scoped model caches so a load that lands on a session
-	// without a model surface can't reuse the previous session's data.
-	a.availableModels = nil
-	a.retainAvailableCommandsForSessionLocked(sessionID)
-	a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
-	a.resetSessionModeLocked()
-	if initialModels != nil {
-		a.availableModels = initialModels.AvailableModels
+	if priorSessionID != sessionID {
+		a.clearSessionBuiltinMCPServers(priorSessionID)
 	}
-	if resp.Modes == nil {
-		a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
-	}
-	a.mu.Unlock()
-	if sessionID != priorSessionID {
-		// A same-ID restore keeps the same provider conversation, so its prior
-		// suggestion window must stay ambiguous instead of being discarded.
-		a.resetPromptSuggestionOrigin(priorPromptTurn)
-	}
-	a.invalidatePromptTurnOwnership(priorPromptTurn)
-	a.installNativeBindingBarrier(sessionID, true, a.copilotNativeSessionEvents)
-	for _, event := range retiredWatches {
-		a.sendUpdate(event)
-	}
-	a.resetClaudeMonitorReadersForSessionTransition(priorSessionID, sessionID)
-	a.attachMgr.SetSessionID(sessionID)
-
-	span.SetAttributes(attribute.String("session_id", sessionID))
-	a.logger.Info("loaded session", zap.String("session_id", sessionID))
-
-	// Emit initial session mode if the agent returned mode state
-	if resp.Modes != nil {
-		a.emitInitialModeState(sessionID, resp.Modes, settingsPolicy)
-	} else if _, hasModeOption := a.modeConfigOption(initialConfigOptions); hasModeOption {
-		a.emitInitialModeConfigState(sessionID, initialConfigOptions, settingsPolicy)
-	} else if providerRestoredPolicy(settingsPolicy) == streams.SessionSettingsPolicyProviderRestored {
-		a.emitEmptyInitialModeState(sessionID, settingsPolicy)
-	}
-
-	// Emit session models if the agent returned model state, or if it exposes
-	// model selection only through configOptions.
-	if initialModels != nil {
-		a.emitSessionModels(sessionID, initialModels, resp.Meta, resp.ConfigOptions, settingsPolicy)
-	} else if len(initialConfigOptions) > 0 {
-		a.emitSessionConfigOptionsState(sessionID, initialConfigOptions, settingsPolicy)
-	} else if providerRestoredPolicy(settingsPolicy) == streams.SessionSettingsPolicyProviderRestored {
-		a.emitEmptyInitialModelsState(sessionID, settingsPolicy)
-	}
-
-	// Any Monitor still tracked at this point was running in pre-restart history
-	// but has no live process to back it now — emit synthetic cancellations so
-	// the frontend doesn't render a stuck "watching" card.
-	a.sweepMonitorsOnReplayEnd(sessionID)
-
-	a.emitReplayPlan(sessionID, replayPlan)
-
-	// Emit session status event to normalize with other adapters.
-	// This eliminates the need for ReportsStatusViaStream flag.
-	a.sendUpdate(AgentEvent{
-		Type:          streams.EventTypeSessionStatus,
-		SessionID:     sessionID,
-		SessionStatus: streams.SessionStatusResumed,
-		Data: map[string]any{
-			"session_status": streams.SessionStatusResumed,
-			"init":           true,
-		},
-	})
-
+	restoreCursorTodos = func() {}
 	return nil
 }
 
@@ -880,9 +664,17 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 // replay. It is used for idle MCP reconfiguration when initialize advertised
 // sessionCapabilities.resume.
 func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
+	if err := a.lockSessionTransition(ctx); err != nil {
+		return err
+	}
+	defer a.sessionTransitionMu.Unlock()
 	a.configChangeMu.Lock()
 	defer a.configChangeMu.Unlock()
 	a.mu.Lock()
+	if a.sessionID != "" && a.sessionID != sessionID {
+		a.mu.Unlock()
+		return fmt.Errorf("session was replaced during resume")
+	}
 	conn := a.acpConn
 	supportsResume := a.capabilities.SessionCapabilities.Resume != nil
 	a.clearCopilotInterruptionLocked()
@@ -902,10 +694,15 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.resume")
 	defer span.End()
 	a.mu.Lock()
-	a.bindingCopilotNative = a.copilotNativeSessionEvents
+	a.bindingCopilotNative = a.copilotNativeSessionEvents || a.cfg.SessionNotices
+	a.bindingStartupNoticeOrigin = startupNoticeBindingOrigin(ctx)
+	a.isLoadingSession = false
+	a.loadingSessionID = ""
 	a.pendingCopilotNative = nil
 	a.pendingCopilotNativeDropped = false
+	a.clearCopilotSkillBudgetWarningEchoLocked()
 	a.mu.Unlock()
+	previousBuiltinServers := a.replaceSessionBuiltinMCPServers(sessionID, filteredServers)
 	_, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
 		SessionId: acp.SessionId(sessionID), Cwd: a.cfg.WorkDir,
 		McpServers: toACPMcpServers(filteredServers),
@@ -919,33 +716,27 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 				a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_resume_failed", err.Error())
 			}
 		}
-		a.mu.Lock()
-		a.bindingCopilotNative = false
-		a.pendingCopilotNative = nil
-		a.pendingCopilotNativeDropped = false
-		a.mu.Unlock()
+		clearFailedResume := func() {
+			a.mu.Lock()
+			a.bindingCopilotNative = false
+			a.bindingStartupNoticeOrigin = ""
+			a.pendingCopilotNative = nil
+			a.pendingCopilotNativeDropped = false
+			a.clearCopilotSkillBudgetWarningEchoLocked()
+			a.mu.Unlock()
+		}
+		if !a.syncNotifQueueThen(clearFailedResume) {
+			clearFailedResume()
+		}
+		a.restoreSessionBuiltinMCPServers(sessionID, previousBuiltinServers)
 		span.RecordError(err)
 		return fmt.Errorf("failed to resume session: %w", err)
 	}
-	a.emitMCPAttachmentStart(ctx)
-	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
-	for _, server := range filteredServers {
-		a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceSessionAccepted, "", "")
-	}
-	a.emitProjectMCPSessionAccepted(ctx, projectAccepted)
-	a.mu.Lock()
-	currentSessionID := a.sessionID
-	if currentSessionID != "" && currentSessionID != sessionID {
-		a.mu.Unlock()
-		return fmt.Errorf("session was replaced during resume")
-	}
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
-	a.configGeneration++
-	a.mu.Unlock()
+	a.emitAcceptedSessionServers(ctx, decisions, filteredServers)
+	retiredWatches := a.finishNativeSessionResume(sessionID)
+	a.invalidateScheduledTurnOwnership()
 	a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents)
+	a.recordProviderSettlementStart(sessionID)
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
 	}
@@ -960,6 +751,25 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	return nil
 }
 
+func (a *Adapter) finishNativeSessionResume(sessionID string) []AgentEvent {
+	a.openCodeChildDispatchMu.Lock()
+	defer a.openCodeChildDispatchMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var retired []AgentEvent
+	// Reattaching MCP on the bound OpenCode conversation keeps the same
+	// process, shell claims and child notification stream.
+	if a.agentID != openCodeAgentID || a.sessionID != sessionID || a.nativeGeneration == 0 {
+		retired = a.advanceNativeGenerationLocked(sessionID)
+	}
+	clear(a.contextSamples)
+	clear(a.nativeGaugeMaxSize)
+	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
+	a.configGeneration++
+	return retired
+}
+
 // ResetSession creates a new session on the existing connection, effectively resetting
 // the agent's conversation context without restarting the subprocess. This is much faster
 // than a full process restart since the ACP protocol supports multiple sessions per connection.
@@ -968,6 +778,12 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 // superseded one, so a successful reset closes the outgoing session to release its
 // resources. The old session is captured before NewSession overwrites a.sessionID.
 func (a *Adapter) ResetSession(ctx context.Context, mcpServers []types.McpServer) (string, error) {
+	return a.ResetSessionWithAdditionalDirectories(ctx, mcpServers, nil)
+}
+
+// ResetSessionWithAdditionalDirectories resets the session and grants the
+// listed server-selected workspace directories to the replacement session.
+func (a *Adapter) ResetSessionWithAdditionalDirectories(ctx context.Context, mcpServers []types.McpServer, directories []string) (string, error) {
 	if err := a.lockSessionTransition(ctx); err != nil {
 		return "", err
 	}
@@ -976,7 +792,7 @@ func (a *Adapter) ResetSession(ctx context.Context, mcpServers []types.McpServer
 	previous, conn := a.sessionID, a.acpConn
 	a.mu.RUnlock()
 
-	newID, err := a.newSession(ctx, mcpServers)
+	newID, err := a.newSession(ctx, mcpServers, directories)
 	if err != nil {
 		a.sessionTransitionMu.Unlock()
 		return "", err
@@ -994,6 +810,21 @@ func (a *Adapter) ResetSession(ctx context.Context, mcpServers []types.McpServer
 	}
 	a.sessionTransitionMu.Unlock()
 	return newID, nil
+}
+
+func validateAdditionalDirectories(capabilities acp.AgentCapabilities, directories []string) error {
+	if len(directories) == 0 {
+		return nil
+	}
+	if capabilities.SessionCapabilities.AdditionalDirectories == nil {
+		return fmt.Errorf("agent does not advertise additionalDirectories session support")
+	}
+	for _, directory := range directories {
+		if !filepath.IsAbs(directory) {
+			return fmt.Errorf("additional project workspace directory must be absolute: %q", directory)
+		}
+	}
+	return nil
 }
 
 func (a *Adapter) runSupersededSessionCleanup(
@@ -1201,27 +1032,29 @@ func (a *Adapter) emitSessionModels(sessionID string, models *sessionModelState,
 		currentModelID = currentModelFromConfig(configOptions)
 	}
 
-	// Cache config options so emitSetModelEvent can include them in the
-	// convergence event emitted after a successful SetModel call.
-	a.mu.Lock()
-	a.availableConfigOptions = configOptions
-	a.mu.Unlock()
-
 	a.logger.Info("emitting session_models event",
 		zap.String("session_id", sessionID),
 		zap.String("current_model_id", currentModelID),
 		zap.Int("available_models", len(models.AvailableModels)),
 	)
-	a.sendUpdate(AgentEvent{
-		Type:                      streams.EventTypeSessionModels,
-		SessionID:                 sessionID,
-		CurrentModelID:            currentModelID,
-		SessionModels:             convertSessionModels(models.AvailableModels),
-		ConfigOptions:             configOptions,
-		SessionSettingsPolicy:     providerRestoredPolicy(settingsPolicies...),
-		SessionSettingsGeneration: a.nextSessionSettingsGeneration(sessionID),
-		Data:                      map[string]any{streams.ConfigOptionsSourceKey: streams.ConfigOptionsSourceSessionSetup},
-	})
+	event := AgentEvent{
+		Type:                  streams.EventTypeSessionModels,
+		SessionID:             sessionID,
+		CurrentModelID:        currentModelID,
+		SessionModels:         convertSessionModels(models.AvailableModels),
+		ConfigOptions:         configOptions,
+		SessionSettingsPolicy: providerRestoredPolicy(settingsPolicies...),
+		Data:                  map[string]any{streams.ConfigOptionsSourceKey: streams.ConfigOptionsSourceSessionSetup},
+	}
+	a.mu.Lock()
+	a.availableConfigOptions = configOptions
+	if a.sessionID == sessionID && !a.closed {
+		a.sessionSettingsGeneration++
+		event.SessionSettingsGeneration = a.sessionSettingsGeneration
+	}
+	a.stampModelCatalogLocked(&event, acpConfigOptions, models.CurrentModelId)
+	a.mu.Unlock()
+	a.sendUpdate(event)
 }
 
 func (a *Adapter) emitSessionConfigOptionsState(sessionID string, configOptions []streams.ConfigOption, settingsPolicies ...streams.SessionSettingsPolicy) {
@@ -1275,7 +1108,7 @@ func (a *Adapter) emitSetModelEvent(
 			}
 		}
 	}
-	outConfig = a.dialect.modelConfigAfterChange(outConfig, cachedModels, modelID)
+	outConfig, verified := a.dialect.modelConfigAfterChange(outConfig, cachedModels, modelID)
 	a.mu.Lock()
 	if a.sessionID != sessionID || a.closed ||
 		(len(expectedGeneration) > 0 && a.configGeneration != expectedGeneration[0]) {
@@ -1294,6 +1127,7 @@ func (a *Adapter) emitSetModelEvent(
 		// just-applied model in the convergence event.
 		a.availableConfigOptions = outConfig
 	}
+	a.modelCatalog = modelCatalogEvidence{displayOnly: true}
 	if tracker := a.usageBySession[sessionID]; tracker != nil {
 		tracker.maxSize = 0
 	}
@@ -1306,7 +1140,9 @@ func (a *Adapter) emitSetModelEvent(
 		SessionModels:             convertSessionModels(cachedModels),
 		ConfigOptions:             outConfig,
 		SessionSettingsGeneration: a.sessionSettingsGeneration,
+		Data:                      map[string]any{streams.ConfigOptionsDisplayOnlyKey: true},
 	}
+	a.recordModelCatalogLocked(&event, verified, false)
 	a.mu.Unlock()
 
 	a.logger.Info("emitting session_models convergence event after SetModel",
@@ -1523,8 +1359,8 @@ func (a *Adapter) SetModel(ctx context.Context, modelID string) error {
 	return err
 }
 
-// SetModelWithResult returns only the model value in the correlated ACP
-// response. A convergence event is not request-specific evidence.
+// SetModelWithResult reports the model and any complete catalog from the
+// correlated ACP response.
 func (a *Adapter) SetModelWithResult(ctx context.Context, modelID string) (streams.ConfigurationResult, error) {
 	// Bind the request to this session. Read its config after acquiring the
 	// shared config gate so earlier changes have finished.
@@ -1591,28 +1427,16 @@ func (a *Adapter) setModelWithConnResult(
 	if err != nil {
 		return result, err
 	}
-	if rpc != nil {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		_, err = conn.UnstableSetSessionModel(ctx, rpc.request)
-		if !a.isCurrentConfigChange(sessionID, generation) {
-			return result, nil
-		}
-		if err != nil {
-			return result, rpc.formatError(err)
-		}
-		a.finalizeSetModel(
-			sessionmodel.MethodSetModel,
-			sessionID,
-			modelID,
-			available,
-			cachedConfig,
-			configOptionIDModel,
-			nil,
-			generation,
-		)
-		return result, nil
+	if rpc != nil && rpc.advertisedID == "" {
+		return a.applyConfigOptionRPC(ctx, configOptionApplyRequest{
+			conn:         conn,
+			sessionID:    sessionID,
+			configID:     result.ConfigID,
+			value:        modelID,
+			cachedModels: available,
+			cachedConfig: cachedConfig,
+			generation:   generation,
+		}, rpc)
 	}
 
 	if err := validateAvailableModelIfKnown(available, modelID); err != nil {
@@ -1622,15 +1446,24 @@ func (a *Adapter) setModelWithConnResult(
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if rpc != nil {
+		conn = legacyRequestConn{SDKConn: conn, request: rpc.request}
+	}
 	method, responseConfig, configID, err := applySessionModelWithConfigOptions(ctx, conn, sessionID, modelID, cachedConfig)
 	if !a.isCurrentConfigChange(sessionID, generation) {
 		return result, nil
 	}
 	if err != nil {
+		if rpc != nil {
+			return result, rpc.formatError(err)
+		}
 		return result, fmt.Errorf("set session model failed via %s: %w", method, err)
 	}
-	a.finalizeSetModel(method, sessionID, modelID, available, cachedConfig, configID, responseConfig, generation)
+	if rpc != nil && method == sessionmodel.MethodSetModel {
+		cachedConfig = withoutAdvertised(cachedConfig)
+	}
 	result = configurationResultFromOptions(convertACPConfigOptions(responseConfig), configID, modelID)
+	result.ModelState = a.finalizeSetModel(method, sessionID, modelID, available, cachedConfig, configID, responseConfig, generation)
 	return result, nil
 }
 
@@ -1663,16 +1496,16 @@ func (a *Adapter) finalizeSetModel(
 	configID string,
 	responseConfig []acp.SessionConfigOption,
 	expectedGeneration ...uint64,
-) {
+) *streams.SessionModelState {
 	if method == sessionmodel.MethodNone {
-		return
+		return nil
 	}
 	a.resetContextWindowMaxSize(sessionID)
 	if len(responseConfig) > 0 {
-		a.emitAuthoritativeConfigOptions(sessionID, configID, responseConfig, available, false, expectedGeneration...)
-		return
+		return a.emitAuthoritativeConfigOptions(sessionID, configID, responseConfig, available, false, expectedGeneration...)
 	}
 	a.emitSetModelEvent(sessionID, modelID, available, cachedConfig, expectedGeneration...)
+	return nil
 }
 
 func (a *Adapter) beginConfigChange() uint64 {
@@ -1901,6 +1734,9 @@ func (a *Adapter) applyConfigOptionRPC(
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if rpc.advertisedID != "" {
+		return a.applyAdvertisedOption(ctx, request, rpc)
+	}
 	_, err := request.conn.UnstableSetSessionModel(ctx, rpc.request)
 	if !a.isCurrentConfigChange(request.sessionID, request.generation) {
 		return result, nil
@@ -2011,8 +1847,8 @@ func (a *Adapter) emitAuthoritativeConfigOptions(
 	cachedModels []modelInfo,
 	correlatedModeResponse bool,
 	expectedGeneration ...uint64,
-) {
-	a.emitAuthoritativeConfigOptionsWithPolicy(
+) *streams.SessionModelState {
+	return a.emitAuthoritativeConfigOptionsWithPolicy(
 		sessionID, configID, options, cachedModels, correlatedModeResponse, streams.SessionSettingsPolicyStrict, expectedGeneration...,
 	)
 }
@@ -2025,7 +1861,7 @@ func (a *Adapter) emitAuthoritativeConfigOptionsWithPolicy(
 	correlatedModeResponse bool,
 	settingsPolicy streams.SessionSettingsPolicy,
 	expectedGeneration ...uint64,
-) {
+) *streams.SessionModelState {
 	configOptions := convertACPConfigOptions(options)
 	event := AgentEvent{
 		Type:                  streams.EventTypeSessionModels,
@@ -2035,18 +1871,18 @@ func (a *Adapter) emitAuthoritativeConfigOptionsWithPolicy(
 		SessionModels:         convertSessionModels(cachedModels),
 		ConfigOptions:         configOptions,
 		Data: map[string]any{
-			"config_options_source":    "provider_response",
-			"config_options_config_id": configID,
+			streams.ConfigOptionsSourceKey:   streams.ConfigOptionsSourceProviderResponse,
+			streams.ConfigOptionsConfigIDKey: configID,
 		},
 	}
 	a.mu.Lock()
 	if len(expectedGeneration) > 0 && !a.configChangeIsCurrentLocked(sessionID, expectedGeneration[0]) {
 		a.mu.Unlock()
-		return
+		return nil
 	}
 	if a.sessionID != sessionID || a.closed {
 		a.mu.Unlock()
-		return
+		return nil
 	}
 	a.availableConfigOptions = configOptions
 	a.clearUnknownThinkingModeLocked(configOptions)
@@ -2056,6 +1892,7 @@ func (a *Adapter) emitAuthoritativeConfigOptionsWithPolicy(
 	a.noteConfigModeSnapshotLocked(sessionID, a.currentModeFromConfig(configOptions), correlatedModeResponse)
 	a.sessionSettingsGeneration++
 	event.SessionSettingsGeneration = a.sessionSettingsGeneration
+	a.stampModelCatalogLocked(&event, options, "")
 	if isModelConfigID(configID, configOptions) {
 		if tracker := a.usageBySession[sessionID]; tracker != nil {
 			tracker.maxSize = 0
@@ -2071,7 +1908,9 @@ func (a *Adapter) emitAuthoritativeConfigOptionsWithPolicy(
 	// COVERED site (AC-EXECUTORS-SURVIVAL-001.5/.6): sendUpdate blocks rather
 	// than drops on a full updatesCh and must run without a.mu held -- see
 	// emitDialectContextWindow's doc comment for the deadlock this avoids.
+	modelState := verifiedModelStateFromEvent(event)
 	a.sendUpdate(event)
+	return modelState
 }
 
 // emitSetConfigOptionEvent emits a session_models convergence event after a
@@ -2144,6 +1983,7 @@ func (a *Adapter) emitSetConfigOptionEventWithPolicy(
 		return
 	}
 	a.availableConfigOptions = outConfig
+	a.modelCatalog = modelCatalogEvidence{displayOnly: true}
 	a.sessionSettingsGeneration++
 	event := AgentEvent{
 		Type:                      streams.EventTypeSessionModels,
@@ -2153,6 +1993,10 @@ func (a *Adapter) emitSetConfigOptionEventWithPolicy(
 		ConfigOptions:             outConfig,
 		SessionSettingsPolicy:     providerRestoredPolicy(settingsPolicy),
 		SessionSettingsGeneration: a.sessionSettingsGeneration,
+		Data:                      map[string]any{streams.ConfigOptionsDisplayOnlyKey: true},
+	}
+	if found {
+		event.Data[streams.ConfigOptionsConfigIDKey] = configID
 	}
 	a.mu.Unlock()
 

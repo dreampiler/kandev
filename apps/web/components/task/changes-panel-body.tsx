@@ -14,6 +14,10 @@ import type { ChangesPanelTimelineContentProps } from "./changes-panel-timeline-
 import { WorkspaceUnavailable } from "./workspace-unavailable";
 import { ROOT_FOCUS_EVENT } from "./root-context-menu";
 import { ChangesPanelRootFiles } from "./changes-panel-root-files";
+import { useFilteredTimelineProps } from "./changes-panel-file-filter";
+import { filterIgnoredItems } from "./changes-ignored-model";
+import { useIgnoredFolders } from "./use-ignored-folders";
+import type { WorkspaceIgnoredListing } from "@/lib/types/workspace-files";
 
 function ComparisonTargetNotice({
   comparisonTargets,
@@ -89,23 +93,96 @@ function EmptyChangesPanel({ loading = false }: { loading?: boolean }) {
   );
 }
 
+function NoMatchingFiles({ query }: { query: string }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex h-full items-center justify-center px-4 text-center text-xs text-muted-foreground"
+      data-testid="changes-filter-no-matches"
+    >
+      {t("task:changesFilterNoMatches", { query })}
+    </div>
+  );
+}
+
+function IgnoredListNotice({ listing }: { listing: WorkspaceIgnoredListing | undefined }) {
+  const { t } = useTranslation();
+  if (!listing?.truncated_repositories?.length) return null;
+  return (
+    <div role="status" className="px-1 pb-2 text-xs text-muted-foreground">
+      {t("task:ignoredListTruncated")}
+    </div>
+  );
+}
+
+function NothingToShow(
+  props: Pick<ChangesPanelBodyProps, "gitStatus" | "commitsInitialLoading"> & {
+    hasWorkspaceRootFiles: boolean;
+  },
+) {
+  if (props.hasWorkspaceRootFiles) return null;
+  // Only the first commits result controls loading; diff retries keep their prior data.
+  if (props.commitsInitialLoading) return <EmptyChangesPanel loading />;
+  return props.gitStatus.membershipReady ? <EmptyChangesPanel /> : null;
+}
+
 function ChangesPanelTimeline(
   props: ChangesPanelTimelineContentProps &
     Pick<ChangesPanelBodyProps, "gitStatus" | "commitsInitialLoading"> & {
       hasWorkspaceRootFiles: boolean;
     },
 ) {
-  if (!props.hasAnything) {
-    if (props.hasWorkspaceRootFiles) return null;
-    // Only the first commits result controls loading; diff retries keep their prior data.
-    if (props.commitsInitialLoading) return <EmptyChangesPanel loading />;
-    return props.gitStatus.membershipReady ? <EmptyChangesPanel /> : null;
-  }
-  return <ChangesPanelTimelineContent {...props} />;
+  const query = props.fileQuery?.trim() ?? "";
+  // One filtered list drives both the rows and the empty state.
+  const folders = useIgnoredFolders(props.ignored);
+  const ignoredItems = filterIgnoredItems(folders.items, query);
+  const hasAnything = props.hasAnything || folders.items.length > 0;
+  const noMatches =
+    Boolean(query) &&
+    ignoredItems.length === 0 &&
+    !props.hasUnstaged &&
+    !props.hasStaged &&
+    !props.hasPRFiles &&
+    !props.hasCommits &&
+    !props.hasPRCommits &&
+    !props.commitsInitialLoading;
+  if (!hasAnything && !noMatches) return <NothingToShow {...props} />;
+  // Keep the disclosure owner mounted while the no-match status is shown so
+  // closing search restores the user's collapsed sections and directories.
+  return (
+    <>
+      <ChangesPanelTimelineContent
+        {...props}
+        ignoredItems={ignoredItems}
+        onToggleIgnored={folders.toggle}
+      />
+      <IgnoredListNotice listing={props.ignored?.listing} />
+      {noMatches ? <NoMatchingFiles query={query} /> : null}
+    </>
+  );
+}
+
+export function changesBeforeLayoutKey(
+  props: ChangesPanelBodyProps,
+  workspaceBlocked: boolean | null | undefined,
+) {
+  return [
+    workspaceBlocked ? (props.workspaceRestoration?.status ?? "blocked") : "ready",
+    props.hasPRFiles,
+    props.prFiles.length,
+    props.hasUnstaged,
+    props.hasStaged,
+    // Membership only changes what renders when there is nothing to list. Every git status
+    // update toggles it, so keep it out of the key while the working tree is shown.
+    props.hasAnything || props.gitStatus.membershipReady,
+  ].join(":");
 }
 
 export function ChangesPanelBody(props: ChangesPanelBodyProps) {
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
+  const filteredTimelineProps = useFilteredTimelineProps(props, props.fileQuery ?? "");
   const activeSessionId = useAppStore((state) => state.tasks.activeSessionId);
   const workspaceRootFiles = useWorkspaceRootFiles(activeSessionId);
   const hasWorkspaceRootFiles =
@@ -130,23 +207,20 @@ export function ChangesPanelBody(props: ChangesPanelBodyProps) {
   }, []);
   const workspaceBlocked =
     props.workspaceRestoration && props.workspaceRestoration.status !== "ready";
-  const beforeLayoutKey = [
-    workspaceBlocked ? (props.workspaceRestoration?.status ?? "blocked") : "ready",
-    props.hasPRFiles,
-    props.prFiles.length,
-    props.hasUnstaged,
-    props.hasStaged,
-    props.gitStatus.membershipReady,
-  ].join(":");
+  const beforeLayoutKey = changesBeforeLayoutKey(props, workspaceBlocked);
   return (
-    <PanelBody scroll={false} className="flex flex-col overflow-hidden">
+    <PanelBody
+      padding={false}
+      scroll={false}
+      className="flex flex-col overflow-hidden md:p-2.5 md:has-[[data-grouped-by-root=true]]:pt-0"
+    >
       <ComparisonTargetNotice
         comparisonTargets={props.comparisonTargets}
         comparisonUnavailable={props.comparisonUnavailable}
       />
       <div
         ref={setScrollElement}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden [--changes-gutter:0.5rem] md:[--changes-gutter:0.625rem] md:-mx-2.5 px-[var(--changes-gutter)] max-md:pb-2"
         data-testid="changes-panel-scroll-owner"
       >
         {workspaceBlocked && !props.hasAnything ? (
@@ -154,6 +228,7 @@ export function ChangesPanelBody(props: ChangesPanelBodyProps) {
             restoration={props.workspaceRestoration}
             onRetry={props.onRestoreWorkspace}
             retryDisabled={props.restoreWorkspaceDisabled}
+            contentKind="changes"
           />
         ) : (
           <>
@@ -163,10 +238,13 @@ export function ChangesPanelBody(props: ChangesPanelBodyProps) {
                 onRetry={props.onRestoreWorkspace}
                 retryDisabled={props.restoreWorkspaceDisabled}
                 compact
+                contentKind="changes"
               />
             )}
             <ChangesPanelTimeline
+              key={props.contextKey}
               {...props}
+              {...filteredTimelineProps}
               hasWorkspaceRootFiles={hasWorkspaceRootFiles}
               isLoading={workspaceBlocked ? false : props.isLoading}
               scrollElement={scrollElement}
